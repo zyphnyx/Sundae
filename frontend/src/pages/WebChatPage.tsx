@@ -39,6 +39,27 @@ interface ChatBubble {
 const sessionKey = (botId: string, orgId?: string, userId?: string) =>
     `sundae_chat_session_${userId || "anon"}_${orgId || ""}_${botId}`;
 
+interface TimeAgoLabels {
+    justNow: string;
+    minutesAgo: string;
+    hoursAgo: string;
+    daysAgo: string;
+}
+
+function timeAgo(dateStr: string | null, labels: TimeAgoLabels): string {
+    if (!dateStr) return "";
+    const d = new Date(dateStr);
+    if (isNaN(d.getTime())) return "";
+    const diff = Date.now() - d.getTime();
+    const mins = Math.floor(diff / 60000);
+    if (mins < 1) return labels.justNow;
+    if (mins < 60) return labels.minutesAgo.replace("{n}", String(mins));
+    const hrs = Math.floor(mins / 60);
+    if (hrs < 24) return labels.hoursAgo.replace("{n}", String(hrs));
+    const days = Math.floor(hrs / 24);
+    return labels.daysAgo.replace("{n}", String(days));
+}
+
 // ── Icons ───────────────────────────────────────────────────────
 
 function SendIcon() {
@@ -128,6 +149,55 @@ export default function WebChatPage() {
 
     // Document preview
     const [viewerState, setViewerState] = useState<{ documentId: string; pageStart: number | null } | null>(null);
+
+    const renderWithCitations = (content: string, sources?: SourceReference[]) => {
+        if (!sources || sources.length === 0) {
+            return <span className="whitespace-pre-wrap">{content}</span>;
+        }
+
+        const parts = [];
+        const regex = /\[(\d+)\]/g;
+        let lastIndex = 0;
+        let match;
+
+        while ((match = regex.exec(content)) !== null) {
+            const index = match.index;
+            const fullMatch = match[0];
+            const numStr = match[1];
+            const num = parseInt(numStr, 10);
+
+            // Append text before match
+            if (index > lastIndex) {
+                parts.push(content.substring(lastIndex, index));
+            }
+
+            // Check if N matches a valid source
+            if (num >= 1 && num <= sources.length) {
+                const src = sources[num - 1];
+                parts.push(
+                    <span
+                        key={`cit-${index}`}
+                        onClick={() => setViewerState({ documentId: src.document_id, pageStart: src.page_start })}
+                        className="citation-marker"
+                        title={`${src.document_name ?? `เอกสาร [${num}]`}`}
+                    >
+                        {num}
+                    </span>
+                );
+            } else {
+                // Out of range or invalid: render as plain text
+                parts.push(fullMatch);
+            }
+
+            lastIndex = regex.lastIndex;
+        }
+
+        if (lastIndex < content.length) {
+            parts.push(content.substring(lastIndex));
+        }
+
+        return <span className="whitespace-pre-wrap">{parts.length > 0 ? parts : content}</span>;
+    };
 
     // Load chat history
     const historyLoadedRef = useRef(false);
@@ -617,6 +687,14 @@ export default function WebChatPage() {
                 }
                 markFinished();
             },
+            // onReplace
+            (correctedContent) => {
+                setMessages((prev) =>
+                    prev.map((m) =>
+                        m.id === assistantId ? { ...m, content: correctedContent } : m
+                    )
+                );
+            }
         );
     };
 
@@ -638,21 +716,6 @@ export default function WebChatPage() {
             abortControllerRef.current?.abort();
         };
     }, []);
-
-    // Helper: format relative time
-    const timeAgo = (dateStr: string | null) => {
-        if (!dateStr) return "";
-        const d = new Date(dateStr);
-        if (isNaN(d.getTime())) return "";
-        const diff = Date.now() - d.getTime();
-        const mins = Math.floor(diff / 60000);
-        if (mins < 1) return t("chat.justNow");
-        if (mins < 60) return t("chat.minutesAgo").replace("{n}", String(mins));
-        const hrs = Math.floor(mins / 60);
-        if (hrs < 24) return t("chat.hoursAgo").replace("{n}", String(hrs));
-        const days = Math.floor(hrs / 24);
-        return t("chat.daysAgo").replace("{n}", String(days));
-    };
 
     return (
         <div className="flex bg-gradient-to-b from-white via-steel-50 to-white -m-6 lg:-m-8" style={{ height: "calc(100vh - 4rem)" }}>
@@ -698,7 +761,7 @@ export default function WebChatPage() {
                                         </span>
                                     </div>
                                     <p className="text-[11px] text-steel-400">
-                                        {timeAgo(hist.last_message_at)}
+                                        {timeAgo(hist.last_message_at, { justNow: t("chat.justNow"), minutesAgo: t("chat.minutesAgo"), hoursAgo: t("chat.hoursAgo"), daysAgo: t("chat.daysAgo") })}
                                     </p>
                                 </button>
                             ))
@@ -872,7 +935,7 @@ export default function WebChatPage() {
                                             {isAdmin && (
                                                 <p className="text-[10px] font-semibold text-blue-500 mb-1">{t("chat.staffLabel")}</p>
                                             )}
-                                            <p className="text-[14px] leading-relaxed whitespace-pre-wrap">{msg.content}</p>
+                                            <p className="text-[14px] leading-relaxed">{renderWithCitations(msg.content, msg.sources)}</p>
 
                                             {/* Source Pills */}
                                             {msg.role === "assistant" && msg.sources && msg.sources.length > 0 && (
@@ -893,10 +956,10 @@ export default function WebChatPage() {
                                                                 <button
                                                                     key={i}
                                                                     onClick={() => setViewerState({ documentId: src.document_id, pageStart: src.page_start })}
-                                                                    className="inline-flex items-center gap-1 text-[10px] font-medium bg-steel-50 text-steel-500 px-2.5 py-1 rounded-full border border-steel-200 cursor-pointer hover:bg-steel-100 hover:border-steel-300 transition-colors"
+                                                                    className="inline-flex items-center gap-1.5 text-[10px] font-medium bg-steel-50 text-steel-500 pl-1 pr-2.5 py-0.5 rounded-full border border-steel-200 cursor-pointer hover:bg-steel-100 hover:border-steel-300 transition-colors"
                                                                     title={`${docLabel}${pageLabel ? ` — ${pageLabel}` : ""} (${(src.score * 100).toFixed(0)}%)`}
                                                                 >
-                                                                    <span className="w-1 h-1 rounded-full bg-brand-400"></span>
+                                                                    <span className="inline-flex items-center justify-center bg-brand-400 text-steel-900 font-bold text-[9px] w-3.5 h-3.5 rounded-full shrink-0">{i + 1}</span>
                                                                     <span className="truncate max-w-[120px]">{docLabel}</span>
                                                                     {pageLabel && (
                                                                         <span className="text-steel-400 shrink-0">{pageLabel}</span>

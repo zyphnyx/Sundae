@@ -414,6 +414,10 @@
               fullAnswer += data.content;
               botBubble.textContent = fullAnswer;
               msgDiv.scrollTop = msgDiv.scrollHeight;
+            } else if (data.type === "replace") {
+              fullAnswer = data.content;
+              botBubble.textContent = fullAnswer;
+              msgDiv.scrollTop = msgDiv.scrollHeight;
             } else if (data.type === "done") {
               if (data.session_id) {
                 sessionId = data.session_id;

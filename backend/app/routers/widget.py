@@ -37,6 +37,7 @@ from app.core.database import get_supabase
 from app.core.limiter import limiter
 from app.core.utils import sanitize_user_input
 from app.services.ai_models import get_embedding_service
+from app.services.citation_utils import clean_invalid_citations, inject_fallback_citations
 from app.services.llm_generator import generate_response_stream
 from app.services.rag_pipeline import retrieve_and_rerank
 
@@ -383,11 +384,19 @@ async def widget_chat(
             )
             yield f"data: {err}\n\n"
 
-        # Done signal with session_id, signed token, and current status
-        yield f"data: {json.dumps({'type': 'done', 'session_id': session_id, 'session_token': _sign_session(session_id), 'session_status': 'active'})}\n\n"
-
         # Save assistant message
         answer_text = "".join(full_answer)
+
+        # Citation post-processing: clean invalid refs, inject fallback if LLM forgot
+        if answer_text and sources:
+            cleaned = clean_invalid_citations(answer_text, len(sources))
+            corrected = inject_fallback_citations(cleaned, len(sources))
+            if corrected != answer_text:
+                yield f"data: {json.dumps({'type': 'replace', 'content': corrected}, ensure_ascii=False)}\n\n"
+                answer_text = corrected
+
+        # Done signal with session_id, signed token, and current status
+        yield f"data: {json.dumps({'type': 'done', 'session_id': session_id, 'session_token': _sign_session(session_id), 'session_status': 'active'})}\n\n"
         try:
             sb = get_supabase()
             await (

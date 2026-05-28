@@ -39,8 +39,17 @@ fake_user = CurrentUser(
 async def override_require_approved():
     return fake_user
 
-# Apply dependency override to bypass 401 authentication
-app.dependency_overrides[require_approved] = override_require_approved
+@pytest.fixture(autouse=True)
+def setup_dependency_overrides():
+    old_override = app.dependency_overrides.get(require_approved)
+    app.dependency_overrides[require_approved] = override_require_approved
+    yield
+    if old_override is None:
+        if require_approved in app.dependency_overrides:
+            del app.dependency_overrides[require_approved]
+    else:
+        app.dependency_overrides[require_approved] = old_override
+
 
 
 def _make_parent_result(
@@ -135,7 +144,8 @@ class TestChatAsk:
 
         assert response.status_code == 200
         data = response.json()
-        assert data["answer"] == "คำตอบจากเอกสารครับ"
+        # Fallback citation [1] is injected because mock LLM output has no citation markers
+        assert data["answer"] == "คำตอบจากเอกสารครับ [1]"
         assert len(data["sources"]) == 1
         assert data["sources"][0]["document_id"] == "doc-001"
         assert data["sources"][0]["chunk_id"] == "p1"
@@ -326,3 +336,51 @@ class TestChatAsk:
         assert data["sources"][0]["score"] == 0.9
         assert data["sources"][0]["chunk_id"] == "p1"
         assert data["sources"][1]["document_id"] == "doc-B"
+
+    @patch("app.routers.chat.generate_response_stream")
+    @patch("app.routers.chat.retrieve_and_rerank", new_callable=AsyncMock)
+    @patch("app.routers.chat.get_embedding_service")
+    @patch("app.routers.chat._validate_bot", new_callable=AsyncMock)
+    @patch("app.routers.chat.verify_organization", new_callable=AsyncMock)
+    def test_stream_citation_replacement(
+        self, mock_verify, mock_val_bot, mock_get_emb, mock_rag, mock_generate_stream
+    ):
+        """Streaming chat post-processing yields 'replace' SSE event if LLM streamed invalid citations."""
+        mock_embedder = MagicMock()
+        mock_embedder.embed_query = AsyncMock(return_value=FAKE_EMBEDDING)
+        mock_get_emb.return_value = mock_embedder
+
+        mock_val_bot.return_value = {"id": "bot-001-test", "system_prompt": None}
+
+        from app.services.rag_pipeline import RerankedResult
+        parent = _make_parent_result(text="เนื้อหาจริง")
+        mock_rag.return_value = RerankedResult(parent_chunks=[parent], surviving_texts=[parent.text])
+
+        # LLM streams invalid citation [99]
+        async def mock_generator(*args, **kwargs):
+            yield "คำตอบทดสอบ "
+            yield "[99]"
+        mock_generate_stream.return_value = mock_generator()
+
+        response = client.post(
+            "/api/chat/ask/stream",
+            json={
+                "user_query": "คำถาม",
+                "organization_id": FAKE_ORG_ID,
+                "bot_id": "bot-001-test",
+                "platform_user_id": "user-001-test",
+                "platform_source": "web",
+            },
+        )
+
+        assert response.status_code == 200
+        # Parse the SSE output lines
+        sse_lines = [line for line in response.text.split("\n") if line.strip()]
+        
+        # We expect a replace event somewhere because [99] is out of range for 1 source
+        # Expected cleaned output replaces [99] with fallback [1]
+        replace_events = [line for line in sse_lines if 'type": "replace' in line]
+        assert len(replace_events) == 1
+        import json
+        event_data = json.loads(replace_events[0].replace("data: ", ""))
+        assert event_data["content"] == "คำตอบทดสอบ [1]"

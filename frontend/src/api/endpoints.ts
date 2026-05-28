@@ -131,6 +131,7 @@ export const chatApi = {
         onSources: (sources: SourceReference[]) => void,
         onDone: () => void,
         onError: (error: string) => void,
+        onReplace?: (content: string) => void,
     ): AbortController => {
         // Create controller upfront so caller can abort before the async work starts
         const controller = new AbortController();
@@ -251,6 +252,8 @@ export const chatApi = {
                                 onToken(data.content);
                             } else if (data.type === "sources") {
                                 onSources(data.sources);
+                            } else if (data.type === "replace") {
+                                if (onReplace) onReplace(data.content);
                             } else if (data.type === "done") {
                                 doneSignaled = true;
                                 onDone();

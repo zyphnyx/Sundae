@@ -36,6 +36,7 @@ from app.core.auth import CurrentUser, require_approved, verify_organization, ve
 from app.core.database import get_supabase
 from app.core.utils import sanitize_user_input
 from app.services.ai_models import get_embedding_service
+from app.services.citation_utils import clean_invalid_citations, inject_fallback_citations
 from app.services.llm_generator import generate_response, generate_response_stream, _build_topics_response
 from app.services.rag_pipeline import retrieve_and_rerank
 
@@ -279,6 +280,9 @@ async def ask_question(
                 retrieved_contexts=surviving_texts,
                 system_prompt=bot_system_prompt,
             )
+            # Citation post-processing: clean invalid refs, inject fallback if LLM forgot
+            answer = clean_invalid_citations(answer, len(surviving_texts))
+            answer = inject_fallback_citations(answer, len(surviving_texts))
 
         t4 = time.time()
         logger.info("Step 4 LLM: %.1fs (org=%s, answer_len=%d)", t4 - t3, organization_id, len(answer))
@@ -553,6 +557,15 @@ async def ask_question_stream(
         finally:
             # Save assistant message in finally — runs even if client disconnects
             answer_text = "".join(full_answer)
+
+            # Citation post-processing: clean invalid refs, inject fallback if LLM forgot
+            if answer_text and not _is_broad and sources:
+                cleaned = clean_invalid_citations(answer_text, len(sources))
+                corrected = inject_fallback_citations(cleaned, len(sources))
+                if corrected != answer_text:
+                    yield f"data: {json.dumps({'type': 'replace', 'content': corrected}, ensure_ascii=False)}\n\n"
+                    answer_text = corrected
+
             if session_id and answer_text:
                 try:
                     supabase = get_supabase()

@@ -13,6 +13,7 @@ import { inboxApi } from "../api/endpoints";
 import { useAuthStore } from "../store/authStore";
 import { useOrgStore } from "../store/orgStore";
 import { useT } from "../i18n";
+import DocumentViewer from "../components/DocumentViewer";
 
 // ── Types ───────────────────────────────────────────────────────
 
@@ -139,10 +140,60 @@ export default function InboxPage() {
     const [platformFilter, setPlatformFilter] = useState<"all" | "line" | "web">("all");
     const [replyText, setReplyText] = useState("");
     const [sendingReply, setSendingReply] = useState(false);
+    const [viewerState, setViewerState] = useState<{ documentId: string; pageStart: number | null } | null>(null);
     const messagesEndRef = useRef<HTMLDivElement>(null);
     const replyInputRef = useRef<HTMLTextAreaElement>(null);
     const lastPollTimestampRef = useRef<string | null>(null);
     const hasLoadedSessionsOnceRef = useRef(false);
+
+    const renderWithCitations = (content: string, sources?: SourceRef[]) => {
+        if (!sources || sources.length === 0) {
+            return <span className="whitespace-pre-wrap">{content}</span>;
+        }
+
+        const parts = [];
+        const regex = /\[(\d+)\]/g;
+        let lastIndex = 0;
+        let match;
+
+        while ((match = regex.exec(content)) !== null) {
+            const index = match.index;
+            const fullMatch = match[0];
+            const numStr = match[1];
+            const num = parseInt(numStr, 10);
+
+            // Append text before match
+            if (index > lastIndex) {
+                parts.push(content.substring(lastIndex, index));
+            }
+
+            // Check if N matches a valid source
+            if (num >= 1 && num <= sources.length) {
+                const src = sources[num - 1];
+                parts.push(
+                    <span
+                        key={`cit-${index}`}
+                        className="citation-marker cursor-pointer hover:scale-110 transition-transform"
+                        title={`${src.document_name ?? `เอกสาร [${num}]`}`}
+                        onClick={() => setViewerState({ documentId: src.document_id, pageStart: src.page_start })}
+                    >
+                        {num}
+                    </span>
+                );
+            } else {
+                // Out of range or invalid: render as plain text
+                parts.push(fullMatch);
+            }
+
+            lastIndex = regex.lastIndex;
+        }
+
+        if (lastIndex < content.length) {
+            parts.push(content.substring(lastIndex));
+        }
+
+        return <span className="whitespace-pre-wrap">{parts.length > 0 ? parts : content}</span>;
+    };
 
     const user = useAuthStore((s) => s.user);
     const activeOrgId = useOrgStore((s) => s.activeOrgId);
@@ -565,7 +616,7 @@ export default function InboxPage() {
                                                         {msg.role === "assistant" ? t("inbox.aiLabel") : t("inbox.customerLabel")}
                                                     </p>
                                                 )}
-                                                {msg.content}
+                                                {renderWithCitations(msg.content, msg.metadata?.sources)}
                                                 {/* Source References */}
                                                 {msg.role === "assistant" && msg.metadata?.sources && msg.metadata.sources.length > 0 && (
                                                     <div className="mt-2 pt-2 border-t border-steel-200/50">
@@ -581,9 +632,11 @@ export default function InboxPage() {
                                                                 return (
                                                                     <span
                                                                         key={i}
-                                                                        className="inline-flex items-center gap-1 text-[9px] font-medium bg-white/60 text-steel-500 px-2 py-0.5 rounded-full border border-steel-200"
+                                                                        className="inline-flex items-center gap-1 text-[9px] font-medium bg-white/60 text-steel-500 pl-1 pr-2 py-0.5 rounded-full border border-steel-200 cursor-pointer hover:bg-steel-100 transition-colors"
                                                                         title={`${docLabel}${pageLabel ? ` — ${pageLabel}` : ""} (${(src.score * 100).toFixed(0)}%)`}
+                                                                        onClick={() => setViewerState({ documentId: src.document_id, pageStart: src.page_start })}
                                                                     >
+                                                                        <span className="inline-flex items-center justify-center bg-brand-400 text-steel-900 font-bold text-[8px] w-3 h-3 rounded-full shrink-0 mr-1">{i + 1}</span>
                                                                         <span className="truncate max-w-[100px]">{docLabel}</span>
                                                                         {pageLabel && <span className="text-steel-400">{pageLabel}</span>}
                                                                     </span>
@@ -663,6 +716,14 @@ export default function InboxPage() {
                     </>
                 )}
             </div>
+            {viewerState && (
+                <DocumentViewer
+                    documentId={viewerState.documentId}
+                    organizationId={orgId}
+                    page={viewerState.pageStart}
+                    onClose={() => setViewerState(null)}
+                />
+            )}
         </div>
     );
 }
