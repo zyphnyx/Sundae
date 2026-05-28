@@ -172,6 +172,7 @@ export interface ChatMessage {
 export interface SourceReference {
     document_id: string;
     document_name: string | null;
+    chunk_id: string;
     chunk_index: number;
     page_start: number | null;
     page_end: number | null;

@@ -53,7 +53,7 @@ def _reset_singletons():
 class TestEmbeddingService:
     """Tests for the embedding pipeline."""
 
-    @patch("app.services.ai_models.SentenceTransformer")
+    @patch("sentence_transformers.SentenceTransformer")
     def test_embed_texts_returns_correct_shape(self, mock_st_cls):
         """embed_texts_sync should return N vectors of 1024 dims."""
         mock_model = MagicMock()
@@ -69,7 +69,7 @@ class TestEmbeddingService:
         assert all(len(vec) == EMBED_DIM for vec in results)
         assert all(isinstance(vec, list) for vec in results)
 
-    @patch("app.services.ai_models.SentenceTransformer")
+    @patch("sentence_transformers.SentenceTransformer")
     def test_embed_texts_returns_plain_python_floats(self, mock_st_cls):
         """Vectors must be plain Python lists (not numpy) for JSON."""
         mock_model = MagicMock()
@@ -84,7 +84,7 @@ class TestEmbeddingService:
         assert isinstance(results[0], list)
         assert isinstance(results[0][0], float)
 
-    @patch("app.services.ai_models.SentenceTransformer")
+    @patch("sentence_transformers.SentenceTransformer")
     def test_embed_texts_calls_normalize(self, mock_st_cls):
         """Model.encode should be called with normalize_embeddings=True."""
         mock_model = MagicMock()
@@ -106,7 +106,7 @@ class TestEmbeddingService:
         with pytest.raises(ValueError, match="empty"):
             service.embed_texts_sync([])
 
-    @patch("app.services.ai_models.SentenceTransformer")
+    @patch("sentence_transformers.SentenceTransformer")
     def test_model_loaded_only_once(self, mock_st_cls):
         """Model should load lazily on first use and be cached."""
         mock_model = MagicMock()
@@ -124,7 +124,7 @@ class TestEmbeddingService:
         assert mock_st_cls.call_count == 1
 
     @pytest.mark.asyncio
-    @patch("app.services.ai_models.SentenceTransformer")
+    @patch("sentence_transformers.SentenceTransformer")
     async def test_embed_texts_async(self, mock_st_cls):
         """Async wrapper should produce the same results."""
         mock_model = MagicMock()
@@ -140,7 +140,7 @@ class TestEmbeddingService:
         assert all(len(v) == EMBED_DIM for v in results)
 
     @pytest.mark.asyncio
-    @patch("app.services.ai_models.SentenceTransformer")
+    @patch("sentence_transformers.SentenceTransformer")
     async def test_embed_query(self, mock_st_cls):
         """embed_query should return a single vector."""
         mock_model = MagicMock()
@@ -164,7 +164,7 @@ class TestEmbeddingService:
 class TestRerankerService:
     """Tests for the reranking pipeline."""
 
-    @patch("app.services.ai_models.CrossEncoder")
+    @patch("sentence_transformers.CrossEncoder")
     def test_rerank_returns_sorted_results(self, mock_ce_cls):
         """Results should be sorted by score descending."""
         mock_model = MagicMock()
@@ -181,7 +181,7 @@ class TestRerankerService:
         assert results[1].score == pytest.approx(0.6)
         assert results[2].score == pytest.approx(0.2)
 
-    @patch("app.services.ai_models.CrossEncoder")
+    @patch("sentence_transformers.CrossEncoder")
     def test_rerank_filters_below_threshold(self, mock_ce_cls):
         """Passages below the threshold should be filtered out."""
         mock_model = MagicMock()
@@ -198,7 +198,7 @@ class TestRerankerService:
         assert results[0].text == "great"
         assert results[0].score == pytest.approx(0.8)
 
-    @patch("app.services.ai_models.CrossEncoder")
+    @patch("sentence_transformers.CrossEncoder")
     def test_rerank_preserves_original_index(self, mock_ce_cls):
         """Each result should track its original position in the input."""
         mock_model = MagicMock()
@@ -213,7 +213,7 @@ class TestRerankerService:
         assert results[1].original_index == 2
         assert results[2].original_index == 0
 
-    @patch("app.services.ai_models.CrossEncoder")
+    @patch("sentence_transformers.CrossEncoder")
     def test_rerank_top_k(self, mock_ce_cls):
         """top_k should limit the number of results."""
         mock_model = MagicMock()
@@ -227,7 +227,7 @@ class TestRerankerService:
         assert results[0].score == pytest.approx(0.9)
         assert results[1].score == pytest.approx(0.8)
 
-    @patch("app.services.ai_models.CrossEncoder")
+    @patch("sentence_transformers.CrossEncoder")
     def test_rerank_override_threshold(self, mock_ce_cls):
         """Per-call threshold override should work."""
         mock_model = MagicMock()
@@ -256,7 +256,7 @@ class TestRerankerService:
         service = RerankerService(model_name="test")
         assert service.rerank_sync("query", []) == []
 
-    @patch("app.services.ai_models.CrossEncoder")
+    @patch("sentence_transformers.CrossEncoder")
     def test_model_loaded_only_once(self, mock_ce_cls):
         """CrossEncoder should load lazily and be cached."""
         mock_model = MagicMock()
@@ -270,7 +270,7 @@ class TestRerankerService:
         assert mock_ce_cls.call_count == 1
 
     @pytest.mark.asyncio
-    @patch("app.services.ai_models.CrossEncoder")
+    @patch("sentence_transformers.CrossEncoder")
     async def test_rerank_async(self, mock_ce_cls):
         """Async wrapper should produce identical results."""
         mock_model = MagicMock()

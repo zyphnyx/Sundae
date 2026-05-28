@@ -37,12 +37,12 @@ class MatchedChildChunk:
     id: str
     parent_id: str
     document_id: str
-    document_name: Optional[str]
-    chunk_index: int
-    text: str
-    page_start: Optional[int]
-    page_end: Optional[int]
-    similarity: float
+    document_name: Optional[str] = None
+    chunk_index: int = 0
+    text: str = ""
+    page_start: Optional[int] = None
+    page_end: Optional[int] = None
+    similarity: float = 0.0
 
 
 @dataclass
@@ -51,13 +51,13 @@ class RetrievedParentChunk:
 
     id: str
     document_id: str
-    document_name: Optional[str]
-    chunk_index: int
-    text: str
-    page_start: Optional[int]
-    page_end: Optional[int]
+    document_name: Optional[str] = None
+    chunk_index: int = 0
+    text: str = ""
+    page_start: Optional[int] = None
+    page_end: Optional[int] = None
     # The best similarity score among the child chunks that mapped to this parent
-    best_child_similarity: float
+    best_child_similarity: float = 0.0
     # All child chunks that pointed to this parent
     matched_children: List[MatchedChildChunk] = field(default_factory=list)
 

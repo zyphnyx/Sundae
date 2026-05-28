@@ -34,12 +34,27 @@ logger = logging.getLogger(__name__)
 
 
 # ═══════════════════════════════════════════════════════════════════
+# Grounding Rules (NEVER overridable by custom bot prompts)
+# ═══════════════════════════════════════════════════════════════════
+
+GROUNDING_RULES = (
+    "[กฎ Grounding ที่ห้ามละเมิด]\n"
+    "- ใช้ข้อมูลจาก [Context] เท่านั้น ห้ามแต่งเพิ่มเด็ดขาด\n"
+    "- ห้ามใช้ความรู้เดิมของ model หรือข้อมูลภายนอก\n"
+    "- ถ้าข้อมูลใน Context ไม่เพียงพอ ให้ตอบว่า 'ไม่พบข้อมูลในเอกสาร'\n"
+    "- ห้ามเดาหรือสรุปเกินกว่าข้อมูลที่ให้มา\n"
+)
+
+
+# ═══════════════════════════════════════════════════════════════════
 # System Prompt (Strict Grounding — Zero Hallucination)
 # ═══════════════════════════════════════════════════════════════════
 
 SYSTEM_PROMPT_DIRECT = (
     "คุณคือ SUNDAE ผู้ช่วย AI ตอบคำถามจากเอกสารองค์กร\n"
-    "- ใช้ข้อมูลจาก [Context] เท่านั้น ห้ามแต่งเพิ่มเด็ดขาด\n"
+    "- ใช้ข้อมูลจาก [Context] เท่านั้น ห้ามแต่งข้อมูลเพิ่ม และห้ามแต่งเพิ่มเด็ดขาด\n"
+    "- ห้ามใช้ความรู้เดิมของ model หรือข้อมูลภายนอก (ห้ามใช้ความรู้เดิม)\n"
+    "- ถ้าไม่มีข้อมูลในเอกสารเพียงพอ ให้ตอบตรงๆ ว่า 'ไม่พบข้อมูลในเอกสาร'\n"
     "- ตอบภาษาไทย ยกเว้นศัพท์เทคนิค\n"
     "- สรุปกระชับ 2-3 ประโยคเป็นย่อหน้าเดียว ห้ามเกิน 4 ประโยค\n"
     "- ห้ามใช้หัวข้อย่อย ห้ามใช้ bullet point ห้ามใช้ตัวเลขนำหน้า ห้ามใช้ตัวหนา\n"
@@ -215,7 +230,10 @@ async def generate_response(
     target_model = model or settings.llm_model
     base_url = ollama_base_url or settings.ollama_base_url
 
-    prompt = system_prompt or SYSTEM_PROMPT_DIRECT
+    if system_prompt:
+        prompt = system_prompt + "\n\n" + GROUNDING_RULES
+    else:
+        prompt = SYSTEM_PROMPT_DIRECT
     context = assemble_context(retrieved_contexts)
     user_message = _build_user_message(user_query, context)
 
@@ -316,7 +334,10 @@ async def generate_response_stream(
     target_model = model or settings.llm_model
     base_url = ollama_base_url or settings.ollama_base_url
 
-    prompt = system_prompt or SYSTEM_PROMPT_DIRECT
+    if system_prompt:
+        prompt = system_prompt + "\n\n" + GROUNDING_RULES
+    else:
+        prompt = SYSTEM_PROMPT_DIRECT
     context = assemble_context(retrieved_contexts)
     user_message = _build_user_message(user_query, context)
 

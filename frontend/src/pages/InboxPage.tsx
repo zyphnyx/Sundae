@@ -31,6 +31,7 @@ interface Session {
 interface SourceRef {
     document_id: string;
     document_name?: string;
+    chunk_id: string;
     chunk_index: number;
     page_start: number | null;
     page_end: number | null;

@@ -36,9 +36,9 @@ from app.core.config import get_settings
 from app.core.database import get_supabase
 from app.core.limiter import limiter
 from app.core.utils import sanitize_user_input
-from app.services.ai_models import get_embedding_service, get_reranker_service
+from app.services.ai_models import get_embedding_service
 from app.services.llm_generator import generate_response_stream
-from app.services.vector_search import search_parent_chunks
+from app.services.rag_pipeline import retrieve_and_rerank
 
 logger = logging.getLogger(__name__)
 
@@ -94,7 +94,11 @@ class SourceChunk(BaseModel):
     """Source reference for the widget."""
 
     document_id: str
+    document_name: Optional[str] = None
+    chunk_id: str
     chunk_index: int
+    page_start: Optional[int] = None
+    page_end: Optional[int] = None
     score: float
 
 
@@ -315,41 +319,31 @@ async def widget_chat(
         embedder = get_embedding_service()
         query_embedding = await embedder.embed_query(user_text)
 
-        parent_results = await search_parent_chunks(
+        rag_result = await retrieve_and_rerank(
+            query_text=user_text,
             query_embedding=query_embedding,
             organization_id=organization_id,
             bot_id=bot_id,
-            top_k=3,
+            retrieval_top_k=10,
+            rerank_top_k=5,
         )
+        parent_results = rag_result.parent_chunks
+        surviving_texts = rag_result.surviving_texts
 
-        if parent_results and len(parent_results) > 2:
-            reranker = get_reranker_service()
-            parent_texts = [p.text for p in parent_results]
-            rerank_results = await reranker.rerank(
-                query=user_text, passages=parent_texts
-            )
-            surviving_texts = [r.text for r in rerank_results]
-            sources = [
-                SourceChunk(
-                    document_id=parent_results[rr.original_index].document_id,
-                    chunk_index=parent_results[rr.original_index].chunk_index,
-                    score=round(rr.score, 4),
-                )
-                for rr in rerank_results
-                if rr.original_index < len(parent_results)
-            ]
-        elif parent_results:
-            surviving_texts = [p.text for p in parent_results]
+        if parent_results:
             sources = [
                 SourceChunk(
                     document_id=p.document_id,
+                    document_name=p.document_name,
+                    chunk_id=p.id,
                     chunk_index=p.chunk_index,
+                    page_start=p.page_start,
+                    page_end=p.page_end,
                     score=round(p.best_child_similarity, 4),
                 )
                 for p in parent_results
             ]
         else:
-            surviving_texts = []
             sources = []
 
     except Exception as exc:

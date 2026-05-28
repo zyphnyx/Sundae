@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient
 from app.main import app
 from app.services.ai_models import RerankResult
 from app.services.vector_search import RetrievedParentChunk
+from app.core.auth import require_approved, CurrentUser
 
 
 # ── Helpers ──────────────────────────────────────────────────────
@@ -22,6 +23,24 @@ from app.services.vector_search import RetrievedParentChunk
 FAKE_ORG_ID = "org-001-test"
 FAKE_SESSION_ID = "session-001-test"
 FAKE_EMBEDDING = [0.1] * 1024
+
+# Create a fake CurrentUser to bypass auth
+fake_user = CurrentUser(
+    id="user-001",
+    email="test@sundae.com",
+    role="user",
+    is_approved=True,
+    organization_id=FAKE_ORG_ID,
+    first_name="Test",
+    last_name="User",
+    active_org_id=FAKE_ORG_ID,
+)
+
+async def override_require_approved():
+    return fake_user
+
+# Apply dependency override to bypass 401 authentication
+app.dependency_overrides[require_approved] = override_require_approved
 
 
 def _make_parent_result(
@@ -35,8 +54,11 @@ def _make_parent_result(
     return RetrievedParentChunk(
         id=parent_id,
         document_id=doc_id,
+        document_name="doc_test.pdf",
         chunk_index=chunk_index,
         text=text,
+        page_start=1,
+        page_end=2,
         best_child_similarity=similarity,
     )
 
@@ -79,11 +101,12 @@ class TestChatAsk:
     """Tests for POST /api/chat/ask."""
 
     @patch("app.routers.chat.generate_response", new_callable=AsyncMock)
-    @patch("app.routers.chat.get_reranker_service")
-    @patch("app.routers.chat.search_parent_chunks", new_callable=AsyncMock)
+    @patch("app.routers.chat.retrieve_and_rerank", new_callable=AsyncMock)
     @patch("app.routers.chat.get_embedding_service")
+    @patch("app.routers.chat._validate_bot", new_callable=AsyncMock)
+    @patch("app.routers.chat.verify_organization", new_callable=AsyncMock)
     def test_valid_query_returns_answer(
-        self, mock_get_emb, mock_search, mock_get_reranker, mock_generate
+        self, mock_verify, mock_val_bot, mock_get_emb, mock_rag, mock_generate
     ):
         """Valid query → should return 200 with answer and sources."""
         # Setup mocks
@@ -91,14 +114,11 @@ class TestChatAsk:
         mock_embedder.embed_query = AsyncMock(return_value=FAKE_EMBEDDING)
         mock_get_emb.return_value = mock_embedder
 
-        parent = _make_parent_result()
-        mock_search.return_value = [parent]
+        mock_val_bot.return_value = {"id": "bot-001-test", "system_prompt": None}
 
-        mock_reranker = MagicMock()
-        mock_reranker.rerank = AsyncMock(
-            return_value=[_make_rerank_result()]
-        )
-        mock_get_reranker.return_value = mock_reranker
+        from app.services.rag_pipeline import RerankedResult
+        parent = _make_parent_result()
+        mock_rag.return_value = RerankedResult(parent_chunks=[parent], surviving_texts=[parent.text])
 
         mock_generate.return_value = "คำตอบจากเอกสารครับ"
 
@@ -107,6 +127,9 @@ class TestChatAsk:
             json={
                 "user_query": "ข้อมูลเกี่ยวกับบริษัท",
                 "organization_id": FAKE_ORG_ID,
+                "bot_id": "bot-001-test",
+                "platform_user_id": "user-001-test",
+                "platform_source": "web",
             },
         )
 
@@ -115,6 +138,7 @@ class TestChatAsk:
         assert data["answer"] == "คำตอบจากเอกสารครับ"
         assert len(data["sources"]) == 1
         assert data["sources"][0]["document_id"] == "doc-001"
+        assert data["sources"][0]["chunk_id"] == "p1"
 
     def test_empty_query_returns_400(self):
         """Empty query string → should return 422 (Pydantic validation)."""
@@ -123,6 +147,9 @@ class TestChatAsk:
             json={
                 "user_query": "",
                 "organization_id": FAKE_ORG_ID,
+                "bot_id": "bot-001-test",
+                "platform_user_id": "user-001-test",
+                "platform_source": "web",
             },
         )
 
@@ -130,15 +157,20 @@ class TestChatAsk:
         assert response.status_code == 422
 
     @patch("app.routers.chat.generate_response", new_callable=AsyncMock)
-    @patch("app.routers.chat.search_parent_chunks", new_callable=AsyncMock)
+    @patch("app.routers.chat.retrieve_and_rerank", new_callable=AsyncMock)
     @patch("app.routers.chat.get_embedding_service")
-    def test_no_documents_found(self, mock_get_emb, mock_search, mock_generate):
+    @patch("app.routers.chat._validate_bot", new_callable=AsyncMock)
+    @patch("app.routers.chat.verify_organization", new_callable=AsyncMock)
+    def test_no_documents_found(self, mock_verify, mock_val_bot, mock_get_emb, mock_rag, mock_generate):
         """No vector search results → LLM receives empty context → graceful response."""
         mock_embedder = MagicMock()
         mock_embedder.embed_query = AsyncMock(return_value=FAKE_EMBEDDING)
         mock_get_emb.return_value = mock_embedder
 
-        mock_search.return_value = []  # No results
+        mock_val_bot.return_value = {"id": "bot-001-test", "system_prompt": None}
+
+        from app.services.rag_pipeline import RerankedResult
+        mock_rag.return_value = RerankedResult(parent_chunks=[], surviving_texts=[])
         mock_generate.return_value = "ไม่พบข้อมูลในเอกสาร"
 
         response = client.post(
@@ -146,6 +178,9 @@ class TestChatAsk:
             json={
                 "user_query": "คำถามที่ไม่มีคำตอบ",
                 "organization_id": FAKE_ORG_ID,
+                "bot_id": "bot-001-test",
+                "platform_user_id": "user-001-test",
+                "platform_source": "web",
             },
         )
 
@@ -155,22 +190,23 @@ class TestChatAsk:
         assert data["sources"] == []
 
     @patch("app.routers.chat.generate_response", new_callable=AsyncMock)
-    @patch("app.routers.chat.get_reranker_service")
-    @patch("app.routers.chat.search_parent_chunks", new_callable=AsyncMock)
+    @patch("app.routers.chat.retrieve_and_rerank", new_callable=AsyncMock)
     @patch("app.routers.chat.get_embedding_service")
+    @patch("app.routers.chat._validate_bot", new_callable=AsyncMock)
+    @patch("app.routers.chat.verify_organization", new_callable=AsyncMock)
     def test_org_id_passed_to_all_services(
-        self, mock_get_emb, mock_search, mock_get_reranker, mock_generate
+        self, mock_verify, mock_val_bot, mock_get_emb, mock_rag, mock_generate
     ):
-        """Verify organization_id is passed to vector search."""
+        """Verify organization_id is passed to retrieve_and_rerank."""
         mock_embedder = MagicMock()
         mock_embedder.embed_query = AsyncMock(return_value=FAKE_EMBEDDING)
         mock_get_emb.return_value = mock_embedder
 
-        mock_search.return_value = [_make_parent_result()]
+        mock_val_bot.return_value = {"id": "specific-bot-999", "system_prompt": None}
 
-        mock_reranker = MagicMock()
-        mock_reranker.rerank = AsyncMock(return_value=[_make_rerank_result()])
-        mock_get_reranker.return_value = mock_reranker
+        from app.services.rag_pipeline import RerankedResult
+        parent = _make_parent_result()
+        mock_rag.return_value = RerankedResult(parent_chunks=[parent], surviving_texts=[parent.text])
 
         mock_generate.return_value = "คำตอบ"
 
@@ -179,48 +215,58 @@ class TestChatAsk:
             json={
                 "user_query": "คำถาม",
                 "organization_id": "specific-org-999",
+                "bot_id": "specific-bot-999",
+                "platform_user_id": "user-001-test",
+                "platform_source": "web",
             },
         )
 
         assert response.status_code == 200
 
-        # Verify org_id passed to search_parent_chunks
-        mock_search.assert_called_once()
-        call_kwargs = mock_search.call_args
-        assert call_kwargs.kwargs.get("organization_id") or call_kwargs.args[1] == "specific-org-999"
+        # Verify org_id and bot_id passed to retrieve_and_rerank
+        mock_rag.assert_called_once()
+        call_kwargs = mock_rag.call_args.kwargs
+        assert call_kwargs.get("organization_id") == "specific-org-999"
+        assert call_kwargs.get("bot_id") == "specific-bot-999"
 
     @patch("app.routers.chat.get_supabase")
     @patch("app.routers.chat.generate_response", new_callable=AsyncMock)
-    @patch("app.routers.chat.get_reranker_service")
-    @patch("app.routers.chat.search_parent_chunks", new_callable=AsyncMock)
+    @patch("app.routers.chat.retrieve_and_rerank", new_callable=AsyncMock)
     @patch("app.routers.chat.get_embedding_service")
+    @patch("app.routers.chat._validate_bot", new_callable=AsyncMock)
+    @patch("app.routers.chat.verify_organization", new_callable=AsyncMock)
     def test_session_logging(
-        self, mock_get_emb, mock_search, mock_get_reranker, mock_generate, mock_get_sb
+        self, mock_verify, mock_val_bot, mock_get_emb, mock_rag, mock_generate, mock_get_sb
     ):
         """When session_id is provided, messages should be logged to DB."""
         mock_embedder = MagicMock()
         mock_embedder.embed_query = AsyncMock(return_value=FAKE_EMBEDDING)
         mock_get_emb.return_value = mock_embedder
 
-        mock_search.return_value = [_make_parent_result()]
+        mock_val_bot.return_value = {"id": "bot-001-test", "system_prompt": None}
 
-        mock_reranker = MagicMock()
-        mock_reranker.rerank = AsyncMock(return_value=[_make_rerank_result()])
-        mock_get_reranker.return_value = mock_reranker
+        from app.services.rag_pipeline import RerankedResult
+        parent = _make_parent_result()
+        mock_rag.return_value = RerankedResult(parent_chunks=[parent], surviving_texts=[parent.text])
 
         mock_generate.return_value = "คำตอบทดสอบ"
 
         mock_sb = _mock_supabase_for_chat()
         mock_get_sb.return_value = mock_sb
 
-        response = client.post(
-            "/api/chat/ask",
-            json={
-                "user_query": "คำถาม",
-                "organization_id": FAKE_ORG_ID,
-                "session_id": FAKE_SESSION_ID,
-            },
-        )
+        # Also mock verify_session_access
+        with patch("app.routers.chat.verify_session_access", new_callable=AsyncMock):
+            response = client.post(
+                "/api/chat/ask",
+                json={
+                    "user_query": "คำถาม",
+                    "organization_id": FAKE_ORG_ID,
+                    "bot_id": "bot-001-test",
+                    "platform_user_id": "user-001-test",
+                    "platform_source": "web",
+                    "session_id": FAKE_SESSION_ID,
+                },
+            )
 
         assert response.status_code == 200
         data = response.json()
@@ -233,30 +279,30 @@ class TestChatAsk:
         mock_sb.table.assert_any_call("chat_messages")
 
     @patch("app.routers.chat.generate_response", new_callable=AsyncMock)
-    @patch("app.routers.chat.get_reranker_service")
-    @patch("app.routers.chat.search_parent_chunks", new_callable=AsyncMock)
+    @patch("app.routers.chat.retrieve_and_rerank", new_callable=AsyncMock)
     @patch("app.routers.chat.get_embedding_service")
+    @patch("app.routers.chat._validate_bot", new_callable=AsyncMock)
+    @patch("app.routers.chat.verify_organization", new_callable=AsyncMock)
     def test_sources_in_response(
-        self, mock_get_emb, mock_search, mock_get_reranker, mock_generate
+        self, mock_verify, mock_val_bot, mock_get_emb, mock_rag, mock_generate
     ):
-        """Response should contain source references with document_id, chunk_index, score."""
+        """Response should contain source references with document_id, chunk_index, score, chunk_id."""
         mock_embedder = MagicMock()
         mock_embedder.embed_query = AsyncMock(return_value=FAKE_EMBEDDING)
         mock_get_emb.return_value = mock_embedder
+
+        mock_val_bot.return_value = {"id": "bot-001-test", "system_prompt": None}
 
         parents = [
             _make_parent_result("p1", "doc-A", 0, "ข้อความ A", 0.95),
             _make_parent_result("p2", "doc-B", 3, "ข้อความ B", 0.80),
         ]
-        mock_search.return_value = parents
+        # Set scores to show that it returns in response
+        parents[0].best_child_similarity = 0.9
+        parents[1].best_child_similarity = 0.6
 
-        rerank_results = [
-            _make_rerank_result("ข้อความ A", 0.9, 0),
-            _make_rerank_result("ข้อความ B", 0.6, 1),
-        ]
-        mock_reranker = MagicMock()
-        mock_reranker.rerank = AsyncMock(return_value=rerank_results)
-        mock_get_reranker.return_value = mock_reranker
+        from app.services.rag_pipeline import RerankedResult
+        mock_rag.return_value = RerankedResult(parent_chunks=parents, surviving_texts=["ข้อความ A", "ข้อความ B"])
 
         mock_generate.return_value = "คำตอบรวม"
 
@@ -265,6 +311,9 @@ class TestChatAsk:
             json={
                 "user_query": "คำถาม",
                 "organization_id": FAKE_ORG_ID,
+                "bot_id": "bot-001-test",
+                "platform_user_id": "user-001-test",
+                "platform_source": "web",
             },
         )
 
@@ -275,4 +324,5 @@ class TestChatAsk:
         assert data["sources"][0]["document_id"] == "doc-A"
         assert data["sources"][0]["chunk_index"] == 0
         assert data["sources"][0]["score"] == 0.9
+        assert data["sources"][0]["chunk_id"] == "p1"
         assert data["sources"][1]["document_id"] == "doc-B"

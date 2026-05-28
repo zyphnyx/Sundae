@@ -35,9 +35,9 @@ from pydantic import BaseModel, Field
 from app.core.auth import CurrentUser, require_approved, verify_organization, verify_session_access
 from app.core.database import get_supabase
 from app.core.utils import sanitize_user_input
-from app.services.ai_models import get_embedding_service, get_reranker_service
+from app.services.ai_models import get_embedding_service
 from app.services.llm_generator import generate_response, generate_response_stream, _build_topics_response
-from app.services.vector_search import search_parent_chunks
+from app.services.rag_pipeline import retrieve_and_rerank
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +69,7 @@ class SourceChunk(BaseModel):
 
     document_id: str
     document_name: Optional[str] = None
+    chunk_id: str
     chunk_index: int
     page_start: Optional[int] = None
     page_end: Optional[int] = None
@@ -214,16 +215,19 @@ async def ask_question(
         t1 = time.time()
         logger.info("Step 1 Embed: %.1fs (org=%s, query_len=%d)", t1 - t0, organization_id, len(user_query))
 
-        # ── Step 2: Vector search (child → parent mapping) ──────
-        parent_results = await search_parent_chunks(
+        # ── Step 2+3: Retrieve + Rerank (shared pipeline) ──────
+        rag_result = await retrieve_and_rerank(
+            query_text=user_query,
             query_embedding=query_embedding,
             organization_id=organization_id,
             bot_id=bot_id,
-            top_k=10,
+            retrieval_top_k=10,
+            rerank_top_k=5,
         )
+        parent_results = rag_result.parent_chunks
 
         t2 = time.time()
-        logger.info("Step 2 Search: %.1fs — %d parent chunks (org=%s)", t2 - t1, len(parent_results), organization_id)
+        logger.info("Step 2+3 Search+Rerank: %.1fs — %d parent chunks (org=%s)", t2 - t1, len(parent_results), organization_id)
 
         # ── Filter low-quality chunks & decide topic list vs LLM ──
         # High similarity (>= 0.25) = specific question → LLM answers
@@ -251,6 +255,7 @@ async def ask_question(
                 SourceChunk(
                     document_id=p.document_id,
                     document_name=p.document_name,
+                    chunk_id=p.id,
                     chunk_index=p.chunk_index,
                     page_start=p.page_start,
                     page_end=p.page_end,
@@ -405,12 +410,15 @@ async def ask_question_stream(
         embedder = get_embedding_service()
         query_embedding = await embedder.embed_query(user_query)
 
-        parent_results = await search_parent_chunks(
+        rag_result = await retrieve_and_rerank(
+            query_text=user_query,
             query_embedding=query_embedding,
             organization_id=organization_id,
             bot_id=bot_id,
-            top_k=10,
+            retrieval_top_k=10,
+            rerank_top_k=5,
         )
+        parent_results = rag_result.parent_chunks
 
         # ── Filter low-quality chunks & decide topic list vs LLM ──
         # High similarity (>= 0.25) = specific question → LLM answers
@@ -437,6 +445,7 @@ async def ask_question_stream(
                 SourceChunk(
                     document_id=p.document_id,
                     document_name=p.document_name,
+                    chunk_id=p.id,
                     chunk_index=p.chunk_index,
                     page_start=p.page_start,
                     page_end=p.page_end,

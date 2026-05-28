@@ -240,7 +240,7 @@ class TestFetchParentChunks:
         # Verify the chained calls
         mock_client.table.assert_called_once_with("document_parent_chunks")
         table_mock = mock_client.table.return_value
-        table_mock.select.assert_called_once_with("id, document_id, chunk_index, text")
+        table_mock.select.assert_called_once_with("id, document_id, chunk_index, text, page_start, page_end")
         select_mock = table_mock.select.return_value
         select_mock.in_.assert_called_once_with("id", ["p1", "p2"])
         in_mock = select_mock.in_.return_value
