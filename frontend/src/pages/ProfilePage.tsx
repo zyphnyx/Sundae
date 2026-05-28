@@ -97,7 +97,7 @@ function LineBindingSection({ orgId, t }: { orgId: string; t: (key: string) => s
             if (pollRef.current) clearInterval(pollRef.current);
             pollRef.current = setInterval(fetchStatus, 3000);
         } catch (err) {
-            toast(getApiError(err), "error");
+            toast("error", getApiError(err, "Failed to generate code"));
         } finally {
             setGenerating(false);
         }
@@ -108,9 +108,9 @@ function LineBindingSection({ orgId, t }: { orgId: string; t: (key: string) => s
         try {
             await orgApi.unbindLine(orgId);
             setStatus({ is_linked: false, line_user_id: null });
-            toast(t("profile.lineUnbindSuccess"), "success");
+            toast("success", t("profile.lineUnbindSuccess"));
         } catch (err) {
-            toast(getApiError(err), "error");
+            toast("error", getApiError(err, "Failed to unbind"));
         } finally {
             setUnbinding(false);
         }
@@ -144,7 +144,7 @@ function LineBindingSection({ orgId, t }: { orgId: string; t: (key: string) => s
                             disabled={unbinding}
                             className="text-xs font-medium text-red-600 bg-red-50 border border-red-200 px-3 py-1.5 rounded-full hover:bg-red-100 transition-colors cursor-pointer disabled:opacity-50"
                         >
-                            {unbinding ? <Spinner size={12} /> : t("profile.lineUnbind")}
+                            {unbinding ? <Spinner /> : t("profile.lineUnbind")}
                         </button>
                     </div>
                 ) : code ? (
@@ -182,7 +182,7 @@ function LineBindingSection({ orgId, t }: { orgId: string; t: (key: string) => s
                             disabled={generating}
                             className="text-xs font-medium text-white bg-green-500 px-4 py-1.5 rounded-full hover:bg-green-600 transition-colors cursor-pointer disabled:opacity-50"
                         >
-                            {generating ? <Spinner size={12} /> : t("profile.lineGenerateCode")}
+                            {generating ? <Spinner /> : t("profile.lineGenerateCode")}
                         </button>
                     </div>
                 )}
