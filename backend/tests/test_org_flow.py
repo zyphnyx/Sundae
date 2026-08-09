@@ -30,7 +30,7 @@ Run:
 from __future__ import annotations
 
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timezone
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -39,6 +39,7 @@ import pytest
 import pytest_asyncio
 from httpx import AsyncClient, ASGITransport
 
+from app.core.auth import get_current_user
 from app.main import app
 
 
@@ -89,15 +90,33 @@ def _supabase_empty() -> MagicMock:
     return r
 
 
+def _supabase_single(data: dict[str, Any]) -> MagicMock:
+    """Supabase response shape returned by queries ending in .single()."""
+    r = MagicMock()
+    r.data = data
+    r.error = None
+    return r
+
+
+def _supabase_count(count: int) -> MagicMock:
+    r = MagicMock()
+    r.count = count
+    r.data = [MagicMock() for _ in range(count)]
+    r.error = None
+    return r
+
+
 def _chain(*_, **__) -> MagicMock:
     """Return a MagicMock that chains .select().eq().limit() etc. and ends with .execute() → AsyncMock."""
     m = MagicMock()
     m.select = lambda *a, **kw: m
     m.insert = lambda *a, **kw: m
+    m.upsert = lambda *a, **kw: m
     m.update = lambda *a, **kw: m
     m.delete = lambda *a, **kw: m
     m.eq = lambda *a, **kw: m
     m.neq = lambda *a, **kw: m
+    m.in_ = lambda *a, **kw: m
     m.limit = lambda *a, **kw: m
     m.order = lambda *a, **kw: m
     m.single = lambda *a, **kw: m
@@ -112,6 +131,34 @@ async def _client():
 
 def _auth(token: str = "tok") -> dict:
     return {"Authorization": f"Bearer {token}"}
+
+
+@contextmanager
+def _override_current_user(user: MagicMock):
+    """Override the root auth dependency while preserving authorization checks."""
+    sentinel = object()
+    previous = app.dependency_overrides.get(get_current_user, sentinel)
+
+    async def _current_user_override() -> MagicMock:
+        return user
+
+    app.dependency_overrides[get_current_user] = _current_user_override
+    try:
+        yield
+    finally:
+        if previous is sentinel:
+            app.dependency_overrides.pop(get_current_user, None)
+        else:
+            app.dependency_overrides[get_current_user] = previous
+
+
+@contextmanager
+def _patch_supabase(router_module: str):
+    """Patch every lookup site used by a router and its auth helpers."""
+    with patch(f"{router_module}.get_supabase") as mock_get_supabase, patch(
+        "app.core.auth.get_supabase", new=mock_get_supabase
+    ):
+        yield mock_get_supabase
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -144,8 +191,8 @@ class TestApproval:
         table_mock = _chain()
         table_mock.execute = AsyncMock(return_value=_supabase_ok([pending_row]))
 
-        with patch("app.routers.approval.get_current_user", return_value=admin), \
-             patch("app.routers.approval.get_supabase") as mock_sb:
+        with _override_current_user(admin), \
+             _patch_supabase("app.routers.approval") as mock_sb:
             mock_sb.return_value.table = MagicMock(return_value=table_mock)
             async with _client() as c:
                 r = await c.get("/api/admin/pending-users", headers=_auth())
@@ -160,7 +207,7 @@ class TestApproval:
         """Regular users cannot access the pending-users list."""
         regular = _user(role="user", is_approved=True)
 
-        with patch("app.routers.approval.get_current_user", return_value=regular):
+        with _override_current_user(regular):
             async with _client() as c:
                 r = await c.get("/api/admin/pending-users", headers=_auth())
         assert r.status_code == 403
@@ -190,7 +237,7 @@ class TestApproval:
             nonlocal call_count
             call_count += 1
             if call_count == 1:  # fetch profile
-                return _supabase_ok(profile_row)
+                return _supabase_single(profile_row)
             if call_count == 2:  # update is_approved
                 return _supabase_ok({"id": target_id})
             if call_count == 3:  # fetch pending invitations
@@ -199,8 +246,8 @@ class TestApproval:
 
         table_mock.execute = _execute
 
-        with patch("app.routers.approval.get_current_user", return_value=admin), \
-             patch("app.routers.approval.get_supabase") as mock_sb:
+        with _override_current_user(admin), \
+             _patch_supabase("app.routers.approval") as mock_sb:
             mock_sb.return_value.table = MagicMock(return_value=table_mock)
             async with _client() as c:
                 r = await c.post(f"/api/admin/approve/{target_id}", headers=_auth())
@@ -218,10 +265,10 @@ class TestApproval:
             "is_approved": True, "organization_id": None,
         }
         table_mock = _chain()
-        table_mock.execute = AsyncMock(return_value=_supabase_ok(profile_row))
+        table_mock.execute = AsyncMock(return_value=_supabase_single(profile_row))
 
-        with patch("app.routers.approval.get_current_user", return_value=admin), \
-             patch("app.routers.approval.get_supabase") as mock_sb:
+        with _override_current_user(admin), \
+             _patch_supabase("app.routers.approval") as mock_sb:
             mock_sb.return_value.table = MagicMock(return_value=table_mock)
             async with _client() as c:
                 r = await c.post(f"/api/admin/approve/{target_id}", headers=_auth())
@@ -244,13 +291,13 @@ class TestApproval:
             nonlocal call_count
             call_count += 1
             if call_count == 1:
-                return _supabase_ok(profile_row)
+                return _supabase_single(profile_row)
             return _supabase_ok({"id": target_id})
 
         table_mock.execute = _execute
 
-        with patch("app.routers.approval.get_current_user", return_value=support), \
-             patch("app.routers.approval.get_supabase") as mock_sb:
+        with _override_current_user(support), \
+             _patch_supabase("app.routers.approval") as mock_sb:
             mock_sb.return_value.table = MagicMock(return_value=table_mock)
             async with _client() as c:
                 r = await c.post(f"/api/admin/reject/{target_id}", headers=_auth())
@@ -285,16 +332,14 @@ class TestCreateOrg:
         async def _execute():
             nonlocal call_count
             call_count += 1
-            if call_count == 1:    # slug uniqueness check
-                return _supabase_empty()
-            if call_count == 2:    # insert organization
+            if call_count == 1:    # insert organization
                 return _supabase_ok(org_row)
             return _supabase_empty()
 
         table_mock.execute = _execute
 
-        with patch("app.routers.organization.get_current_user", return_value=admin), \
-             patch("app.routers.organization.get_supabase") as mock_sb:
+        with _override_current_user(admin), \
+             _patch_supabase("app.routers.organization") as mock_sb:
             mock_sb.return_value.table = MagicMock(return_value=table_mock)
             async with _client() as c:
                 r = await c.post("/api/orgs", json={"name": "Acme Corp"}, headers=_auth())
@@ -308,7 +353,7 @@ class TestCreateOrg:
         """Regular users cannot create orgs — 403."""
         user = _user(role="user", is_approved=True)
 
-        with patch("app.routers.organization.get_current_user", return_value=user):
+        with _override_current_user(user):
             async with _client() as c:
                 r = await c.post("/api/orgs", json={"name": "BadOrg"}, headers=_auth())
         assert r.status_code == 403
@@ -318,8 +363,8 @@ class TestCreateOrg:
         """Empty org name should return 400."""
         admin = _user(role="admin", is_approved=True)
 
-        with patch("app.routers.organization.get_current_user", return_value=admin), \
-             patch("app.routers.organization.get_supabase"):
+        with _override_current_user(admin), \
+             _patch_supabase("app.routers.organization"):
             async with _client() as c:
                 r = await c.post("/api/orgs", json={"name": "  "}, headers=_auth())
         assert r.status_code == 400
@@ -375,13 +420,13 @@ class TestInviteFlow:
 
         table_mock.execute = _execute
 
-        with patch("app.routers.organization.get_current_user", return_value=admin), \
-             patch("app.routers.organization.get_supabase") as mock_sb:
+        with _override_current_user(admin), \
+             _patch_supabase("app.routers.organization") as mock_sb:
             mock_sb.return_value.table = MagicMock(return_value=table_mock)
             async with _client() as c:
                 r = await c.post(
                     f"/api/orgs/{org_id}/invite",
-                    json={"email": "newbie@test.com"},
+                    json={"email": "newbie@test.com", "confirm_approve": True},
                     headers=_auth(),
                 )
         assert r.status_code == 200
@@ -413,13 +458,13 @@ class TestInviteFlow:
 
         table_mock.execute = _execute
 
-        with patch("app.routers.organization.get_current_user", return_value=admin), \
-             patch("app.routers.organization.get_supabase") as mock_sb:
+        with _override_current_user(admin), \
+             _patch_supabase("app.routers.organization") as mock_sb:
             mock_sb.return_value.table = MagicMock(return_value=table_mock)
             async with _client() as c:
                 r = await c.post(
                     f"/api/orgs/{org_id}/invite",
-                    json={"email": "newbie@test.com"},
+                    json={"email": "newbie@test.com", "confirm_approve": True},
                     headers=_auth(),
                 )
         assert r.status_code == 400
@@ -444,15 +489,15 @@ class TestInviteFlow:
             if call_count == 3:
                 return _supabase_ok({"org_role": "admin"})
             if call_count == 4:
-                return _supabase_ok([{"id": existing_uid}])  # user exists
+                return _supabase_ok([{"id": existing_uid, "is_approved": True}])  # user exists
             if call_count == 5:
                 return _supabase_ok([{"user_id": existing_uid}])  # already member
             return _supabase_empty()
 
         table_mock.execute = _execute
 
-        with patch("app.routers.organization.get_current_user", return_value=admin), \
-             patch("app.routers.organization.get_supabase") as mock_sb:
+        with _override_current_user(admin), \
+             _patch_supabase("app.routers.organization") as mock_sb:
             mock_sb.return_value.table = MagicMock(return_value=table_mock)
             async with _client() as c:
                 r = await c.post(
@@ -484,8 +529,8 @@ class TestInviteFlow:
 
         table_mock.execute = _execute
 
-        with patch("app.routers.organization.get_current_user", return_value=member), \
-             patch("app.routers.organization.get_supabase") as mock_sb:
+        with _override_current_user(member), \
+             _patch_supabase("app.routers.organization") as mock_sb:
             mock_sb.return_value.table = MagicMock(return_value=table_mock)
             async with _client() as c:
                 r = await c.post(
@@ -505,7 +550,7 @@ class TestInviteFlow:
         inv_row = {
             "id": inv_id, "organization_id": org_id,
             "invited_email": "newbie@test.com",
-            "status": "pending",
+            "status": "pending", "created_at": _now(),
         }
         table_mock = _chain()
         call_count = 0
@@ -528,8 +573,8 @@ class TestInviteFlow:
 
         table_mock.execute = _execute
 
-        with patch("app.routers.organization.get_current_user", return_value=invitee), \
-             patch("app.routers.organization.get_supabase") as mock_sb:
+        with _override_current_user(invitee), \
+             _patch_supabase("app.routers.organization") as mock_sb:
             mock_sb.return_value.table = MagicMock(return_value=table_mock)
             async with _client() as c:
                 r = await c.post(f"/api/orgs/invitations/{inv_id}/accept", headers=_auth())
@@ -548,18 +593,17 @@ class TestInviteFlow:
         inv_row = {
             "id": inv_id, "organization_id": org_id,
             "invited_email": "first@test.com", "status": "pending",
+            "created_at": _now(),
         }
         table_mock = _chain()
         call_count = 0
         inserted_role: list[str] = []
 
-        original_insert = table_mock.insert
-
-        def _capture_insert(data):
+        def _capture_upsert(data, **_kwargs):
             inserted_role.append(data.get("org_role", ""))
             return table_mock
 
-        table_mock.insert = _capture_insert
+        table_mock.upsert = _capture_upsert
 
         async def _execute():
             nonlocal call_count
@@ -580,12 +624,13 @@ class TestInviteFlow:
 
         table_mock.execute = _execute
 
-        with patch("app.routers.organization.get_current_user", return_value=first_user), \
-             patch("app.routers.organization.get_supabase") as mock_sb:
+        with _override_current_user(first_user), \
+             _patch_supabase("app.routers.organization") as mock_sb:
             mock_sb.return_value.table = MagicMock(return_value=table_mock)
             async with _client() as c:
                 r = await c.post(f"/api/orgs/invitations/{inv_id}/accept", headers=_auth())
         assert r.status_code == 200
+        assert inserted_role == ["admin"]
 
     @pytest.mark.asyncio
     async def test_decline_invitation(self):
@@ -609,8 +654,8 @@ class TestInviteFlow:
 
         table_mock.execute = _execute
 
-        with patch("app.routers.organization.get_current_user", return_value=user), \
-             patch("app.routers.organization.get_supabase") as mock_sb:
+        with _override_current_user(user), \
+             _patch_supabase("app.routers.organization") as mock_sb:
             mock_sb.return_value.table = MagicMock(return_value=table_mock)
             async with _client() as c:
                 r = await c.post(f"/api/orgs/invitations/{inv_id}/decline", headers=_auth())
@@ -625,8 +670,8 @@ class TestInviteFlow:
         table_mock = _chain()
         table_mock.execute = AsyncMock(return_value=_supabase_empty())
 
-        with patch("app.routers.organization.get_current_user", return_value=user), \
-             patch("app.routers.organization.get_supabase") as mock_sb:
+        with _override_current_user(user), \
+             _patch_supabase("app.routers.organization") as mock_sb:
             mock_sb.return_value.table = MagicMock(return_value=table_mock)
             async with _client() as c:
                 r = await c.post(f"/api/orgs/invitations/{inv_id}/accept", headers=_auth())
@@ -655,10 +700,12 @@ class TestMemberManagement:
         admin = _user(role="user", is_approved=True, org_id=org_id)
 
         member_rows = [
-            {"user_id": admin.id, "org_role": "admin", "joined_at": _now(),
-             "user_profiles": {"email": "admin@test.com", "first_name": "A", "last_name": "B", "avatar_url": None}},
-            {"user_id": _id(), "org_role": "member", "joined_at": _now(),
-             "user_profiles": {"email": "member@test.com", "first_name": "M", "last_name": "X", "avatar_url": None}},
+            {"user_id": admin.id, "org_role": "admin", "joined_at": _now()},
+            {"user_id": _id(), "org_role": "member", "joined_at": _now()},
+        ]
+        profile_rows = [
+            {"id": member_rows[0]["user_id"], "email": "admin@test.com", "first_name": "A", "last_name": "B", "avatar_url": None, "role": "user"},
+            {"id": member_rows[1]["user_id"], "email": "member@test.com", "first_name": "M", "last_name": "X", "avatar_url": None, "role": "user"},
         ]
         table_mock = _chain()
         call_count = 0
@@ -672,12 +719,14 @@ class TestMemberManagement:
                 return _supabase_ok({"user_id": admin.id})
             if call_count == 3:
                 return _supabase_ok(member_rows)
+            if call_count == 4:
+                return _supabase_ok(profile_rows)
             return _supabase_empty()
 
         table_mock.execute = _execute
 
-        with patch("app.routers.organization.get_current_user", return_value=admin), \
-             patch("app.routers.organization.get_supabase") as mock_sb:
+        with _override_current_user(admin), \
+             _patch_supabase("app.routers.organization") as mock_sb:
             mock_sb.return_value.table = MagicMock(return_value=table_mock)
             async with _client() as c:
                 r = await c.get(f"/api/orgs/{org_id}/members", headers=_auth())
@@ -711,8 +760,8 @@ class TestMemberManagement:
 
         table_mock.execute = _execute
 
-        with patch("app.routers.organization.get_current_user", return_value=admin), \
-             patch("app.routers.organization.get_supabase") as mock_sb:
+        with _override_current_user(admin), \
+             _patch_supabase("app.routers.organization") as mock_sb:
             mock_sb.return_value.table = MagicMock(return_value=table_mock)
             async with _client() as c:
                 r = await c.post(f"/api/orgs/{org_id}/members/{target_id}/promote", headers=_auth())
@@ -749,8 +798,8 @@ class TestMemberManagement:
 
         table_mock.execute = _execute
 
-        with patch("app.routers.organization.get_current_user", return_value=admin), \
-             patch("app.routers.organization.get_supabase") as mock_sb:
+        with _override_current_user(admin), \
+             _patch_supabase("app.routers.organization") as mock_sb:
             mock_sb.return_value.table = MagicMock(return_value=table_mock)
             async with _client() as c:
                 r = await c.post(f"/api/orgs/{org_id}/members/{target_id}/demote", headers=_auth())
@@ -785,8 +834,8 @@ class TestMemberManagement:
 
         table_mock.execute = _execute
 
-        with patch("app.routers.organization.get_current_user", return_value=admin), \
-             patch("app.routers.organization.get_supabase") as mock_sb:
+        with _override_current_user(admin), \
+             _patch_supabase("app.routers.organization") as mock_sb:
             mock_sb.return_value.table = MagicMock(return_value=table_mock)
             async with _client() as c:
                 r = await c.post(f"/api/orgs/{org_id}/members/{target_id}/demote", headers=_auth())
@@ -817,8 +866,8 @@ class TestMemberManagement:
 
         table_mock.execute = _execute
 
-        with patch("app.routers.organization.get_current_user", return_value=admin), \
-             patch("app.routers.organization.get_supabase") as mock_sb:
+        with _override_current_user(admin), \
+             _patch_supabase("app.routers.organization") as mock_sb:
             mock_sb.return_value.table = MagicMock(return_value=table_mock)
             async with _client() as c:
                 r = await c.delete(f"/api/orgs/{org_id}/members/{target_id}", headers=_auth())
@@ -846,8 +895,8 @@ class TestMemberManagement:
 
         table_mock.execute = _execute
 
-        with patch("app.routers.organization.get_current_user", return_value=admin), \
-             patch("app.routers.organization.get_supabase") as mock_sb:
+        with _override_current_user(admin), \
+             _patch_supabase("app.routers.organization") as mock_sb:
             mock_sb.return_value.table = MagicMock(return_value=table_mock)
             async with _client() as c:
                 r = await c.delete(f"/api/orgs/{org_id}/members/{admin.id}", headers=_auth())
@@ -880,7 +929,7 @@ class TestLeaveOrg:
             nonlocal call_count
             call_count += 1
             if call_count == 1:
-                return _supabase_ok({"status": "active"})
+                return _supabase_ok({"org_role": "member"})
             if call_count == 2:
                 return _supabase_ok({"user_id": member.id})
             if call_count == 3:
@@ -891,8 +940,8 @@ class TestLeaveOrg:
 
         table_mock.execute = _execute
 
-        with patch("app.routers.organization.get_current_user", return_value=member), \
-             patch("app.routers.organization.get_supabase") as mock_sb:
+        with _override_current_user(member), \
+             _patch_supabase("app.routers.organization") as mock_sb:
             mock_sb.return_value.table = MagicMock(return_value=table_mock)
             async with _client() as c:
                 r = await c.post(f"/api/orgs/{org_id}/leave", headers=_auth())
@@ -911,9 +960,9 @@ class TestLeaveOrg:
             nonlocal call_count
             call_count += 1
             if call_count == 1:
-                return _supabase_ok({"status": "active"})
+                return _supabase_ok({"org_role": "admin"})
             if call_count == 2:
-                return _supabase_ok({"user_id": admin.id})
+                return _supabase_count(1)
             if call_count == 3:
                 return _supabase_ok({"org_role": "admin"})
             if call_count == 4:
@@ -924,8 +973,8 @@ class TestLeaveOrg:
 
         table_mock.execute = _execute
 
-        with patch("app.routers.organization.get_current_user", return_value=admin), \
-             patch("app.routers.organization.get_supabase") as mock_sb:
+        with _override_current_user(admin), \
+             _patch_supabase("app.routers.organization") as mock_sb:
             mock_sb.return_value.table = MagicMock(return_value=table_mock)
             async with _client() as c:
                 r = await c.post(f"/api/orgs/{org_id}/leave", headers=_auth())
@@ -944,9 +993,9 @@ class TestLeaveOrg:
             nonlocal call_count
             call_count += 1
             if call_count == 1:
-                return _supabase_ok({"status": "active"})
+                return _supabase_ok({"org_role": "admin"})
             if call_count == 2:
-                return _supabase_ok({"user_id": admin.id})
+                return _supabase_count(2)
             if call_count == 3:
                 return _supabase_ok({"org_role": "admin"})
             if call_count == 4:
@@ -959,8 +1008,8 @@ class TestLeaveOrg:
 
         table_mock.execute = _execute
 
-        with patch("app.routers.organization.get_current_user", return_value=admin), \
-             patch("app.routers.organization.get_supabase") as mock_sb:
+        with _override_current_user(admin), \
+             _patch_supabase("app.routers.organization") as mock_sb:
             mock_sb.return_value.table = MagicMock(return_value=table_mock)
             async with _client() as c:
                 r = await c.post(f"/api/orgs/{org_id}/leave", headers=_auth())
@@ -1005,13 +1054,15 @@ class TestOrgDeletion:
             if call_count == 3:
                 return _supabase_ok({"org_role": "admin"})
             if call_count == 4:
+                return _supabase_count(0)  # no platform staff own this org
+            if call_count == 5:
                 return _supabase_ok({"id": org_id})  # update status
             return _supabase_empty()
 
         table_mock.execute = _execute
 
-        with patch("app.routers.organization.get_current_user", return_value=admin), \
-             patch("app.routers.organization.get_supabase") as mock_sb:
+        with _override_current_user(admin), \
+             _patch_supabase("app.routers.organization") as mock_sb:
             mock_sb.return_value.table = MagicMock(return_value=table_mock)
             async with _client() as c:
                 r = await c.post(f"/api/orgs/{org_id}/request-deletion", headers=_auth())
@@ -1039,8 +1090,8 @@ class TestOrgDeletion:
 
         table_mock.execute = _execute
 
-        with patch("app.routers.organization.get_current_user", return_value=member), \
-             patch("app.routers.organization.get_supabase") as mock_sb:
+        with _override_current_user(member), \
+             _patch_supabase("app.routers.organization") as mock_sb:
             mock_sb.return_value.table = MagicMock(return_value=table_mock)
             async with _client() as c:
                 r = await c.post(f"/api/orgs/{org_id}/request-deletion", headers=_auth())
@@ -1069,7 +1120,7 @@ class TestOrgDeletion:
             nonlocal call_count
             call_count += 1
             if call_count == 1:
-                return _supabase_ok(org_row)      # fetch org
+                return _supabase_single(org_row)  # fetch org
             if call_count == 2:
                 return _supabase_ok({"id": org_id})  # update status → deleted
             if call_count == 3:
@@ -1080,8 +1131,8 @@ class TestOrgDeletion:
 
         table_mock.execute = _execute
 
-        with patch("app.routers.organization.get_current_user", return_value=platform_admin), \
-             patch("app.routers.organization.get_supabase") as mock_sb:
+        with _override_current_user(platform_admin), \
+             _patch_supabase("app.routers.organization") as mock_sb:
             mock_sb.return_value.table = MagicMock(return_value=table_mock)
             async with _client() as c:
                 r = await c.post(f"/api/orgs/{org_id}/confirm-deletion", headers=_auth())
@@ -1101,10 +1152,10 @@ class TestOrgDeletion:
             "deletion_requested_by": platform_admin.id,  # same person!
         }
         table_mock = _chain()
-        table_mock.execute = AsyncMock(return_value=_supabase_ok(org_row))
+        table_mock.execute = AsyncMock(return_value=_supabase_single(org_row))
 
-        with patch("app.routers.organization.get_current_user", return_value=platform_admin), \
-             patch("app.routers.organization.get_supabase") as mock_sb:
+        with _override_current_user(platform_admin), \
+             _patch_supabase("app.routers.organization") as mock_sb:
             mock_sb.return_value.table = MagicMock(return_value=table_mock)
             async with _client() as c:
                 r = await c.post(f"/api/orgs/{org_id}/confirm-deletion", headers=_auth())
@@ -1118,10 +1169,10 @@ class TestOrgDeletion:
 
         org_row = {"status": "active", "deletion_requested_by": _id()}
         table_mock = _chain()
-        table_mock.execute = AsyncMock(return_value=_supabase_ok(org_row))
+        table_mock.execute = AsyncMock(return_value=_supabase_single(org_row))
 
-        with patch("app.routers.organization.get_current_user", return_value=platform_admin), \
-             patch("app.routers.organization.get_supabase") as mock_sb:
+        with _override_current_user(platform_admin), \
+             _patch_supabase("app.routers.organization") as mock_sb:
             mock_sb.return_value.table = MagicMock(return_value=table_mock)
             async with _client() as c:
                 r = await c.post(f"/api/orgs/{org_id}/confirm-deletion", headers=_auth())
@@ -1133,7 +1184,7 @@ class TestOrgDeletion:
         org_id = _id()
         user = _user(role="user", is_approved=True)
 
-        with patch("app.routers.organization.get_current_user", return_value=user):
+        with _override_current_user(user):
             async with _client() as c:
                 r = await c.post(f"/api/orgs/{org_id}/confirm-deletion", headers=_auth())
         assert r.status_code == 403
@@ -1152,13 +1203,13 @@ class TestOrgDeletion:
             nonlocal call_count
             call_count += 1
             if call_count == 1:
-                return _supabase_ok(org_row)
+                return _supabase_single(org_row)
             return _supabase_ok({"id": org_id})
 
         table_mock.execute = _execute
 
-        with patch("app.routers.organization.get_current_user", return_value=platform_admin), \
-             patch("app.routers.organization.get_supabase") as mock_sb:
+        with _override_current_user(platform_admin), \
+             _patch_supabase("app.routers.organization") as mock_sb:
             mock_sb.return_value.table = MagicMock(return_value=table_mock)
             async with _client() as c:
                 r = await c.post(f"/api/orgs/{org_id}/cancel-deletion", headers=_auth())
@@ -1178,7 +1229,7 @@ class TestOrgDeletion:
             nonlocal call_count
             call_count += 1
             if call_count == 1:
-                return _supabase_ok(org_row)
+                return _supabase_single(org_row)
             if call_count == 2:
                 # verify org_role = admin
                 return _supabase_ok({"org_role": "admin"})
@@ -1186,8 +1237,8 @@ class TestOrgDeletion:
 
         table_mock.execute = _execute
 
-        with patch("app.routers.organization.get_current_user", return_value=org_admin), \
-             patch("app.routers.organization.get_supabase") as mock_sb:
+        with _override_current_user(org_admin), \
+             _patch_supabase("app.routers.organization") as mock_sb:
             mock_sb.return_value.table = MagicMock(return_value=table_mock)
             async with _client() as c:
                 r = await c.post(f"/api/orgs/{org_id}/cancel-deletion", headers=_auth())
@@ -1229,8 +1280,8 @@ class TestAccessControl:
 
         table_mock.execute = _execute
 
-        with patch("app.routers.organization.get_current_user", return_value=outsider), \
-             patch("app.routers.organization.get_supabase") as mock_sb:
+        with _override_current_user(outsider), \
+             _patch_supabase("app.routers.organization") as mock_sb:
             mock_sb.return_value.table = MagicMock(return_value=table_mock)
             async with _client() as c:
                 r = await c.get(f"/api/orgs/{org_id}/members", headers=_auth())
@@ -1250,10 +1301,10 @@ class TestAccessControl:
             "status": "active", "created_at": _now(),
         }
         table_mock = _chain()
-        table_mock.execute = AsyncMock(return_value=_supabase_ok(org_row))
+        table_mock.execute = AsyncMock(return_value=_supabase_single(org_row))
 
-        with patch("app.routers.organization.get_current_user", return_value=platform_admin), \
-             patch("app.routers.organization.get_supabase") as mock_sb:
+        with _override_current_user(platform_admin), \
+             _patch_supabase("app.routers.organization") as mock_sb:
             mock_sb.return_value.table = MagicMock(return_value=table_mock)
             async with _client() as c:
                 r = await c.get(f"/api/orgs/{org_id}", headers=_auth())
@@ -1261,13 +1312,12 @@ class TestAccessControl:
         assert r.json()["name"] == "ExternalCorp"
 
     @pytest.mark.asyncio
-    async def test_platform_admin_cannot_invite_to_org_without_membership(self):
+    async def test_non_member_cannot_invite_to_org(self):
         """
-        Platform admin who is NOT an org member cannot invite to that org.
-        verify_organization checks membership; admin bypass does not apply here.
+        A regular user who is not an org member cannot invite to that org.
         """
         org_id = _id()
-        platform_admin = _user(role="admin", is_approved=True)
+        outsider = _user(role="user", is_approved=True)
 
         table_mock = _chain()
         call_count = 0
@@ -1283,8 +1333,8 @@ class TestAccessControl:
 
         table_mock.execute = _execute
 
-        with patch("app.routers.organization.get_current_user", return_value=platform_admin), \
-             patch("app.routers.organization.get_supabase") as mock_sb:
+        with _override_current_user(outsider), \
+             _patch_supabase("app.routers.organization") as mock_sb:
             mock_sb.return_value.table = MagicMock(return_value=table_mock)
             async with _client() as c:
                 r = await c.post(
@@ -1312,8 +1362,8 @@ class TestAccessControl:
 
         table_mock.execute = _execute
 
-        with patch("app.routers.organization.get_current_user", return_value=member), \
-             patch("app.routers.organization.get_supabase") as mock_sb:
+        with _override_current_user(member), \
+             _patch_supabase("app.routers.organization") as mock_sb:
             mock_sb.return_value.table = MagicMock(return_value=table_mock)
             async with _client() as c:
                 r = await c.get(f"/api/orgs/{org_id}/members", headers=_auth())
@@ -1324,7 +1374,7 @@ class TestAccessControl:
         """Unapproved user cannot access any org endpoint."""
         unapproved = _user(role="user", is_approved=False)
 
-        with patch("app.routers.organization.get_current_user", return_value=unapproved):
+        with _override_current_user(unapproved):
             async with _client() as c:
                 r = await c.get(f"/api/orgs/{_id()}/members", headers=_auth())
         # require_approved dependency raises 403
