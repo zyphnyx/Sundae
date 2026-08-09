@@ -172,6 +172,26 @@
 - อัปเดต RPC `match_child_chunks`: เปลี่ยน `WHERE d.bot_id = target_bot_id` → `WHERE target_bot_id = ANY(d.bot_ids)`
 - ผลลัพธ์: 1 เอกสาร → หลาย bot, 1 bot → หลายเอกสาร (many-to-many ผ่าน array)
 
+### 020_comment_feedback_migrations.sql
+- เพิ่ม comment feedback, document uploader/tags และ invitation trigger changes
+
+### 020_hybrid_retrieval.sql
+- เพิ่ม RPC `match_child_chunks_hybrid` สำหรับ dense + lexical retrieval
+- ทั้ง dense และ hybrid RPC คืน chunk เฉพาะ document ที่ `status='ready'`
+- หมายเหตุ: เลข migration 020 ซ้ำกับ comment feedback; ฐานข้อมูลเดิมต้อง apply ทั้งสองไฟล์ตามลำดับด้านล่าง และ migration ใหม่หลังจากนี้ใช้เลขไม่ซ้ำ
+
+### 021_async_document_ingestion.sql
+- เพิ่มสถานะย่อย, progress, error และ processing timestamps สำหรับ durable ingestion
+- เพิ่ม index สำหรับค้นหา job ที่ `pending`/`processing`
+
+### 022_ocr_ingestion_hardening.sql
+- เพิ่ม atomic claim แบบ owner + lease + attempt ผ่าน `claim_document_ingestion`
+- เพิ่ม `ingestion_run_id` ให้ parent/child chunks และ publish ผ่าน `active_ingestion_run_id`
+- เพิ่ม compare-and-set RPC สำหรับ heartbeat, complete และ fail เพื่อกัน stale worker เขียนทับ
+- เพิ่ม parser/OCR result metadata: `parser_name`, `parser_version`, `page_count`, `failed_pages`, `text_char_count`
+- เพิ่ม unique/composite constraints เพื่อให้ batch retry idempotent และกัน chunk ข้าม document/org/run
+- dense/hybrid retrieval เห็นเฉพาะ active run ของ document ที่ `status='ready'`
+
 ### seed_accounts.sql
 - สร้าง admin (`admin@sundae.local`) + support (`support@sundae.local`) accounts
 - สร้าง org "SUNDAE" (slug: `sundae`)
@@ -200,7 +220,11 @@
 17. `017_multi_admin_and_access_control.sql`
 18. `018_match_child_chunks_with_metadata.sql`
 19. `019_documents_bot_ids_array.sql`
-20. `seed_accounts.sql`
+20. `020_comment_feedback_migrations.sql`
+21. `020_hybrid_retrieval.sql`
+22. `021_async_document_ingestion.sql`
+23. `022_ocr_ingestion_hardening.sql`
+24. `seed_accounts.sql`
 
 ### จุดที่ต้องระวัง
 - `003_user_profiles_rls.sql` มี seed admin UUID ที่ต้องตรงกับ `auth.users` ของโปรเจกต์จริง
@@ -212,5 +236,7 @@
 - `016_org_single_owner.sql` → `017_multi_admin_and_access_control.sql` ต้องรันตามลำดับ — 017 drop index ที่ 016 สร้าง
 - `019_documents_bot_ids_array.sql` ต้องรันหลัง 018 — อัปเดต `match_child_chunks` RPC ให้ใช้ `bot_ids` array แทน `bot_id`
   - ⚠️ หลังรัน: คอลัมน์ `bot_id` จะถูก **drop** — backend/frontend ต้องใช้ `bot_ids` (array) แทน
+- ต้อง apply `020_comment_feedback_migrations.sql` และ `020_hybrid_retrieval.sql` ทั้งคู่ก่อน 021/022 แม้ชื่อเลข 020 จะซ้ำกัน
+- `022_ocr_ingestion_hardening.sql` ต้องรันหลัง 021 และ worker ทุกตัวต้องใช้ claim/heartbeat/complete/fail RPC; ห้าม set `ready` โดย update `documents` ตรง ๆ
 - `006_match_chunks_bot_filter.sql` เปลี่ยน signature ของ `match_child_chunks` → ฝั่ง backend/frontend ที่เรียก RPC ต้องส่งพารามิเตอร์ให้ตรง (หรือปล่อย `target_bot_id` เป็น `NULL`)
 - หลังรัน 011 คอลัมน์ `org_role`, `desired_org_name`, `invite_org_id` จะถูกลบจาก `user_profiles` — backend code ต้องอ่าน org_role จาก `org_members` แทน

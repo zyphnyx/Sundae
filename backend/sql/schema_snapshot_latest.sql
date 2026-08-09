@@ -1,10 +1,11 @@
 -- ============================================================================
--- SUNDAE — Database Schema Snapshot (Combined 001 to 012)
--- 
--- ⚠️ IMPORTANT: This is a consolidated snapshot of the entire database schema 
--- for fresh installations. It contains all changes from migrations 001 to 012.
--- If your database already has the older tables, DO NOT run this file entirely 
--- as it might conflict. This is primarily for reference and new environments.
+-- SUNDAE — Core Database Schema Snapshot
+--
+-- IMPORTANT: This is a convenient core-schema reference, not a substitute for
+-- applying every numbered migration. Specialized RPCs such as hybrid retrieval
+-- and the OCR claim/heartbeat/activation lifecycle remain authoritative in
+-- their migration files. Existing databases must apply migrations in order
+-- instead of running this snapshot wholesale.
 -- ============================================================================
 
 -- ── Extensions ──────────────────────────────────────────────────────────────
@@ -96,18 +97,184 @@ CREATE INDEX IF NOT EXISTS idx_bots_org_id ON bots (organization_id);
 CREATE TABLE IF NOT EXISTS documents (
     id              UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
     organization_id UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
-    bot_id          UUID REFERENCES bots(id) ON DELETE SET NULL,
+    bot_ids         UUID[] NOT NULL DEFAULT '{}',
     name            TEXT NOT NULL,
     file_path       TEXT,                       -- path in Supabase Storage
     file_size_bytes BIGINT,
     mime_type       TEXT,
     status          TEXT NOT NULL DEFAULT 'pending'
                     CHECK (status IN ('pending', 'processing', 'ready', 'error')),
+    processing_stage TEXT NOT NULL DEFAULT 'queued',
+    progress_percent INTEGER NOT NULL DEFAULT 0
+                     CHECK (progress_percent BETWEEN 0 AND 100),
+    processing_detail JSONB NOT NULL DEFAULT '{}'::jsonb
+                      CHECK (jsonb_typeof(processing_detail) = 'object'),
+    processing_updated_at TIMESTAMPTZ,
+    error_code       TEXT,
+    error_message    TEXT,
+    processing_started_at  TIMESTAMPTZ,
+    processing_finished_at TIMESTAMPTZ,
+    ingestion_claim_owner UUID,
+    ingestion_lease_expires_at TIMESTAMPTZ,
+    ingestion_last_heartbeat_at TIMESTAMPTZ,
+    ingestion_attempt_count INTEGER NOT NULL DEFAULT 0
+                            CHECK (ingestion_attempt_count >= 0),
+    processing_ingestion_run_id UUID,
+    active_ingestion_run_id UUID,
+    parser_name      TEXT,
+    parser_version   TEXT,
+    page_count       INTEGER CHECK (page_count IS NULL OR page_count > 0),
+    failed_pages     INTEGER[] NOT NULL DEFAULT '{}',
+    text_char_count  INTEGER
+                     CHECK (text_char_count IS NULL OR text_char_count >= 0),
+    extraction_profile JSONB NOT NULL DEFAULT '[]'::jsonb
+                     CHECK (jsonb_typeof(extraction_profile) = 'array'),
+    uploaded_by     UUID REFERENCES user_profiles(id),
+    tags            TEXT[] NOT NULL DEFAULT '{}',
+    queued_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
 CREATE INDEX IF NOT EXISTS idx_documents_org_id ON documents (organization_id);
-CREATE INDEX IF NOT EXISTS idx_documents_bot_id ON documents (bot_id);
+CREATE INDEX IF NOT EXISTS idx_documents_bot_ids ON documents USING GIN(bot_ids);
+CREATE INDEX IF NOT EXISTS idx_documents_uploaded_by ON documents(uploaded_by)
+    WHERE uploaded_by IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_documents_tags ON documents USING GIN(tags);
+CREATE INDEX IF NOT EXISTS idx_documents_unfinished_ingestion
+    ON documents (status, ingestion_lease_expires_at, created_at)
+    WHERE status IN ('pending', 'processing') AND file_path IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_documents_ingestion_claim_fifo
+    ON documents (queued_at, created_at, id)
+    INCLUDE (status, ingestion_lease_expires_at)
+    WHERE status IN ('pending', 'processing') AND file_path IS NOT NULL;
+CREATE OR REPLACE FUNCTION document_counts_toward_ingestion_capacity(
+    p_status TEXT,
+    p_file_path TEXT
+)
+RETURNS BOOLEAN
+LANGUAGE sql
+IMMUTABLE
+PARALLEL SAFE
+AS $$
+    SELECT p_status IN ('pending', 'processing')
+       AND p_file_path IS NOT NULL;
+$$;
+CREATE INDEX IF NOT EXISTS idx_documents_ingestion_capacity_org
+    ON documents (organization_id)
+    WHERE document_counts_toward_ingestion_capacity(status, file_path);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_documents_id_organization
+    ON documents (id, organization_id);
+
+COMMENT ON COLUMN documents.ingestion_attempt_count IS
+    'Durable database counter; the document status API exposes this as ingestion_attempt.';
+
+CREATE TABLE IF NOT EXISTS ingestion_workers (
+    worker_id UUID PRIMARY KEY,
+    instance_name TEXT NOT NULL,
+    started_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_seen_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    status TEXT NOT NULL DEFAULT 'starting'
+           CHECK (status IN ('starting', 'running', 'stopping', 'stopped')),
+    concurrency_limit INTEGER NOT NULL CHECK (concurrency_limit > 0),
+    active_jobs INTEGER NOT NULL DEFAULT 0 CHECK (active_jobs >= 0),
+    device TEXT NOT NULL,
+    version TEXT,
+    build_sha TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_ingestion_workers_last_seen
+    ON ingestion_workers (last_seen_at DESC);
+
+CREATE TABLE IF NOT EXISTS document_ingestion_attempts (
+    ingestion_run_id UUID PRIMARY KEY,
+    document_id UUID NOT NULL,
+    organization_id UUID NOT NULL,
+    worker_id UUID NOT NULL,
+    attempt_number INTEGER NOT NULL CHECK (attempt_number > 0),
+    queued_at TIMESTAMPTZ NOT NULL,
+    started_at TIMESTAMPTZ NOT NULL,
+    finished_at TIMESTAMPTZ,
+    outcome TEXT NOT NULL DEFAULT 'running'
+            CHECK (outcome IN ('running', 'succeeded', 'failed', 'abandoned')),
+    error_code TEXT,
+    device_profile TEXT,
+    page_count INTEGER CHECK (page_count IS NULL OR page_count > 0),
+    chunk_count INTEGER CHECK (chunk_count IS NULL OR chunk_count >= 0),
+    parent_chunk_count INTEGER
+                       CHECK (parent_chunk_count IS NULL OR parent_chunk_count >= 0),
+    child_chunk_count INTEGER
+                      CHECK (child_chunk_count IS NULL OR child_chunk_count >= 0),
+    stage_durations JSONB NOT NULL DEFAULT '{}'::jsonb
+                    CHECK (jsonb_typeof(stage_durations) = 'object'),
+    CONSTRAINT fk_document_ingestion_attempt_document
+        FOREIGN KEY (document_id, organization_id)
+        REFERENCES documents (id, organization_id)
+        ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_document_ingestion_attempts_document
+    ON document_ingestion_attempts (document_id, started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_document_ingestion_attempts_recent_outcome
+    ON document_ingestion_attempts (outcome, finished_at DESC)
+    WHERE finished_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_document_ingestion_attempts_org_outcome_recent
+    ON document_ingestion_attempts (organization_id, outcome, finished_at DESC)
+    WHERE finished_at IS NOT NULL;
+
+CREATE OR REPLACE FUNCTION document_ingestion_kind(
+    p_mime_type TEXT,
+    p_extraction_profile JSONB
+)
+RETURNS TEXT
+LANGUAGE sql
+IMMUTABLE
+PARALLEL SAFE
+AS $$
+    SELECT CASE
+        WHEN coalesce(p_mime_type, '') LIKE 'image/%' THEN 'image'
+        WHEN coalesce(p_mime_type, '') = 'application/pdf'
+             AND coalesce(p_extraction_profile, '[]'::JSONB) <> '[]'::JSONB
+             AND p_extraction_profile::TEXT ~* '(ocr|scanned)'
+            THEN 'scanned'
+        WHEN coalesce(p_mime_type, '') = 'application/pdf'
+             AND coalesce(p_extraction_profile, '[]'::JSONB) <> '[]'::JSONB
+            THEN 'native'
+        ELSE 'pdf_unknown'
+    END;
+$$;
+
+CREATE OR REPLACE FUNCTION document_ingestion_size_bucket(
+    p_file_size_bytes BIGINT
+)
+RETURNS TEXT
+LANGUAGE sql
+IMMUTABLE
+PARALLEL SAFE
+AS $$
+    SELECT CASE
+        WHEN coalesce(p_file_size_bytes, 0) < 1024 * 1024 THEN 'under_1mb'
+        WHEN p_file_size_bytes < 10 * 1024 * 1024 THEN '1_to_10mb'
+        WHEN p_file_size_bytes < 50 * 1024 * 1024 THEN '10_to_50mb'
+        ELSE 'over_50mb'
+    END;
+$$;
+
+CREATE OR REPLACE FUNCTION document_ingestion_device_family(
+    p_device_profile TEXT
+)
+RETURNS TEXT
+LANGUAGE sql
+IMMUTABLE
+PARALLEL SAFE
+AS $$
+    SELECT CASE
+        WHEN lower(coalesce(p_device_profile, '')) ~ '(cuda|gpu)' THEN 'cuda'
+        ELSE 'cpu'
+    END;
+$$;
+
+-- Service-role operational RPC bodies remain authoritative in forward
+-- migrations 026-028 because this snapshot is not an executable migration.
 
 -- ── Parent Chunks (large context for LLM) ──────────────────────────────────
 CREATE TABLE IF NOT EXISTS document_parent_chunks (
@@ -117,11 +284,31 @@ CREATE TABLE IF NOT EXISTS document_parent_chunks (
     chunk_index     INTEGER NOT NULL,
     text            TEXT NOT NULL,
     char_count      INTEGER GENERATED ALWAYS AS (char_length(text)) STORED,
+    page_start      INTEGER,
+    page_end        INTEGER,
+    ingestion_run_id UUID NOT NULL,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
 CREATE INDEX IF NOT EXISTS idx_parent_chunks_org_id ON document_parent_chunks (organization_id);
 CREATE INDEX IF NOT EXISTS idx_parent_chunks_doc_id ON document_parent_chunks (document_id);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_parent_chunks_document_run_index
+    ON document_parent_chunks (document_id, ingestion_run_id, chunk_index);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_parent_chunks_identity_run
+    ON document_parent_chunks (
+        id,
+        document_id,
+        organization_id,
+        ingestion_run_id
+    );
+CREATE INDEX IF NOT EXISTS idx_parent_chunks_document_active_run
+    ON document_parent_chunks (document_id, ingestion_run_id);
+
+ALTER TABLE document_parent_chunks
+    ADD CONSTRAINT parent_chunks_document_organization_fk
+    FOREIGN KEY (document_id, organization_id)
+    REFERENCES documents (id, organization_id)
+    ON DELETE CASCADE;
 
 -- ── Child Chunks (small vectors for similarity search) ─────────────────────
 CREATE TABLE IF NOT EXISTS document_child_chunks (
@@ -132,12 +319,72 @@ CREATE TABLE IF NOT EXISTS document_child_chunks (
     chunk_index     INTEGER NOT NULL,
     text            TEXT NOT NULL,
     embedding       VECTOR(1024),               -- BAAI/bge-m3 output dimension
+    page_start      INTEGER,
+    page_end        INTEGER,
+    ingestion_run_id UUID NOT NULL,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
 CREATE INDEX IF NOT EXISTS idx_child_chunks_org_id ON document_child_chunks (organization_id);
 CREATE INDEX IF NOT EXISTS idx_child_chunks_parent_id ON document_child_chunks (parent_id);
 CREATE INDEX IF NOT EXISTS idx_child_chunks_doc_id ON document_child_chunks (document_id);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_child_chunks_parent_run_index
+    ON document_child_chunks (parent_id, ingestion_run_id, chunk_index);
+CREATE INDEX IF NOT EXISTS idx_child_chunks_document_active_run
+    ON document_child_chunks (document_id, ingestion_run_id);
+
+ALTER TABLE document_child_chunks
+    ADD CONSTRAINT child_chunks_parent_document_run_fk
+    FOREIGN KEY (
+        parent_id,
+        document_id,
+        organization_id,
+        ingestion_run_id
+    )
+    REFERENCES document_parent_chunks (
+        id,
+        document_id,
+        organization_id,
+        ingestion_run_id
+    )
+    ON DELETE CASCADE;
+
+CREATE OR REPLACE FUNCTION enforce_current_document_ingestion_run()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1
+        FROM documents AS d
+        WHERE d.id = NEW.document_id
+          AND d.organization_id = NEW.organization_id
+          AND d.status = 'processing'
+          AND d.processing_ingestion_run_id = NEW.ingestion_run_id
+          AND d.ingestion_lease_expires_at > clock_timestamp()
+    ) THEN
+        RAISE EXCEPTION
+            'chunk write rejected for inactive or expired ingestion run %',
+            NEW.ingestion_run_id
+            USING ERRCODE = '55000';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER enforce_parent_chunk_ingestion_run
+BEFORE INSERT OR UPDATE OF document_id, organization_id, ingestion_run_id
+ON document_parent_chunks
+FOR EACH ROW
+EXECUTE FUNCTION enforce_current_document_ingestion_run();
+
+CREATE TRIGGER enforce_child_chunk_ingestion_run
+BEFORE INSERT OR UPDATE OF document_id, organization_id, ingestion_run_id
+ON document_child_chunks
+FOR EACH ROW
+EXECUTE FUNCTION enforce_current_document_ingestion_run();
 
 -- HNSW index for fast approximate cosine similarity search
 CREATE INDEX IF NOT EXISTS idx_child_chunks_embedding
@@ -194,8 +441,11 @@ RETURNS TABLE (
     id              UUID,
     parent_id       UUID,
     document_id     UUID,
+    document_name   TEXT,
     chunk_index     INTEGER,
     text            TEXT,
+    page_start      INTEGER,
+    page_end        INTEGER,
     similarity      FLOAT
 )
 LANGUAGE plpgsql
@@ -207,17 +457,23 @@ BEGIN
         dcc.id,
         dcc.parent_id,
         dcc.document_id,
+        d.name AS document_name,
         dcc.chunk_index,
         dcc.text,
+        dcc.page_start,
+        dcc.page_end,
         1 - (dcc.embedding <=> query_embedding) AS similarity
     FROM document_child_chunks dcc
+    JOIN documents d
+        ON d.id = dcc.document_id
+        AND d.organization_id = target_org_id
+        AND d.status = 'ready'
+        AND d.active_ingestion_run_id = dcc.ingestion_run_id
     WHERE dcc.organization_id = target_org_id
+      AND dcc.embedding IS NOT NULL
       AND (
           target_bot_id IS NULL
-          OR dcc.document_id IN (
-              SELECT d.id FROM documents d
-              WHERE d.bot_id = target_bot_id
-          )
+          OR target_bot_id = ANY(d.bot_ids)
       )
     ORDER BY dcc.embedding <=> query_embedding
     LIMIT match_count;
@@ -244,6 +500,8 @@ ALTER TABLE org_members            ENABLE ROW LEVEL SECURITY;
 ALTER TABLE org_invitations        ENABLE ROW LEVEL SECURITY;
 ALTER TABLE bots                   ENABLE ROW LEVEL SECURITY;
 ALTER TABLE documents              ENABLE ROW LEVEL SECURITY;
+ALTER TABLE ingestion_workers      ENABLE ROW LEVEL SECURITY;
+ALTER TABLE document_ingestion_attempts ENABLE ROW LEVEL SECURITY;
 ALTER TABLE document_parent_chunks ENABLE ROW LEVEL SECURITY;
 ALTER TABLE document_child_chunks  ENABLE ROW LEVEL SECURITY;
 ALTER TABLE chat_sessions          ENABLE ROW LEVEL SECURITY;
