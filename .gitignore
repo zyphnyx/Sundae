@@ -27,9 +27,21 @@ env/
 
 # ── Testing / Cache ─────────────────────────────────────────────
 .pytest_cache/
+.pytest-tmp/
 .coverage
 htmlcov/
 .mypy_cache/
+
+# Local agent/tooling scratch (never release)
+.agents/
+.hallmark/
+.qa_ch2/
+.tools/
+.tmp*
+tmp/
+artifacts/
+backend/artifacts/
+output/
 
 # ── Node / Frontend ──────────────────────────────────────────────
 node_modules/
