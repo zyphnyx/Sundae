@@ -1,6 +1,6 @@
 # ── Build stage ──────────────────────────────────────────────────
 # PaddlePaddle currently publishes CPython wheels through 3.13.
-FROM python:3.13-slim AS builder
+FROM python:3.13.11-slim-bookworm AS builder
 
 WORKDIR /app
 
@@ -13,11 +13,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     pkg-config \
     && rm -rf /var/lib/apt/lists/*
 
-COPY requirements.txt .
-RUN pip install --no-cache-dir --prefix=/install -r requirements.txt
+COPY requirements.lock .
+RUN pip install --no-cache-dir --require-hashes --prefix=/install -r requirements.lock
 
 # ── Runtime stage ────────────────────────────────────────────────
-FROM python:3.13-slim
+FROM python:3.13.11-slim-bookworm
 
 WORKDIR /app
 
@@ -45,6 +45,6 @@ ENV OMP_NUM_THREADS=4 \
 
 # Health check — verify the API is responding
 HEALTHCHECK --interval=30s --timeout=10s --retries=3 \
-    CMD python -c "import httpx; httpx.get('http://localhost:8000/health').raise_for_status()" || exit 1
+    CMD python -c "import httpx; httpx.get('http://localhost:8000/health/ready').raise_for_status()" || exit 1
 
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]

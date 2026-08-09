@@ -1,0 +1,26 @@
+{
+  "format_version": 1,
+  "ollama": {
+    "runtime_version": "0.32.6",
+    "model": "qwen3.5:9b-q4_K_M",
+    "manifest_digest": "sha256:6488c96fa5faab64bb65cbd30d4289e20e6130ef535a93ef9a49f42eda893ea7",
+    "model_layer_digest": "sha256:dec52a44569a2a25341c4e4d3fee25846eed4f6f0b936278e3a3c900bb99d37c"
+  },
+  "huggingface": {
+    "embedding": {
+      "model": "BAAI/bge-m3",
+      "revision": "5617a9f61b028005a4858fdac845db406aefb181"
+    },
+    "reranker": {
+      "model": "BAAI/bge-reranker-v2-m3",
+      "revision": "953dc6f6f85a1b2dbfca4c34a2796e7dde08d41e"
+    }
+  },
+  "ocr": {
+    "docling": "2.112.0",
+    "paddleocr": "3.7.0",
+    "paddlepaddle": "3.3.1",
+    "detection_model": "PP-OCRv5_mobile_det",
+    "recognition_model": "th_PP-OCRv5_mobile_rec"
+  }
+}

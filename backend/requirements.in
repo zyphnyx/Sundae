@@ -1,0 +1,32 @@
+# Runtime dependencies. Keep every direct dependency exact; regenerate
+# requirements.lock with backend/scripts/compile_dependencies.ps1.
+fastapi==0.129.0
+uvicorn[standard]==0.41.0
+pydantic==2.12.5
+pydantic-settings==2.14.2
+python-dotenv==1.2.1
+python-multipart==0.0.22
+
+supabase==2.28.0
+httpx==0.28.1
+PyJWT==2.11.0
+psycopg[binary]==3.3.4
+
+llama-index-core==0.14.15
+sentence-transformers==5.2.3
+PyMuPDF==1.27.1
+pdfplumber==0.11.10
+pypdf==6.14.2
+python-docx==1.2.0
+
+docling==2.112.0
+paddlepaddle==3.3.1
+paddleocr==3.7.0
+chardet==5.2.0
+pythainlp==5.2.0
+
+psutil==7.2.2
+GPUtil==1.4.0
+cryptography==46.0.5
+slowapi==0.1.9
+redis==7.4.0

@@ -87,7 +87,7 @@ services:
   # Requires NGROK_AUTHTOKEN in .env
   # After start: docker logs sundae-ngrok → copy the Forwarding URL
   ngrok:
-    image: ngrok/ngrok:latest
+    image: ngrok/ngrok:3.39.10-alpine-d8a45fa
     container_name: sundae-ngrok
     profiles: ["dev"]
     command: http host.docker.internal:8001 --log stdout
@@ -105,7 +105,7 @@ services:
 
   # ── Caddy Reverse Proxy (production only) ──────────────────────
   caddy:
-    image: caddy:2-alpine
+    image: caddy:2.11.4-alpine
     container_name: sundae-caddy
     profiles: ["production"]
     ports:
@@ -127,7 +127,7 @@ services:
 
   # ── Ollama AI Engine (production only — GPU required) ───────────
   ollama:
-    image: ollama/ollama:latest
+    image: ollama/ollama:0.32.6
     container_name: sundae-ollama
     profiles: ["production"]
     environment:

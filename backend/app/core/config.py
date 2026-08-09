@@ -68,7 +68,7 @@ class Settings(BaseSettings):
         description="Ollama HTTP API base URL",
     )
     llm_model: str = Field(
-        default="qwen3.5:9b",
+        default="qwen3.5:9b-q4_K_M",
         description="Ollama model tag for generation",
     )
 
@@ -77,12 +77,20 @@ class Settings(BaseSettings):
         default="BAAI/bge-m3",
         description="Sentence-Transformers model used for embedding",
     )
+    embedding_model_revision: str = Field(
+        default="5617a9f61b028005a4858fdac845db406aefb181",
+        description="Immutable Hugging Face commit for the embedding model",
+    )
     embedding_dimension: int = 1024
 
     # ── Reranker ─────────────────────────────────────────────────
     reranker_model: str = Field(
         default="BAAI/bge-reranker-v2-m3",
         description="Cross-encoder model used for reranking",
+    )
+    reranker_model_revision: str = Field(
+        default="953dc6f6f85a1b2dbfca4c34a2796e7dde08d41e",
+        description="Immutable Hugging Face commit for the reranker model",
     )
     reranker_score_threshold: float = Field(
         default=0.0,

@@ -10,7 +10,7 @@ python -m venv venv
 venv\Scripts\activate   # Windows
 
 # 2. Install dependencies
-pip install -r requirements.txt
+pip install --require-hashes -r requirements-dev.lock
 
 # 3. Copy and fill environment variables
 cp .env.example .env
@@ -31,7 +31,9 @@ backend/
 │   ├── services/chunking.py  # Parent-Child chunking
 │   └── utils/thai_text_splitter.py  # Custom Thai splitter
 ├── tests/
-├── requirements.txt
+├── requirements.in          # Exact direct runtime dependencies
+├── requirements.lock        # Hashed transitive runtime lock
+├── requirements-dev.lock    # Hashed transitive test lock
 ├── Dockerfile
 └── .env.example
 ```
@@ -42,3 +44,7 @@ backend/
 docker build -t sundae-backend .
 docker run -p 8000:8000 --env-file .env sundae-backend
 ```
+
+Regenerate dependency locks only with
+`scripts/compile_dependencies.ps1`, then run
+`python -m scripts.verify_release_contract`.

@@ -9,7 +9,7 @@ This module provides:
   2. A strictly-grounded generation function that refuses to answer
      if the context does not contain the relevant information.
 
-Model: qwen3.5:9b via Ollama REST API (http://localhost:11434/api/chat)
+Model: qwen3.5:9b-q4_K_M via Ollama REST API (http://localhost:11434/api/chat)
        (configurable via LLM_MODEL env var — เปลี่ยนได้ตามสเปค RAM)
 
 SECURITY:

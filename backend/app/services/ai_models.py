@@ -53,8 +53,10 @@ class EmbeddingService:
         self,
         model_name: str = "BAAI/bge-m3",
         device: Optional[str] = None,
+        revision: Optional[str] = None,
     ) -> None:
         self.model_name = model_name
+        self.revision = revision
         self._model = None  # SentenceTransformer (lazy)
         self._device = device
 
@@ -66,10 +68,10 @@ class EmbeddingService:
             logger.info("Loading embedding model: %s ...", self.model_name)
             try:
                 from sentence_transformers import SentenceTransformer
-                self._model = SentenceTransformer(
-                    self.model_name,
-                    device=self._device,
-                )
+                model_kwargs = {"device": self._device}
+                if self.revision:
+                    model_kwargs["revision"] = self.revision
+                self._model = SentenceTransformer(self.model_name, **model_kwargs)
             except Exception as exc:
                 logger.error("Failed to load embedding model '%s': %s", self.model_name, exc)
                 raise RuntimeError(f"Embedding model failed to load: {exc}") from exc
@@ -179,8 +181,10 @@ class RerankerService:
         model_name: str = "BAAI/bge-reranker-v2-m3",
         score_threshold: float = 0.5,
         device: Optional[str] = None,
+        revision: Optional[str] = None,
     ) -> None:
         self.model_name = model_name
+        self.revision = revision
         self.score_threshold = score_threshold
         self._model = None  # CrossEncoder (lazy)
         self._device = device
@@ -193,10 +197,10 @@ class RerankerService:
             logger.info("Loading reranker model: %s ...", self.model_name)
             try:
                 from sentence_transformers import CrossEncoder
-                self._model = CrossEncoder(
-                    self.model_name,
-                    device=self._device,
-                )
+                model_kwargs = {"device": self._device}
+                if self.revision:
+                    model_kwargs["revision"] = self.revision
+                self._model = CrossEncoder(self.model_name, **model_kwargs)
             except Exception as exc:
                 logger.error("Failed to load reranker model '%s': %s", self.model_name, exc)
                 raise RuntimeError(f"Reranker model failed to load: {exc}") from exc
@@ -324,6 +328,7 @@ def get_embedding_service(
         _embedding_service = EmbeddingService(
             model_name=model_name or settings.embedding_model,
             device=device,
+            revision=settings.embedding_model_revision,
         )
     return _embedding_service
 
@@ -346,6 +351,7 @@ def get_reranker_service(
             model_name=model_name or settings.reranker_model,
             score_threshold=score_threshold if score_threshold is not None else settings.reranker_score_threshold,
             device=device,
+            revision=settings.reranker_model_revision,
         )
     return _reranker_service
 

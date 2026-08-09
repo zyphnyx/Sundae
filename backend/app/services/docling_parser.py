@@ -293,6 +293,7 @@ class _DoclingParserConfig:
     """
 
     embedding_model: str
+    embedding_model_revision: str
     document_max_extracted_chars: int
     docling_device: str
     docling_num_threads: int
@@ -314,6 +315,7 @@ class _DoclingParserConfig:
     def from_settings(cls, settings: Settings) -> "_DoclingParserConfig":
         return cls(
             embedding_model=settings.embedding_model,
+            embedding_model_revision=settings.embedding_model_revision,
             document_max_extracted_chars=settings.document_max_extracted_chars,
             docling_device=settings.docling_device,
             docling_num_threads=settings.docling_num_threads,
@@ -986,6 +988,7 @@ def _resolve_native_pdf_batches(
 def _cache_key(settings: _ParserSettings) -> tuple[object, ...]:
     return (
         settings.embedding_model,
+        settings.embedding_model_revision,
         settings.docling_device.lower(),
         settings.docling_num_threads,
         settings.docling_timeout_seconds,
@@ -1110,6 +1113,7 @@ def _build_parser(settings: _ParserSettings) -> tuple[Any, Any]:
 
     bge_tokenizer = AutoTokenizer.from_pretrained(
         settings.embedding_model,
+        revision=settings.embedding_model_revision,
         local_files_only=settings.docling_tokenizer_local_files_only,
     )
     chunker = HybridChunker(

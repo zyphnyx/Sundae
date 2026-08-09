@@ -1,5 +1,5 @@
 # ── Build stage ──────────────────────────────────────────────────
-FROM node:22-alpine AS builder
+FROM node:22.16.0-alpine AS builder
 
 WORKDIR /app
 
@@ -19,7 +19,7 @@ ARG VITE_SUPABASE_ANON_KEY
 RUN npm run build
 
 # ── Runtime stage (Nginx) ───────────────────────────────────────
-FROM nginx:alpine
+FROM nginx:1.28.3-alpine3.23
 
 # Remove default Nginx config
 RUN rm /etc/nginx/conf.d/default.conf
