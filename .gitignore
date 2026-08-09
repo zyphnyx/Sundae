@@ -35,9 +35,10 @@ htmlcov/
 # Local agent/tooling scratch (never release)
 .agents/
 .hallmark/
-.qa_ch2/
+.qa_ch2*/
 .tools/
 .tmp*
+.clean-install-tmp/
 tmp/
 artifacts/
 backend/artifacts/
