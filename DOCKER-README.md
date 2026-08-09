@@ -23,7 +23,7 @@ export VITE_SUPABASE_ANON_KEY=your-anon-key
 docker compose up -d
 
 # 4. Pull LLM model (ครั้งแรกเท่านั้น)
-docker compose exec ollama ollama pull qwen2.5:3b
+docker compose exec ollama ollama pull qwen3.5:9b
 ```
 
 ## Services
@@ -81,7 +81,7 @@ ollama:
 
 **ข้อจำกัด:**
 - ช้ากว่า GPU 5-20x
-- แนะนำใช้ model เล็ก: `qwen2.5:3b` (RAM ~4 GB)
+- แนะนำใช้ model สำหรับ Sundae: `qwen3.5:9b` (RAM ~8 GB)
 - ไม่แนะนำ model ใหญ่: `qwen3:14b` จะช้ามากบน CPU
 
 ### กรณี 3: ใช้ Ollama จาก server อื่น
@@ -108,16 +108,15 @@ backend:
 
 | Model | RAM ที่ต้องการ | คุณภาพ | ความเร็ว (GPU) |
 |-------|---------------|--------|----------------|
-| `qwen2.5:3b` | ~4 GB | พอใช้ | เร็ว |
-| `qwen2.5:7b` | ~8 GB | ดี | ปานกลาง |
-| `qwen3:14b` | ~16 GB | ดีมาก | ช้าหน่อย |
+| `qwen3.5:9b` | ~8 GB | แนะนำสำหรับ Sundae | สมดุล |
+| `gemma4:12b` | ~10 GB | reasoning/multimodal ดี | ใช้ทรัพยากรมากกว่า |
 
 ```bash
 # เปลี่ยน model
-docker compose exec ollama ollama pull qwen2.5:7b
+docker compose exec ollama ollama pull qwen3.5:9b
 
 # แก้ LLM_MODEL ใน backend/.env
-LLM_MODEL=qwen2.5:7b
+LLM_MODEL=qwen3.5:9b
 
 # Restart backend
 docker compose restart backend

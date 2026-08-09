@@ -58,9 +58,10 @@ BEGIN
         dcc.page_end,
         1 - (dcc.embedding <=> query_embedding) AS similarity
     FROM document_child_chunks dcc
-    LEFT JOIN documents d
+    JOIN documents d
         ON d.id = dcc.document_id
         AND d.organization_id = target_org_id
+        AND d.status = 'ready'
     WHERE dcc.organization_id = target_org_id
       AND (
           target_bot_id IS NULL

@@ -1,20 +1,8 @@
-"""
-SUNDAE Backend — Document Upload Router (Task 6.6.1)
+"""Tenant-scoped document upload and processing-status API.
 
-Handles PDF upload, text extraction, chunking, embedding, and storage.
-This is the ingestion pipeline that prepares documents for RAG retrieval.
-
-Flow:
-  1. Accept PDF via multipart form upload
-  2. Store original PDF in Supabase Storage (for preview/download)
-  3. Extract text using PyMuPDF
-  4. Split into Parent-Child chunks (Thai-aware)
-  5. Embed child chunks using BAAI/bge-m3
-  6. Store everything in Supabase with organization_id isolation
-
-SECURITY:
-    Every database insert MUST include organization_id.
-    The backend uses Service Role Key (bypasses RLS).
+HTTP requests validate and persist the original PDF/image and create a durable
+``pending`` row. A database-polling worker performs Docling OCR, chunking,
+embedding, and atomic publication outside the request lifecycle.
 """
 
 from __future__ import annotations
@@ -22,18 +10,41 @@ from __future__ import annotations
 import logging
 import re as _re
 import uuid
-from typing import Optional
+from dataclasses import asdict
+from datetime import datetime, timezone
+from io import BytesIO
+from pathlib import Path
+from typing import Any, Optional
 
-import fitz  # PyMuPDF
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
+from PIL import Image, UnidentifiedImageError
 from pydantic import BaseModel
 
-from app.core.auth import CurrentUser, require_approved, require_org_admin, verify_organization
+from app.core.auth import (
+    CurrentUser,
+    require_approved,
+    require_org_admin,
+    verify_org_admin,
+    verify_organization,
+)
 from app.core.config import get_settings
 from app.core.database import get_supabase
-from app.services.ai_models import get_embedding_service
-from app.services.chunking import create_parent_child_chunks
-from app.services.vector_search import store_parent_chunks, store_child_chunks
+from app.core.telemetry import log_event
+from app.services.ingestion_admission import (
+    DOCUMENT_NOT_FOUND,
+    DOCUMENT_NOT_RETRYABLE,
+    INGESTION_ORG_QUEUE_FULL,
+    INGESTION_QUEUE_FULL,
+    ORIGINAL_FILE_UNAVAILABLE,
+    IngestionAdmissionDecision,
+    admit_document_ingestion,
+    retry_document_ingestion_with_admission,
+)
+from app.services.ingestion_observability import (
+    DocumentIngestionEstimate,
+    get_document_ingestion_estimates,
+    get_ingestion_overview,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -48,9 +59,11 @@ class UploadResponse(BaseModel):
 
     document_id: str
     filename: str
-    total_parent_chunks: int
-    total_child_chunks: int
+    total_parent_chunks: int = 0
+    total_child_chunks: int = 0
     status: str
+    processing_stage: Optional[str] = None
+    progress_percent: int = 0
 
 
 class DocumentResponse(BaseModel):
@@ -65,6 +78,32 @@ class DocumentResponse(BaseModel):
     storage_bytes: Optional[int] = None
     mime_type: Optional[str] = None
     status: str
+    processing_stage: Optional[str] = None
+    progress_percent: int = 0
+    processing_detail: dict[str, Any] = {}
+    processing_updated_at: Optional[str] = None
+    last_heartbeat_at: Optional[str] = None
+    is_stalled: bool = False
+    error_code: Optional[str] = None
+    error_message: Optional[str] = None
+    processing_started_at: Optional[str] = None
+    processing_finished_at: Optional[str] = None
+    parser_name: Optional[str] = None
+    parser_version: Optional[str] = None
+    page_count: Optional[int] = None
+    failed_pages: list[int] = []
+    text_char_count: Optional[int] = None
+    extraction_profile: list[dict[str, Any]] = []
+    ingestion_attempt: int = 0
+    queue_position: Optional[int] = None
+    estimated_start_at: Optional[str] = None
+    estimated_finish_at: Optional[str] = None
+    eta_seconds: Optional[int] = None
+    healthy_worker_count: Optional[int] = None
+    available_capacity: Optional[int] = None
+    retryable: bool = False
+    eta_sample_count: int = 0
+    eta_basis: Optional[str] = None
     tags: list[str] = []
     uploaded_by: Optional[str] = None
     uploader_name: Optional[str] = None
@@ -76,6 +115,189 @@ class DeleteResponse(BaseModel):
 
     message: str
     document_id: str
+
+
+class RetryResponse(BaseModel):
+    """Response returned after an errored document is queued again."""
+
+    document_id: str
+    status: str
+    processing_stage: str
+    progress_percent: int
+
+
+class DocumentStatusResponse(BaseModel):
+    """Lightweight processing state used by the Knowledge Base poller."""
+
+    id: str
+    status: str
+    processing_stage: Optional[str] = None
+    progress_percent: int = 0
+    processing_detail: dict[str, Any] = {}
+    processing_updated_at: Optional[str] = None
+    last_heartbeat_at: Optional[str] = None
+    is_stalled: bool = False
+    error_code: Optional[str] = None
+    error_message: Optional[str] = None
+    processing_started_at: Optional[str] = None
+    processing_finished_at: Optional[str] = None
+    parser_name: Optional[str] = None
+    parser_version: Optional[str] = None
+    page_count: Optional[int] = None
+    failed_pages: list[int] = []
+    text_char_count: Optional[int] = None
+    extraction_profile: list[dict[str, Any]] = []
+    ingestion_attempt: int = 0
+    queue_position: Optional[int] = None
+    estimated_start_at: Optional[str] = None
+    estimated_finish_at: Optional[str] = None
+    eta_seconds: Optional[int] = None
+    healthy_worker_count: Optional[int] = None
+    available_capacity: Optional[int] = None
+    retryable: bool = False
+    eta_sample_count: int = 0
+    eta_basis: Optional[str] = None
+
+
+class IngestionOverviewResponse(BaseModel):
+    """Content-free operational summary for an organization administrator."""
+
+    queued_count: int
+    active_count: int
+    error_count: int
+    retryable_error_count: int
+    stalled_count: int
+    oldest_queued_age_seconds: Optional[int] = None
+    global_queue_depth: int
+    organization_queue_depth: int
+    healthy_worker_count: int
+    stale_worker_count: int
+    total_concurrency: int
+    active_jobs: int
+    available_capacity: int
+    successful_sample_count: int
+    p50_processing_seconds: Optional[int] = None
+    p95_processing_seconds: Optional[int] = None
+    throughput_last_hour: int
+    no_healthy_worker: bool
+    global_soft_limit: int
+    global_hard_limit: int
+    organization_hard_limit: int
+    soft_limit_exceeded: bool
+
+
+_STATUS_SELECT = (
+    "id,status,processing_stage,progress_percent,processing_detail,"
+    "processing_updated_at,error_code,error_message,processing_started_at,"
+    "processing_finished_at,parser_name,parser_version,page_count,failed_pages,"
+    "text_char_count,extraction_profile,ingestion_lease_expires_at,"
+    "ingestion_last_heartbeat_at,file_path,"
+    "ingestion_attempt:ingestion_attempt_count"
+)
+
+
+def _with_processing_observability(
+    row: dict[str, Any],
+    estimate: DocumentIngestionEstimate | None = None,
+) -> dict[str, Any]:
+    """Add derived heartbeat/stall fields without exposing the lease token."""
+    output = dict(row)
+    expires_at = row.get("ingestion_lease_expires_at")
+    parsed_expiry: datetime | None = None
+    if expires_at:
+        try:
+            parsed_expiry = datetime.fromisoformat(
+                str(expires_at).replace("Z", "+00:00")
+            )
+        except ValueError:
+            parsed_expiry = None
+    output["last_heartbeat_at"] = row.get("ingestion_last_heartbeat_at")
+    output["is_stalled"] = bool(
+        row.get("status") == "processing"
+        and (
+            parsed_expiry is None
+            or parsed_expiry <= datetime.now(timezone.utc)
+        )
+    )
+    output.pop("ingestion_lease_expires_at", None)
+    output.pop("ingestion_last_heartbeat_at", None)
+    output.update(
+        estimate.response_fields()
+        if estimate is not None
+        else {
+            "queue_position": None,
+            "estimated_start_at": None,
+            "estimated_finish_at": None,
+            "eta_seconds": None,
+            "healthy_worker_count": None,
+            "available_capacity": None,
+            "retryable": bool(
+                row.get("status") == "error" and row.get("file_path")
+            ),
+            "eta_sample_count": 0,
+            "eta_basis": None,
+        }
+    )
+    return output
+
+
+async def _estimate_rows(
+    supabase: Any,
+    organization_id: str,
+    rows: list[dict[str, Any]],
+) -> dict[str, DocumentIngestionEstimate]:
+    """Fetch estimates in bounded batches; callers choose graceful fallback."""
+    ids = [
+        str(row["id"])
+        for row in rows
+        if row.get("id")
+        and row.get("status") in {"pending", "processing", "error"}
+    ]
+    estimates: dict[str, DocumentIngestionEstimate] = {}
+    settings = get_settings()
+    for offset in range(0, len(ids), 100):
+        estimates.update(
+            await get_document_ingestion_estimates(
+                supabase,
+                organization_id=organization_id,
+                document_ids=ids[offset : offset + 100],
+                settings=settings,
+            )
+        )
+    return estimates
+
+
+async def _validate_bot_ids_for_organization(
+    supabase,
+    bot_ids: list[str],
+    organization_id: str,
+) -> list[str]:
+    """Return deduplicated bot IDs after enforcing tenant ownership."""
+    unique_bot_ids = list(dict.fromkeys(bot_id for bot_id in bot_ids if bot_id))
+    if not unique_bot_ids:
+        return []
+
+    try:
+        result = await (
+            supabase.table("bots")
+            .select("id")
+            .in_("id", unique_bot_ids)
+            .eq("organization_id", organization_id)
+        ).execute()
+    except Exception as exc:
+        logger.error("Failed to validate document bot links: %s", exc)
+        raise HTTPException(
+            status_code=503,
+            detail="Could not validate the selected bots. Please try again.",
+        ) from exc
+
+    found_ids = {row["id"] for row in (result.data or [])}
+    if any(bot_id not in found_ids for bot_id in unique_bot_ids):
+        raise HTTPException(
+            status_code=404,
+            detail="One or more selected bots were not found in this organization.",
+        )
+    return unique_bot_ids
 
 
 # ── List / Get / Delete Endpoints ────────────────────────────────
@@ -103,6 +325,7 @@ async def list_documents(
             .eq("organization_id", organization_id)
             .order("created_at", desc=True)
         ).execute()
+        document_rows = list(result.data or [])
 
         # Fetch actual DB storage sizes per document
         storage_map: dict[str, int] = {}
@@ -117,7 +340,7 @@ async def list_documents(
             logger.warning("Failed to fetch storage sizes: %s", size_exc)
 
         # Fetch uploader names
-        uploader_ids = list({doc["uploaded_by"] for doc in (result.data or []) if doc.get("uploaded_by")})
+        uploader_ids = list({doc["uploaded_by"] for doc in document_rows if doc.get("uploaded_by")})
         uploader_map: dict[str, str] = {}
         if uploader_ids:
             try:
@@ -132,18 +355,157 @@ async def list_documents(
             except Exception as up_exc:
                 logger.warning("Failed to fetch uploader names: %s", up_exc)
 
+        estimates: dict[str, DocumentIngestionEstimate] = {}
+        try:
+            estimates = await _estimate_rows(
+                supabase,
+                organization_id,
+                document_rows,
+            )
+        except Exception as estimate_exc:
+            logger.warning(
+                "Failed to fetch ingestion estimates for org=%s: %s",
+                organization_id,
+                estimate_exc,
+            )
+
         return [
             DocumentResponse(**{
-                **doc,
+                **_with_processing_observability(
+                    doc,
+                    estimates.get(str(doc["id"])),
+                ),
+                "ingestion_attempt": doc.get("ingestion_attempt_count", 0),
                 "storage_bytes": storage_map.get(doc["id"]),
                 "uploader_name": uploader_map.get(doc.get("uploaded_by", "")) if doc.get("uploaded_by") else None,
             })
-            for doc in (result.data or [])
+            for doc in document_rows
         ]
 
     except Exception as exc:
         logger.error("Failed to list documents (org=%s): %s", organization_id, exc)
         raise HTTPException(status_code=500, detail="Failed to list documents.")
+
+
+@router.get("/ingestion/overview", response_model=IngestionOverviewResponse)
+async def get_ingestion_overview_for_organization(
+    organization_id: str,
+    user: CurrentUser = Depends(require_org_admin),
+) -> IngestionOverviewResponse:
+    """Return aggregate queue and worker health to an organization admin."""
+    await verify_organization(user, organization_id)
+    await verify_org_admin(user, organization_id)
+    supabase = get_supabase()
+    try:
+        overview = await get_ingestion_overview(
+            supabase,
+            organization_id=organization_id,
+            settings=get_settings(),
+        )
+    except Exception as exc:
+        logger.warning(
+            "Failed to fetch ingestion overview for org=%s: %s",
+            organization_id,
+            exc,
+        )
+        raise HTTPException(
+            status_code=503,
+            detail="Document ingestion overview is temporarily unavailable.",
+        ) from exc
+    return IngestionOverviewResponse(**asdict(overview))
+
+
+@router.get("/status/batch", response_model=list[DocumentStatusResponse])
+async def get_document_statuses(
+    organization_id: str,
+    document_ids: list[str] = Query(...),
+    user: CurrentUser = Depends(require_approved),
+) -> list[DocumentStatusResponse]:
+    """Return live state for up to 100 documents in one tenant-scoped query."""
+    await verify_organization(user, organization_id)
+    unique_ids = list(dict.fromkeys(document_ids))
+    if not unique_ids or len(unique_ids) > 100:
+        raise HTTPException(
+            status_code=400,
+            detail="document_ids must contain between 1 and 100 IDs.",
+        )
+    supabase = get_supabase()
+    try:
+        result = await (
+            supabase.table("documents")
+            .select(_STATUS_SELECT)
+            .in_("id", unique_ids)
+            .eq("organization_id", organization_id)
+        ).execute()
+    except Exception as exc:
+        logger.warning("Failed to batch document statuses: %s", exc)
+        raise HTTPException(
+            status_code=503,
+            detail="Document statuses are temporarily unavailable.",
+        ) from exc
+    rows = list(result.data or [])
+    estimates: dict[str, DocumentIngestionEstimate] = {}
+    try:
+        estimates = await _estimate_rows(supabase, organization_id, rows)
+    except Exception as estimate_exc:
+        logger.warning(
+            "Failed to fetch batch ingestion estimates for org=%s: %s",
+            organization_id,
+            estimate_exc,
+        )
+    return [
+        DocumentStatusResponse(
+            **_with_processing_observability(
+                row,
+                estimates.get(str(row["id"])),
+            )
+        )
+        for row in rows
+    ]
+
+
+@router.get("/{document_id}/status", response_model=DocumentStatusResponse)
+async def get_document_status(
+    document_id: str,
+    organization_id: str,
+    user: CurrentUser = Depends(require_approved),
+) -> DocumentStatusResponse:
+    """Return only fields that can change while OCR is running."""
+    await verify_organization(user, organization_id)
+    supabase = get_supabase()
+    try:
+        result = await (
+            supabase.table("documents")
+            .select(_STATUS_SELECT)
+            .eq("id", document_id)
+            .eq("organization_id", organization_id)
+            .single()
+        ).execute()
+    except Exception as exc:
+        logger.warning("Failed to get document status %s: %s", document_id, exc)
+        raise HTTPException(status_code=404, detail="Document not found.") from exc
+
+    if not result.data:
+        raise HTTPException(status_code=404, detail="Document not found.")
+    estimates: dict[str, DocumentIngestionEstimate] = {}
+    try:
+        estimates = await _estimate_rows(
+            supabase,
+            organization_id,
+            [result.data],
+        )
+    except Exception as estimate_exc:
+        logger.warning(
+            "Failed to fetch ingestion estimate for document %s: %s",
+            document_id,
+            estimate_exc,
+        )
+    return DocumentStatusResponse(
+        **_with_processing_observability(
+            result.data,
+            estimates.get(str(result.data["id"])),
+        )
+    )
 
 
 @router.get("/{document_id}", response_model=DocumentResponse)
@@ -178,7 +540,31 @@ async def get_document(
         if not result.data:
             raise HTTPException(status_code=404, detail="Document not found.")
 
-        return DocumentResponse(**result.data)
+        estimates: dict[str, DocumentIngestionEstimate] = {}
+        try:
+            estimates = await _estimate_rows(
+                supabase,
+                organization_id,
+                [result.data],
+            )
+        except Exception as estimate_exc:
+            logger.warning(
+                "Failed to fetch ingestion estimate for document %s: %s",
+                document_id,
+                estimate_exc,
+            )
+
+        return DocumentResponse(
+            **{
+                **_with_processing_observability(
+                    result.data,
+                    estimates.get(str(result.data["id"])),
+                ),
+                "ingestion_attempt": result.data.get(
+                    "ingestion_attempt_count", 0
+                ),
+            }
+        )
 
     except HTTPException:
         raise
@@ -209,13 +595,14 @@ async def delete_document(
         HTTPException 500: Deletion failure.
     """
     await verify_organization(user, organization_id)
+    await verify_org_admin(user, organization_id)
     supabase = get_supabase()
 
     # Verify document exists and belongs to the organization
     try:
         check = await (
             supabase.table("documents")
-            .select("id")
+            .select("id, file_path")
             .eq("id", document_id)
             .eq("organization_id", organization_id)
             .single()
@@ -236,6 +623,19 @@ async def delete_document(
             .eq("id", document_id)
             .eq("organization_id", organization_id)
         ).execute()
+
+        storage_path = check.data.get("file_path")
+        if storage_path:
+            try:
+                await supabase.storage.from_(STORAGE_BUCKET).remove([storage_path])
+            except Exception as storage_exc:
+                # The database record is already gone; leave user deletion
+                # successful and make the orphan cleanup visible in logs.
+                logger.warning(
+                    "Failed to remove original file %s: %s",
+                    storage_path,
+                    storage_exc,
+                )
 
         logger.info("Document deleted: %s (org=%s)", document_id, organization_id)
 
@@ -267,23 +667,15 @@ async def link_document_to_bots(
     Pass `bot_ids: [uuid1, uuid2, ...]` to set the complete link list.
     """
     await verify_organization(user, organization_id)
+    await verify_org_admin(user, organization_id)
     supabase = get_supabase()
 
     try:
-        bot_ids = list({b for b in body.bot_ids if b})  # dedupe + drop empty
-
-        # Verify all bots belong to the same organization (prevent cross-tenant linking)
-        if bot_ids:
-            bot_check = await (
-                supabase.table("bots")
-                .select("id")
-                .in_("id", bot_ids)
-                .eq("organization_id", organization_id)
-            ).execute()
-            found_ids = {b["id"] for b in (bot_check.data or [])}
-            missing = [b for b in bot_ids if b not in found_ids]
-            if missing:
-                raise HTTPException(status_code=404, detail=f"Bots not found in this organization: {missing}")
+        bot_ids = await _validate_bot_ids_for_organization(
+            supabase,
+            body.bot_ids,
+            organization_id,
+        )
 
         result = await (
             supabase.table("documents")
@@ -324,6 +716,7 @@ async def update_document_tags(
 ):
     """Update tags for a document."""
     await verify_organization(user, organization_id)
+    await verify_org_admin(user, organization_id)
     supabase = get_supabase()
 
     try:
@@ -361,6 +754,7 @@ async def rename_tag(
 ):
     """Rename a tag across all documents in an organization."""
     await verify_organization(user, organization_id)
+    await verify_org_admin(user, organization_id)
 
     old_name = body.old_name.strip()
     new_name = body.new_name.strip()
@@ -439,62 +833,163 @@ async def list_all_tags(
 # ── Helper Functions ─────────────────────────────────────────────
 
 
-# Sentinel pattern injected before each page's text so the chunker can
-# determine which PDF page(s) a chunk originates from.
-PAGE_SENTINEL_PATTERN = "<<<PAGE:{page}>>>"
-
-
-def extract_text_from_pdf(pdf_bytes: bytes) -> str:
-    """Extract all text from a PDF file using PyMuPDF.
-
-    Each page is preceded by a sentinel marker ``<<<PAGE:N>>>`` (1-based)
-    so that downstream chunking can compute page_start / page_end for
-    every chunk.  The sentinel is stripped before storing chunk text.
-
-    Args:
-        pdf_bytes: Raw bytes of the PDF file.
-
-    Returns:
-        Full text with page sentinels interleaved, ready for chunking.
-
-    Raises:
-        ValueError: If the PDF contains no extractable text.
-    """
-    try:
-        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
-    except Exception as exc:
-        raise ValueError(f"Cannot open PDF — file may be corrupted or password-protected: {exc}")
-
-    pages: list[str] = []
-
-    try:
-        for page in doc:
-            text = page.get_text("text")
-            if text and text.strip():
-                # page.number is 0-based; use +1 to match physical PDF page numbers
-                sentinel = f"\n{PAGE_SENTINEL_PATTERN.format(page=page.number + 1)}\n"
-                pages.append(sentinel + text.strip())
-    finally:
-        doc.close()
-
-    full_text = "\n\n".join(pages)
-    if not full_text.strip():
-        raise ValueError("PDF contains no extractable text.")
-
-    # Remove null bytes — PostgreSQL text columns reject \u0000
-    full_text = full_text.replace("\x00", "")
-
-    return full_text
-
-
 # Storage bucket name for original PDF files
 STORAGE_BUCKET = "documents"
+MAX_UPLOAD_BYTES = 50 * 1024 * 1024
+MAX_IMAGE_PIXELS = 40_000_000
+
+_UPLOAD_TYPES: dict[str, tuple[str, str]] = {
+    "pdf": ("application/pdf", ".pdf"),
+    "png": ("image/png", ".png"),
+    "jpeg": ("image/jpeg", ".jpg"),
+    "webp": ("image/webp", ".webp"),
+}
+
+
+def _detect_upload_type(file_bytes: bytes) -> str:
+    """Identify supported files from magic bytes instead of client MIME data."""
+    if file_bytes.startswith(b"%PDF-"):
+        return "pdf"
+    if file_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if file_bytes.startswith(b"\xff\xd8\xff"):
+        return "jpeg"
+    if (
+        len(file_bytes) >= 12
+        and file_bytes[:4] == b"RIFF"
+        and file_bytes[8:12] == b"WEBP"
+    ):
+        return "webp"
+    raise HTTPException(
+        status_code=400,
+        detail="Invalid file type. Supported formats are PDF, PNG, JPEG, and WEBP.",
+    )
+
+
+def _validate_image_bytes(file_bytes: bytes) -> None:
+    """Reject corrupt and excessively large decoded image payloads."""
+    try:
+        with Image.open(BytesIO(file_bytes)) as image:
+            image.verify()
+        with Image.open(BytesIO(file_bytes)) as image:
+            width, height = image.size
+    except (
+        Image.DecompressionBombError,
+        UnidentifiedImageError,
+        OSError,
+        ValueError,
+    ) as exc:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid or corrupt image file.",
+        ) from exc
+
+    if width * height > MAX_IMAGE_PIXELS:
+        raise HTTPException(
+            status_code=400,
+            detail="Image dimensions are too large to process safely.",
+        )
+
+
+def _normalized_filename(file_name: str | None, extension: str) -> str:
+    raw_name = file_name or f"untitled{extension}"
+    sanitized = _re.sub(r"[^a-zA-Z0-9._\-\u0E00-\u0E7F ]", "_", raw_name)
+    stem = Path(sanitized).stem.strip() or "untitled"
+    return f"{stem}{extension}"
+
+
+def _log_admission_conditions(
+    decision: IngestionAdmissionDecision,
+    *,
+    document_id: str,
+    organization_id: str,
+    operation: str,
+) -> None:
+    """Emit content-free PR4 operational signals without changing responses."""
+    settings = get_settings()
+    common = {
+        "document_id": document_id,
+        "organization_id": organization_id,
+        "operation": operation,
+        "global_queue_depth": decision.global_queue_depth,
+        "organization_queue_depth": decision.organization_queue_depth,
+    }
+    if decision.soft_limit_exceeded:
+        log_event(
+            logger,
+            "ingestion_queue_soft_limit_exceeded",
+            level=logging.WARNING,
+            soft_limit=settings.ingestion_global_queue_soft_limit,
+            **common,
+        )
+    if (
+        decision.no_healthy_worker
+        and settings.document_ingestion_runtime == "external"
+    ):
+        log_event(
+            logger,
+            "no_healthy_ingestion_worker",
+            level=logging.WARNING,
+            grace_seconds=settings.ingestion_no_worker_grace_seconds,
+            **common,
+        )
+    if not decision.admitted:
+        log_event(
+            logger,
+            "ingestion_admission_rejected",
+            level=logging.WARNING,
+            reason=decision.reason,
+            **common,
+        )
+
+
+def _queue_capacity_exception(
+    decision: IngestionAdmissionDecision,
+) -> HTTPException:
+    settings = get_settings()
+    if decision.reason == INGESTION_ORG_QUEUE_FULL:
+        message = (
+            "This organization has reached its document ingestion queue capacity. "
+            "Please retry later."
+        )
+    else:
+        message = "The document ingestion queue is at capacity. Please retry later."
+    return HTTPException(
+        status_code=429,
+        detail={"code": decision.reason, "message": message},
+        headers={"Retry-After": str(settings.ingestion_retry_after_seconds)},
+    )
+
+
+async def _remove_rejected_upload(
+    bucket: Any,
+    storage_path: str,
+    *,
+    document_id: str,
+    organization_id: str,
+    admission_reason: str,
+) -> bool:
+    """Best-effort removal that never replaces the original admission result."""
+    try:
+        await bucket.remove([storage_path])
+    except Exception as cleanup_exc:
+        log_event(
+            logger,
+            "ingestion_rejected_storage_cleanup_failed",
+            level=logging.ERROR,
+            document_id=document_id,
+            organization_id=organization_id,
+            admission_reason=admission_reason,
+            error_type=type(cleanup_exc).__name__,
+        )
+        return False
+    return True
 
 
 # ── Endpoint ─────────────────────────────────────────────────────
 
 
-@router.post("/upload", response_model=UploadResponse)
+@router.post("/upload", response_model=UploadResponse, status_code=202)
 async def upload_document(
     file: UploadFile = File(...),
     organization_id: str = Form(...),
@@ -502,228 +997,248 @@ async def upload_document(
     tags: Optional[str] = Form(None),
     user: CurrentUser = Depends(require_org_admin),
 ) -> UploadResponse:
-    """Upload a PDF document and process it through the RAG pipeline.
-
-    Args:
-        file:            PDF file to upload.
-        organization_id: UUID of the tenant organization.
-        bot_ids:         Optional comma-separated UUIDs of bots to link.
-                         Empty/omitted = document is org-wide (not yet linked).
-        tags:            Optional comma-separated tags for categorization.
-    """
+    """Persist an upload and queue its expensive processing outside HTTP."""
     await verify_organization(user, organization_id)
+    await verify_org_admin(user, organization_id)
 
-    # ── 1. Validate file type (PDF only) ──────────────────────────
-    if file.content_type != "application/pdf":
-        raise HTTPException(
-            status_code=400,
-            detail=f"Invalid file type: {file.content_type}. Only PDF files are accepted.",
-        )
-
-    # Parse comma-separated bot_ids → list[str]
-    parsed_bot_ids: list[str] = []
-    if bot_ids:
-        parsed_bot_ids = [b.strip() for b in bot_ids.split(",") if b.strip()]
-
-    # Parse comma-separated tags → list[str]
-    parsed_tags: list[str] = []
-    if tags:
-        parsed_tags = [t.strip() for t in tags.split(",") if t.strip()]
+    parsed_bot_ids = [value.strip() for value in (bot_ids or "").split(",") if value.strip()]
+    parsed_tags = [value.strip() for value in (tags or "").split(",") if value.strip()]
 
     document_id = str(uuid.uuid4())
-    sanitized_name = _re.sub(r"[^a-zA-Z0-9._\-\u0E00-\u0E7F ]", "_", file.filename or "untitled.pdf")
     supabase = get_supabase()
-
-    try:
-        # ── 2. Read & validate file size (max 50 MB) ──────────────
-        MAX_FILE_SIZE = 50 * 1024 * 1024  # 50 MB
-        doc_bytes = await file.read()
-
-        # Validate magic bytes (don't rely solely on client-provided MIME type)
-        if not doc_bytes[:5] == b"%PDF-":
-            raise HTTPException(status_code=400, detail="Invalid file: not a valid PDF (bad magic bytes).")
-
-        if len(doc_bytes) > MAX_FILE_SIZE:
-            raise HTTPException(
-                status_code=400,
-                detail=f"File too large ({len(doc_bytes) / 1024 / 1024:.1f} MB). Maximum is 50 MB.",
-            )
-
-        # ── 3. Pre-validate: extract text BEFORE creating record ──
-        #    Block scanned PDFs (no text layer) early — no orphan records
-        try:
-            full_text = extract_text_from_pdf(doc_bytes)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
-
-        # ── 4. Upload original PDF to Supabase Storage ───────────
-        storage_path = f"{organization_id}/{document_id}.pdf"
-        try:
-            await supabase.storage.from_(STORAGE_BUCKET).upload(
-                path=storage_path,
-                file=doc_bytes,
-                file_options={"content-type": "application/pdf"},
-            )
-            logger.info("Original PDF uploaded to storage: %s", storage_path)
-        except Exception as storage_exc:
-            logger.error("Failed to upload PDF to storage: %s", storage_exc)
-            storage_path = None
-
-        # ── 5. Insert document record (status = processing) ──────
-        file_size = len(doc_bytes)
-
-        doc_row = {
-            "id": document_id,
-            "organization_id": organization_id,
-            "bot_ids": parsed_bot_ids,
-            "name": sanitized_name,
-            "file_path": storage_path,
-            "file_size_bytes": file_size,
-            "mime_type": "application/pdf",
-            "status": "processing",
-            "uploaded_by": user.id,
-            "tags": parsed_tags,
-        }
-        await (supabase.table("documents").insert(doc_row)).execute()
-        logger.info(
-            "Document record created: %s (org=%s)", document_id, organization_id
+    parsed_bot_ids = await _validate_bot_ids_for_organization(
+        supabase,
+        parsed_bot_ids,
+        organization_id,
+    )
+    # Bound application memory even when a client streams a much larger body.
+    document_bytes = await file.read(MAX_UPLOAD_BYTES + 1)
+    if len(document_bytes) > MAX_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"File too large ({len(document_bytes) / 1024 / 1024:.1f} MB). "
+                "Maximum is 50 MB."
+            ),
         )
 
-        # ── Validate extracted text size ───────────────────────
-        MAX_TEXT_SIZE = 10 * 1024 * 1024  # 10MB of text
-        if len(full_text) > MAX_TEXT_SIZE:
-            await (
-                supabase.table("documents")
-                .update({"status": "error"})
-                .eq("id", document_id)
-                .eq("organization_id", organization_id)
-            ).execute()
-            raise HTTPException(
-                status_code=400,
-                detail=f"Extracted text too large ({len(full_text)} bytes, max {MAX_TEXT_SIZE})",
-            )
+    upload_type = _detect_upload_type(document_bytes)
+    mime_type, extension = _UPLOAD_TYPES[upload_type]
+    sanitized_name = _normalized_filename(file.filename, extension)
+    if upload_type != "pdf":
+        _validate_image_bytes(document_bytes)
 
-        logger.info(
-            "Extracted %d characters from PDF '%s'",
-            len(full_text),
-            sanitized_name,
-        )
-
-        # ── 4. Chunk text (Parent-Child) ────────────────────────
-        cfg = get_settings()
-        parent_chunks = create_parent_child_chunks(
-            text=full_text,
-            document_id=document_id,
-            parent_chunk_size=cfg.parent_chunk_size,
-            parent_chunk_overlap=cfg.parent_chunk_overlap,
-            child_chunk_size=cfg.child_chunk_size,
-            child_chunk_overlap=cfg.child_chunk_overlap,
-        )
-
-        total_parent = len(parent_chunks)
-        total_child = sum(len(p.children) for p in parent_chunks)
-
-        logger.info(
-            "Chunked into %d parents, %d children (doc=%s)",
-            total_parent,
-            total_child,
-            document_id,
-        )
-
-        # ── 5. Embed child chunks ───────────────────────────────
-        embedder = get_embedding_service()
-
-        # Collect all child texts for batch embedding
-        all_child_texts: list[str] = []
-        for parent in parent_chunks:
-            for child in parent.children:
-                all_child_texts.append(child.text)
-
-        if all_child_texts:
-            all_embeddings = await embedder.embed_texts(all_child_texts)
-        else:
-            all_embeddings = []
-
-        logger.info("Embedded %d child chunks (doc=%s)", len(all_embeddings), document_id)
-
-        # ── 6. Store parent chunks ──────────────────────────────
-        parent_rows = [
-            {
-                "id": p.id,
-                "document_id": p.document_id,
-                "chunk_index": p.chunk_index,
-                "text": p.text,
-                "page_start": p.page_start,
-                "page_end": p.page_end,
-            }
-            for p in parent_chunks
-        ]
-        await store_parent_chunks(parent_rows, organization_id)
-
-        # ── 7. Store child chunks (with embeddings) ─────────────
-        embedding_idx = 0
-        child_rows: list[dict] = []
-        for parent in parent_chunks:
-            for child in parent.children:
-                child_rows.append(
-                    {
-                        "id": child.id,
-                        "parent_id": child.parent_id,
-                        "document_id": document_id,
-                        "chunk_index": child.chunk_index,
-                        "text": child.text,
-                        "page_start": child.page_start,
-                        "page_end": child.page_end,
-                        "embedding": all_embeddings[embedding_idx],
-                    }
-                )
-                embedding_idx += 1
-
-        await store_child_chunks(child_rows, organization_id)
-
-        # ── 8. Update document status to ready ──────────────────
-        await (
-            supabase.table("documents")
-            .update({"status": "ready"})
-            .eq("id", document_id)
-            .eq("organization_id", organization_id)
-        ).execute()
-
-        logger.info("Document processing complete: %s (org=%s)", document_id, organization_id)
-
-        return UploadResponse(
-            document_id=document_id,
-            filename=sanitized_name,
-            total_parent_chunks=total_parent,
-            total_child_chunks=total_child,
-            status="ready",
-        )
-
-    except HTTPException:
-        # Re-raise HTTP exceptions without wrapping
-        raise
-
-    except Exception as exc:
-        logger.error("Document processing failed (doc=%s): %s", document_id, exc)
-
-        # Attempt to update document status to error
-        try:
-            await (
-                supabase.table("documents")
-                .update({"status": "error"})
-                .eq("id", document_id)
-                .eq("organization_id", organization_id)
-            ).execute()
-        except Exception:
-            pass  # Best-effort cleanup
-
+    settings = get_settings()
+    parser_mode = settings.document_parser_mode.strip().lower()
+    if parser_mode != "docling":
+        logger.error("Unsupported DOCUMENT_PARSER_MODE=%r", parser_mode)
         raise HTTPException(
             status_code=500,
-            detail="Document processing failed. Please try again.",
+            detail="Document ingestion requires DOCUMENT_PARSER_MODE=docling.",
         )
 
+    # Startup recovery requires a durable original, so storage failure is fatal.
+    storage_path = f"{organization_id}/{document_id}{extension}"
+    bucket = supabase.storage.from_(STORAGE_BUCKET)
+    try:
+        await bucket.upload(
+            path=storage_path,
+            file=document_bytes,
+            file_options={"content-type": mime_type},
+        )
+    except Exception as exc:
+        logger.error("Failed to store original upload %s: %s", storage_path, exc)
+        raise HTTPException(
+            status_code=503,
+            detail="Could not store the original file. Please try again.",
+        ) from exc
 
-# ── Preview / Download Endpoint ──────────────────────────────────
+    queued_at = datetime.now(timezone.utc).isoformat()
+    document_row = {
+        "id": document_id,
+        "organization_id": organization_id,
+        "bot_ids": parsed_bot_ids,
+        "name": sanitized_name,
+        "file_path": storage_path,
+        "file_size_bytes": len(document_bytes),
+        "mime_type": mime_type,
+        "status": "pending",
+        "processing_stage": "queued",
+        "progress_percent": 0,
+        "processing_detail": {},
+        "processing_updated_at": queued_at,
+        "queued_at": queued_at,
+        "error_code": None,
+        "error_message": None,
+        "processing_started_at": None,
+        "processing_finished_at": None,
+        "parser_name": None,
+        "parser_version": None,
+        "page_count": None,
+        "failed_pages": [],
+        "text_char_count": None,
+        "extraction_profile": [],
+        "uploaded_by": user.id,
+        "tags": parsed_tags,
+    }
+    decision: IngestionAdmissionDecision | None = None
+    try:
+        decision = await admit_document_ingestion(
+            supabase,
+            document_row,
+            settings,
+        )
+    except Exception as exc:
+        logger.error(
+            "Document admission returned an error for %s; reconciling: %s",
+            document_id,
+            exc,
+        )
+        # The insert may have committed even if the response was lost. Confirm
+        # state before removing the durable original or reporting a hard error.
+        try:
+            reconcile = await (
+                supabase.table("documents")
+                .select("id, status, file_path")
+                .eq("id", document_id)
+                .eq("organization_id", organization_id)
+                .maybe_single()
+            ).execute()
+            reconciled_row = reconcile.data if reconcile is not None else None
+        except Exception as reconcile_exc:
+            logger.error(
+                "Could not reconcile document insert %s; preserving %s: %s",
+                document_id,
+                storage_path,
+                reconcile_exc,
+            )
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    "Could not confirm whether the document was queued. "
+                    "The original was preserved for recovery."
+                ),
+            ) from exc
+
+        if reconciled_row:
+            logger.warning(
+                "Document insert %s committed despite a lost/error response; "
+                "continuing with the durable row.",
+                document_id,
+            )
+        else:
+            await _remove_rejected_upload(
+                bucket,
+                storage_path,
+                document_id=document_id,
+                organization_id=organization_id,
+                admission_reason="ADMISSION_RPC_ERROR",
+            )
+            raise HTTPException(
+                status_code=500,
+                detail="Could not create the document processing job.",
+            ) from exc
+
+    if decision is not None:
+        _log_admission_conditions(
+            decision,
+            document_id=document_id,
+            organization_id=organization_id,
+            operation="upload",
+        )
+        if not decision.admitted:
+            await _remove_rejected_upload(
+                bucket,
+                storage_path,
+                document_id=document_id,
+                organization_id=organization_id,
+                admission_reason=decision.reason,
+            )
+            if decision.reason in {
+                INGESTION_QUEUE_FULL,
+                INGESTION_ORG_QUEUE_FULL,
+            }:
+                raise _queue_capacity_exception(decision)
+            raise HTTPException(
+                status_code=503,
+                detail="Could not admit the document processing job.",
+            )
+
+    logger.info(
+        "Document queued: %s (org=%s, bytes=%d)",
+        document_id,
+        organization_id,
+        len(document_bytes),
+    )
+    return UploadResponse(
+        document_id=document_id,
+        filename=sanitized_name,
+        status="pending",
+        processing_stage="queued",
+        progress_percent=0,
+    )
+
+
+@router.post("/{document_id}/retry", response_model=RetryResponse, status_code=202)
+async def retry_document_processing(
+    document_id: str,
+    organization_id: str,
+    user: CurrentUser = Depends(require_org_admin),
+) -> RetryResponse:
+    """Queue an errored document again using its persisted original file."""
+    await verify_organization(user, organization_id)
+    await verify_org_admin(user, organization_id)
+    supabase = get_supabase()
+
+    queued_at = datetime.now(timezone.utc).isoformat()
+    settings = get_settings()
+    try:
+        decision = await retry_document_ingestion_with_admission(
+            supabase,
+            document_id=document_id,
+            organization_id=organization_id,
+            queued_at=queued_at,
+            settings=settings,
+        )
+    except Exception as exc:
+        logger.error("Document retry admission failed for %s: %s", document_id, exc)
+        raise HTTPException(
+            status_code=503,
+            detail="Could not evaluate document retry capacity.",
+        ) from exc
+
+    if decision.reason == DOCUMENT_NOT_FOUND:
+        raise HTTPException(status_code=404, detail="Document not found.")
+    if decision.reason == DOCUMENT_NOT_RETRYABLE:
+        raise HTTPException(
+            status_code=409,
+            detail="Only documents in error status can be retried.",
+        )
+    if decision.reason == ORIGINAL_FILE_UNAVAILABLE:
+        raise HTTPException(
+            status_code=400,
+            detail="The original file is unavailable and cannot be retried.",
+        )
+    _log_admission_conditions(
+        decision,
+        document_id=document_id,
+        organization_id=organization_id,
+        operation="retry",
+    )
+    if decision.reason in {INGESTION_QUEUE_FULL, INGESTION_ORG_QUEUE_FULL}:
+        raise _queue_capacity_exception(decision)
+    if not decision.admitted:
+        raise HTTPException(
+            status_code=503,
+            detail="Could not queue the document retry.",
+        )
+
+    return RetryResponse(
+        document_id=document_id,
+        status="pending",
+        processing_stage="queued",
+        progress_percent=0,
+    )
 
 
 @router.get("/{document_id}/preview")
@@ -733,7 +1248,7 @@ async def get_document_preview_url(
     download: bool = Query(False, description="If true, generate download URL (Org Admin only)"),
     user: CurrentUser = Depends(require_approved),
 ):
-    """Generate a signed URL for previewing or downloading the original PDF.
+    """Generate a signed URL for previewing or downloading the original file.
 
     - **Preview mode** (default): Any approved user in the org can access.
     - **Download mode** (download=true): Only Org Admin can download.
@@ -746,7 +1261,7 @@ async def get_document_preview_url(
         download:         If true, returns a download-oriented signed URL.
 
     Returns:
-        JSON with ``url`` (signed URL) and ``filename``.
+        JSON with ``url`` (signed URL), ``filename``, and ``mime_type``.
 
     Raises:
         HTTPException 403: Download requested by non-admin.
@@ -804,7 +1319,8 @@ async def get_document_preview_url(
         )
 
         # Handle varying response formats across supabase-py versions
-        logger.info("Signed URL response (type=%s): %s", type(signed).__name__, signed)
+        # Signed URLs are bearer credentials. Never write their value to logs.
+        logger.info("Signed URL response received (type=%s)", type(signed).__name__)
         signed_url = None
 
         def _extract_url(obj):
@@ -834,12 +1350,16 @@ async def get_document_preview_url(
             signed_url = _extract_url(signed)
 
         if not signed_url:
-            logger.error("Could not extract signed URL from response (type=%s): %s", type(signed).__name__, signed)
+            logger.error(
+                "Could not extract signed URL from response (type=%s)",
+                type(signed).__name__,
+            )
             raise HTTPException(status_code=500, detail="Failed to generate preview URL.")
 
         return {
             "url": signed_url,
             "filename": doc.get("name", "document.pdf"),
+            "mime_type": doc.get("mime_type", "application/pdf"),
         }
 
     except HTTPException:

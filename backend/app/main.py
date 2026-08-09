@@ -16,7 +16,7 @@ from slowapi.errors import RateLimitExceeded
 from app.core.database import init_supabase, close_supabase
 from app.core.config import get_settings
 from app.core.limiter import limiter
-from app.routers import health, document, chat, bot, inbox, approval, organization, webhook_line, widget
+from app.routers import access_group, health, document, chat, bot, inbox, approval, organization, webhook_line, widget
 from app.services.ai_models import get_embedding_service, get_reranker_service
 
 logger = logging.getLogger(__name__)
@@ -107,6 +107,22 @@ async def lifespan(app: FastAPI):
     # ── Startup ──────────────────────────────────────────────────
     await _validate_startup_config()
     await init_supabase()
+    settings = get_settings()
+    ingestion_service = None
+    if settings.document_ingestion_runtime == "embedded":
+        # Temporary rollback path. Import lazily so external API processes do
+        # not initialize ingestion parser/worker modules during startup.
+        from app.services.document_ingestion import get_document_ingestion_service
+
+        ingestion_service = get_document_ingestion_service()
+        await ingestion_service.start()
+        logger.warning(
+            "FastAPI is running the deprecated embedded ingestion consumer."
+        )
+    else:
+        logger.info(
+            "Document ingestion runtime is external; FastAPI owns no consumer."
+        )
     # Preload models in background so they don't block server start
     _warmup_task = asyncio.create_task(_warmup_models())
     _warmup_task.add_done_callback(
@@ -114,9 +130,14 @@ async def lifespan(app: FastAPI):
         if not t.cancelled() and t.exception()
         else None
     )
-    yield
+    try:
+        yield
+    finally:
     # ── Shutdown ─────────────────────────────────────────────────
-    await close_supabase()
+        if ingestion_service is not None:
+            # Embedded rollback jobs stay leased and recover after interruption.
+            await ingestion_service.stop()
+        await close_supabase()
 
 
 _settings = get_settings()
@@ -146,6 +167,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Content-Type", "Authorization", "X-Active-Org"],
+    expose_headers=["X-Request-ID", "X-Trace-ID"],
 )
 
 
@@ -170,14 +192,20 @@ async def security_headers(request: Request, call_next):
 # REC-01: Request ID — add X-Request-ID header to every response for tracing
 @app.middleware("http")
 async def add_request_id(request: Request, call_next):
+    from app.core.telemetry import bind_request_id, reset_request_id
     from starlette.requests import ClientDisconnect
     from starlette.responses import Response as _Response
     request_id = _uuid_module.uuid4().hex[:8]
+    request.state.request_id = request_id
+    request_token = bind_request_id(request_id)
     logger.info("[%s] %s %s", request_id, request.method, request.url.path)
     try:
-        response = await call_next(request)
-    except ClientDisconnect:
-        return _Response(status_code=200)
+        try:
+            response = await call_next(request)
+        except ClientDisconnect:
+            response = _Response(status_code=200)
+    finally:
+        reset_request_id(request_token)
     response.headers["X-Request-ID"] = request_id
     return response
 
@@ -186,6 +214,7 @@ app.include_router(health.router)
 app.include_router(document.router)
 app.include_router(chat.router)
 app.include_router(bot.router)
+app.include_router(access_group.router)
 app.include_router(inbox.router)
 app.include_router(approval.router)
 app.include_router(organization.router)

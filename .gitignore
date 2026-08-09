@@ -27,7 +27,7 @@ env/
 
 # ── Testing / Cache ─────────────────────────────────────────────
 .pytest_cache/
-.pytest-tmp/
+.pytest-tmp*/
 .coverage
 htmlcov/
 .mypy_cache/

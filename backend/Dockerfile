@@ -1,5 +1,6 @@
 # ── Build stage ──────────────────────────────────────────────────
-FROM python:3.14-slim AS builder
+# PaddlePaddle currently publishes CPython wheels through 3.13.
+FROM python:3.13-slim AS builder
 
 WORKDIR /app
 
@@ -16,13 +17,15 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir --prefix=/install -r requirements.txt
 
 # ── Runtime stage ────────────────────────────────────────────────
-FROM python:3.14-slim
+FROM python:3.13-slim
 
 WORKDIR /app
 
 # Runtime system libraries needed by PyMuPDF and PyThaiNLP
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libglib2.0-0 \
+    libgl1 \
+    libgomp1 \
     libmupdf-dev \
     && rm -rf /var/lib/apt/lists/*
 
@@ -37,7 +40,8 @@ EXPOSE 8000
 # CPU threading optimization for PyTorch & Tokenizers
 ENV OMP_NUM_THREADS=4 \
     MKL_NUM_THREADS=4 \
-    TOKENIZERS_PARALLELISM=true
+    TOKENIZERS_PARALLELISM=true \
+    PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK=1
 
 # Health check — verify the API is responding
 HEALTHCHECK --interval=30s --timeout=10s --retries=3 \

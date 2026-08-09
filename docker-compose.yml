@@ -48,11 +48,37 @@ services:
       - ./backend/.env
     volumes:
       - model_cache:/root/.cache
+      - paddle_model_cache:/root/.paddlex
     environment:
       - OLLAMA_BASE_URL=http://host.docker.internal:11434
       - PUBLIC_API_URL=${PUBLIC_API_URL:-http://localhost:8001}
+      - DOCUMENT_INGESTION_RUNTIME=${DOCUMENT_INGESTION_RUNTIME:-external}
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    restart: unless-stopped
+    networks:
+      - sundae-network
+
+  # Standalone durable document-ingestion consumer. Scale this service only
+  # after accounting for CPU threads or per-process GPU model memory.
+  ingestion-worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    command: ["python", "-m", "app.ingestion_worker"]
+    env_file:
+      - ./.env
+      - ./backend/.env
+    volumes:
+      - model_cache:/root/.cache
+      - paddle_model_cache:/root/.paddlex
+    environment:
+      - OLLAMA_BASE_URL=http://host.docker.internal:11434
+      - DOCUMENT_INGESTION_RUNTIME=external
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      disable: true
     restart: unless-stopped
     networks:
       - sundae-network
@@ -104,6 +130,8 @@ services:
     image: ollama/ollama:latest
     container_name: sundae-ollama
     profiles: ["production"]
+    environment:
+      - OLLAMA_NUM_PARALLEL=${OLLAMA_NUM_PARALLEL:-2}
     expose:
       - "11434"
     volumes:
@@ -127,3 +155,4 @@ volumes:
   caddy_data:
   caddy_config:
   model_cache:
+  paddle_model_cache:

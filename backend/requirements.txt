@@ -15,8 +15,16 @@ PyJWT>=2.9.0
 llama-index-core>=0.12.0
 sentence-transformers>=3.4.0
 PyMuPDF>=1.25.0
+pdfplumber>=0.11.0,<1.0
+pypdf>=5.0.0,<7.0
 python-docx>=1.1.0
 
+# ── OCR (Scanned PDF Support) ────────────────────────────────────
+docling==2.112.0
+paddlepaddle==3.3.1
+paddleocr==3.7.0
+# PaddleX leaves this unconstrained; Requests warns on chardet 7.x.
+chardet<6
 # ── Thai NLP ─────────────────────────────────────────────────────
 pythainlp>=5.0.0
 
