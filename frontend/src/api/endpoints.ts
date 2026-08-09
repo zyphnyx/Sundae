@@ -7,9 +7,14 @@
 
 import apiClient, { getValidToken, refreshTokenOnce } from "./axios";
 import type {
+    AccessGroup,
     Bot,
     ChatAskResponse,
     Document,
+    IngestionOverview,
+    DocumentProcessingStatus,
+    ChatStreamStatus,
+    DocumentRetryResponse,
     DocumentUploadResponse,
     OrgInvitation,
     OrgMember,
@@ -18,13 +23,16 @@ import type {
     MyInvitation,
     PendingUser,
     ApprovedUser,
+    ChatMessage,
+    PagedSessionsResponse,
+    Organization,
     PlatformSource,
 } from "../types";
 
 // ── Documents ───────────────────────────────────────────────────
 
 export const documentsApi = {
-    /** Upload a PDF document for processing. Optionally pre-link to bots and add tags. */
+    /** Store and enqueue a document. Processing status is observed via list/getStatus. */
     upload: (file: File, botIds: string[], organizationId: string, tags: string[] = []) => {
         const formData = new FormData();
         formData.append("file", file);
@@ -37,6 +45,8 @@ export const documentsApi = {
             formData,
             {
                 headers: { "Content-Type": "multipart/form-data" },
+                // This covers file transfer only; background OCR is not part of
+                // the request lifecycle once the server accepts the upload.
                 timeout: 300_000,
             }
         );
@@ -48,9 +58,31 @@ export const documentsApi = {
             params: { organization_id: organizationId },
         }),
 
-    /** Get document status by ID. */
+    /** Get lightweight processing status without loading the document list. */
     getStatus: (documentId: string, organizationId: string) =>
-        apiClient.get<Document>(`/api/documents/${documentId}`, {
+        apiClient.get<DocumentProcessingStatus>(`/api/documents/${documentId}/status`, {
+            params: { organization_id: organizationId },
+        }),
+
+    /** Get all active processing snapshots in one tenant-scoped request. */
+    getStatuses: (documentIds: string[], organizationId: string) => {
+        const params = new URLSearchParams();
+        params.set("organization_id", organizationId);
+        documentIds.forEach((documentId) => params.append("document_ids", documentId));
+        return apiClient.get<DocumentProcessingStatus[]>("/api/documents/status/batch", {
+            params,
+        });
+    },
+
+    /** Aggregate queue, worker, and duration health for organization admins. */
+    getIngestionOverview: (organizationId: string) =>
+        apiClient.get<IngestionOverview>("/api/documents/ingestion/overview", {
+            params: { organization_id: organizationId },
+        }),
+
+    /** Re-enqueue a failed document using its already-stored original file. */
+    retry: (documentId: string, organizationId: string) =>
+        apiClient.post<DocumentRetryResponse>(`/api/documents/${documentId}/retry`, null, {
             params: { organization_id: organizationId },
         }),
 
@@ -66,9 +98,9 @@ export const documentsApi = {
             params: { organization_id: organizationId },
         }),
 
-    /** Get a signed preview/download URL for the original PDF. */
+    /** Get a signed preview/download URL for the original uploaded file. */
     getPreviewUrl: (documentId: string, organizationId: string, download = false) =>
-        apiClient.get<{ url: string; filename: string }>(`/api/documents/${documentId}/preview`, {
+        apiClient.get<{ url: string; filename: string; mime_type: string }>(`/api/documents/${documentId}/preview`, {
             params: { organization_id: organizationId, download },
         }),
 
@@ -132,10 +164,22 @@ export const chatApi = {
         onDone: () => void,
         onError: (error: string) => void,
         onReplace?: (content: string) => void,
+        onStatus?: (status: ChatStreamStatus) => void,
     ): AbortController => {
         // Create controller upfront so caller can abort before the async work starts
         const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 90_000);
+        let timeoutId: ReturnType<typeof setTimeout> | null = null;
+        let timedOut = false;
+        const armTimeout = (milliseconds: number) => {
+            if (timeoutId !== null) clearTimeout(timeoutId);
+            timeoutId = setTimeout(() => {
+                timedOut = true;
+                controller.abort();
+            }, milliseconds);
+        };
+        // Allow model loading/retrieval to start, then use an idle timeout that
+        // is refreshed by every SSE byte (including server heartbeats).
+        armTimeout(120_000);
 
         // Fire-and-forget the async work (outer try/catch guarantees onError is always called)
         (async () => {
@@ -229,6 +273,9 @@ export const chatApi = {
                     onError("No response body");
                     return;
                 }
+                // The backend starts SSE before query planning and refreshes
+                // this idle window with status events and heartbeats.
+                armTimeout(60_000);
 
                 const decoder = new TextDecoder();
                 let buffer = "";
@@ -238,7 +285,7 @@ export const chatApi = {
                     const { done, value } = await reader.read();
                     if (done) break;
 
-                    clearTimeout(timeoutId);
+                    armTimeout(60_000);
 
                     buffer += decoder.decode(value, { stream: true });
                     const lines = buffer.split("\n");
@@ -254,23 +301,44 @@ export const chatApi = {
                                 onSources(data.sources);
                             } else if (data.type === "replace") {
                                 if (onReplace) onReplace(data.content);
+                            } else if (data.type === "status") {
+                                if (onStatus) onStatus(data as ChatStreamStatus);
+                            } else if (data.type === "error") {
+                                const traceSuffix = data.trace_id
+                                    ? ` (trace: ${data.trace_id})`
+                                    : "";
+                                onError(`${data.message || "Pipeline failed"}${traceSuffix}`);
                             } else if (data.type === "done") {
                                 doneSignaled = true;
+                                if (timeoutId !== null) clearTimeout(timeoutId);
                                 onDone();
+                                // `done` is authoritative. Closing the local
+                                // reader is best-effort and must not turn a
+                                // successful response into a later onError.
+                                try {
+                                    await reader.cancel();
+                                } catch { /* stream is already complete */ }
+                                return;
                             }
                         } catch { /* skip malformed */ }
                     }
                 }
-                if (!doneSignaled) onDone();
+                if (!doneSignaled) {
+                    onError("Connection closed before the response completed.");
+                }
             } catch (err: unknown) {
                 console.error("[askStream] Error:", err);
                 if (err instanceof Error && err.name === "AbortError") {
-                    onError("ยกเลิกคำขอแล้ว");
+                    onError(
+                        timedOut
+                            ? "Response timed out. Please try again."
+                            : "ยกเลิกคำขอแล้ว",
+                    );
                 } else {
                     onError(err instanceof Error ? err.message : "เกิดข้อผิดพลาด");
                 }
             } finally {
-                clearTimeout(timeoutId);
+                if (timeoutId !== null) clearTimeout(timeoutId);
             }
         })();
 
@@ -303,6 +371,32 @@ export const chatApi = {
 
 // ── Bots ────────────────────────────────────────────────────────
 
+export const accessGroupsApi = {
+    /** List reusable access groups for an organization. */
+    list: (organizationId: string) =>
+        apiClient.get<AccessGroup[]>(`/api/orgs/${organizationId}/access-groups`),
+
+    /** Create a reusable access group. */
+    create: (organizationId: string, data: {
+        name: string;
+        description?: string | null;
+        member_ids: string[];
+    }) => apiClient.post<AccessGroup>(`/api/orgs/${organizationId}/access-groups`, data),
+
+    /** Replace group metadata and membership. */
+    update: (organizationId: string, groupId: string, data: {
+        name?: string;
+        description?: string | null;
+        member_ids?: string[];
+    }) => apiClient.put<AccessGroup>(`/api/orgs/${organizationId}/access-groups/${groupId}`, data),
+
+    /** Delete a group and revoke all bot assignments that reference it. */
+    delete: (organizationId: string, groupId: string) =>
+        apiClient.delete<{ message: string; group_id: string; bots_unlinked: number }>(
+            `/api/orgs/${organizationId}/access-groups/${groupId}`,
+        ),
+};
+
 export const botsApi = {
     /** Create a new bot. */
     create: (data: {
@@ -314,6 +408,7 @@ export const botsApi = {
         visibility?: string;
         visible_to?: string[];
         visibility_label?: string | null;
+        access_group_ids?: string[];
     }) => apiClient.post<Bot>("/api/bots", data),
 
     /** List all bots for an organization. */
@@ -352,13 +447,13 @@ export const botsApi = {
 export const inboxApi = {
     /** List chat sessions for an organization. */
     listSessions: (organizationId: string, page = 1, pageSize = 20) =>
-        apiClient.get("/api/inbox/sessions", {
+        apiClient.get<PagedSessionsResponse>("/api/inbox/sessions", {
             params: { organization_id: organizationId, page, page_size: pageSize },
         }),
 
     /** Get messages for a specific session. */
     getMessages: (sessionId: string, organizationId: string) =>
-        apiClient.get(`/api/inbox/sessions/${sessionId}/messages`, {
+        apiClient.get<ChatMessage[]>(`/api/inbox/sessions/${sessionId}/messages`, {
             params: { organization_id: organizationId },
         }),
 
@@ -454,7 +549,7 @@ export const orgApi = {
 
     /** Get organization details. */
     get: (orgId: string) =>
-        apiClient.get<{ id: string; name: string; slug: string; status: string; created_at: string }>(
+        apiClient.get<Organization & { slug: string; status: string; created_at: string }>(
             `/api/orgs/${orgId}`
         ),
 

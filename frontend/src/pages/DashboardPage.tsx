@@ -159,9 +159,12 @@ function ServerMetrics() {
     }, []);
 
     useEffect(() => {
-        fetchMetrics();
+        const initialFetch = setTimeout(() => void fetchMetrics(), 0);
         intervalRef.current = setInterval(fetchMetrics, 3000);
-        return () => { if (intervalRef.current) clearInterval(intervalRef.current); };
+        return () => {
+            clearTimeout(initialFetch);
+            if (intervalRef.current) clearInterval(intervalRef.current);
+        };
     }, [fetchMetrics]);
 
     if (!latest) {
@@ -314,14 +317,14 @@ export default function DashboardPage() {
 
         apiClient
             .get<{ services: HealthServices }>("/health")
-            .then((res) => setServices((res.data as any).services as HealthServices))
+            .then((res) => setServices(res.data.services))
             .catch(() => setServices({ backend: true, ollama: false, supabase: false }));
 
         if (!orgId) return;
 
         orgApi.getLineConfig(orgId)
             .then((res) => {
-                const d = res.data as any;
+                const d = res.data;
                 setLineEnabled(d.is_line_enabled && d.has_credentials);
             })
             .catch(() => setLineEnabled(false));
@@ -332,26 +335,25 @@ export default function DashboardPage() {
             inboxApi.listSessions(orgId),
         ]).then(([docsRes, botsRes, sessionsRes]) => {
             if (docsRes.status === "fulfilled") {
-                setDocCount((docsRes.value.data as any[]).length);
+                setDocCount(docsRes.value.data.length);
             }
 
             if (botsRes.status === "fulfilled") {
-                const activeBots = (botsRes.value.data as any[]).filter((b: any) => b.is_active);
+                const activeBots = botsRes.value.data.filter((bot) => bot.is_active);
                 setBotCount(activeBots.length);
             }
 
             if (sessionsRes.status === "fulfilled") {
-                const raw = sessionsRes.value.data as any;
-                const allSessions: any[] = raw?.sessions ?? (Array.isArray(raw) ? raw : []);
+                const allSessions = sessionsRes.value.data.sessions;
                 const today = new Date().toDateString();
                 setSessionTodayCount(
-                    allSessions.filter((s: any) => {
-                        try { return new Date(s.started_at).toDateString() === today; }
+                    allSessions.filter((session) => {
+                        try { return session.started_at !== null && new Date(session.started_at).toDateString() === today; }
                         catch { return false; }
                     }).length
                 );
                 setTakeoverCount(
-                    allSessions.filter((s: any) => s.status === "human_takeover").length
+                    allSessions.filter((session) => session.status === "human_takeover").length
                 );
             }
         });

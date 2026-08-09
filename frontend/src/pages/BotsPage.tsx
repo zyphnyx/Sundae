@@ -10,12 +10,15 @@
 
 import { useState, useEffect, useCallback } from "react";
 import { createPortal } from "react-dom";
-import { botsApi, documentsApi, orgApi } from "../api/endpoints";
+import { accessGroupsApi, botsApi, documentsApi, orgApi } from "../api/endpoints";
 import { useAuthStore } from "../store/authStore";
 import { useOrgStore } from "../store/orgStore";
 import { useToastStore } from "../store/toastStore";
-import type { Bot, Document, OrgMember } from "../types";
+import type { AccessGroup, Bot, Document, OrgMember } from "../types";
 import { useT } from "../i18n";
+import BotAccessSection, { type AudienceMode } from "../components/bots/BotAccessSection";
+import AccessGroupManager from "../components/bots/AccessGroupManager";
+import "./BotsPage.css";
 
 // ── Icons ───────────────────────────────────────────────────────
 
@@ -51,11 +54,49 @@ function TrashIcon() {
     );
 }
 
-function BotAvatar({ name: _name }: { name: string }) {
+function BotAvatar() {
     return (
-        <div className="w-14 h-14 rounded-2xl bg-brand-100 flex items-center justify-center text-2xl shrink-0">
-            🤖
+        <div className="bot-avatar" aria-hidden="true">
+            <svg viewBox="0 0 40 40" fill="none">
+                <rect x="8" y="11" width="24" height="20" rx="7" stroke="currentColor" strokeWidth="2" />
+                <path d="M20 7v4M15 21h.01M25 21h.01M15 26c1.5 1 3.2 1.5 5 1.5s3.5-.5 5-1.5" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+                <circle cx="20" cy="6" r="2" fill="currentColor" />
+            </svg>
         </div>
+    );
+}
+
+function ArrowRightIcon() {
+    return (
+        <svg aria-hidden="true" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.7">
+            <path strokeLinecap="round" strokeLinejoin="round" d="M4 10h11m-4-4 4 4-4 4" />
+        </svg>
+    );
+}
+
+function CloseIcon() {
+    return (
+        <svg aria-hidden="true" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.7">
+            <path strokeLinecap="round" d="m6 6 8 8m0-8-8 8" />
+        </svg>
+    );
+}
+
+function DocumentIcon() {
+    return (
+        <svg aria-hidden="true" className="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
+            <path strokeLinecap="round" strokeLinejoin="round" d="M7 3h7l4 4v14H7a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Z" />
+            <path strokeLinecap="round" strokeLinejoin="round" d="M14 3v5h5M9 13h6M9 17h5" />
+        </svg>
+    );
+}
+
+function GlobeIcon() {
+    return (
+        <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
+            <circle cx="12" cy="12" r="9" />
+            <path strokeLinecap="round" d="M3 12h18M12 3c2.2 2.5 3.3 5.5 3.3 9S14.2 18.5 12 21M12 3C9.8 5.5 8.7 8.5 8.7 12S9.8 18.5 12 21" />
+        </svg>
     );
 }
 
@@ -67,6 +108,7 @@ export default function BotsPage() {
     const t = useT();
     const [bots, setBots] = useState<Bot[]>([]);
     const [loading, setLoading] = useState(true);
+    const [loadError, setLoadError] = useState(false);
     const [searchQuery, setSearchQuery] = useState("");
     const [viewMode, setViewMode] = useState<ViewMode>("list");
     const [editingBot, setEditingBot] = useState<Bot | null>(null);
@@ -79,13 +121,23 @@ export default function BotsPage() {
     const [formPrompt, setFormPrompt] = useState("");
     const [formWebEnabled, setFormWebEnabled] = useState(true);
 
-    // Visibility state
-    const [formVisibility, setFormVisibility] = useState<"all" | "restricted">("all");
+    // Visibility state — the API has two values, while the editor exposes the
+    // three effective audiences people actually need to reason about.
+    const [audienceMode, setAudienceMode] = useState<AudienceMode>("all");
     const [formVisibleTo, setFormVisibleTo] = useState<string[]>([]);
-    const [formVisibilityLabel, setFormVisibilityLabel] = useState("");
-    const [showMemberModal, setShowMemberModal] = useState(false);
+    const [formAccessGroupIds, setFormAccessGroupIds] = useState<string[]>([]);
     const [orgMembers, setOrgMembers] = useState<OrgMember[]>([]);
     const [membersLoading, setMembersLoading] = useState(false);
+    const [membersLoaded, setMembersLoaded] = useState(false);
+    const [membersError, setMembersError] = useState("");
+    const [memberSearch, setMemberSearch] = useState("");
+    const [accessGroups, setAccessGroups] = useState<AccessGroup[]>([]);
+    const [groupsLoading, setGroupsLoading] = useState(false);
+    const [groupsLoaded, setGroupsLoaded] = useState(false);
+    const [groupsError, setGroupsError] = useState("");
+    const [showGroupManager, setShowGroupManager] = useState(false);
+    const [nameTouched, setNameTouched] = useState(false);
+    const [saveAttempted, setSaveAttempted] = useState(false);
 
     // Knowledge selection state
     const [showKnowledgeModal, setShowKnowledgeModal] = useState(false);
@@ -104,11 +156,13 @@ export default function BotsPage() {
     const loadBots = useCallback(async () => {
         if (!orgId) { setLoading(false); return; }
         setLoading(true);
+        setLoadError(false);
         try {
             const res = await botsApi.list(orgId);
             setBots(res.data);
         } catch (err) {
             console.error("[Bots] Failed to load bots:", err);
+            setLoadError(true);
         } finally {
             setLoading(false);
         }
@@ -147,15 +201,67 @@ export default function BotsPage() {
     const loadMembers = useCallback(async () => {
         if (!orgId) return;
         setMembersLoading(true);
+        setMembersError("");
         try {
             const res = await orgApi.listMembers(orgId);
             setOrgMembers(res.data);
+            setMembersLoaded(true);
         } catch (err) {
             console.error("[Bots] Failed to load members:", err);
+            setMembersLoaded(false);
+            setMembersError(t("bots.membersLoadFailed"));
         } finally {
             setMembersLoading(false);
         }
-    }, [orgId]);
+    }, [orgId, t]);
+
+    // ── Load reusable organization access groups ───────────────
+    const loadAccessGroups = useCallback(async () => {
+        if (!orgId) return;
+        setGroupsLoading(true);
+        setGroupsError("");
+        try {
+            const response = await accessGroupsApi.list(orgId);
+            setAccessGroups(response.data);
+            setGroupsLoaded(true);
+        } catch (err) {
+            console.error("[Bots] Failed to load access groups:", err);
+            setGroupsLoaded(false);
+            setGroupsError(t("bots.groupsLoadFailed"));
+        } finally {
+            setGroupsLoading(false);
+        }
+    }, [orgId, t]);
+
+    useEffect(() => {
+        void loadAccessGroups();
+    }, [loadAccessGroups]);
+
+    // Drop stale IDs after the member directory loads. This also removes users
+    // promoted to Org Admin because their access is implicit and should not be
+    // represented as an additional selected member.
+    useEffect(() => {
+        if (!membersLoaded) return;
+        const eligibleIds = new Set(
+            orgMembers
+                .filter((member) => member.org_role !== "admin")
+                .map((member) => member.user_id),
+        );
+        setFormVisibleTo((previous) => {
+            const sanitized = Array.from(new Set(previous.filter((id) => eligibleIds.has(id))));
+            const unchanged = sanitized.length === previous.length
+                && sanitized.every((id, index) => id === previous[index]);
+            return unchanged ? previous : sanitized;
+        });
+    }, [membersLoaded, orgMembers]);
+
+    // Remove references to groups deleted from the central registry while the
+    // bot editor is open. Existing IDs are preserved until the registry loads.
+    useEffect(() => {
+        if (!groupsLoaded) return;
+        const validIds = new Set(accessGroups.map((group) => group.id));
+        setFormAccessGroupIds((current) => current.filter((id) => validIds.has(id)));
+    }, [accessGroups, groupsLoaded]);
 
     // ── Toggle document link ────────────────────────────────────
     const toggleDocLink = async (docId: string) => {
@@ -193,9 +299,15 @@ export default function BotsPage() {
         setFormDescription("");
         setFormPrompt("");
         setFormWebEnabled(true);
-        setFormVisibility("all");
+        setAudienceMode("all");
         setFormVisibleTo([]);
-        setFormVisibilityLabel("");
+        setFormAccessGroupIds([]);
+        setOrgMembers([]);
+        setMembersLoaded(false);
+        setMembersError("");
+        setMemberSearch("");
+        setNameTouched(false);
+        setSaveAttempted(false);
         setEditingBot(null);
         setAllDocuments([]);
         setLinkedDocIds(new Set());
@@ -212,12 +324,23 @@ export default function BotsPage() {
         setFormDescription(bot.description || "");
         setFormPrompt(bot.system_prompt || "");
         setFormWebEnabled(bot.is_web_enabled);
-        setFormVisibility(bot.visibility || "all");
+        const nextAudienceMode: AudienceMode = bot.visibility === "all"
+            ? "all"
+            : (bot.visible_to || []).length > 0 || (bot.access_group_ids || []).length > 0
+                ? "members"
+                : "admins";
+        setAudienceMode(nextAudienceMode);
         setFormVisibleTo(bot.visible_to || []);
-        setFormVisibilityLabel(bot.visibility_label || "");
+        setFormAccessGroupIds(bot.access_group_ids || []);
+        setMemberSearch("");
+        setNameTouched(false);
+        setSaveAttempted(false);
         setViewMode("edit");
         loadDocuments(bot.id);
-        if (bot.visibility === "restricted") loadMembers();
+        if (nextAudienceMode === "members") {
+            loadMembers();
+            if (!groupsLoaded && !groupsLoading) loadAccessGroups();
+        }
     };
 
     const goBack = () => {
@@ -227,7 +350,32 @@ export default function BotsPage() {
 
     // ── Save handler ────────────────────────────────────────────
     const handleSave = async () => {
-        if (!orgId || !formName.trim()) return;
+        setSaveAttempted(true);
+        setNameTouched(true);
+        const eligibleIds = new Set(
+            orgMembers
+                .filter((member) => member.org_role !== "admin")
+                .map((member) => member.user_id),
+        );
+        const sanitizedVisibleTo = Array.from(new Set(
+            membersLoaded
+                ? formVisibleTo.filter((id) => eligibleIds.has(id))
+                : formVisibleTo,
+        ));
+        const validGroupIds = new Set(accessGroups.map((group) => group.id));
+        const sanitizedGroupIds = Array.from(new Set(
+            groupsLoaded
+                ? formAccessGroupIds.filter((id) => validGroupIds.has(id))
+                : formAccessGroupIds,
+        ));
+        const hasAudience = audienceMode !== "members"
+            || sanitizedVisibleTo.length > 0
+            || sanitizedGroupIds.length > 0;
+        if (!orgId || !formName.trim() || !hasAudience) return;
+
+        const apiVisibility = audienceMode === "all" ? "all" : "restricted";
+        const apiVisibleTo = audienceMode === "members" ? sanitizedVisibleTo : [];
+        const apiAccessGroupIds = audienceMode === "members" ? sanitizedGroupIds : [];
         setSaving(true);
 
         try {
@@ -238,9 +386,10 @@ export default function BotsPage() {
                     description: formDescription.trim() || undefined,
                     system_prompt: formPrompt.trim() || undefined,
                     is_web_enabled: formWebEnabled,
-                    visibility: formVisibility,
-                    visible_to: formVisibility === "restricted" ? formVisibleTo : [],
-                    visibility_label: formVisibility === "restricted" ? (formVisibilityLabel.trim() || null) : null,
+                    visibility: apiVisibility,
+                    visible_to: apiVisibleTo,
+                    visibility_label: null,
+                    access_group_ids: apiAccessGroupIds,
                 });
             } else if (viewMode === "edit" && editingBot) {
                 await botsApi.update(editingBot.id, orgId, {
@@ -248,12 +397,13 @@ export default function BotsPage() {
                     description: formDescription.trim(),
                     system_prompt: formPrompt.trim(),
                     is_web_enabled: formWebEnabled,
-                    visibility: formVisibility,
-                    visible_to: formVisibility === "restricted" ? formVisibleTo : [],
-                    visibility_label: formVisibility === "restricted" ? (formVisibilityLabel.trim() || null) : null,
+                    visibility: apiVisibility,
+                    visible_to: apiVisibleTo,
+                    visibility_label: null,
+                    access_group_ids: apiAccessGroupIds,
                 } as Partial<Bot>);
             }
-            await loadBots();
+            await Promise.all([loadBots(), loadAccessGroups()]);
             goBack();
         } catch (err: unknown) {
             console.error("[Bots] Save failed:", err);
@@ -274,7 +424,7 @@ export default function BotsPage() {
         try {
             await botsApi.delete(botId, orgId);
             setDeleteConfirm(null);
-            await loadBots();
+            await Promise.all([loadBots(), loadAccessGroups()]);
         } catch (err) {
             console.error("[Bots] Delete failed:", err);
             toast("error", t("bots.deleteFailed"));
@@ -283,54 +433,122 @@ export default function BotsPage() {
 
     // ── Visibility filter ───────────────────────────────────────
     const [visibilityFilter, setVisibilityFilter] = useState<string | null>(null);
-
-    // Visibility label rename state
-    const [renameGroup, setRenameGroup] = useState<string | null>(null);
-    const [renameGroupInput, setRenameGroupInput] = useState("");
-    const [renameGroupSaving, setRenameGroupSaving] = useState(false);
-
-    const handleRenameGroup = async () => {
-        if (!renameGroup || !orgId) return;
-        const newName = renameGroupInput.trim();
-        if (!newName || newName === renameGroup) { setRenameGroup(null); return; }
-        setRenameGroupSaving(true);
-        try {
-            await botsApi.renameVisibilityLabel(orgId, renameGroup, newName);
-            toast("success", t("bots.renameGroupSuccess"));
-            if (visibilityFilter === renameGroup) setVisibilityFilter(newName);
-            setRenameGroup(null);
-            await loadBots();
-        } catch {
-            toast("error", t("bots.renameGroupFailed"));
-        } finally {
-            setRenameGroupSaving(false);
-        }
-    };
-
-    const visibilityGroups = Array.from(
-        new Set(bots.map((b) => b.visibility === "restricted" ? (b.visibility_label || t("bots.badgeRestricted")) : null).filter(Boolean))
-    ) as string[];
+    const groupNameById = new Map(accessGroups.map((group) => [group.id, group.name]));
 
     // ── Filtered list ───────────────────────────────────────────
     const filtered = bots.filter((b) => {
-        const matchesSearch = (b.name ?? "").toLowerCase().includes(searchQuery.toLowerCase());
+        const normalizedQuery = searchQuery.trim().toLowerCase();
+        const botGroupNames = (b.access_group_ids || []).map((groupId) => groupNameById.get(groupId) || "");
+        const matchesSearch = !normalizedQuery || [b.name, b.description, b.system_prompt, b.visibility_label, ...botGroupNames]
+            .some((value) => (value ?? "").toLowerCase().includes(normalizedQuery));
         if (!visibilityFilter) return matchesSearch;
         if (visibilityFilter === "__all__") return matchesSearch && b.visibility === "all";
-        return matchesSearch && b.visibility === "restricted" && (b.visibility_label || t("bots.badgeRestricted")) === visibilityFilter;
+        if (visibilityFilter === "__members__") {
+            return matchesSearch && b.visibility === "restricted"
+                && ((b.visible_to || []).length > 0 || (b.access_group_ids || []).length > 0);
+        }
+        if (visibilityFilter === "__admins__") {
+            return matchesSearch && b.visibility === "restricted"
+                && (b.visible_to || []).length === 0
+                && (b.access_group_ids || []).length === 0;
+        }
+        return matchesSearch && b.visibility === "restricted"
+            && (b.access_group_ids || []).includes(visibilityFilter);
     });
+
+    const activeBotCount = bots.filter((bot) => bot.is_active).length;
+    const webBotCount = bots.filter((bot) => bot.is_web_enabled).length;
+    const restrictedBotCount = bots.filter((bot) => bot.visibility === "restricted").length;
+    const hasActiveFilters = Boolean(searchQuery.trim() || visibilityFilter);
+
+    const handleAudienceModeChange = (nextMode: AudienceMode) => {
+        setAudienceMode(nextMode);
+        if (nextMode === "members" && !membersLoaded && !membersLoading) {
+            loadMembers();
+        }
+        if (nextMode === "members" && !groupsLoaded && !groupsLoading) {
+            loadAccessGroups();
+        }
+    };
+
+    const openGroupManager = () => {
+        setShowGroupManager(true);
+        if (!membersLoaded && !membersLoading) loadMembers();
+        if (!groupsLoaded && !groupsLoading) loadAccessGroups();
+    };
+
+    const handleGroupsChange = (nextGroups: AccessGroup[]) => {
+        setAccessGroups(nextGroups);
+        setGroupsLoaded(true);
+        const validIds = new Set(nextGroups.map((group) => group.id));
+        setFormAccessGroupIds((current) => current.filter((id) => validIds.has(id)));
+        if (visibilityFilter && !visibilityFilter.startsWith("__") && !validIds.has(visibilityFilter)) {
+            setVisibilityFilter(null);
+        }
+        void loadBots();
+    };
+
+    const nameError = (nameTouched || saveAttempted) && !formName.trim()
+        ? t("bots.botNameRequired")
+        : "";
+    const eligibleMemberIds = new Set(
+        orgMembers
+            .filter((member) => member.org_role !== "admin")
+            .map((member) => member.user_id),
+    );
+    const eligibleVisibleMemberCount = membersLoaded
+        ? formVisibleTo.filter((id) => eligibleMemberIds.has(id)).length
+        : formVisibleTo.length;
+    const selectedAccessGroupCount = groupsLoaded
+        ? formAccessGroupIds.filter((id) => groupNameById.has(id)).length
+        : formAccessGroupIds.length;
+    const memberError = saveAttempted && audienceMode === "members"
+        && eligibleVisibleMemberCount === 0
+        && selectedAccessGroupCount === 0
+        ? t("bots.accessSelectionRequired")
+        : "";
+    const formNeedsAttention = Boolean(nameError || memberError);
+    const accessSummary = audienceMode === "all"
+        ? t("bots.accessAllSummary")
+        : audienceMode === "admins"
+            ? t("bots.accessAdminsSummary")
+            : t("bots.accessGroupsAndMembersSummary")
+                .replace("{groups}", String(selectedAccessGroupCount))
+                .replace("{members}", String(eligibleVisibleMemberCount));
+    const widgetSummary = !formWebEnabled
+        ? t("bots.widgetWebDisabled")
+        : audienceMode === "all"
+            ? t("bots.widgetReady")
+            : t("bots.widgetRestricted");
 
     // ── Linked documents for display ────────────────────────────
     const linkedDocs = allDocuments.filter((d) => linkedDocIds.has(d.id));
 
+    const groupManager = (
+        <AccessGroupManager
+            open={showGroupManager}
+            organizationId={orgId}
+            groups={accessGroups}
+            members={orgMembers}
+            membersLoaded={membersLoaded}
+            membersLoading={membersLoading}
+            membersError={membersError || undefined}
+            onRetryMembers={loadMembers}
+            onClose={() => setShowGroupManager(false)}
+            onGroupsChange={handleGroupsChange}
+        />
+    );
+
     // ── Knowledge Selection Modal ───────────────────────────────
     const knowledgeModal = showKnowledgeModal && createPortal(
-        <div className="fixed inset-0 z-[9999] flex items-center justify-center animate-fade-in" onClick={() => setShowKnowledgeModal(false)}>
+        <div className="fixed inset-0 z-50 flex items-center justify-center animate-fade-in" onClick={() => setShowKnowledgeModal(false)}>
             <div className="bg-white rounded-2xl shadow-2xl w-full max-w-lg mx-4 max-h-[80vh] flex flex-col" onClick={(e) => e.stopPropagation()}>
                 {/* Header */}
                 <div className="px-6 py-4 border-b border-steel-100 flex items-center justify-between">
                     <h3 className="text-sm font-bold text-steel-900">{t("bots.selectDocs")}</h3>
                     <button
                         onClick={() => setShowKnowledgeModal(false)}
+                        aria-label={t("common.close")}
                         className="text-steel-400 hover:text-steel-800 transition-colors cursor-pointer text-lg"
                     >
                         ✕
@@ -348,7 +566,9 @@ export default function BotsPage() {
                         </div>
                     ) : allDocuments.length === 0 ? (
                         <div className="text-center py-12">
-                            <div className="text-3xl mb-3">📄</div>
+                            <div className="mx-auto mb-3 w-12 h-12 rounded-xl bg-steel-100 text-steel-500 flex items-center justify-center">
+                                <DocumentIcon />
+                            </div>
                             <p className="text-sm text-steel-500">{t("bots.noDocs")}</p>
                             <p className="text-xs text-steel-400 mt-1">{t("bots.uploadFirst")}</p>
                         </div>
@@ -366,7 +586,7 @@ export default function BotsPage() {
                                             if (!isDisabled) toggleDocLink(doc.id);
                                         }}
                                         disabled={isDisabled}
-                                        className={`w-full text-left px-4 py-3 rounded-xl border transition-all cursor-pointer disabled:cursor-not-allowed ${isLinked
+                                        className={`w-full text-left px-4 py-3 rounded-xl border transition-colors cursor-pointer disabled:cursor-not-allowed ${isLinked
                                             ? "border-brand-400 bg-brand-50"
                                             : isDisabled
                                                 ? "border-steel-100 bg-steel-50 opacity-50"
@@ -439,535 +659,528 @@ export default function BotsPage() {
         document.body
     );
 
-    // ── Member Selection Modal ──────────────────────────────────
-    const memberModal = showMemberModal && createPortal(
-        <div className="fixed inset-0 z-[9999] flex items-center justify-center animate-fade-in" onClick={() => setShowMemberModal(false)}>
-            <div className="bg-white rounded-2xl shadow-2xl w-full max-w-lg mx-4 max-h-[80vh] flex flex-col" onClick={(e) => e.stopPropagation()}>
-                <div className="px-6 py-4 border-b border-steel-100 flex items-center justify-between">
-                    <h3 className="text-sm font-bold text-steel-900">{t("bots.selectMembers")}</h3>
-                    <button onClick={() => setShowMemberModal(false)} className="text-steel-400 hover:text-steel-800 transition-colors cursor-pointer text-lg">✕</button>
-                </div>
-                <div className="flex-1 overflow-y-auto p-4">
-                    {membersLoading ? (
-                        <div className="flex items-center justify-center py-12 text-steel-400">
-                            <svg className="w-5 h-5 animate-spin" viewBox="0 0 24 24" fill="none">
-                                <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
-                                <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
-                            </svg>
-                        </div>
-                    ) : orgMembers.length === 0 ? (
-                        <div className="text-center py-12">
-                            <p className="text-sm text-steel-500">{t("bots.noMembers")}</p>
-                        </div>
-                    ) : (
-                        <div className="space-y-2">
-                            {orgMembers.filter((m) => m.org_role !== "admin").map((member) => {
-                                const isSelected = formVisibleTo.includes(member.user_id);
-                                return (
-                                    <button
-                                        key={member.user_id}
-                                        onClick={() => {
-                                            setFormVisibleTo((prev) =>
-                                                isSelected ? prev.filter((id) => id !== member.user_id) : [...prev, member.user_id]
-                                            );
-                                        }}
-                                        className={`w-full text-left px-4 py-3 rounded-xl border transition-all cursor-pointer ${isSelected ? "border-brand-400 bg-brand-50" : "border-steel-200 hover:border-brand-300 hover:bg-brand-50/30"}`}
-                                    >
-                                        <div className="flex items-center gap-3">
-                                            <div className={`w-5 h-5 rounded-md border-2 flex items-center justify-center shrink-0 transition-colors ${isSelected ? "border-brand-400 bg-brand-400" : "border-steel-300"}`}>
-                                                {isSelected && (
-                                                    <svg className="w-3 h-3 text-white" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={3}>
-                                                        <path strokeLinecap="round" strokeLinejoin="round" d="M5 13l4 4L19 7" />
-                                                    </svg>
-                                                )}
-                                            </div>
-                                            <div className="flex-1 min-w-0">
-                                                <p className="text-sm font-medium text-steel-800 truncate">
-                                                    {[member.first_name, member.last_name].filter(Boolean).join(" ") || member.email}
-                                                </p>
-                                                <p className="text-[11px] text-steel-400 truncate">{member.email}</p>
-                                            </div>
-                                        </div>
-                                    </button>
-                                );
-                            })}
-                        </div>
-                    )}
-                </div>
-                <div className="px-6 py-3 border-t border-steel-100 flex justify-between items-center">
-                    <p className="text-xs text-steel-400">
-                        {t("bots.selectedMembers").replace("{n}", String(formVisibleTo.length))}
-                    </p>
-                    <button onClick={() => setShowMemberModal(false)} className="bg-brand-400 text-steel-900 px-5 py-2 rounded-full text-sm font-bold hover:bg-brand-500 transition-colors cursor-pointer">
-                        {t("bots.memberSelectDone")}
-                    </button>
-                </div>
-            </div>
-        </div>,
-        document.body
-    );
-
     // ── Create / Edit View ──────────────────────────────────────
     if (viewMode === "create" || viewMode === "edit") {
         return (
-            <div className="animate-fade-in max-w-2xl">
+            <div className="bot-editor">
                 {knowledgeModal}
-                {memberModal}
-
-                {/* Back button */}
-                <button
-                    onClick={goBack}
-                    className="flex items-center gap-2 text-sm text-steel-500 hover:text-steel-800 transition-colors mb-6 cursor-pointer"
-                >
-                    <BackIcon />
-                    <span>{t("bots.back")}</span>
-                </button>
-
-                {/* Bot Avatar + Name */}
-                <div className="flex items-center gap-4 mb-8">
-                    <BotAvatar name={formName} />
-                    <div>
-                        <input
-                            type="text"
-                            value={formName}
-                            onChange={(e) => setFormName(e.target.value)}
-                            placeholder={t("bots.botName")}
-                            className="text-xl font-bold text-steel-900 bg-white border border-steel-200 rounded-xl px-4 py-2 outline-none placeholder:text-steel-400 w-full focus:border-brand-400 focus:ring-2 focus:ring-brand-100 transition-all"
-                        />
-                        <p className="text-xs text-steel-400 mt-0.5">
-                            {editingBot ? `${t("bots.botIdPrefix")} ${editingBot.id.slice(0, 8)}...` : t("bots.botIdAuto")}
-                        </p>
-                    </div>
-                </div>
-
-                {/* Description */}
-                <div className="mb-6">
-                    <label className="block text-sm font-bold text-steel-800 mb-2">{t("bots.description")}</label>
-                    <textarea
-                        value={formDescription}
-                        onChange={(e) => setFormDescription(e.target.value)}
-                        placeholder={t("bots.descriptionPlaceholder")}
-                        rows={3}
-                        className="w-full px-4 py-3 bg-white border border-steel-200 rounded-2xl text-sm text-steel-800 placeholder:text-steel-400 focus:outline-none focus:border-brand-400 focus:ring-2 focus:ring-brand-100 transition-all resize-none"
-                    />
-                </div>
-
-                {/* System Prompt */}
-                <div className="mb-6">
-                    <label className="block text-sm font-bold text-steel-800 mb-1">{t("bots.parameters")}</label>
-                    <p className="text-xs text-steel-400 mb-2">{t("bots.systemPrompt")}</p>
-                    <textarea
-                        value={formPrompt}
-                        onChange={(e) => setFormPrompt(e.target.value)}
-                        placeholder={t("bots.systemPromptPlaceholderHint")}
-                        rows={6}
-                        className="w-full px-4 py-3 bg-white border border-steel-200 rounded-2xl text-sm text-steel-800 placeholder:text-steel-400 focus:outline-none focus:border-brand-400 focus:ring-2 focus:ring-brand-100 transition-all resize-none"
-                    />
-                </div>
-
-                {/* Web Enabled Toggle */}
-                <div className="mb-4 flex items-center justify-between p-4 bg-white rounded-2xl border border-steel-200">
-                    <div>
-                        <p className="text-sm font-bold text-steel-800">{t("bots.webChatEnabled")}</p>
-                        <p className="text-xs text-steel-400 mt-0.5">{t("bots.webChatEnabledDesc")}</p>
-                    </div>
-                    <button
-                        onClick={() => setFormWebEnabled(!formWebEnabled)}
-                        className={`relative w-11 h-6 rounded-full transition-colors cursor-pointer ${formWebEnabled ? "bg-brand-400" : "bg-steel-200"}`}
-                    >
-                        <span className={`absolute top-[2px] left-0 w-5 h-5 rounded-full bg-white shadow-md transition-transform duration-200 ${formWebEnabled ? "translate-x-[22px]" : "translate-x-[2px]"}`} />
+                {groupManager}
+                <header className="bot-editor__top">
+                    <button type="button" onClick={goBack} className="bot-editor__back">
+                        <BackIcon />
+                        <span>{t("bots.back")}</span>
                     </button>
-                </div>
-
-                {/* Visibility Toggle */}
-                <div className="mb-6 p-4 bg-white rounded-2xl border border-steel-200">
-                    <p className="text-sm font-bold text-steel-800 mb-3">{t("bots.visibility")}</p>
-                    <div className="flex gap-3">
-                        <button
-                            type="button"
-                            onClick={() => setFormVisibility("all")}
-                            className={`flex-1 p-3 rounded-xl border-2 text-left transition-all cursor-pointer ${formVisibility === "all" ? "border-brand-400 bg-brand-50" : "border-steel-200 hover:border-steel-300"}`}
-                        >
-                            <p className="text-sm font-bold text-steel-800">{t("bots.visibilityAll")}</p>
-                            <p className="text-[11px] text-steel-400 mt-0.5">{t("bots.visibilityAllDesc")}</p>
-                        </button>
-                        <button
-                            type="button"
-                            onClick={() => {
-                                setFormVisibility("restricted");
-                                if (orgMembers.length === 0) loadMembers();
-                            }}
-                            className={`flex-1 p-3 rounded-xl border-2 text-left transition-all cursor-pointer ${formVisibility === "restricted" ? "border-brand-400 bg-brand-50" : "border-steel-200 hover:border-steel-300"}`}
-                        >
-                            <p className="text-sm font-bold text-steel-800">{t("bots.visibilityRestricted")}</p>
-                            <p className="text-[11px] text-steel-400 mt-0.5">{t("bots.visibilityRestrictedDesc")}</p>
-                        </button>
+                    <div className="bot-editor__intro">
+                        <h1>{viewMode === "create" ? t("bots.editorCreateTitle") : t("bots.editorEditTitle")}</h1>
+                        <p>{t("bots.editorLead")}</p>
+                        {editingBot && (
+                            <span>{t("bots.botIdPrefix")} {editingBot.id.slice(0, 8)}…</span>
+                        )}
                     </div>
+                </header>
 
-                    {formVisibility === "restricted" && (
-                        <div className="mt-3">
-                            <div className="mb-3">
-                                <label className="block text-xs font-medium text-steel-600 mb-1">{t("bots.groupName")}</label>
-                                <input
-                                    type="text"
-                                    value={formVisibilityLabel}
-                                    onChange={(e) => setFormVisibilityLabel(e.target.value)}
-                                    placeholder={t("bots.groupNamePlaceholder")}
-                                    className="w-full max-w-xs px-3 py-2 bg-white border border-steel-200 rounded-xl text-sm text-steel-800 placeholder:text-steel-400 focus:outline-none focus:border-brand-400 focus:ring-2 focus:ring-brand-100 transition-all"
-                                />
-                                {/* Existing group suggestions */}
-                                {(() => {
-                                    const existingGroups = Array.from(
-                                        new Map(
-                                            bots
-                                                .filter((b) => b.visibility === "restricted" && b.visibility_label && b.id !== editingBot?.id)
-                                                .map((b) => [b.visibility_label!, b.visible_to] as [string, string[]])
-                                        )
-                                    );
-                                    const suggestions = existingGroups.filter(([label]) => label !== formVisibilityLabel);
-                                    if (suggestions.length === 0) return null;
-                                    return (
-                                        <div className="mt-2">
-                                            <p className="text-[11px] text-steel-400 mb-1">{t("bots.existingGroups")}</p>
-                                            <div className="flex flex-wrap gap-1.5">
-                                                {suggestions.map(([label, members]) => (
-                                                    <button
-                                                        key={label}
-                                                        type="button"
-                                                        onClick={() => {
-                                                            setFormVisibilityLabel(label);
-                                                            setFormVisibleTo(members);
-                                                            if (orgMembers.length === 0) loadMembers();
-                                                        }}
-                                                        className="inline-flex items-center gap-1 text-xs text-amber-700 bg-amber-50 border border-amber-200 px-2.5 py-1 rounded-full hover:bg-amber-100 transition-colors cursor-pointer"
-                                                    >
-                                                        <span>+</span> {label}
-                                                    </button>
-                                                ))}
-                                            </div>
-                                        </div>
-                                    );
-                                })()}
+                <form
+                    className="bot-editor__layout"
+                    onSubmit={(event) => {
+                        event.preventDefault();
+                        void handleSave();
+                    }}
+                    noValidate
+                >
+                    <div className="bot-editor__flow">
+                        <section className="bot-editor__stage" aria-labelledby="bot-identity-title">
+                            <header className="bot-editor__stage-head">
+                                <p>{t("bots.stepProgress").replace("{current}", "1").replace("{total}", "3")}</p>
+                                <h2 id="bot-identity-title">{t("bots.stepIdentityTitle")}</h2>
+                                <span>{t("bots.stepIdentityDesc")}</span>
+                            </header>
+
+                            <div className="bot-editor__identity">
+                                <BotAvatar />
+                                <div className="bot-editor__identity-fields">
+                                    <div className="bot-editor__field">
+                                        <label htmlFor="bot-name">{t("bots.botName")} <span aria-hidden="true">*</span></label>
+                                        <input
+                                            id="bot-name"
+                                            type="text"
+                                            value={formName}
+                                            onChange={(event) => setFormName(event.target.value)}
+                                            onBlur={() => setNameTouched(true)}
+                                            placeholder={t("bots.botNamePlaceholder")}
+                                            aria-required="true"
+                                            aria-invalid={Boolean(nameError)}
+                                            aria-describedby="bot-name-helper"
+                                            autoComplete="off"
+                                        />
+                                        <p
+                                            id="bot-name-helper"
+                                            className={`bot-editor__helper ${nameError ? "bot-editor__helper--error" : ""}`}
+                                            role={nameError ? "alert" : undefined}
+                                        >
+                                            {nameError || t("bots.botNameHelp")}
+                                        </p>
+                                    </div>
+
+                                    <div className="bot-editor__field">
+                                        <label htmlFor="bot-description">{t("bots.description")}</label>
+                                        <textarea
+                                            id="bot-description"
+                                            value={formDescription}
+                                            onChange={(event) => setFormDescription(event.target.value)}
+                                            placeholder={t("bots.descriptionPlaceholder")}
+                                            rows={3}
+                                            aria-describedby="bot-description-helper"
+                                        />
+                                        <p id="bot-description-helper" className="bot-editor__helper">{t("bots.descriptionHelp")}</p>
+                                    </div>
+                                </div>
                             </div>
-                            <button
-                                type="button"
-                                onClick={() => {
-                                    if (orgMembers.length === 0) loadMembers();
-                                    setShowMemberModal(true);
+                        </section>
+
+                        <section className="bot-editor__stage" aria-labelledby="bot-behavior-title">
+                            <header className="bot-editor__stage-head">
+                                <p>{t("bots.stepProgress").replace("{current}", "2").replace("{total}", "3")}</p>
+                                <h2 id="bot-behavior-title">{t("bots.stepBehaviorTitle")}</h2>
+                                <span>{t("bots.stepBehaviorDesc")}</span>
+                            </header>
+
+                            <div className="bot-editor__field">
+                                <label htmlFor="bot-system-prompt">{t("bots.parameters")}</label>
+                                <textarea
+                                    id="bot-system-prompt"
+                                    value={formPrompt}
+                                    onChange={(event) => setFormPrompt(event.target.value)}
+                                    placeholder={t("bots.systemPromptPlaceholderHint")}
+                                    rows={8}
+                                    aria-describedby="bot-prompt-helper"
+                                />
+                                <p id="bot-prompt-helper" className="bot-editor__helper">{t("bots.promptHelp")}</p>
+                            </div>
+                        </section>
+
+                        <section className="bot-editor__stage bot-editor__stage--access" aria-labelledby="bot-access-title">
+                            <header className="bot-editor__stage-head">
+                                <p>{t("bots.stepProgress").replace("{current}", "3").replace("{total}", "3")}</p>
+                                <h2 id="bot-access-title">{t("bots.stepAccessTitle")}</h2>
+                                <span>{t("bots.stepAccessDesc")}</span>
+                            </header>
+
+                            <BotAccessSection
+                                mode={audienceMode}
+                                onModeChange={handleAudienceModeChange}
+                                members={orgMembers}
+                                membersLoaded={membersLoaded}
+                                membersLoading={membersLoading}
+                                membersError={membersError || undefined}
+                                onRetryMembers={loadMembers}
+                                accessGroups={accessGroups}
+                                groupsLoading={groupsLoading}
+                                groupsError={groupsError || undefined}
+                                onRetryGroups={loadAccessGroups}
+                                selectedGroupIds={formAccessGroupIds}
+                                onSelectedGroupIdsChange={(ids) => {
+                                    const uniqueIds = Array.from(new Set(ids));
+                                    setFormAccessGroupIds(
+                                        groupsLoaded
+                                            ? uniqueIds.filter((id) => groupNameById.has(id))
+                                            : uniqueIds,
+                                    );
                                 }}
-                                className="inline-flex items-center gap-1.5 bg-brand-400 text-steel-900 px-4 py-2 rounded-full text-sm font-bold hover:bg-brand-500 transition-colors cursor-pointer"
-                            >
-                                {t("bots.selectMembers")}
-                            </button>
-                            {formVisibleTo.length > 0 && (
-                                <div className="mt-2 flex flex-wrap gap-1.5">
-                                    {formVisibleTo.map((uid) => {
-                                        const member = orgMembers.find((m) => m.user_id === uid);
-                                        return (
-                                            <span key={uid} className="inline-flex items-center gap-1.5 text-xs font-medium bg-brand-50 text-brand-700 pl-3 pr-1.5 py-1.5 rounded-full border border-brand-200">
-                                                {member ? (member.first_name || member.email) : uid.slice(0, 8) + "…"}
-                                                <button
-                                                    type="button"
-                                                    onClick={() => setFormVisibleTo((prev) => prev.filter((id) => id !== uid))}
-                                                    className="w-4 h-4 rounded-full bg-brand-200 text-brand-700 flex items-center justify-center hover:bg-brand-300 transition-colors cursor-pointer text-[10px]"
-                                                >
-                                                    ✕
-                                                </button>
-                                            </span>
-                                        );
-                                    })}
+                                onManageGroups={openGroupManager}
+                                canManageGroups={isOrgAdmin}
+                                selectedIds={formVisibleTo}
+                                onSelectedIdsChange={(ids) => {
+                                    const uniqueIds = Array.from(new Set(ids));
+                                    setFormVisibleTo(
+                                        membersLoaded
+                                            ? uniqueIds.filter((id) => eligibleMemberIds.has(id))
+                                            : uniqueIds,
+                                    );
+                                }}
+                                searchQuery={memberSearch}
+                                onSearchQueryChange={setMemberSearch}
+                                error={memberError || undefined}
+                            />
+
+                            <div className="bot-editor__channel-block">
+                                <div className="bot-editor__channel">
+                                    <span className="bot-editor__channel-icon"><GlobeIcon /></span>
+                                    <div className="bot-editor__channel-copy">
+                                        <label htmlFor="bot-web-enabled">{t("bots.webChatEnabled")}</label>
+                                        <p id="bot-web-enabled-help">{t("bots.webChatEnabledDesc")}</p>
+                                    </div>
+                                    <label className="bot-switch">
+                                        <input
+                                            id="bot-web-enabled"
+                                            type="checkbox"
+                                            role="switch"
+                                            checked={formWebEnabled}
+                                            onChange={(event) => setFormWebEnabled(event.target.checked)}
+                                            aria-describedby="bot-web-enabled-help"
+                                        />
+                                        <span aria-hidden="true"><i /></span>
+                                    </label>
+                                </div>
+                                {formWebEnabled && audienceMode !== "all" && (
+                                    <p className="bot-editor__channel-note">{t("bots.restrictedWidgetNote")}</p>
+                                )}
+                            </div>
+
+                            <div className="bot-editor__knowledge">
+                                <span className="bot-editor__knowledge-icon"><DocumentIcon /></span>
+                                <div className="bot-editor__knowledge-copy">
+                                    <h3>{t("bots.knowledgeBase")}</h3>
+                                    <p>{viewMode === "create" ? t("bots.knowledgeCreateNote") : t("bots.knowledgeBaseDesc")}</p>
+                                    {viewMode === "edit" && (
+                                        <button
+                                            type="button"
+                                            onClick={() => {
+                                                if (editingBot) {
+                                                    loadDocuments(editingBot.id);
+                                                    setShowKnowledgeModal(true);
+                                                }
+                                            }}
+                                            className="bot-editor__secondary-action"
+                                        >
+                                            {t("bots.selectKnowledge")}
+                                        </button>
+                                    )}
+                                </div>
+                                {viewMode === "create" && (
+                                    <span className="bot-editor__knowledge-status">{t("bots.afterFirstSave")}</span>
+                                )}
+                            </div>
+
+                            {linkedDocs.length > 0 && (
+                                <div className="bot-editor__document-list">
+                                    {linkedDocs.map((doc) => (
+                                        <span key={doc.id}>
+                                            <DocumentIcon />
+                                            <strong>{doc.name.length > 38 ? `${doc.name.slice(0, 38)}…` : doc.name}</strong>
+                                            <button
+                                                type="button"
+                                                onClick={() => toggleDocLink(doc.id)}
+                                                aria-label={t("bots.removeDocument").replace("{name}", doc.name)}
+                                            >
+                                                <svg aria-hidden="true" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="2">
+                                                    <path strokeLinecap="round" d="m6 6 8 8M14 6l-8 8" />
+                                                </svg>
+                                            </button>
+                                        </span>
+                                    ))}
                                 </div>
                             )}
-                        </div>
-                    )}
-                </div>
-
-                {/* Knowledge Link */}
-                <div className="mb-6">
-                {viewMode === "create" ? (
-                    <div className="p-4 bg-steel-50 rounded-2xl border border-dashed border-steel-200">
-                        <p className="text-sm font-bold text-steel-500">📄 {t("bots.knowledgeBase")}</p>
-                        <p className="text-xs text-steel-400 mt-1">{t("bots.knowledgeCreateNote")}</p>
+                        </section>
                     </div>
-                ) : (
-                  <>
-                    <label className="block text-sm font-bold text-steel-800 mb-1">{t("bots.knowledgeBase")}</label>
-                    <p className="text-xs text-steel-400 mb-3">
-                        {t("bots.knowledgeBaseDesc")}
-                    </p>
-                    <button
-                        onClick={() => {
-                            if (editingBot) {
-                                loadDocuments(editingBot.id);
-                                setShowKnowledgeModal(true);
-                            }
-                        }}
-                        className="inline-flex items-center gap-1.5 bg-brand-400 text-steel-900 px-4 py-2 rounded-full text-sm font-bold hover:bg-brand-500 transition-colors cursor-pointer"
-                    >
-                        {t("bots.selectKnowledge")}
-                    </button>
 
-                    {/* Linked documents chips */}
-                    {linkedDocs.length > 0 && (
-                        <div className="mt-3 flex flex-wrap gap-2">
-                            {linkedDocs.map((doc) => (
-                                <span
-                                    key={doc.id}
-                                    className="inline-flex items-center gap-1.5 text-xs font-medium bg-brand-50 text-brand-700 pl-3 pr-1.5 py-1.5 rounded-full border border-brand-200"
-                                >
-                                    📄 {doc.name.length > 30 ? doc.name.slice(0, 30) + "…" : doc.name}
-                                    <button
-                                        onClick={() => toggleDocLink(doc.id)}
-                                        className="w-4 h-4 rounded-full bg-brand-200 text-brand-700 flex items-center justify-center hover:bg-brand-300 transition-colors cursor-pointer text-[10px]"
-                                    >
-                                        ✕
-                                    </button>
-                                </span>
-                            ))}
+                    <aside className="bot-editor__summary" aria-labelledby="bot-review-title">
+                        <div className="bot-editor__summary-head">
+                            <BotAvatar />
+                            <div>
+                                <p>{t("bots.reviewTitle")}</p>
+                                <h2 id="bot-review-title">{formName.trim() || t("bots.reviewDraft")}</h2>
+                            </div>
                         </div>
-                    )}
-                  </>
-                )}
-                </div>
+                        <p className="bot-editor__summary-lead">{t("bots.reviewDesc")}</p>
 
-                {/* Save Button */}
-                <div className="flex gap-3 pt-4 border-t border-steel-100">
-                    <button
-                        onClick={handleSave}
-                        disabled={saving || !formName.trim()}
-                        className="bg-brand-400 text-steel-900 px-8 py-2.5 rounded-full text-sm font-bold hover:bg-brand-500 transition-colors cursor-pointer disabled:opacity-50 shadow-sm"
-                    >
-                        {saving ? t("bots.saving") : viewMode === "create" ? t("bots.create") : t("common.save")}
-                    </button>
-                    <button
-                        onClick={goBack}
-                        className="px-6 py-2.5 text-steel-500 hover:text-steel-800 text-sm font-medium transition-colors cursor-pointer"
-                    >
-                        {t("common.cancel")}
-                    </button>
-                </div>
+                        <dl className="bot-editor__review-list">
+                            <div>
+                                <dt>{t("bots.reviewOrganizationAccess")}</dt>
+                                <dd>{accessSummary}</dd>
+                            </div>
+                            <div>
+                                <dt>{t("bots.reviewWebChat")}</dt>
+                                <dd data-tone={formWebEnabled ? "positive" : "muted"}>
+                                    {formWebEnabled ? t("bots.statusEnabled") : t("bots.statusDisabled")}
+                                </dd>
+                            </div>
+                            <div>
+                                <dt>{t("bots.reviewPublicWidget")}</dt>
+                                <dd data-tone={formWebEnabled && audienceMode === "all" ? "positive" : "warning"}>
+                                    {widgetSummary}
+                                </dd>
+                            </div>
+                            <div>
+                                <dt>{t("bots.reviewKnowledge")}</dt>
+                                <dd>
+                                    {viewMode === "create"
+                                        ? t("bots.afterFirstSave")
+                                        : t("bots.knowledgeLinkedCount").replace("{n}", String(linkedDocs.length))}
+                                </dd>
+                            </div>
+                        </dl>
+
+                        {formNeedsAttention && (
+                            <div className="bot-editor__summary-error" role="alert">
+                                <strong>{t("bots.formNeedsAttention")}</strong>
+                                <span>{nameError || memberError}</span>
+                            </div>
+                        )}
+
+                        <div className="bot-editor__summary-actions">
+                            <button type="submit" className="bot-editor__primary-action" disabled={saving}>
+                                {saving ? t("bots.saving") : viewMode === "create" ? t("bots.create") : t("common.save")}
+                            </button>
+                            <button type="button" className="bot-editor__cancel-action" onClick={goBack} disabled={saving}>
+                                {t("common.cancel")}
+                            </button>
+                        </div>
+                    </aside>
+                </form>
             </div>
         );
     }
 
     // ── List View ───────────────────────────────────────────────
     return (
-        <div className="animate-fade-in">
-            {/* Header */}
-            <div className="flex items-center justify-between mb-6">
-                <div>
-                    <h1 className="text-2xl font-bold text-steel-900">{t("bots.title")}</h1>
-                    {bots.length > 0 && (
-                        <p className="text-xs text-steel-400 mt-0.5">{t("bots.totalBots").replace("{n}", String(bots.length))}</p>
+        <main className="bot-directory">
+            {groupManager}
+            <header className="bot-directory__header">
+                <div className="bot-directory__intro">
+                    <h1>{t("bots.title")}</h1>
+                    <p>{t("bots.directoryLead")}</p>
+                </div>
+                <div className="bot-directory__header-actions">
+                    {isOrgAdmin && (
+                        <button type="button" onClick={openGroupManager} className="bot-directory__manage-groups">
+                            {t("bots.manageGroups")}
+                        </button>
                     )}
+                    <button type="button" onClick={openCreate} className="bot-directory__create">
+                        {t("bots.createBot")}
+                        <PlusIcon />
+                    </button>
                 </div>
-                <button
-                    onClick={openCreate}
-                    className="inline-flex items-center gap-1.5 bg-brand-400 text-steel-900 px-5 py-2.5 rounded-full text-sm font-bold hover:bg-brand-500 transition-colors cursor-pointer shadow-sm"
-                >
-                    {t("bots.createBot")}
-                    <PlusIcon />
-                </button>
-            </div>
+            </header>
 
-            {/* Search + Filter */}
-            <div className="flex flex-col gap-3 mb-6">
-                <div className="relative">
-                    <span className="absolute left-3 top-1/2 -translate-y-1/2 text-steel-400">
-                        <SearchIcon />
-                    </span>
-                    <input
-                        type="text"
-                        placeholder={t("bots.searchPlaceholder")}
-                        value={searchQuery}
-                        onChange={(e) => setSearchQuery(e.target.value)}
-                        className="w-full max-w-md pl-10 pr-4 py-2.5 bg-white border border-steel-200 rounded-xl text-sm text-steel-800 placeholder:text-steel-400 focus:outline-none focus:border-brand-400 focus:ring-2 focus:ring-brand-100 transition-all"
-                    />
+            {!loading && !loadError && bots.length > 0 && (
+                <dl className="bot-directory__metrics" aria-label={t("bots.summaryLabel")}>
+                    <div>
+                        <dt>{t("bots.metricTotal")}</dt>
+                        <dd>{bots.length}</dd>
+                    </div>
+                    <div>
+                        <dt>{t("bots.metricActive")}</dt>
+                        <dd>{activeBotCount}</dd>
+                    </div>
+                    <div>
+                        <dt>{t("bots.metricWeb")}</dt>
+                        <dd>{webBotCount}</dd>
+                    </div>
+                    <div>
+                        <dt>{t("bots.metricRestricted")}</dt>
+                        <dd>{restrictedBotCount}</dd>
+                    </div>
+                </dl>
+            )}
+
+            <section className="bot-directory__controls" aria-label={t("bots.directoryControlsLabel")}>
+                <div className="bot-directory__search-field">
+                    <label htmlFor="bot-directory-search">{t("bots.searchLabel")}</label>
+                    <div className="bot-directory__search-input">
+                        <span aria-hidden="true"><SearchIcon /></span>
+                        <input
+                            id="bot-directory-search"
+                            type="search"
+                            placeholder={t("bots.searchPlaceholder")}
+                            value={searchQuery}
+                            onChange={(event) => setSearchQuery(event.target.value)}
+                            aria-controls="bot-directory-results"
+                        />
+                        {searchQuery && (
+                            <button type="button" onClick={() => setSearchQuery("")} aria-label={t("bots.clearSearch")}>
+                                <CloseIcon />
+                            </button>
+                        )}
+                    </div>
                 </div>
-                {visibilityGroups.length > 0 && (
-                    <div className="flex items-center gap-1.5 flex-wrap">
-                        <button
-                            onClick={() => setVisibilityFilter(null)}
-                            className={`px-3 py-1.5 rounded-full text-xs font-medium transition-colors cursor-pointer ${
-                                !visibilityFilter
-                                    ? "bg-brand-400 text-steel-900"
-                                    : "bg-steel-100 text-steel-600 hover:bg-steel-200"
-                            }`}
-                        >
-                            {t("bots.filterAll")}
-                        </button>
-                        <button
-                            onClick={() => setVisibilityFilter(visibilityFilter === "__all__" ? null : "__all__")}
-                            className={`px-3 py-1.5 rounded-full text-xs font-medium transition-colors cursor-pointer ${
-                                visibilityFilter === "__all__"
-                                    ? "bg-blue-500 text-white"
-                                    : "bg-blue-50 text-blue-600 hover:bg-blue-100"
-                            }`}
-                        >
-                            {t("bots.badgeAll")}
-                        </button>
-                        {visibilityGroups.map((group) => (
-                            renameGroup === group ? (
-                                <div key={group} className="inline-flex items-center gap-1">
-                                    <input
-                                        type="text"
-                                        value={renameGroupInput}
-                                        onChange={(e) => setRenameGroupInput(e.target.value)}
-                                        onKeyDown={(e) => {
-                                            if (e.key === "Enter") { e.preventDefault(); handleRenameGroup(); }
-                                            if (e.key === "Escape") setRenameGroup(null);
-                                        }}
-                                        autoFocus
-                                        disabled={renameGroupSaving}
-                                        className="px-2 py-1 border border-amber-400 rounded-full text-xs w-28 focus:outline-none focus:ring-2 focus:ring-amber-100"
-                                        placeholder={t("bots.renameGroupPlaceholder")}
-                                    />
-                                    <button onClick={handleRenameGroup} disabled={renameGroupSaving} className="text-amber-600 hover:text-amber-800 cursor-pointer">
-                                        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="w-4 h-4">
-                                            <path fillRule="evenodd" d="M16.704 4.153a.75.75 0 0 1 .143 1.052l-8 10.5a.75.75 0 0 1-1.127.075l-4.5-4.5a.75.75 0 0 1 1.06-1.06l3.894 3.893 7.48-9.817a.75.75 0 0 1 1.05-.143Z" clipRule="evenodd" />
-                                        </svg>
-                                    </button>
-                                    <button onClick={() => setRenameGroup(null)} className="text-steel-400 hover:text-steel-600 cursor-pointer">
-                                        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="w-4 h-4">
-                                            <path d="M6.28 5.22a.75.75 0 0 0-1.06 1.06L8.94 10l-3.72 3.72a.75.75 0 1 0 1.06 1.06L10 11.06l3.72 3.72a.75.75 0 1 0 1.06-1.06L11.06 10l3.72-3.72a.75.75 0 0 0-1.06-1.06L10 8.94 6.28 5.22Z" />
-                                        </svg>
-                                    </button>
-                                </div>
-                            ) : (
-                                <div key={group} className="inline-flex items-center group">
-                                    <button
-                                        onClick={() => setVisibilityFilter(visibilityFilter === group ? null : group)}
-                                        className={`px-3 py-1.5 rounded-full text-xs font-medium transition-colors cursor-pointer ${
-                                            visibilityFilter === group
-                                                ? "bg-amber-500 text-white"
-                                                : "bg-amber-50 text-amber-600 hover:bg-amber-100"
-                                        } ${isOrgAdmin ? "rounded-r-none" : ""}`}
-                                    >
-                                        {group}
-                                    </button>
-                                    {isOrgAdmin && (
-                                        <button
-                                            onClick={() => { setRenameGroup(group); setRenameGroupInput(group); }}
-                                            className={`px-1 py-1.5 rounded-r-full text-xs opacity-0 group-hover:opacity-100 transition-opacity cursor-pointer ${
-                                                visibilityFilter === group
-                                                    ? "bg-amber-500 text-amber-200 hover:text-white"
-                                                    : "bg-amber-50 text-amber-300 hover:text-amber-600"
-                                            }`}
-                                            title={t("bots.renameGroup")}
-                                        >
-                                            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor" className="w-3 h-3">
-                                                <path d="M13.488 2.513a1.75 1.75 0 0 0-2.475 0L6.75 6.774a2.75 2.75 0 0 0-.596.892l-.848 2.047a.75.75 0 0 0 .98.98l2.047-.848a2.75 2.75 0 0 0 .892-.596l4.261-4.262a1.75 1.75 0 0 0 0-2.474Z" />
-                                                <path d="M4.75 3.5c-.69 0-1.25.56-1.25 1.25v6.5c0 .69.56 1.25 1.25 1.25h6.5c.69 0 1.25-.56 1.25-1.25V9A.75.75 0 0 1 14 9v2.25A2.75 2.75 0 0 1 11.25 14h-6.5A2.75 2.75 0 0 1 2 11.25v-6.5A2.75 2.75 0 0 1 4.75 2H7a.75.75 0 0 1 0 1.5H4.75Z" />
-                                            </svg>
-                                        </button>
-                                    )}
-                                </div>
-                            )
+
+                <div className="bot-directory__filter-field">
+                    <span>{t("bots.filterLabel")}</span>
+                    <div className="bot-directory__filter-options" role="group" aria-label={t("bots.filterLabel")}>
+                        {[
+                            { value: null, label: t("bots.filterAll") },
+                            { value: "__all__", label: t("bots.badgeAll") },
+                            { value: "__members__", label: t("bots.audienceMembersShort") },
+                            { value: "__admins__", label: t("bots.badgeAdminsOnly") },
+                        ].map((option) => (
+                            <button
+                                type="button"
+                                key={option.value ?? "all"}
+                                onClick={() => setVisibilityFilter(option.value)}
+                                aria-pressed={visibilityFilter === option.value}
+                                data-active={visibilityFilter === option.value ? "true" : "false"}
+                            >
+                                {option.label}
+                            </button>
                         ))}
                     </div>
-                )}
-            </div>
+                </div>
+            </section>
+
+            {accessGroups.length > 0 && (
+                <div className="bot-directory__group-bar">
+                    <span>{t("bots.accessGroupsTitle")}</span>
+                    <div className="bot-directory__group-list">
+                        {accessGroups.map((group) => (
+                            <button
+                                type="button"
+                                key={group.id}
+                                className="bot-directory__access-group-filter"
+                                onClick={() => setVisibilityFilter(visibilityFilter === group.id ? null : group.id)}
+                                aria-pressed={visibilityFilter === group.id}
+                                data-active={visibilityFilter === group.id ? "true" : "false"}
+                            >
+                                <span>{group.name}</span>
+                                <small>{t("bots.groupBotCountShort").replace("{n}", String(group.bot_count))}</small>
+                            </button>
+                        ))}
+                    </div>
+                </div>
+            )}
+
+            {!loading && !loadError && (
+                <div className="bot-directory__result-meta">
+                    <p>{t("bots.resultsCount").replace("{shown}", String(filtered.length)).replace("{total}", String(bots.length))}</p>
+                    {hasActiveFilters && (
+                        <button type="button" onClick={() => { setSearchQuery(""); setVisibilityFilter(null); }}>
+                            {t("bots.clearFilters")}
+                        </button>
+                    )}
+                </div>
+            )}
 
             {/* Loading */}
             {loading && (
-                <div className="flex items-center justify-center py-20">
-                    <div className="flex items-center gap-3 text-steel-400">
-                        <svg className="w-5 h-5 animate-spin" viewBox="0 0 24 24" fill="none">
-                            <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
-                            <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
-                        </svg>
-                        <span className="text-sm">{t("common.loading")}</span>
-                    </div>
-                </div>
-            )}
-
-            {/* Empty State */}
-            {!loading && filtered.length === 0 && (
-                <div className="flex flex-col items-center justify-center py-20 bg-white rounded-2xl border border-dashed border-steel-200">
-                    <div className="text-4xl mb-4">🤖</div>
-                    <p className="text-sm text-steel-500 font-medium mb-1">
-                        {searchQuery ? t("bots.noResults") : t("bots.empty")}
-                    </p>
-                    <p className="text-xs text-steel-400 mb-4">
-                        {searchQuery ? t("bots.tryOther") : t("bots.createFirst")}
-                    </p>
-                    {!searchQuery && (
-                        <button
-                            onClick={openCreate}
-                            className="text-sm text-brand-600 hover:text-brand-700 font-medium cursor-pointer"
-                        >
-                            {t("bots.createNew")}
-                        </button>
-                    )}
-                </div>
-            )}
-
-            {/* Bot Cards */}
-            {!loading && filtered.length > 0 && (
-                <div className="space-y-3">
-                    {filtered.map((bot) => (
-                        <div
-                            key={bot.id}
-                            onClick={() => openEdit(bot)}
-                            className="group bg-white rounded-2xl border border-dashed border-steel-200 hover:border-brand-400 hover:shadow-md hover:shadow-brand-100/30 transition-all duration-200 p-5 cursor-pointer"
-                        >
-                            <div className="flex items-start justify-between">
-                                <div className="flex-1 min-w-0">
-                                    <div className="flex items-center gap-2 mb-1">
-                                        <h3 className="text-sm font-bold text-steel-900">{bot.name}</h3>
-                                        {!bot.is_active && (
-                                            <span className="text-[10px] font-medium bg-steel-100 text-steel-400 px-2 py-0.5 rounded-full">
-                                                {t("bots.disabled")}
-                                            </span>
-                                        )}
-                                        {bot.is_web_enabled && (
-                                            <span className="text-[10px] font-medium bg-emerald-50 text-emerald-600 px-2 py-0.5 rounded-full">
-                                                Web
-                                            </span>
-                                        )}
-                                        <span className={`text-[10px] font-medium px-2 py-0.5 rounded-full ${bot.visibility === "restricted" ? "bg-amber-50 text-amber-600" : "bg-blue-50 text-blue-600"}`}>
-                                            {bot.visibility === "restricted"
-                                                ? (bot.visibility_label ? `${t("bots.badgeRestricted")}: ${bot.visibility_label}` : t("bots.badgeRestricted"))
-                                                : t("bots.badgeAll")}
-                                        </span>
-                                    </div>
-                                    <p className="text-xs text-steel-500 line-clamp-2">
-                                        {bot.system_prompt || bot.description || t("bots.noDescription")}
-                                    </p>
-                                </div>
-
-                                {/* Delete */}
-                                <div className="shrink-0 ml-3" onClick={(e) => e.stopPropagation()}>
-                                    {deleteConfirm === bot.id ? (
-                                        <div className="flex items-center gap-2">
-                                            <button
-                                                onClick={() => handleDelete(bot.id)}
-                                                className="text-xs text-red-600 font-medium hover:text-red-700 cursor-pointer"
-                                            >
-                                                {t("common.confirmDelete")}
-                                            </button>
-                                            <button
-                                                onClick={() => setDeleteConfirm(null)}
-                                                className="text-xs text-steel-400 hover:text-steel-600 cursor-pointer"
-                                            >
-                                                {t("common.cancel")}
-                                            </button>
-                                        </div>
-                                    ) : (
-                                        <button
-                                            onClick={() => setDeleteConfirm(bot.id)}
-                                            className="opacity-0 group-hover:opacity-100 text-steel-300 hover:text-red-500 transition-all cursor-pointer p-1"
-                                            title={t("bots.deleteBot")}
-                                        >
-                                            <TrashIcon />
-                                        </button>
-                                    )}
-                                </div>
-                            </div>
+                <div className="bot-directory__grid" role="status" aria-label={t("common.loading")}>
+                    {[0, 1, 2, 3, 4, 5].map((index) => (
+                        <div key={index} className="bot-directory__skeleton">
+                            <span />
+                            <span />
+                            <span />
                         </div>
                     ))}
                 </div>
             )}
-        </div>
+
+            {!loading && loadError && (
+                <section className="bot-directory__state" role="alert">
+                    <BotAvatar />
+                    <h2>{t("bots.loadFailed")}</h2>
+                    <p>{t("bots.loadFailedDesc")}</p>
+                    <button type="button" onClick={() => void loadBots()}>{t("bots.retryLoad")}</button>
+                </section>
+            )}
+
+            {/* Empty State */}
+            {!loading && !loadError && filtered.length === 0 && (
+                <section className="bot-directory__state">
+                    <BotAvatar />
+                    <h2>{hasActiveFilters ? t("bots.noResults") : t("bots.empty")}</h2>
+                    <p>{hasActiveFilters ? t("bots.noResultsDesc") : t("bots.createFirst")}</p>
+                    <button
+                        type="button"
+                        onClick={hasActiveFilters
+                            ? () => { setSearchQuery(""); setVisibilityFilter(null); }
+                            : openCreate}
+                    >
+                        {hasActiveFilters ? t("bots.clearFilters") : t("bots.createNew")}
+                    </button>
+                </section>
+            )}
+
+            {/* Bot Cards */}
+            {!loading && !loadError && filtered.length > 0 && (
+                <section id="bot-directory-results" className="bot-directory__grid" aria-label={t("bots.resultsLabel")}>
+                    {filtered.map((bot) => {
+                        const selectedMemberCount = (bot.visible_to || []).length;
+                        const selectedGroupIds = bot.access_group_ids || [];
+                        const selectedGroupNames = selectedGroupIds
+                            .map((groupId) => groupNameById.get(groupId))
+                            .filter(Boolean) as string[];
+                        const accessLabel = bot.visibility === "all"
+                            ? t("bots.badgeAll")
+                            : selectedMemberCount === 0 && selectedGroupIds.length === 0
+                                ? t("bots.badgeAdminsOnly")
+                                : selectedGroupIds.length === 1 && selectedMemberCount === 0
+                                    ? selectedGroupNames[0] || t("bots.accessGroupsTitle")
+                                    : selectedGroupIds.length > 0
+                                        ? t("bots.badgeGroupCount").replace("{n}", String(selectedGroupIds.length))
+                                        : bot.visibility_label || t("bots.audienceMembersShort");
+
+                        return (
+                            <article key={bot.id} className="bot-directory__card" aria-labelledby={`bot-title-${bot.id}`}>
+                                <header className="bot-directory__card-head">
+                                    <BotAvatar />
+                                    <div>
+                                        <h2 id={`bot-title-${bot.id}`}>{bot.name}</h2>
+                                        <p data-active={bot.is_active ? "true" : "false"}>
+                                            <span aria-hidden="true" />
+                                            {bot.is_active ? t("bots.active") : t("bots.inactive")}
+                                        </p>
+                                    </div>
+                                    <span className="bot-directory__access-badge">{accessLabel}</span>
+                                </header>
+
+                                <p className="bot-directory__card-description">
+                                    {bot.description || bot.system_prompt || t("bots.noDescription")}
+                                </p>
+
+                                <dl className="bot-directory__card-facts">
+                                    <div>
+                                        <dt>{t("bots.channelLabel")}</dt>
+                                        <dd data-enabled={bot.is_web_enabled ? "true" : "false"}>
+                                            <span aria-hidden="true" />
+                                            {bot.is_web_enabled ? t("bots.webOn") : t("bots.webOff")}
+                                        </dd>
+                                    </div>
+                                    <div>
+                                        <dt>{t("bots.accessLabel")}</dt>
+                                        <dd>
+                                            {bot.visibility === "all"
+                                                ? t("bots.accessEveryone")
+                                                : selectedMemberCount === 0 && selectedGroupIds.length === 0
+                                                    ? t("bots.accessAdminsOnly")
+                                                    : t("bots.accessGroupsMembersCount")
+                                                        .replace("{groups}", String(selectedGroupIds.length))
+                                                        .replace("{members}", String(selectedMemberCount))}
+                                        </dd>
+                                    </div>
+                                </dl>
+
+                                <footer className="bot-directory__card-actions">
+                                    {deleteConfirm === bot.id ? (
+                                        <div className="bot-directory__delete-confirm" role="group" aria-label={t("bots.deleteBot")}>
+                                            <button type="button" onClick={() => void handleDelete(bot.id)}>
+                                                {t("common.confirmDelete")}
+                                            </button>
+                                            <button type="button" onClick={() => setDeleteConfirm(null)}>
+                                                {t("common.cancel")}
+                                            </button>
+                                        </div>
+                                    ) : (
+                                        <>
+                                            <button type="button" className="bot-directory__edit" onClick={() => openEdit(bot)}>
+                                                {t("bots.openSettings")}
+                                                <ArrowRightIcon />
+                                            </button>
+                                            <button
+                                                type="button"
+                                                className="bot-directory__delete"
+                                                onClick={() => setDeleteConfirm(bot.id)}
+                                                aria-label={`${t("bots.deleteBot")}: ${bot.name}`}
+                                                title={t("bots.deleteBot")}
+                                            >
+                                                <TrashIcon />
+                                            </button>
+                                        </>
+                                    )}
+                                </footer>
+                            </article>
+                        );
+                    })}
+                </section>
+            )}
+        </main>
     );
 }

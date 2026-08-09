@@ -1,8 +1,8 @@
 /**
- * DocumentViewer — Fullscreen PDF Preview Modal
+ * DocumentViewer — Fullscreen Document Preview Modal
  *
- * Opens an iframe-based PDF viewer using a signed URL from Supabase Storage.
- * Supports jumping to a specific page via the #page=N fragment.
+ * Opens a PDF iframe or image preview using a signed URL from Supabase Storage.
+ * PDF previews support jumping to a specific page via the #page=N fragment.
  */
 
 import { useState, useEffect } from "react";
@@ -22,7 +22,8 @@ interface Props {
 export default function DocumentViewer({ documentId, organizationId, page, filename: propFilename, showActions = false, onClose }: Props) {
     const t = useT();
     const [url, setUrl] = useState<string | null>(null);
-    const [filename, setFilename] = useState(propFilename || "document.pdf");
+    const [filename, setFilename] = useState(propFilename || "document");
+    const [mimeType, setMimeType] = useState("application/pdf");
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState<string | null>(null);
     const [iframeLoaded, setIframeLoaded] = useState(false);
@@ -56,24 +57,32 @@ export default function DocumentViewer({ documentId, organizationId, page, filen
         let cancelled = false;
 
         const loadUrl = async () => {
+            setLoading(true);
+            setError(null);
+            setIframeLoaded(false);
             try {
                 const res = await documentsApi.getPreviewUrl(documentId, organizationId);
                 if (cancelled) return;
 
                 let signedUrl = res.data.url;
+                const responseMimeType = res.data.mime_type || "application/pdf";
+                const isImagePreview = responseMimeType.startsWith("image/");
 
                 // Build the URL fragment:
                 // - For non-admin: hide Chrome PDF toolbar (download/print)
                 // - For page jump: append page=N
                 const fragments: string[] = [];
-                if (!showActions) fragments.push("toolbar=0");
-                if (page && page > 1) fragments.push(`page=${page}`);
-                if (fragments.length > 0) {
-                    signedUrl += `#${fragments.join("&")}`;
+                if (!isImagePreview) {
+                    if (!showActions) fragments.push("toolbar=0");
+                    if (page && page > 1) fragments.push(`page=${page}`);
+                    if (fragments.length > 0) {
+                        signedUrl += `#${fragments.join("&")}`;
+                    }
                 }
 
                 setUrl(signedUrl);
                 if (res.data.filename) setFilename(res.data.filename);
+                setMimeType(responseMimeType);
             } catch (err) {
                 if (cancelled) return;
                 console.error("[DocumentViewer] Failed to load preview URL:", err);
@@ -101,6 +110,8 @@ export default function DocumentViewer({ documentId, organizationId, page, filen
         document.body.style.overflow = "hidden";
         return () => { document.body.style.overflow = ""; };
     }, []);
+
+    const isImage = mimeType.startsWith("image/");
 
     // Derive file extension for icon badge
     const ext = filename.split(".").pop()?.toUpperCase() || "PDF";
@@ -190,7 +201,7 @@ export default function DocumentViewer({ documentId, organizationId, page, filen
                                     {ext}
                                 </span>
                             </div>
-                            {page && page > 1 && (
+                            {!isImage && page && page > 1 && (
                                 <p className="text-[11px] mt-0.5" style={{ color: "#7e7f82" }}>
                                     {t("chat.page")} {page}
                                 </p>
@@ -384,7 +395,7 @@ export default function DocumentViewer({ documentId, organizationId, page, filen
                     )}
 
                     {/* PDF iframe */}
-                    {url && !error && (
+                    {url && !error && !isImage && (
                         <iframe
                             src={url}
                             title={filename}
@@ -400,6 +411,24 @@ export default function DocumentViewer({ documentId, organizationId, page, filen
                                 resize: "none",
                                 borderBottomLeftRadius: "20px",
                                 borderBottomRightRadius: "20px",
+                            }}
+                        />
+                    )}
+                    {url && !error && isImage && (
+                        <img
+                            src={url}
+                            alt={filename}
+                            onLoad={() => setIframeLoaded(true)}
+                            onError={() => {
+                                setError(t("kb.previewFailed"));
+                                setIframeLoaded(true);
+                            }}
+                            style={{
+                                width: "100%",
+                                height: "100%",
+                                display: "block",
+                                objectFit: "contain",
+                                background: "#242527",
                             }}
                         />
                     )}

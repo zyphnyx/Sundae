@@ -7,7 +7,7 @@
  * C. Pending invitations (accept/decline)
  */
 
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, useCallback } from "react";
 import { createPortal } from "react-dom";
 import { useNavigate } from "react-router-dom";
 import Cropper from "react-easy-crop";
@@ -51,7 +51,7 @@ function LineBindingSection({ orgId, t }: { orgId: string; t: (key: string) => s
     const [unbinding, setUnbinding] = useState(false);
     const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
-    const fetchStatus = async () => {
+    const fetchStatus = useCallback(async () => {
         try {
             const { data } = await orgApi.getLineBindingStatus(orgId);
             setStatus(data);
@@ -65,12 +65,12 @@ function LineBindingSection({ orgId, t }: { orgId: string; t: (key: string) => s
         } finally {
             setLoading(false);
         }
-    };
+    }, [code, orgId]);
 
     useEffect(() => {
         fetchStatus();
         return () => { if (pollRef.current) clearInterval(pollRef.current); };
-    }, [orgId]);
+    }, [fetchStatus]);
 
     useEffect(() => {
         if (!expiresAt) return;
@@ -198,6 +198,9 @@ export default function ProfilePage() {
     const fetchProfile = useAuthStore((s) => s.fetchProfile);
     const orgs = useOrgStore((s) => s.orgs);
     const fetchOrgs = useOrgStore((s) => s.fetchOrgs);
+    const orgsLoading = useOrgStore((s) => s.isLoading);
+    const orgsHaveFetched = useOrgStore((s) => s.hasFetched);
+    const orgsFetchFailed = useOrgStore((s) => s.fetchFailed);
     const setActiveOrg = useOrgStore((s) => s.setActiveOrg);
     const toast = useToastStore((s) => s.addToast);
 
@@ -616,12 +619,31 @@ export default function ProfilePage() {
                 const myOrgs = orgs.filter((o) => o.id !== "ef9d44af-d9ad-4a24-8336-7f99d5737d33" && o.is_member !== false);
                 const orgIds = new Set(orgs.map((o) => o.id));
                 const filteredInvitations = invitations.filter((inv) => !orgIds.has(inv.organization_id));
+                const orgDataReady = orgsHaveFetched && !orgsLoading && !orgsFetchFailed;
                 return (
                     <div className="bg-white rounded-2xl border border-steel-100 mb-6 overflow-hidden">
                         <div className="px-6 py-4 border-b border-steel-100">
-                            <h2 className="text-sm font-semibold text-steel-800">{t("profile.myOrgs")} ({myOrgs.length})</h2>
+                            <h2 className="text-sm font-semibold text-steel-800">
+                                {t("profile.myOrgs")}{orgDataReady ? ` (${myOrgs.length})` : ""}
+                            </h2>
                         </div>
-                        {myOrgs.length === 0 && filteredInvitations.length === 0 && !loadingInvites ? (
+                        {orgsFetchFailed ? (
+                            <div role="alert" className="px-6 py-8 text-center">
+                                <p className="text-sm font-medium text-red-700">{t("org.loadFailed")}</p>
+                                <button
+                                    type="button"
+                                    onClick={() => void fetchOrgs()}
+                                    disabled={orgsLoading}
+                                    className="mt-3 px-4 py-2 bg-brand-400 text-steel-900 text-xs font-bold rounded-xl hover:bg-brand-500 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                                >
+                                    {orgsLoading ? t("common.loading") : t("common.retry")}
+                                </button>
+                            </div>
+                        ) : !orgsHaveFetched || orgsLoading ? (
+                            <div className="flex items-center justify-center gap-2 text-steel-400 px-6 py-8">
+                                <Spinner /> <span className="text-sm">{t("common.loading")}</span>
+                            </div>
+                        ) : myOrgs.length === 0 && filteredInvitations.length === 0 && !loadingInvites ? (
                             <div className="px-6 py-8 text-center">
                                 <p className="text-sm text-steel-400">{t("profile.noOrgs")}</p>
                             </div>

@@ -52,7 +52,7 @@ export default function DangerZonePage() {
         } finally {
             setLoading(false);
         }
-    }, [activeOrgId, toast]);
+    }, [activeOrgId, toast, t]);
 
     useEffect(() => {
         loadData();

@@ -1,0 +1,70 @@
+:root {
+    --color-paper: oklch(97.5% 0.008 95);
+    --color-paper-2: oklch(95.5% 0.01 95);
+    --color-surface: oklch(99% 0.004 95);
+    --color-surface-elevated: oklch(98.5% 0.006 95);
+    --color-surface-strong: oklch(22% 0.014 255);
+    --color-surface-strong-2: oklch(27% 0.016 255);
+    --color-ink: oklch(22% 0.012 255);
+    --color-ink-2: oklch(34% 0.012 255);
+    --color-ink-inverse: oklch(96% 0.007 95);
+    --color-muted: oklch(50% 0.012 255);
+    --color-muted-light: oklch(72% 0.01 255);
+    --color-rule: oklch(88% 0.009 95);
+    --color-rule-strong: oklch(77% 0.012 95);
+    --color-accent: oklch(87% 0.18 95);
+    --color-accent-soft: oklch(95% 0.055 95);
+    --color-accent-ink: oklch(22% 0.02 80);
+    --color-focus: oklch(55% 0.16 80);
+    --color-success: oklch(55% 0.14 155);
+    --color-success-soft: oklch(94% 0.045 155);
+    --color-warning: oklch(66% 0.15 70);
+    --color-warning-soft: oklch(95% 0.05 75);
+    --color-danger: oklch(57% 0.19 27);
+    --color-danger-soft: oklch(95% 0.04 27);
+    --color-chart-cpu: oklch(58% 0.15 82);
+    --color-chart-ram: oklch(58% 0.15 82);
+    --color-chart-disk: oklch(58% 0.15 82);
+    --color-chart-gpu: oklch(58% 0.15 82);
+    --color-chart-network: oklch(58% 0.15 82);
+    --color-chart-network-out: oklch(48% 0.025 255);
+    --color-chart-grid: oklch(88% 0.009 95);
+
+    --font-display: "Noto Sans Thai", "Inter", ui-sans-serif, system-ui, sans-serif;
+    --font-body: "Inter", "Noto Sans Thai", ui-sans-serif, system-ui, sans-serif;
+    --font-outlier: ui-monospace, "SFMono-Regular", "Cascadia Code", monospace;
+
+    --space-3xs: 0.125rem;
+    --space-2xs: 0.25rem;
+    --space-xs: 0.5rem;
+    --space-sm: 0.75rem;
+    --space-md: 1rem;
+    --space-lg: 1.5rem;
+    --space-xl: 2.5rem;
+    --space-2xl: 4rem;
+    --space-3xl: 6rem;
+
+    --text-xs: 0.75rem;
+    --text-sm: 0.875rem;
+    --text-base: 1rem;
+    --text-md: 1.25rem;
+    --text-lg: 1.5625rem;
+    --text-xl: 1.9531rem;
+    --text-2xl: 2.4414rem;
+    --text-display: clamp(2rem, 4vw, 3.4rem);
+
+    --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+    --ease-in: cubic-bezier(0.7, 0, 0.84, 0);
+    --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
+    --dur-micro: 120ms;
+    --dur-short: 220ms;
+    --dur-long: 420ms;
+
+    --radius-control: 0.75rem;
+    --radius-panel: 1.25rem;
+    --radius-feature: 1.75rem;
+    --radius-pill: 999rem;
+
+    --shadow-whisper: 0 1px 2px oklch(20% 0.01 255 / 0.05);
+    --shadow-panel: 0 12px 40px oklch(20% 0.01 255 / 0.06);
+}

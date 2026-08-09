@@ -1,11 +1,11 @@
 /**
- * KnowledgeBasePage — Document Management (Figma-matched)
+ * KnowledgeBasePage — Knowledge document index
  *
- * Displays knowledge collections (documents) as cards.
+ * Displays organization knowledge documents as a searchable index.
  * Allows uploading PDFs, viewing status, and deleting documents.
  * Supports tags for categorization and filtering.
  *
- * Figma ref: Knowledge Page.png, Knowledge Page2.png
+ * Visual system: SUNDAE Quiet / Index-First
  * API: documentsApi (endpoints.ts)
  */
 
@@ -15,15 +15,16 @@ import { documentsApi, botsApi } from "../api/endpoints";
 import { useAuthStore } from "../store/authStore";
 import { useOrgStore } from "../store/orgStore";
 import { useToastStore } from "../store/toastStore";
-import type { Document, Bot } from "../types";
-import { useT } from "../i18n";
+import type { Document, DocumentProcessingStatus, IngestionOverview, Bot } from "../types";
+import { useLocaleStore, useT } from "../i18n";
 import DocumentViewer from "../components/DocumentViewer";
+import "./KnowledgeBasePage.css";
 
 // ── Icons ───────────────────────────────────────────────────────
 
 function SearchIcon() {
     return (
-        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="w-4 h-4">
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="w-4 h-4" aria-hidden="true">
             <path fillRule="evenodd" d="M9 3.5a5.5 5.5 0 1 0 0 11 5.5 5.5 0 0 0 0-11ZM2 9a7 7 0 1 1 12.452 4.391l3.328 3.329a.75.75 0 1 1-1.06 1.06l-3.329-3.328A7 7 0 0 1 2 9Z" clipRule="evenodd" />
         </svg>
     );
@@ -31,7 +32,7 @@ function SearchIcon() {
 
 function PlusIcon() {
     return (
-        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="w-4 h-4">
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="w-4 h-4" aria-hidden="true">
             <path d="M10.75 4.75a.75.75 0 0 0-1.5 0v4.5h-4.5a.75.75 0 0 0 0 1.5h4.5v4.5a.75.75 0 0 0 1.5 0v-4.5h4.5a.75.75 0 0 0 0-1.5h-4.5v-4.5Z" />
         </svg>
     );
@@ -39,7 +40,7 @@ function PlusIcon() {
 
 function TrashIcon() {
     return (
-        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="w-4 h-4">
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="w-4 h-4" aria-hidden="true">
             <path fillRule="evenodd" d="M8.75 1A2.75 2.75 0 0 0 6 3.75v.443c-.795.077-1.584.176-2.365.298a.75.75 0 1 0 .23 1.482l.149-.022.841 10.518A2.75 2.75 0 0 0 7.596 19h4.807a2.75 2.75 0 0 0 2.742-2.53l.841-10.519.149.023a.75.75 0 0 0 .23-1.482A41.03 41.03 0 0 0 14 4.193V3.75A2.75 2.75 0 0 0 11.25 1h-2.5ZM10 4c.84 0 1.673.025 2.5.075V3.75c0-.69-.56-1.25-1.25-1.25h-2.5c-.69 0-1.25.56-1.25 1.25v.325C8.327 4.025 9.16 4 10 4ZM8.58 7.72a.75.75 0 0 1 .7.797l-.5 6a.75.75 0 0 1-1.497-.124l.5-6a.75.75 0 0 1 .797-.672ZM12.2 7.72a.75.75 0 0 1 .797.672l.5 6a.75.75 0 1 1-1.497.124l-.5-6a.75.75 0 0 1 .7-.797ZM10 7.75a.75.75 0 0 1 .75.75v6a.75.75 0 0 1-1.5 0v-6a.75.75 0 0 1 .75-.75Z" clipRule="evenodd" />
         </svg>
     );
@@ -47,15 +48,67 @@ function TrashIcon() {
 
 function DocumentIcon() {
     return (
-        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="w-5 h-5">
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="w-5 h-5" aria-hidden="true">
             <path fillRule="evenodd" d="M4.5 2A1.5 1.5 0 0 0 3 3.5v13A1.5 1.5 0 0 0 4.5 18h11a1.5 1.5 0 0 0 1.5-1.5V7.621a1.5 1.5 0 0 0-.44-1.06l-4.12-4.122A1.5 1.5 0 0 0 11.378 2H4.5Zm2.25 8.5a.75.75 0 0 0 0 1.5h6.5a.75.75 0 0 0 0-1.5h-6.5Zm0 3a.75.75 0 0 0 0 1.5h6.5a.75.75 0 0 0 0-1.5h-6.5Z" clipRule="evenodd" />
         </svg>
     );
 }
 
+function ImageIcon() {
+    return (
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="w-5 h-5" aria-hidden="true">
+            <path fillRule="evenodd" d="M1.5 5.5A2.5 2.5 0 0 1 4 3h12a2.5 2.5 0 0 1 2.5 2.5v9A2.5 2.5 0 0 1 16 17H4a2.5 2.5 0 0 1-2.5-2.5v-9ZM4 4.5a1 1 0 0 0-1 1v9a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-9a1 1 0 0 0-1-1H4Zm2.25 2.25a1.75 1.75 0 1 0 0 3.5 1.75 1.75 0 0 0 0-3.5Zm0 1.5a.25.25 0 1 1 0 .5.25.25 0 0 1 0-.5ZM4.5 14h11l-3.25-3.75a.75.75 0 0 0-1.12-.02L8.5 13.13l-1.37-1.64a.75.75 0 0 0-1.15 0L4.5 13.26V14Z" clipRule="evenodd" />
+        </svg>
+    );
+}
+
+const SUPPORTED_DOCUMENT_FILE_PATTERN = /\.pdf$/i;
+const MAX_DOCUMENT_FILE_SIZE_BYTES = 50 * 1024 * 1024;
+const MAX_TAG_LENGTH = 40;
+
+function isSupportedDocumentFile(file: File): boolean {
+    return file.type === "application/pdf" || SUPPORTED_DOCUMENT_FILE_PATTERN.test(file.name);
+}
+
+const PROCESSING_POLL_INITIAL_DELAY_MS = 1_000;
+const PROCESSING_POLL_INTERVAL_MS = 2_500;
+const PROCESSING_POLL_MAX_INTERVAL_MS = 20_000;
+
+function mergeProcessingStatus(document: Document, snapshot: DocumentProcessingStatus): Document {
+    return {
+        ...document,
+        status: snapshot.status,
+        processing_stage: snapshot.processing_stage,
+        progress_percent: snapshot.progress_percent,
+        processing_detail: snapshot.processing_detail,
+        processing_updated_at: snapshot.processing_updated_at,
+        last_heartbeat_at: snapshot.last_heartbeat_at,
+        is_stalled: snapshot.is_stalled,
+        error_code: snapshot.error_code,
+        error_message: snapshot.error_message,
+        processing_started_at: snapshot.processing_started_at,
+        processing_finished_at: snapshot.processing_finished_at,
+        parser_name: snapshot.parser_name,
+        parser_version: snapshot.parser_version,
+        page_count: snapshot.page_count,
+        failed_pages: snapshot.failed_pages,
+        text_char_count: snapshot.text_char_count,
+        ingestion_attempt: snapshot.ingestion_attempt,
+        queue_position: snapshot.queue_position,
+        estimated_start_at: snapshot.estimated_start_at,
+        estimated_finish_at: snapshot.estimated_finish_at,
+        eta_seconds: snapshot.eta_seconds,
+        healthy_worker_count: snapshot.healthy_worker_count,
+        available_capacity: snapshot.available_capacity,
+        retryable: snapshot.retryable,
+        eta_sample_count: snapshot.eta_sample_count,
+        eta_basis: snapshot.eta_basis,
+    };
+}
+
 function UploadCloudIcon() {
     return (
-        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.5} className="w-12 h-12 text-steel-300">
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.5} className="w-12 h-12 text-steel-300" aria-hidden="true">
             <path strokeLinecap="round" strokeLinejoin="round" d="M12 16.5V9.75m0 0 3 3m-3-3-3 3M6.75 19.5a4.5 4.5 0 0 1-1.41-8.775 5.25 5.25 0 0 1 10.233-2.33 3 3 0 0 1 3.758 3.848A3.752 3.752 0 0 1 18 19.5H6.75Z" />
         </svg>
     );
@@ -63,7 +116,7 @@ function UploadCloudIcon() {
 
 function LinkIcon() {
     return (
-        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="w-4 h-4">
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="w-4 h-4" aria-hidden="true">
             <path fillRule="evenodd" d="M12.232 4.232a2.5 2.5 0 0 1 3.536 3.536l-1.225 1.224a.75.75 0 0 0 1.061 1.06l1.224-1.224a4 4 0 0 0-5.656-5.656l-3 3a4 4 0 0 0 .225 5.865.75.75 0 0 0 .977-1.138 2.5 2.5 0 0 1-.142-3.667l3-3Zm-6.464 11.535a2.5 2.5 0 0 1-3.536-3.535l1.225-1.224a.75.75 0 0 0-1.06-1.061L1.171 10.17a4 4 0 1 0 5.657 5.657l3-3a4 4 0 0 0-.225-5.865.75.75 0 0 0-.977 1.138 2.5 2.5 0 0 1 .142 3.667l-3 3Z" clipRule="evenodd" />
         </svg>
     );
@@ -71,7 +124,7 @@ function LinkIcon() {
 
 function TagIcon() {
     return (
-        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="w-4 h-4">
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="w-4 h-4" aria-hidden="true">
             <path fillRule="evenodd" d="M5.5 3A2.5 2.5 0 0 0 3 5.5v2.879a2.5 2.5 0 0 0 .732 1.767l6.5 6.5a2.5 2.5 0 0 0 3.536 0l2.878-2.878a2.5 2.5 0 0 0 0-3.536l-6.5-6.5A2.5 2.5 0 0 0 8.38 3H5.5ZM6 7a1 1 0 1 0 0-2 1 1 0 0 0 0 2Z" clipRule="evenodd" />
         </svg>
     );
@@ -79,58 +132,461 @@ function TagIcon() {
 
 // ── Status Badge ────────────────────────────────────────────────
 
-function StatusBadge({ status, t }: { status: string; t: (key: string) => string }) {
-    const config: Record<string, { labelKey: string; className: string }> = {
-        pending: { labelKey: "kb.statusPending", className: "bg-steel-100 text-steel-500" },
-        processing: { labelKey: "kb.statusProcessing", className: "bg-amber-50 text-amber-600" },
-        ready: { labelKey: "kb.statusReady", className: "bg-emerald-50 text-emerald-600" },
-        error: { labelKey: "kb.statusError", className: "bg-red-50 text-red-600" },
-    };
-    const { labelKey, className } = config[status] || config.pending;
+function PreviewIcon() {
     return (
-        <span className={`inline-flex items-center gap-1 text-[11px] font-medium px-2 py-0.5 rounded-full ${className}`}>
-            {status === "processing" && <span className="w-1.5 h-1.5 bg-amber-500 rounded-full animate-pulse" />}
-            {status === "ready" && <span className="w-1.5 h-1.5 bg-emerald-500 rounded-full" />}
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="w-4 h-4" aria-hidden="true">
+            <path d="M10 3c-4.37 0-7.13 3.42-8.13 5.02a3.66 3.66 0 0 0 0 3.96C2.87 13.58 5.63 17 10 17s7.13-3.42 8.13-5.02a3.66 3.66 0 0 0 0-3.96C17.13 6.42 14.37 3 10 3Zm0 11.5a4.5 4.5 0 1 1 0-9 4.5 4.5 0 0 1 0 9Zm0-1.5a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z" />
+        </svg>
+    );
+}
+
+function DownloadIcon() {
+    return (
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="w-4 h-4" aria-hidden="true">
+            <path d="M10.75 2.75a.75.75 0 0 0-1.5 0v8.614L6.295 8.235a.75.75 0 1 0-1.09 1.03l4.25 4.5a.75.75 0 0 0 1.09 0l4.25-4.5a.75.75 0 0 0-1.09-1.03l-2.955 3.129V2.75Z" />
+            <path d="M3.5 12.75a.75.75 0 0 0-1.5 0v2.5A2.75 2.75 0 0 0 4.75 18h10.5A2.75 2.75 0 0 0 18 15.25v-2.5a.75.75 0 0 0-1.5 0v2.5c0 .69-.56 1.25-1.25 1.25H4.75c-.69 0-1.25-.56-1.25-1.25v-2.5Z" />
+        </svg>
+    );
+}
+
+function CloseIcon() {
+    return (
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="w-4 h-4" aria-hidden="true">
+            <path d="M6.28 5.22a.75.75 0 0 0-1.06 1.06L8.94 10l-3.72 3.72a.75.75 0 1 0 1.06 1.06L10 11.06l3.72 3.72a.75.75 0 1 0 1.06-1.06L11.06 10l3.72-3.72a.75.75 0 0 0-1.06-1.06L10 8.94 6.28 5.22Z" />
+        </svg>
+    );
+}
+
+function StatusBadge({ status, t }: { status: string; t: (key: string) => string }) {
+    const config: Record<string, { labelKey: string; statusClass: string }> = {
+        pending: { labelKey: "kb.statusPending", statusClass: "pending" },
+        processing: { labelKey: "kb.statusProcessing", statusClass: "processing" },
+        ready: { labelKey: "kb.statusReady", statusClass: "ready" },
+        error: { labelKey: "kb.statusError", statusClass: "error" },
+    };
+    const { labelKey, statusClass } = config[status] || config.pending;
+    return (
+        <span className={`knowledge-status knowledge-status--${statusClass}`}>
+            <span className="knowledge-status__dot" aria-hidden="true" />
             {t(labelKey)}
         </span>
     );
 }
 
+function getProcessingStageLabel(stage: string | null | undefined, t: (key: string) => string): string {
+    const normalized = stage?.trim().toLowerCase().replace(/[\s-]+/g, "_") ?? "";
+    const stageKeys: Record<string, string> = {
+        queued: "kb.stageQueued",
+        pending: "kb.stageQueued",
+        uploading: "kb.stageUploading",
+        downloading: "kb.stageDownloading",
+        preflight: "kb.stageAnalyzing",
+        analyzing: "kb.stageAnalyzing",
+        analysing: "kb.stageAnalyzing",
+        parsing: "kb.stageExtracting",
+        extracting: "kb.stageExtracting",
+        extracting_native: "kb.stageExtracting",
+        native_text: "kb.stageExtracting",
+        ocr: "kb.stageOcr",
+        chunking: "kb.stageChunking",
+        embedding: "kb.stageEmbedding",
+        indexing: "kb.stageIndexing",
+        storing: "kb.stageIndexing",
+        finalizing: "kb.stageFinalizing",
+        finalizing_extraction: "kb.stageFinalizing",
+        publishing: "kb.stagePublishing",
+    };
+    return t(stageKeys[normalized] ?? "kb.stageProcessing");
+}
+
+function getFailureGuidance(errorCode: string | null | undefined, t: (key: string) => string): string {
+    const code = errorCode?.trim().toUpperCase() ?? "";
+    if (code.includes("TIMEOUT")) return t("kb.errorTimeoutGuidance");
+    if (code.includes("ORIGINAL_FILE_UNAVAILABLE")) return t("kb.errorOriginalFileGuidance");
+    if (code.includes("NO_EXTRACTABLE_TEXT") || code.includes("NO_INDEXABLE_TEXT") || code.includes("EMPTY_DOCUMENT")) {
+        return t("kb.errorNoTextGuidance");
+    }
+    if (code.includes("FILE_TOO_LARGE") || code.includes("EXTRACTED_TEXT_TOO_LARGE")) {
+        return t("kb.errorFileSizeGuidance");
+    }
+    if (code.includes("DOCUMENT_PARSE_FAILED") || code.includes("PARSER_CONFIGURATION_ERROR")) {
+        return t("kb.errorParserGuidance");
+    }
+    if (code.includes("EMBEDDING_FAILED") || code.includes("CHUNK_STORAGE_FAILED")) {
+        return t("kb.errorIndexingGuidance");
+    }
+    if (code.includes("INTERRUPT") || code.includes("WORKER")) return t("kb.errorInterruptedGuidance");
+    return t("kb.errorGenericGuidance");
+}
+
+function getSafeProcessingErrorMessage(message: string | null | undefined, t: (key: string) => string): string {
+    const normalized = message?.replace(/\s+/g, " ").trim() ?? "";
+    if (!normalized) return t("kb.processingFailed");
+
+    // The API is expected to persist a user-safe message. Keep a defensive
+    // boundary here so an accidental traceback or server path is not rendered.
+    const looksInternal = /traceback|\bfile\s+["'][^"']+\.py|\/(?:app|usr|home)\/|[a-z]:\\.*\.py|\bat\s+\w+[.(]/i;
+    if (looksInternal.test(normalized)) return t("kb.processingFailed");
+    return normalized.length > 400 ? `${normalized.slice(0, 397)}...` : normalized;
+}
+
+function formatDuration(seconds: number, t: (key: string) => string): string {
+    const bounded = Math.max(0, Math.ceil(seconds));
+    if (bounded < 60) return t("kb.durationSeconds").replace("{n}", String(bounded));
+    if (bounded < 3_600) {
+        return t("kb.durationMinutes").replace("{n}", String(Math.ceil(bounded / 60)));
+    }
+    return t("kb.durationHours").replace("{n}", String(Math.ceil(bounded / 3_600)));
+}
+
+function useProcessingClock(enabled: boolean): number {
+    const [nowMs, setNowMs] = useState(0);
+
+    useEffect(() => {
+        if (!enabled) return undefined;
+        const refresh = () => setNowMs(Date.now());
+        const initialFrame = window.requestAnimationFrame(refresh);
+        const interval = window.setInterval(refresh, 5_000);
+        return () => {
+            window.cancelAnimationFrame(initialFrame);
+            window.clearInterval(interval);
+        };
+    }, [enabled]);
+
+    return nowMs;
+}
+
+function ProcessingDetails({
+    doc,
+    t,
+    onRetry,
+    retrying = false,
+}: {
+    doc: Document;
+    t: (key: string) => string;
+    onRetry?: () => void;
+    retrying?: boolean;
+}) {
+    const isActive = doc.status === "pending" || doc.status === "processing";
+    const nowMs = useProcessingClock(isActive);
+
+    if (isActive) {
+        const progress = typeof doc.progress_percent === "number"
+            ? Math.min(100, Math.max(0, Math.round(doc.progress_percent)))
+            : null;
+        const detail = doc.processing_detail ?? {};
+        const pagesCompleted = detail.pages_completed;
+        const pagesTotal = detail.pages_total ?? doc.page_count ?? undefined;
+        const hasPageProgress = typeof pagesCompleted === "number"
+            && typeof pagesTotal === "number"
+            && pagesTotal > 0;
+        const hasPageMix = typeof detail.native_pages === "number"
+            && typeof detail.ocr_pages === "number";
+        const startedAt = doc.processing_started_at
+            ? new Date(doc.processing_started_at).getTime()
+            : null;
+        const elapsedSeconds = startedAt && Number.isFinite(startedAt) && nowMs > 0
+            ? Math.max(0, Math.floor((nowMs - startedAt) / 1000))
+            : null;
+        const heartbeatAt = doc.last_heartbeat_at
+            ? new Date(doc.last_heartbeat_at).getTime()
+            : null;
+        const heartbeatSecondsAgo = heartbeatAt && Number.isFinite(heartbeatAt) && nowMs > 0
+            ? Math.max(0, Math.floor((nowMs - heartbeatAt) / 1000))
+            : null;
+        return (
+            <div
+                className={`knowledge-processing ${doc.is_stalled ? "knowledge-processing--stalled" : ""}`}
+                role="status"
+                aria-live="polite"
+            >
+                <div className="knowledge-processing__head">
+                    <span>{getProcessingStageLabel(doc.processing_stage, t)}</span>
+                    {progress !== null && <span className="knowledge-processing__percent">{progress}%</span>}
+                </div>
+                <div
+                    className="knowledge-progress"
+                    role="progressbar"
+                    aria-label={getProcessingStageLabel(doc.processing_stage, t)}
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-valuenow={progress ?? undefined}
+                >
+                    <span
+                        className={`knowledge-progress__bar ${progress === null ? "knowledge-progress__bar--indeterminate" : ""}`}
+                        style={progress === null ? undefined : { width: `${progress}%` }}
+                    />
+                </div>
+                <div className="knowledge-processing__meta">
+                    {doc.status === "pending" && typeof doc.queue_position === "number" && (
+                        <span>{t("kb.queuePosition").replace("{n}", String(doc.queue_position))}</span>
+                    )}
+                    {hasPageProgress && (
+                        <span>
+                            {t("kb.pagesProgress")
+                                .replace("{done}", String(pagesCompleted))
+                                .replace("{total}", String(pagesTotal))}
+                        </span>
+                    )}
+                    {hasPageMix && (
+                        <span>
+                            {t("kb.pageMix")
+                                .replace("{native}", String(detail.native_pages))
+                                .replace("{ocr}", String(detail.ocr_pages))}
+                        </span>
+                    )}
+                    {elapsedSeconds !== null && (
+                        <span>{t("kb.elapsedSeconds").replace("{n}", String(elapsedSeconds))}</span>
+                    )}
+                    {heartbeatSecondsAgo !== null && (
+                        <span>{t("kb.heartbeatSecondsAgo").replace("{n}", String(heartbeatSecondsAgo))}</span>
+                    )}
+                    {typeof doc.eta_seconds === "number" ? (
+                        <span>
+                            {t("kb.estimatedCompletion").replace(
+                                "{duration}",
+                                formatDuration(doc.eta_seconds, t),
+                            )}
+                        </span>
+                    ) : doc.eta_basis !== "no_healthy_worker" ? (
+                        <span>{t("kb.etaEstimating")}</span>
+                    ) : null}
+                </div>
+                {doc.eta_basis === "no_healthy_worker" && (
+                    <p className="knowledge-processing__worker-warning">
+                        {t("kb.noHealthyWorker")}
+                    </p>
+                )}
+                {doc.is_stalled && (
+                    <p className="knowledge-processing__stalled">{t("kb.processingStalled")}</p>
+                )}
+                <p className="knowledge-processing__note">{t("kb.backgroundProcessingNote")}</p>
+            </div>
+        );
+    }
+
+    if (doc.status === "error") {
+        return (
+            <div className="knowledge-processing knowledge-processing--error" role="alert">
+                <div className="knowledge-processing__error-layout">
+                    <div className="knowledge-processing__error-copy">
+                        <p className="knowledge-processing__error-title">
+                            {getSafeProcessingErrorMessage(doc.error_message, t)}
+                        </p>
+                        <p className="knowledge-processing__error-guidance">{getFailureGuidance(doc.error_code, t)}</p>
+                        {doc.error_code && (
+                            <p className="knowledge-processing__error-code">
+                                {t("kb.errorCode")}: {doc.error_code}
+                            </p>
+                        )}
+                    </div>
+                    {onRetry && (
+                        <button
+                            type="button"
+                            onClick={onRetry}
+                            disabled={retrying}
+                            className="knowledge-retry"
+                        >
+                            {retrying && (
+                                <span className="knowledge-spinner knowledge-spinner--small" aria-hidden="true" />
+                            )}
+                            {t(retrying ? "kb.retrying" : "kb.retry")}
+                        </button>
+                    )}
+                </div>
+            </div>
+        );
+    }
+
+    return null;
+}
+
+function IngestionOperationsPanel({
+    overview,
+    unavailable,
+    t,
+}: {
+    overview: IngestionOverview | null;
+    unavailable: boolean;
+    t: (key: string) => string;
+}) {
+    if (!overview) {
+        return (
+            <section className="knowledge-operations knowledge-operations--muted" aria-live="polite">
+                <div>
+                    <h2>{t("kb.operationsTitle")}</h2>
+                    <p>{t(unavailable ? "kb.operationsUnavailable" : "kb.operationsLoading")}</p>
+                </div>
+            </section>
+        );
+    }
+
+    const status = overview.no_healthy_worker
+        ? "offline"
+        : overview.soft_limit_exceeded || overview.stale_worker_count > 0
+            ? "warning"
+            : "healthy";
+    const durationSummary = overview.p50_processing_seconds === null
+        ? t("kb.etaEstimating")
+        : `${formatDuration(overview.p50_processing_seconds, t)} / ${
+            overview.p95_processing_seconds === null
+                ? "—"
+                : formatDuration(overview.p95_processing_seconds, t)
+        }`;
+
+    return (
+        <section
+            className={`knowledge-operations knowledge-operations--${status}`}
+            aria-labelledby="knowledge-operations-heading"
+        >
+            <div className="knowledge-operations__head">
+                <div>
+                    <h2 id="knowledge-operations-heading">{t("kb.operationsTitle")}</h2>
+                    <p>{t("kb.operationsDescription")}</p>
+                </div>
+                <span className="knowledge-operations__status">
+                    {t(`kb.operationsStatus.${status}`)}
+                </span>
+            </div>
+            <dl className="knowledge-operations__metrics">
+                <div>
+                    <dt>{t("kb.operationsOrgQueue")}</dt>
+                    <dd>{overview.organization_queue_depth}/{overview.organization_hard_limit}</dd>
+                    <small>
+                        {t("kb.operationsGlobalQueue")}: {overview.global_queue_depth}/{overview.global_hard_limit}
+                        {overview.oldest_queued_age_seconds !== null && (
+                            <> · {t("kb.operationsOldestQueued")}: {formatDuration(overview.oldest_queued_age_seconds, t)}</>
+                        )}
+                    </small>
+                </div>
+                <div>
+                    <dt>{t("kb.operationsWorkers")}</dt>
+                    <dd>{overview.healthy_worker_count}</dd>
+                    <small>
+                        {t("kb.operationsCapacity")}: {overview.available_capacity}/{overview.total_concurrency}
+                        {overview.stale_worker_count > 0 && (
+                            <> · {t("kb.operationsStaleWorkers")}: {overview.stale_worker_count}</>
+                        )}
+                    </small>
+                </div>
+                <div>
+                    <dt>{t("kb.operationsAttention")}</dt>
+                    <dd>{overview.stalled_count + overview.error_count}</dd>
+                    <small>
+                        {t("kb.operationsStalled")}: {overview.stalled_count} · {t("kb.operationsErrors")}: {overview.error_count}
+                        {overview.retryable_error_count > 0 && (
+                            <> · {t("kb.operationsRetryable")}: {overview.retryable_error_count}</>
+                        )}
+                    </small>
+                </div>
+                <div>
+                    <dt>{t("kb.operationsDuration")}</dt>
+                    <dd>{durationSummary}</dd>
+                    <small>
+                        {t("kb.operationsThroughput").replace("{n}", String(overview.throughput_last_hour))}
+                    </small>
+                </div>
+            </dl>
+            {overview.no_healthy_worker && (
+                <p className="knowledge-operations__alert">{t("kb.noHealthyWorker")}</p>
+            )}
+            {!overview.no_healthy_worker && overview.soft_limit_exceeded && (
+                <p className="knowledge-operations__alert">{t("kb.softLimitWarning")}</p>
+            )}
+        </section>
+    );
+}
+
+function getApiErrorDetail(error: unknown): string | null {
+    const detail = (error as { response?: { data?: { detail?: unknown } } })?.response?.data?.detail;
+    if (typeof detail === "string" && detail.trim()) return detail.trim();
+    if (Array.isArray(detail)) {
+        const messages = detail
+            .map((item) => (item && typeof item === "object" && "msg" in item ? String(item.msg) : ""))
+            .filter(Boolean);
+        if (messages.length > 0) return messages.join("; ");
+    }
+    if (detail && typeof detail === "object" && "message" in detail && typeof detail.message === "string") {
+        return detail.message.trim() || null;
+    }
+    return null;
+}
+
 // ── Date Format ────────────────────────────────────────────────
 
-function formatDate(dateStr: string): string {
+function formatDate(dateStr: string, locale: "th" | "en"): string {
     const d = new Date(dateStr);
     if (isNaN(d.getTime())) return "-";
-    return d.toLocaleDateString("th-TH", {
-        day: "2-digit",
-        month: "2-digit",
+    return d.toLocaleDateString(locale === "th" ? "th-TH" : "en-US", {
+        day: "numeric",
+        month: "short",
         year: "numeric",
     });
 }
+
+function formatFileSize(bytes: number | null | undefined, locale: "th" | "en"): string | null {
+    if (!bytes || bytes <= 0) return null;
+    const units = ["B", "KB", "MB", "GB"];
+    const unitIndex = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
+    const value = bytes / (1024 ** unitIndex);
+    const formatter = new Intl.NumberFormat(locale === "th" ? "th-TH" : "en-US", {
+        maximumFractionDigits: value >= 10 || unitIndex === 0 ? 0 : 1,
+    });
+    return `${formatter.format(value)} ${units[unitIndex]}`;
+}
+
+function getDocumentType(doc: Document): string {
+    if (doc.mime_type === "application/pdf") return "PDF";
+    if (doc.mime_type?.startsWith("image/")) return doc.mime_type.split("/")[1]?.toUpperCase() || "IMAGE";
+    const extension = doc.name.split(".").pop();
+    return extension && extension !== doc.name ? extension.toUpperCase() : "DOC";
+}
+
+type KnowledgeStatusFilter = "all" | "ready" | "processing" | "error";
+type KnowledgeSort = "newest" | "oldest" | "name" | "status";
 
 // ── Component ───────────────────────────────────────────────────
 
 export default function KnowledgeBasePage() {
     const t = useT();
+    const locale = useLocaleStore((state) => state.locale);
     const [documents, setDocuments] = useState<Document[]>([]);
     const [bots, setBots] = useState<Bot[]>([]);
     const [loading, setLoading] = useState(true);
+    const [loadError, setLoadError] = useState(false);
     const [searchQuery, setSearchQuery] = useState("");
+    const [statusFilter, setStatusFilter] = useState<KnowledgeStatusFilter>("all");
+    const [sortOrder, setSortOrder] = useState<KnowledgeSort>("newest");
     const [uploading, setUploading] = useState(false);
+    const [retryingDocIds, setRetryingDocIds] = useState<Set<string>>(new Set());
+    const [ingestionOverview, setIngestionOverview] = useState<IngestionOverview | null>(null);
+    const [ingestionOverviewUnavailable, setIngestionOverviewUnavailable] = useState(false);
     const [deleteConfirm, setDeleteConfirm] = useState<string | null>(null);
+    const [deletingDocId, setDeletingDocId] = useState<string | null>(null);
     const [previewDocId, setPreviewDocId] = useState<string | null>(null);
     const [linkDocId, setLinkDocId] = useState<string | null>(null);
     const [linkSelection, setLinkSelection] = useState<Set<string>>(new Set());
     const [linkSaving, setLinkSaving] = useState(false);
     const fileInputRef = useRef<HTMLInputElement>(null);
+    const tagDialogRef = useRef<HTMLDivElement>(null);
+    const linkDialogRef = useRef<HTMLDivElement>(null);
+    const deleteConfirmButtonRef = useRef<HTMLButtonElement>(null);
+    const deleteTriggerRef = useRef<HTMLButtonElement>(null);
+    const deleteTriggerIdRef = useRef<string | null>(null);
+    const restoreDeleteFocusRef = useRef(false);
 
     // Tag state
     const [allTags, setAllTags] = useState<string[]>([]);
     const [selectedTag, setSelectedTag] = useState<string | null>(null);
+    const [tagManagerOpen, setTagManagerOpen] = useState(false);
     const [editTagDocId, setEditTagDocId] = useState<string | null>(null);
     const [editTagInput, setEditTagInput] = useState("");
     const [editTags, setEditTags] = useState<string[]>([]);
     const [tagSaving, setTagSaving] = useState(false);
+    const tagSavingRef = useRef(tagSaving);
+    const linkSavingRef = useRef(linkSaving);
+    tagSavingRef.current = tagSaving;
+    linkSavingRef.current = linkSaving;
 
     // Tag rename state
     const [renameTag, setRenameTag] = useState<string | null>(null);
@@ -143,17 +599,81 @@ export default function KnowledgeBasePage() {
     const isOrgAdmin = useOrgStore((s) => s.activeOrgRole) === "admin";
     const orgId = (activeOrgId ?? user?.organization_id ?? import.meta.env.VITE_DEFAULT_ORG_ID) as string;
 
+    useEffect(() => {
+        const focusFrame = window.requestAnimationFrame(() => {
+            if (deleteConfirm) {
+                deleteConfirmButtonRef.current?.focus();
+            } else if (restoreDeleteFocusRef.current) {
+                deleteTriggerRef.current?.focus();
+                restoreDeleteFocusRef.current = false;
+            }
+        });
+        return () => window.cancelAnimationFrame(focusFrame);
+    }, [deleteConfirm]);
+
     // ── Load documents ──────────────────────────────────────────
-    const loadDocuments = useCallback(async () => {
-        if (!orgId) { setLoading(false); return; }
-        setLoading(true);
+    useEffect(() => {
+        if (!editTagDocId && !linkDocId) return;
+        const previousOverflow = document.body.style.overflow;
+        const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+        const dialog = editTagDocId ? tagDialogRef.current : linkDialogRef.current;
+        const focusableSelector = "button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [href], [tabindex]:not([tabindex='-1'])";
+        const focusableElements = () => Array.from(dialog?.querySelectorAll<HTMLElement>(focusableSelector) ?? []);
+        const handleModalKeyDown = (event: KeyboardEvent) => {
+            if (event.key === "Escape") {
+                if (editTagDocId && !tagSavingRef.current) setEditTagDocId(null);
+                if (linkDocId && !linkSavingRef.current) setLinkDocId(null);
+                return;
+            }
+            if (event.key !== "Tab") return;
+            const elements = focusableElements();
+            if (elements.length === 0) {
+                event.preventDefault();
+                return;
+            }
+            const first = elements[0];
+            const last = elements[elements.length - 1];
+            if (event.shiftKey && document.activeElement === first) {
+                event.preventDefault();
+                last.focus();
+            } else if (!event.shiftKey && document.activeElement === last) {
+                event.preventDefault();
+                first.focus();
+            }
+        };
+        const focusFrame = window.requestAnimationFrame(() => {
+            if (dialog && !dialog.contains(document.activeElement)) focusableElements()[0]?.focus();
+        });
+        document.body.style.overflow = "hidden";
+        document.addEventListener("keydown", handleModalKeyDown);
+        return () => {
+            window.cancelAnimationFrame(focusFrame);
+            document.body.style.overflow = previousOverflow;
+            document.removeEventListener("keydown", handleModalKeyDown);
+            previousFocus?.focus();
+        };
+    }, [editTagDocId, linkDocId]);
+
+    const loadDocuments = useCallback(async (showLoading = true) => {
+        if (!orgId) {
+            if (showLoading) setLoading(false);
+            return false;
+        }
+        if (showLoading) {
+            setLoading(true);
+            setLoadError(false);
+        }
         try {
             const res = await documentsApi.list(orgId);
             setDocuments(res.data);
+            setLoadError(false);
+            return true;
         } catch (err) {
             console.error("[Knowledge] Failed to load documents:", err);
+            if (showLoading) setLoadError(true);
+            return false;
         } finally {
-            setLoading(false);
+            if (showLoading) setLoading(false);
         }
     }, [orgId]);
 
@@ -177,6 +697,18 @@ export default function KnowledgeBasePage() {
         }
     }, [orgId]);
 
+    const loadIngestionOverview = useCallback(async () => {
+        if (!orgId || !isOrgAdmin) return;
+        try {
+            const response = await documentsApi.getIngestionOverview(orgId);
+            setIngestionOverview(response.data);
+            setIngestionOverviewUnavailable(false);
+        } catch (err) {
+            console.error("[Knowledge] Failed to load ingestion overview:", err);
+            setIngestionOverviewUnavailable(true);
+        }
+    }, [isOrgAdmin, orgId]);
+
     const openLinkModal = (doc: Document) => {
         setLinkDocId(doc.id);
         setLinkSelection(new Set(doc.bot_ids || []));
@@ -195,10 +727,13 @@ export default function KnowledgeBasePage() {
         if (!linkDocId || !orgId) return;
         setLinkSaving(true);
         try {
-            await documentsApi.linkBots(linkDocId, orgId, Array.from(linkSelection));
-            toast("success", t("kb.linkSuccess"));
+            const nextBotIds = Array.from(linkSelection);
+            await documentsApi.linkBots(linkDocId, orgId, nextBotIds);
+            setDocuments((current) => current.map((document) => (
+                document.id === linkDocId ? { ...document, bot_ids: nextBotIds } : document
+            )));
             setLinkDocId(null);
-            await loadDocuments();
+            await loadDocuments(false);
         } catch (err) {
             console.error("[Knowledge] Link bots failed:", err);
             toast("error", t("kb.linkFailed"));
@@ -231,9 +766,12 @@ export default function KnowledgeBasePage() {
         setTagSaving(true);
         try {
             await documentsApi.updateTags(editTagDocId, orgId, editTags);
-            toast("success", t("kb.tagsSaved"));
+            setDocuments((current) => current.map((document) => (
+                document.id === editTagDocId ? { ...document, tags: editTags } : document
+            )));
+            setAllTags((current) => Array.from(new Set([...current, ...editTags])));
             setEditTagDocId(null);
-            await loadDocuments();
+            await loadDocuments(false);
             await loadTags();
         } catch (err) {
             console.error("[Knowledge] Save tags failed:", err);
@@ -250,10 +788,18 @@ export default function KnowledgeBasePage() {
         setRenameTagSaving(true);
         try {
             await documentsApi.renameTag(orgId, renameTag, newName);
-            toast("success", t("kb.renameTagSuccess"));
+            setDocuments((current) => current.map((document) => ({
+                ...document,
+                tags: Array.from(new Set(
+                    (document.tags ?? []).map((tag) => tag === renameTag ? newName : tag),
+                )),
+            })));
+            setAllTags((current) => Array.from(new Set(
+                current.map((tag) => tag === renameTag ? newName : tag),
+            )));
             if (selectedTag === renameTag) setSelectedTag(newName);
             setRenameTag(null);
-            await loadDocuments();
+            await loadDocuments(false);
             await loadTags();
         } catch {
             toast("error", t("kb.renameTagFailed"));
@@ -266,29 +812,118 @@ export default function KnowledgeBasePage() {
         loadDocuments();
         loadBots();
         loadTags();
-    }, [loadDocuments]);
+    }, [loadDocuments, loadBots, loadTags]);
+
+    const activeProcessingKey = documents
+        .filter((document) => document.status === "pending" || document.status === "processing")
+        .map((document) => document.id)
+        .sort()
+        .join(",");
+
+    useEffect(() => {
+        if (!isOrgAdmin || !orgId) {
+            setIngestionOverview(null);
+            setIngestionOverviewUnavailable(false);
+            return;
+        }
+        setIngestionOverview(null);
+        setIngestionOverviewUnavailable(false);
+        void loadIngestionOverview();
+        const refreshInterval = activeProcessingKey ? 10_000 : 30_000;
+        const interval = window.setInterval(() => {
+            void loadIngestionOverview();
+        }, refreshInterval);
+        return () => window.clearInterval(interval);
+    }, [activeProcessingKey, isOrgAdmin, loadIngestionOverview, orgId]);
+
+    // Background ingestion can outlive both the upload request and this page.
+    // Poll lightweight per-document status only while work is active. A full
+    // refresh happens once when a document reaches a terminal state so that
+    // storage size and other list-only metadata are reconciled.
+    useEffect(() => {
+        if (!orgId || !activeProcessingKey) return;
+
+        const documentIds = activeProcessingKey.split(",");
+        let cancelled = false;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        let consecutiveFailures = 0;
+
+        const schedule = (delayMs: number) => {
+            timer = setTimeout(poll, delayMs);
+        };
+
+        const poll = async () => {
+            const result = await documentsApi.getStatuses(documentIds, orgId)
+                .then((response) => response.data)
+                .catch(() => [] as DocumentProcessingStatus[]);
+            if (cancelled) return;
+            const snapshots = result;
+
+            if (snapshots.length > 0) {
+                consecutiveFailures = 0;
+                const snapshotsById = new Map(snapshots.map((snapshot) => [snapshot.id, snapshot]));
+                setDocuments((current) => current.map((document) => {
+                    const snapshot = snapshotsById.get(document.id);
+                    return snapshot ? mergeProcessingStatus(document, snapshot) : document;
+                }));
+            } else {
+                consecutiveFailures += 1;
+            }
+
+            const reachedTerminalState = snapshots.some(
+                (snapshot) => snapshot.status !== "pending" && snapshot.status !== "processing",
+            );
+            if (reachedTerminalState) {
+                await loadDocuments(false);
+                return;
+            }
+
+            if (!cancelled) {
+                const retryDelay = snapshots.length > 0
+                    ? PROCESSING_POLL_INTERVAL_MS
+                    : Math.min(
+                        PROCESSING_POLL_MAX_INTERVAL_MS,
+                        PROCESSING_POLL_INTERVAL_MS * (2 ** consecutiveFailures),
+                    );
+                schedule(retryDelay);
+            }
+        };
+
+        schedule(PROCESSING_POLL_INITIAL_DELAY_MS);
+        return () => {
+            cancelled = true;
+            if (timer) clearTimeout(timer);
+        };
+    }, [activeProcessingKey, loadDocuments, orgId]);
 
     // ── Upload handler ──────────────────────────────────────────
     const handleUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
         const file = e.target.files?.[0];
         if (!file || !orgId) return;
 
-        if (!file.type.includes("pdf")) {
+        if (!isSupportedDocumentFile(file)) {
             toast("error", t("kb.onlyPdfWarning"));
+            e.target.value = "";
+            return;
+        }
+        if (file.size > MAX_DOCUMENT_FILE_SIZE_BYTES) {
+            toast("error", t("kb.fileTooLarge"));
+            e.target.value = "";
             return;
         }
 
         setUploading(true);
         try {
             await documentsApi.upload(file, [], orgId);
-            await loadDocuments();
+            const refreshed = await loadDocuments(false);
+            if (!refreshed) toast("success", t("kb.uploadQueued"));
         } catch (err: unknown) {
             console.error("[Knowledge] Upload failed:", err);
-            const detail = (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail ?? "";
-            if (detail.includes("no extractable text")) {
+            const detail = getApiErrorDetail(err);
+            if (detail?.toLowerCase().includes("no extractable text")) {
                 toast("error", t("kb.scannedPdfError"));
             } else {
-                toast("error", t("kb.uploadFailed"));
+                toast("error", detail || t("kb.uploadFailed"), 8_000);
             }
         } finally {
             setUploading(false);
@@ -298,14 +933,47 @@ export default function KnowledgeBasePage() {
 
     // ── Delete handler ──────────────────────────────────────────
     const handleDelete = async (docId: string) => {
-        if (!orgId) return;
+        if (!orgId || deletingDocId) return;
+        setDeletingDocId(docId);
         try {
             await documentsApi.delete(docId, orgId);
             setDeleteConfirm(null);
-            await loadDocuments();
+            setDocuments((current) => current.filter((document) => document.id !== docId));
         } catch (err) {
             console.error("[Knowledge] Delete failed:", err);
             toast("error", t("kb.deleteFailed"));
+        } finally {
+            setDeletingDocId(null);
+        }
+    };
+
+    const handleRetry = async (docId: string) => {
+        if (!orgId || retryingDocIds.has(docId)) return;
+        setRetryingDocIds((current) => new Set(current).add(docId));
+        try {
+            const response = await documentsApi.retry(docId, orgId);
+            setDocuments((current) => current.map((document) => (
+                document.id === docId
+                    ? {
+                        ...document,
+                        status: response.data.status,
+                        processing_stage: response.data.processing_stage ?? "queued",
+                        progress_percent: response.data.progress_percent ?? 0,
+                        error_code: null,
+                        error_message: null,
+                    }
+                    : document
+            )));
+            await loadDocuments(false);
+        } catch (err: unknown) {
+            console.error("[Knowledge] Retry failed:", err);
+            toast("error", getApiErrorDetail(err) || t("kb.retryFailed"), 8_000);
+        } finally {
+            setRetryingDocIds((current) => {
+                const next = new Set(current);
+                next.delete(docId);
+                return next;
+            });
         }
     };
 
@@ -315,23 +983,29 @@ export default function KnowledgeBasePage() {
     const handleDrop = async (e: React.DragEvent) => {
         e.preventDefault();
         setDragOver(false);
+        if (uploading) return;
         const file = e.dataTransfer.files?.[0];
         if (!file || !orgId) return;
-        if (!file.type.includes("pdf")) {
+        if (!isSupportedDocumentFile(file)) {
             toast("warning", t("kb.onlyPdfWarning"));
+            return;
+        }
+        if (file.size > MAX_DOCUMENT_FILE_SIZE_BYTES) {
+            toast("error", t("kb.fileTooLarge"));
             return;
         }
         setUploading(true);
         try {
             await documentsApi.upload(file, [], orgId);
-            await loadDocuments();
+            const refreshed = await loadDocuments(false);
+            if (!refreshed) toast("success", t("kb.uploadQueued"));
         } catch (err: unknown) {
             console.error("[Knowledge] Drop upload failed:", err);
-            const detail = (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail ?? "";
-            if (detail.includes("no extractable text")) {
+            const detail = getApiErrorDetail(err);
+            if (detail?.toLowerCase().includes("no extractable text")) {
                 toast("error", t("kb.scannedPdfError"));
             } else {
-                toast("error", t("kb.uploadFailedShort"));
+                toast("error", detail || t("kb.uploadFailedShort"), 8_000);
             }
         } finally {
             setUploading(false);
@@ -339,226 +1013,340 @@ export default function KnowledgeBasePage() {
     };
 
     // ── Filtered list ───────────────────────────────────────────
-    const filtered = documents.filter((d) => {
-        const matchesSearch = (d.name ?? "").toLowerCase().includes(searchQuery.toLowerCase());
-        const matchesTag = !selectedTag || (d.tags ?? []).includes(selectedTag);
-        return matchesSearch && matchesTag;
-    });
+    const statusCounts = {
+        all: documents.length,
+        ready: documents.filter((document) => document.status === "ready").length,
+        processing: documents.filter((document) => document.status === "pending" || document.status === "processing").length,
+        error: documents.filter((document) => document.status === "error").length,
+    };
+    const botNameById = new Map(bots.map((bot) => [bot.id, bot.name]));
+    const normalizedSearch = searchQuery.trim().toLocaleLowerCase(locale === "th" ? "th" : "en");
+    const filtered = documents
+        .filter((document) => {
+            const linkedBotNames = (document.bot_ids ?? [])
+                .map((botId) => botNameById.get(botId) ?? "")
+                .filter(Boolean);
+            const searchableText = [
+                document.name,
+                document.uploader_name ?? "",
+                ...(document.tags ?? []),
+                ...linkedBotNames,
+            ].join(" ").toLocaleLowerCase(locale === "th" ? "th" : "en");
+            const matchesSearch = !normalizedSearch || searchableText.includes(normalizedSearch);
+            const matchesTag = !selectedTag || (document.tags ?? []).includes(selectedTag);
+            const matchesStatus = statusFilter === "all"
+                || document.status === statusFilter
+                || (statusFilter === "processing" && document.status === "pending");
+            return matchesSearch && matchesTag && matchesStatus;
+        })
+        .sort((a, b) => {
+            if (sortOrder === "oldest") return new Date(a.created_at).getTime() - new Date(b.created_at).getTime();
+            if (sortOrder === "name") return a.name.localeCompare(b.name, locale === "th" ? "th" : "en", { sensitivity: "base" });
+            if (sortOrder === "status") {
+                const priority = { error: 0, processing: 1, pending: 2, ready: 3 };
+                return priority[a.status] - priority[b.status];
+            }
+            return new Date(b.created_at).getTime() - new Date(a.created_at).getTime();
+        });
+    const hasActiveFilters = Boolean(normalizedSearch || selectedTag || statusFilter !== "all");
+
+    const clearFilters = () => {
+        setSearchQuery("");
+        setSelectedTag(null);
+        setStatusFilter("all");
+    };
 
     // ── Render ───────────────────────────────────────────────────
     return (
-        <div className="animate-fade-in">
-            {/* Header */}
-            <div className="flex items-center justify-between mb-6">
-                <h1 className="text-2xl font-bold text-steel-900">{t("kb.title")}</h1>
-                <button
-                    onClick={() => fileInputRef.current?.click()}
-                    disabled={uploading}
-                    className="inline-flex items-center gap-1.5 bg-brand-400 text-steel-900 px-5 py-2.5 rounded-full text-sm font-bold hover:bg-brand-500 transition-colors cursor-pointer disabled:opacity-50 shadow-sm"
-                >
-                    <PlusIcon />
-                    {uploading ? t("kb.uploading") : t("kb.addCollection")}
-                </button>
+        <main
+            className={`knowledge-index ${dragOver ? "knowledge-index--dragging" : ""}`}
+            aria-hidden={editTagDocId || linkDocId || previewDocId ? true : undefined}
+            inert={Boolean(editTagDocId || linkDocId || previewDocId)}
+            onDragOver={(event) => {
+                event.preventDefault();
+                if (!uploading && isOrgAdmin) setDragOver(true);
+            }}
+            onDragLeave={(event) => {
+                if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDragOver(false);
+            }}
+            onDrop={isOrgAdmin ? handleDrop : undefined}
+        >
+            <header className="knowledge-hero">
+                <div className="knowledge-hero__copy">
+                    <h1>{t("kb.title")}</h1>
+                    <p>{t("kb.libraryLead")}</p>
+                </div>
+                {isOrgAdmin && (
+                    <div className="knowledge-upload">
+                        <button
+                            type="button"
+                            onClick={() => fileInputRef.current?.click()}
+                            disabled={uploading}
+                            className="knowledge-primary-action"
+                        >
+                            {uploading ? <span className="knowledge-spinner" aria-hidden="true" /> : <PlusIcon />}
+                            {uploading ? t("kb.uploading") : t("kb.addCollection")}
+                        </button>
+                        <p>{t("kb.pdfOnlyNotice")}</p>
+                    </div>
+                )}
                 <input
                     ref={fileInputRef}
                     type="file"
-                    accept=".pdf"
-                    className="hidden"
+                    accept=".pdf,application/pdf"
+                    className="knowledge-visually-hidden"
                     onChange={handleUpload}
+                    tabIndex={-1}
                 />
-            </div>
+            </header>
 
-            {/* PDF Only Notice */}
-            <div className="flex items-center gap-2 mb-4 px-4 py-2.5 bg-brand-50 border border-brand-100 rounded-xl">
-                <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="w-4 h-4 text-brand-500 shrink-0">
-                    <path fillRule="evenodd" d="M18 10a8 8 0 1 1-16 0 8 8 0 0 1 16 0Zm-7-4a1 1 0 1 1-2 0 1 1 0 0 1 2 0ZM9 9a.75.75 0 0 0 0 1.5h.253a.25.25 0 0 1 .244.304l-.459 2.066A1.75 1.75 0 0 0 10.747 15H11a.75.75 0 0 0 0-1.5h-.253a.25.25 0 0 1-.244-.304l.459-2.066A1.75 1.75 0 0 0 9.253 9H9Z" clipRule="evenodd" />
-                </svg>
-                <span className="text-xs text-brand-700 font-medium">{t("kb.pdfOnlyNotice")}</span>
-            </div>
+            <dl className="knowledge-summary" aria-label={t("kb.summaryLabel")} aria-busy={loading}>
+                {([
+                    ["all", "kb.summaryTotal"],
+                    ["ready", "kb.summaryReady"],
+                    ["processing", "kb.summaryProcessing"],
+                    ["error", "kb.summaryAttention"],
+                ] as const).map(([status, labelKey]) => (
+                    <div key={status} className={`knowledge-summary__item knowledge-summary__item--${status}`}>
+                        <dt><span aria-hidden="true" />{t(labelKey)}</dt>
+                        <dd>{loading || loadError ? "—" : statusCounts[status]}</dd>
+                    </div>
+                ))}
+            </dl>
 
-            {/* Search + Tag Filter */}
-            <div className="flex items-center gap-3 mb-6 flex-wrap">
-                <div className="relative flex-1 min-w-[200px] max-w-md">
-                    <span className="absolute left-3 top-1/2 -translate-y-1/2 text-steel-400">
-                        <SearchIcon />
-                    </span>
-                    <input
-                        type="text"
-                        placeholder={t("kb.searchPlaceholder")}
-                        value={searchQuery}
-                        onChange={(e) => setSearchQuery(e.target.value)}
-                        className="w-full pl-10 pr-4 py-2.5 bg-white border border-steel-200 rounded-xl text-sm text-steel-800 placeholder:text-steel-400 focus:outline-none focus:border-brand-400 focus:ring-2 focus:ring-brand-100 transition-all"
-                    />
-                </div>
-                {allTags.length > 0 && (
-                    <div className="flex items-center gap-1.5 flex-wrap">
-                        <button
-                            onClick={() => setSelectedTag(null)}
-                            className={`px-3 py-1.5 rounded-full text-xs font-medium transition-colors cursor-pointer ${
-                                !selectedTag
-                                    ? "bg-brand-400 text-steel-900"
-                                    : "bg-steel-100 text-steel-600 hover:bg-steel-200"
-                            }`}
-                        >
-                            {t("kb.allTags")}
-                        </button>
-                        {allTags.map((tag) => (
-                            renameTag === tag ? (
-                                <div key={tag} className="inline-flex items-center gap-1">
-                                    <input
-                                        type="text"
-                                        value={renameTagInput}
-                                        onChange={(e) => setRenameTagInput(e.target.value)}
-                                        onKeyDown={(e) => {
-                                            if (e.key === "Enter") { e.preventDefault(); handleRenameTag(); }
-                                            if (e.key === "Escape") setRenameTag(null);
-                                        }}
-                                        autoFocus
-                                        disabled={renameTagSaving}
-                                        className="px-2 py-1 border border-brand-400 rounded-full text-xs w-28 focus:outline-none focus:ring-2 focus:ring-brand-100"
-                                        placeholder={t("kb.renameTagPlaceholder")}
-                                    />
-                                    <button onClick={handleRenameTag} disabled={renameTagSaving} className="text-brand-600 hover:text-brand-800 cursor-pointer">
-                                        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="w-4 h-4">
-                                            <path fillRule="evenodd" d="M16.704 4.153a.75.75 0 0 1 .143 1.052l-8 10.5a.75.75 0 0 1-1.127.075l-4.5-4.5a.75.75 0 0 1 1.06-1.06l3.894 3.893 7.48-9.817a.75.75 0 0 1 1.05-.143Z" clipRule="evenodd" />
-                                        </svg>
-                                    </button>
-                                    <button onClick={() => setRenameTag(null)} className="text-steel-400 hover:text-steel-600 cursor-pointer">
-                                        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="w-4 h-4">
-                                            <path d="M6.28 5.22a.75.75 0 0 0-1.06 1.06L8.94 10l-3.72 3.72a.75.75 0 1 0 1.06 1.06L10 11.06l3.72 3.72a.75.75 0 1 0 1.06-1.06L11.06 10l3.72-3.72a.75.75 0 0 0-1.06-1.06L10 8.94 6.28 5.22Z" />
-                                        </svg>
-                                    </button>
-                                </div>
-                            ) : (
-                                <div key={tag} className="inline-flex items-center group">
-                                    <button
-                                        onClick={() => setSelectedTag(selectedTag === tag ? null : tag)}
-                                        className={`px-3 py-1.5 rounded-full text-xs font-medium transition-colors cursor-pointer ${
-                                            selectedTag === tag
-                                                ? "bg-brand-400 text-steel-900"
-                                                : "bg-steel-100 text-steel-600 hover:bg-steel-200"
-                                        } ${isOrgAdmin ? "rounded-r-none" : ""}`}
-                                    >
-                                        {tag}
-                                    </button>
-                                    {isOrgAdmin && (
-                                        <button
-                                            onClick={() => { setRenameTag(tag); setRenameTagInput(tag); }}
-                                            className={`px-1 py-1.5 rounded-r-full text-xs opacity-0 group-hover:opacity-100 transition-opacity cursor-pointer ${
-                                                selectedTag === tag
-                                                    ? "bg-brand-400 text-steel-700 hover:text-steel-900"
-                                                    : "bg-steel-100 text-steel-400 hover:text-steel-600"
-                                            }`}
-                                            title={t("kb.renameTag")}
-                                        >
-                                            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor" className="w-3 h-3">
-                                                <path d="M13.488 2.513a1.75 1.75 0 0 0-2.475 0L6.75 6.774a2.75 2.75 0 0 0-.596.892l-.848 2.047a.75.75 0 0 0 .98.98l2.047-.848a2.75 2.75 0 0 0 .892-.596l4.261-4.262a1.75 1.75 0 0 0 0-2.474Z" />
-                                                <path d="M4.75 3.5c-.69 0-1.25.56-1.25 1.25v6.5c0 .69.56 1.25 1.25 1.25h6.5c.69 0 1.25-.56 1.25-1.25V9A.75.75 0 0 1 14 9v2.25A2.75 2.75 0 0 1 11.25 14h-6.5A2.75 2.75 0 0 1 2 11.25v-6.5A2.75 2.75 0 0 1 4.75 2H7a.75.75 0 0 1 0 1.5H4.75Z" />
-                                            </svg>
-                                        </button>
-                                    )}
-                                </div>
-                            )
+            {isOrgAdmin && (
+                <IngestionOperationsPanel
+                    overview={ingestionOverview}
+                    unavailable={ingestionOverviewUnavailable}
+                    t={t}
+                />
+            )}
+
+            <section className="knowledge-discovery" aria-label={t("kb.discoveryLabel")}>
+                <div className="knowledge-discovery__primary">
+                    <label className="knowledge-search">
+                        <span className="knowledge-visually-hidden">{t("kb.searchLabel")}</span>
+                        <span className="knowledge-search__icon" aria-hidden="true"><SearchIcon /></span>
+                        <input
+                            type="search"
+                            placeholder={t("kb.searchPlaceholder")}
+                            value={searchQuery}
+                            onChange={(event) => setSearchQuery(event.target.value)}
+                        />
+                    </label>
+                    <div className="knowledge-status-filter" role="group" aria-label={t("kb.filterStatusLabel")}>
+                        {(["all", "ready", "processing", "error"] as KnowledgeStatusFilter[]).map((status) => (
+                            <button
+                                key={status}
+                                type="button"
+                                className={statusFilter === status ? "is-active" : ""}
+                                aria-pressed={statusFilter === status}
+                                onClick={() => setStatusFilter(status)}
+                            >
+                                <span>{t(`kb.filterStatus.${status}`)}</span>
+                                <strong>{loading || loadError ? "—" : statusCounts[status]}</strong>
+                            </button>
                         ))}
                     </div>
+                </div>
+
+                <div className="knowledge-discovery__secondary">
+                    <label className="knowledge-select-field">
+                        <span>{t("kb.filterByTag")}</span>
+                        <select value={selectedTag ?? ""} onChange={(event) => setSelectedTag(event.target.value || null)}>
+                            <option value="">{t("kb.allTags")}</option>
+                            {allTags.map((tag) => <option key={tag} value={tag}>{tag}</option>)}
+                        </select>
+                    </label>
+                    <label className="knowledge-select-field">
+                        <span>{t("kb.sortLabel")}</span>
+                        <select value={sortOrder} onChange={(event) => setSortOrder(event.target.value as KnowledgeSort)}>
+                            <option value="newest">{t("kb.sortNewest")}</option>
+                            <option value="oldest">{t("kb.sortOldest")}</option>
+                            <option value="name">{t("kb.sortName")}</option>
+                            <option value="status">{t("kb.sortStatus")}</option>
+                        </select>
+                    </label>
+                    {isOrgAdmin && allTags.length > 0 && (
+                        <button
+                            type="button"
+                            className="knowledge-secondary-action"
+                            aria-expanded={tagManagerOpen}
+                            aria-controls="knowledge-tag-manager"
+                            onClick={() => setTagManagerOpen((open) => !open)}
+                        >
+                            <TagIcon />
+                            {t("kb.manageTags")}
+                        </button>
+                    )}
+                    {hasActiveFilters && (
+                        <button type="button" className="knowledge-clear-action" onClick={clearFilters}>
+                            {t("kb.clearFilters")}
+                        </button>
+                    )}
+                </div>
+
+                {tagManagerOpen && isOrgAdmin && (
+                    <div id="knowledge-tag-manager" className="knowledge-tag-manager">
+                        <div>
+                            <h2>{t("kb.manageTags")}</h2>
+                            <p>{t("kb.manageTagsDesc")}</p>
+                        </div>
+                        <ul>
+                            {allTags.map((tag) => (
+                                <li key={tag}>
+                                    {renameTag === tag ? (
+                                        <div className="knowledge-tag-manager__edit">
+                                            <label>
+                                                <span className="knowledge-visually-hidden">{t("kb.renameTag")}</span>
+                                                <input
+                                                    type="text"
+                                                    value={renameTagInput}
+                                                    maxLength={MAX_TAG_LENGTH}
+                                                    onChange={(event) => setRenameTagInput(event.target.value)}
+                                                    onKeyDown={(event) => {
+                                                        if (event.key === "Enter") { event.preventDefault(); handleRenameTag(); }
+                                                        if (event.key === "Escape") setRenameTag(null);
+                                                    }}
+                                                    autoFocus
+                                                    disabled={renameTagSaving}
+                                                    placeholder={t("kb.renameTagPlaceholder")}
+                                                />
+                                            </label>
+                                            <button type="button" onClick={handleRenameTag} disabled={renameTagSaving}>{t("common.save")}</button>
+                                            <button type="button" onClick={() => setRenameTag(null)} disabled={renameTagSaving}>{t("common.cancel")}</button>
+                                        </div>
+                                    ) : (
+                                        <>
+                                            <span>{tag}</span>
+                                            <button
+                                                ref={deleteConfirmButtonRef}
+                                                type="button"
+                                                onClick={() => { setRenameTag(tag); setRenameTagInput(tag); }}
+                                                aria-label={`${t("kb.renameTag")}: ${tag}`}
+                                            >
+                                                {t("kb.renameTag")}
+                                            </button>
+                                        </>
+                                    )}
+                                </li>
+                            ))}
+                        </ul>
+                    </div>
                 )}
-            </div>
+            </section>
+
+            <section className="knowledge-library" aria-labelledby="knowledge-library-heading">
+                <div className="knowledge-library__head">
+                    <div>
+                        <h2 id="knowledge-library-heading">{t("kb.libraryTitle")}</h2>
+                        <p aria-live="polite">
+                            {loading
+                                ? t("kb.loadingDocuments")
+                                : loadError
+                                    ? t("kb.loadFailedTitle")
+                                    : t("kb.resultsCount")
+                                        .replace("{shown}", String(filtered.length))
+                                        .replace("{total}", String(documents.length))}
+                        </p>
+                    </div>
+                    {selectedTag && <span className="knowledge-active-filter"><TagIcon />{selectedTag}</span>}
+                </div>
 
             {/* Loading */}
             {loading && (
-                <div className="flex items-center justify-center py-20">
-                    <div className="flex items-center gap-3 text-steel-400">
-                        <svg className="w-5 h-5 animate-spin" viewBox="0 0 24 24" fill="none">
-                            <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
-                            <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
-                        </svg>
-                        <span className="text-sm">{t("common.loading")}</span>
-                    </div>
+                <div className="knowledge-skeleton" role="status" aria-live="polite">
+                    <span className="knowledge-visually-hidden">{t("kb.loadingDocuments")}</span>
+                    {[0, 1, 2].map((row) => (
+                        <div key={row} className="knowledge-skeleton__row" aria-hidden="true">
+                            <span />
+                            <span />
+                            <span />
+                        </div>
+                    ))}
+                </div>
+            )}
+
+            {!loading && loadError && (
+                <div className="knowledge-load-error" role="alert">
+                    <h3>{t("kb.loadFailedTitle")}</h3>
+                    <p>{t("kb.loadFailedDesc")}</p>
+                    <button type="button" className="knowledge-secondary-action" onClick={() => loadDocuments()}>
+                        {t("kb.reload")}
+                    </button>
                 </div>
             )}
 
             {/* Empty State */}
-            {!loading && filtered.length === 0 && (
-                <div
-                    onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
-                    onDragLeave={() => setDragOver(false)}
-                    onDrop={handleDrop}
-                    className={`flex flex-col items-center justify-center py-20 border-2 border-dashed rounded-2xl transition-colors ${
-                        dragOver ? "border-brand-400 bg-brand-50" : "border-steel-200 bg-white"
-                    }`}
-                >
-                    <UploadCloudIcon />
-                    <p className="text-sm text-steel-500 mt-4 mb-1 font-medium">
-                        {searchQuery ? t("kb.noResults") : t("kb.empty")}
-                    </p>
-                    <p className="text-xs text-steel-400">
-                        {searchQuery ? t("kb.tryOther") : t("kb.dragDrop")}
-                    </p>
-                    {!searchQuery && (
-                        <button
-                            onClick={() => fileInputRef.current?.click()}
-                            className="mt-4 text-sm text-brand-600 hover:text-brand-700 font-medium cursor-pointer"
-                        >
-                            {t("kb.selectFile")}
+            {!loading && !loadError && filtered.length === 0 && (
+                <div className="knowledge-empty">
+                    <div className="knowledge-empty__icon" aria-hidden="true"><UploadCloudIcon /></div>
+                    <h3>{hasActiveFilters ? t("kb.noResults") : t("kb.empty")}</h3>
+                    <p>{hasActiveFilters ? t("kb.noResultsDesc") : t("kb.noDocumentsDesc")}</p>
+                    {hasActiveFilters ? (
+                        <button type="button" className="knowledge-secondary-action" onClick={clearFilters}>
+                            {t("kb.clearFilters")}
                         </button>
-                    )}
+                    ) : isOrgAdmin ? (
+                        <button
+                            type="button"
+                            onClick={() => fileInputRef.current?.click()}
+                            className="knowledge-primary-action"
+                        >
+                            <PlusIcon />
+                            {t("kb.uploadFirst")}
+                        </button>
+                    ) : null}
                 </div>
             )}
 
             {/* Document Cards */}
-            {!loading && filtered.length > 0 && (
-                <div
-                    onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
-                    onDragLeave={() => setDragOver(false)}
-                    onDrop={handleDrop}
-                    className="space-y-3"
-                >
+            {!loading && !loadError && filtered.length > 0 && (
+                <div className="knowledge-document-index">
                     {filtered.map((doc) => (
                         <div
                             key={doc.id}
-                            className="group bg-white rounded-2xl border border-dashed border-steel-200 hover:border-brand-400 hover:shadow-md hover:shadow-brand-100/30 transition-all duration-200 p-5"
+                            className={`knowledge-document-row knowledge-document-row--${doc.status}`}
                         >
-                            <div className="flex items-start justify-between">
-                                <div className="flex items-start gap-3 flex-1 min-w-0">
-                                    <div className="w-9 h-9 rounded-xl bg-steel-50 flex items-center justify-center text-steel-400 shrink-0 mt-0.5">
-                                        <DocumentIcon />
+                            <article className="knowledge-document">
+                                <div className="knowledge-document__body">
+                                    <div className="knowledge-document__icon" aria-hidden="true">
+                                        {doc.mime_type?.startsWith("image/") ? <ImageIcon /> : <DocumentIcon />}
                                     </div>
-                                    <div className="flex-1 min-w-0">
-                                        <button
-                                            onClick={() => doc.file_path ? setPreviewDocId(doc.id) : undefined}
-                                            className={`text-sm font-bold truncate block max-w-full text-left ${doc.file_path ? "text-brand-700 hover:text-brand-800 hover:underline cursor-pointer" : "text-steel-900"}`}
-                                            title={doc.file_path ? t("kb.preview") : undefined}
-                                        >
-                                            {doc.name}
-                                        </button>
-                                        <p className="text-xs text-steel-400 mt-1 line-clamp-2">
-                                            {doc.mime_type || "PDF Document"}
-                                            {doc.storage_bytes
-                                                ? ` · ${(doc.storage_bytes / 1024).toFixed(0)} KB`
-                                                : doc.file_size_bytes
-                                                    ? ` · ${(doc.file_size_bytes / 1024).toFixed(0)} KB`
-                                                    : ""}
-                                            {doc.uploader_name && (
-                                                <> · {t("kb.uploadedBy")} {doc.uploader_name}</>
-                                            )}
+                                    <div className="knowledge-document__content">
+                                        {doc.file_path ? (
+                                            <button type="button" onClick={() => setPreviewDocId(doc.id)} className="knowledge-document__name">
+                                                {doc.name}
+                                            </button>
+                                        ) : (
+                                            <h3 className="knowledge-document__name knowledge-document__name--static">{doc.name}</h3>
+                                        )}
+                                        <p className="knowledge-document__meta">
+                                            {[getDocumentType(doc), formatFileSize(doc.file_size_bytes ?? doc.storage_bytes, locale), doc.page_count ? t("kb.pageCount").replace("{n}", String(doc.page_count)) : null]
+                                                .filter(Boolean)
+                                                .join(" · ")}
+                                            <span>{t("kb.uploadedBy")} {doc.uploader_name || t("kb.uploaderUnknown")}</span>
                                         </p>
-                                        <div className="flex items-center gap-3 mt-2 flex-wrap">
+                                        <div className="knowledge-document__details">
                                             <StatusBadge status={doc.status} t={t} />
-                                            <span className="text-[11px] text-steel-400">
-                                                {t("kb.uploadedAt")} {formatDate(doc.created_at)}
+                                            <span className="knowledge-document__date">
+                                                {t("kb.uploadedAt")} <time dateTime={doc.created_at}>{formatDate(doc.created_at, locale)}</time>
                                             </span>
                                             {/* Tags */}
                                             {(doc.tags ?? []).length > 0 && (
-                                                <div className="flex items-center gap-1 flex-wrap">
-                                                    {(doc.tags ?? []).map((tag) => (
+                                                <div className="knowledge-document__tags" role="group" aria-label={t("kb.tags")}>
+                                                    {(doc.tags ?? []).slice(0, 3).map((tag) => (
                                                         <span
                                                             key={tag}
-                                                            className="inline-flex items-center gap-1 text-[11px] text-steel-600 bg-steel-50 border border-steel-200 px-2 py-0.5 rounded-full"
+                                                            className="knowledge-document__tag"
                                                         >
                                                             <TagIcon />
                                                             {tag}
                                                         </span>
                                                     ))}
+                                                    {(doc.tags ?? []).length > 3 && (
+                                                        <span className="knowledge-document__more">+{(doc.tags ?? []).length - 3}</span>
+                                                    )}
                                                 </div>
                                             )}
                                             {/* Linked bots (skip deleted bots) */}
@@ -568,19 +1356,19 @@ export default function KnowledgeBasePage() {
                                                     .filter((x) => x.bot);
                                                 if (validBots.length === 0) return null;
                                                 return (
-                                                    <div className="flex items-center gap-1 flex-wrap">
+                                                    <div className="knowledge-document__bots" role="group" aria-label={t("kb.linkBots")}>
                                                         {validBots.slice(0, 3).map(({ bid, bot }) => (
                                                             <span
                                                                 key={bid}
-                                                                className="inline-flex items-center gap-1 text-[11px] text-brand-700 bg-brand-50 border border-brand-100 px-2 py-0.5 rounded-full"
+                                                                className="knowledge-document__bot"
                                                                 title={bot!.name}
                                                             >
-                                                                <span className="w-1.5 h-1.5 bg-brand-400 rounded-full" />
-                                                                {bot!.name}
+                                                                <span aria-hidden="true" />
+                                                                <span className="knowledge-document__bot-name">{bot!.name}</span>
                                                             </span>
                                                         ))}
                                                         {validBots.length > 3 && (
-                                                            <span className="text-[11px] text-steel-400">
+                                                            <span className="knowledge-document__more">
                                                                 +{validBots.length - 3}
                                                             </span>
                                                         )}
@@ -588,17 +1376,32 @@ export default function KnowledgeBasePage() {
                                                 );
                                             })()}
                                         </div>
+                                        <ProcessingDetails
+                                            doc={doc}
+                                            t={t}
+                                            onRetry={isOrgAdmin && doc.status === "error" && doc.retryable !== false
+                                                ? () => handleRetry(doc.id)
+                                                : undefined}
+                                            retrying={retryingDocIds.has(doc.id)}
+                                        />
                                     </div>
                                 </div>
 
                                 {/* Action Buttons */}
-                                <div className="shrink-0 ml-3 flex items-center gap-1">
+                                <div className="knowledge-document__actions" role="group" aria-label={t("kb.actionsFor").replace("{name}", doc.name)}>
+                                    {doc.file_path && (
+                                        <button type="button" className="knowledge-preview-action" onClick={() => setPreviewDocId(doc.id)}>
+                                            <PreviewIcon />
+                                            <span>{t("kb.preview")}</span>
+                                        </button>
+                                    )}
                                     {/* Edit Tags — Org Admin only */}
                                     {isOrgAdmin && (
                                         <button
+                                            type="button"
                                             onClick={() => openTagModal(doc)}
-                                            className="opacity-0 group-hover:opacity-100 text-steel-300 hover:text-brand-500 transition-all cursor-pointer p-1"
-                                            title={t("kb.editTags")}
+                                            className="knowledge-icon-action"
+                                            aria-label={`${t("kb.editTags")}: ${doc.name}`}
                                         >
                                             <TagIcon />
                                         </button>
@@ -607,9 +1410,10 @@ export default function KnowledgeBasePage() {
                                     {/* Link Bots — Org Admin only */}
                                     {isOrgAdmin && (
                                         <button
+                                            type="button"
                                             onClick={() => openLinkModal(doc)}
-                                            className="opacity-0 group-hover:opacity-100 text-steel-300 hover:text-brand-500 transition-all cursor-pointer p-1"
-                                            title={t("kb.linkBots")}
+                                            className="knowledge-icon-action"
+                                            aria-label={`${t("kb.linkBots")}: ${doc.name}`}
                                         >
                                             <LinkIcon />
                                         </button>
@@ -618,74 +1422,94 @@ export default function KnowledgeBasePage() {
                                     {/* Download — Org Admin only */}
                                     {isOrgAdmin && doc.file_path && (
                                         <button
+                                            type="button"
                                             onClick={async () => {
+                                                const downloadWindow = window.open("", "_blank");
                                                 try {
                                                     const res = await documentsApi.getPreviewUrl(doc.id, orgId, true);
-                                                    window.open(res.data.url, "_blank");
+                                                    if (downloadWindow) {
+                                                        downloadWindow.opener = null;
+                                                        downloadWindow.location.href = res.data.url;
+                                                    } else {
+                                                        window.location.assign(res.data.url);
+                                                    }
                                                 } catch {
+                                                    downloadWindow?.close();
                                                     toast("error", t("kb.previewFailed"));
                                                 }
                                             }}
-                                            className="opacity-0 group-hover:opacity-100 text-steel-300 hover:text-brand-500 transition-all cursor-pointer p-1"
-                                            title={t("kb.download")}
+                                            className="knowledge-icon-action"
+                                            aria-label={`${t("kb.download")}: ${doc.name}`}
                                         >
-                                            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="w-4 h-4">
-                                                <path d="M10.75 2.75a.75.75 0 0 0-1.5 0v8.614L6.295 8.235a.75.75 0 1 0-1.09 1.03l4.25 4.5a.75.75 0 0 0 1.09 0l4.25-4.5a.75.75 0 0 0-1.09-1.03l-2.955 3.129V2.75Z" />
-                                                <path d="M3.5 12.75a.75.75 0 0 0-1.5 0v2.5A2.75 2.75 0 0 0 4.75 18h10.5A2.75 2.75 0 0 0 18 15.25v-2.5a.75.75 0 0 0-1.5 0v2.5c0 .69-.56 1.25-1.25 1.25H4.75c-.69 0-1.25-.56-1.25-1.25v-2.5Z" />
-                                            </svg>
+                                            <DownloadIcon />
                                         </button>
                                     )}
 
                                     {/* Delete */}
-                                    {deleteConfirm === doc.id ? (
-                                        <div className="flex items-center gap-2">
+                                    {isOrgAdmin && (deleteConfirm === doc.id ? (
+                                        <div className="knowledge-delete-confirm" role="alert">
+                                            <p>{t("kb.deleteConfirm").replace("{name}", doc.name)}</p>
+                                            <div>
                                             <button
+                                                type="button"
                                                 onClick={() => handleDelete(doc.id)}
-                                                className="text-xs text-red-600 font-medium hover:text-red-700 cursor-pointer"
+                                                className="knowledge-danger-action"
+                                                disabled={deletingDocId === doc.id}
                                             >
-                                                {t("common.confirmDelete")}
+                                                {deletingDocId === doc.id ? t("kb.deleting") : t("common.confirmDelete")}
                                             </button>
                                             <button
-                                                onClick={() => setDeleteConfirm(null)}
-                                                className="text-xs text-steel-400 hover:text-steel-600 cursor-pointer"
+                                                type="button"
+                                                onClick={() => {
+                                                    restoreDeleteFocusRef.current = true;
+                                                    setDeleteConfirm(null);
+                                                }}
+                                                className="knowledge-secondary-action"
+                                                disabled={deletingDocId === doc.id}
                                             >
                                                 {t("common.cancel")}
                                             </button>
+                                            </div>
                                         </div>
                                     ) : (
                                         <button
-                                            onClick={() => setDeleteConfirm(doc.id)}
-                                            className="opacity-0 group-hover:opacity-100 text-steel-300 hover:text-red-500 transition-all cursor-pointer p-1"
-                                            title={t("kb.deleteDoc")}
+                                            ref={deleteTriggerIdRef.current === doc.id ? deleteTriggerRef : undefined}
+                                            type="button"
+                                            onClick={(event) => {
+                                                deleteTriggerIdRef.current = doc.id;
+                                                deleteTriggerRef.current = event.currentTarget;
+                                                setDeleteConfirm(doc.id);
+                                            }}
+                                            className="knowledge-icon-action knowledge-icon-action--danger"
+                                            aria-label={`${t("kb.deleteDoc")}: ${doc.name}`}
                                         >
                                             <TrashIcon />
                                         </button>
-                                    )}
+                                    ))}
                                 </div>
-                            </div>
+                            </article>
                         </div>
                     ))}
 
-                    {/* Drop zone indicator */}
-                    {dragOver && (
-                        <div className="flex items-center justify-center py-8 border-2 border-dashed border-brand-400 rounded-2xl bg-brand-50 transition-colors">
-                            <p className="text-sm text-brand-600 font-medium">{t("kb.dropHere")}</p>
-                        </div>
-                    )}
                 </div>
             )}
 
+            {dragOver && isOrgAdmin && (
+                <div className="knowledge-drop-notice" role="status" aria-live="polite">
+                    <UploadCloudIcon />
+                    <p>{t("kb.dropHere")}</p>
+                </div>
+            )}
+            </section>
+
             {/* Upload progress — floating toast (top-right, non-blocking) */}
             {uploading && createPortal(
-                <div className="fixed top-20 right-6 z-[60] animate-fade-in pointer-events-none">
-                    <div className="bg-white rounded-xl shadow-lg border-2 border-brand-300 px-4 py-3 flex items-center gap-3 max-w-sm">
-                        <svg className="w-5 h-5 animate-spin text-brand-500 shrink-0" viewBox="0 0 24 24" fill="none">
-                            <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
-                            <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
-                        </svg>
-                        <div className="min-w-0">
-                            <p className="text-sm font-medium text-steel-800 truncate">{t("kb.uploadProcessing")}</p>
-                            <p className="text-[11px] text-steel-400 truncate">{t("kb.uploadProcessingNote")}</p>
+                <div className="knowledge-upload-status" role="status" aria-live="polite">
+                    <div>
+                        <span className="knowledge-spinner" aria-hidden="true" />
+                        <div>
+                            <p>{t("kb.uploadSending")}</p>
+                            <span>{t("kb.uploadSendingNote")}</span>
                         </div>
                     </div>
                 </div>,
@@ -695,31 +1519,43 @@ export default function KnowledgeBasePage() {
             {/* Edit Tags Modal */}
             {editTagDocId && createPortal(
                 <div
-                    className="fixed inset-0 flex items-center justify-center z-50 p-4"
+                    className="knowledge-modal-backdrop"
                     onClick={() => !tagSaving && setEditTagDocId(null)}
                 >
                     <div
-                        className="bg-white rounded-2xl shadow-2xl w-full max-w-md flex flex-col overflow-hidden"
+                        ref={tagDialogRef}
+                        className="knowledge-modal"
                         onClick={(e) => e.stopPropagation()}
+                        role="dialog"
+                        aria-modal="true"
+                        aria-labelledby="knowledge-edit-tags-title"
                     >
-                        <div className="px-6 py-4 border-b border-steel-100">
-                            <h3 className="text-base font-bold text-steel-900">{t("kb.editTags")}</h3>
+                        <div className="knowledge-modal__head">
+                            <h3 id="knowledge-edit-tags-title">{t("kb.editTags")}</h3>
                             <p className="text-xs text-steel-400 mt-0.5">{t("kb.tagPlaceholder")}</p>
+                            <button type="button" onClick={() => setEditTagDocId(null)} disabled={tagSaving} aria-label={t("common.close")}>
+                                <CloseIcon />
+                            </button>
                         </div>
-                        <div className="px-6 py-4">
+                        <div className="knowledge-modal__body">
                             {/* Tag input */}
-                            <div className="flex items-center gap-2 mb-3">
-                                <input
-                                    type="text"
-                                    value={editTagInput}
-                                    onChange={(e) => setEditTagInput(e.target.value)}
-                                    onKeyDown={(e) => {
-                                        if (e.key === "Enter") { e.preventDefault(); handleAddTag(); }
-                                    }}
-                                    placeholder={t("kb.addTag")}
-                                    className="flex-1 px-3 py-2 border border-steel-200 rounded-xl text-sm text-steel-800 placeholder:text-steel-400 focus:outline-none focus:border-brand-400 focus:ring-2 focus:ring-brand-100"
-                                />
+                            <div className="knowledge-modal__tag-entry">
+                                <label>
+                                    <span>{t("kb.addTag")}</span>
+                                    <input
+                                        type="text"
+                                        value={editTagInput}
+                                        maxLength={MAX_TAG_LENGTH}
+                                        onChange={(e) => setEditTagInput(e.target.value)}
+                                        onKeyDown={(e) => {
+                                            if (e.key === "Enter") { e.preventDefault(); handleAddTag(); }
+                                        }}
+                                        autoFocus
+                                        placeholder={t("kb.tagPlaceholder")}
+                                    />
+                                </label>
                                 <button
+                                    type="button"
                                     onClick={handleAddTag}
                                     className="px-3 py-2 bg-brand-400 text-steel-900 rounded-xl text-sm font-bold hover:bg-brand-500 transition-colors cursor-pointer"
                                 >
@@ -730,12 +1566,13 @@ export default function KnowledgeBasePage() {
                             {allTags.filter((t) => !editTags.includes(t)).length > 0 && (
                                 <div className="mb-3">
                                     <p className="text-[11px] text-steel-400 mb-1.5">{t("kb.existingTags")}</p>
-                                    <div className="flex flex-wrap gap-1.5">
+                                    <div className="knowledge-modal__tag-suggestions flex flex-wrap gap-1.5">
                                         {allTags.filter((t) => !editTags.includes(t)).map((tag) => (
                                             <button
+                                                type="button"
                                                 key={tag}
                                                 onClick={() => setEditTags((prev) => [...prev, tag])}
-                                                className="inline-flex items-center gap-1 text-xs text-brand-700 bg-brand-50 border border-brand-200 px-2.5 py-1 rounded-full hover:bg-brand-100 transition-colors cursor-pointer"
+                                                className="knowledge-modal__tag-suggestion inline-flex items-center gap-1 text-xs text-brand-700 bg-brand-50 border border-brand-200 px-2.5 py-1 rounded-full hover:bg-brand-100 transition-colors cursor-pointer"
                                             >
                                                 <PlusIcon />
                                                 {tag}
@@ -754,14 +1591,16 @@ export default function KnowledgeBasePage() {
                                     {editTags.map((tag) => (
                                         <span
                                             key={tag}
-                                            className="inline-flex items-center gap-1 text-xs text-steel-700 bg-steel-100 border border-steel-200 px-2.5 py-1 rounded-full"
+                                            className="knowledge-modal__current-tag inline-flex items-center gap-1 text-xs text-steel-700 bg-steel-100 border border-steel-200 px-2.5 py-1 rounded-full"
                                         >
-                                            {tag}
+                                            <span className="knowledge-modal__current-tag-name">{tag}</span>
                                             <button
+                                                type="button"
                                                 onClick={() => handleRemoveTag(tag)}
                                                 className="text-steel-400 hover:text-red-500 cursor-pointer ml-0.5"
+                                                aria-label={`${t("common.delete")}: ${tag}`}
                                             >
-                                                <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor" className="w-3 h-3">
+                                                <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor" className="w-3 h-3" aria-hidden="true">
                                                     <path d="M5.28 4.22a.75.75 0 0 0-1.06 1.06L6.94 8l-2.72 2.72a.75.75 0 1 0 1.06 1.06L8 9.06l2.72 2.72a.75.75 0 1 0 1.06-1.06L9.06 8l2.72-2.72a.75.75 0 0 0-1.06-1.06L8 6.94 5.28 4.22Z" />
                                                 </svg>
                                             </button>
@@ -770,8 +1609,9 @@ export default function KnowledgeBasePage() {
                                 </div>
                             </div>
                         </div>
-                        <div className="px-6 py-3 border-t border-steel-100 flex items-center justify-end gap-2">
+                        <div className="knowledge-modal__footer">
                             <button
+                                type="button"
                                 onClick={() => setEditTagDocId(null)}
                                 disabled={tagSaving}
                                 className="px-4 py-2 text-sm text-steel-600 hover:text-steel-900 cursor-pointer disabled:opacity-50"
@@ -779,11 +1619,12 @@ export default function KnowledgeBasePage() {
                                 {t("common.cancel")}
                             </button>
                             <button
+                                type="button"
                                 onClick={handleSaveTags}
                                 disabled={tagSaving}
                                 className="px-4 py-2 bg-brand-400 text-steel-900 rounded-full text-sm font-bold hover:bg-brand-500 transition-colors cursor-pointer disabled:opacity-50"
                             >
-                                {tagSaving ? t("common.saving") : t("common.save")}
+                                {tagSaving ? t("kb.saving") : t("common.save")}
                             </button>
                         </div>
                     </div>
@@ -794,29 +1635,37 @@ export default function KnowledgeBasePage() {
             {/* Link Bots Modal */}
             {linkDocId && createPortal(
                 <div
-                    className="fixed inset-0 flex items-center justify-center z-50 p-4"
+                    className="knowledge-modal-backdrop"
                     onClick={() => !linkSaving && setLinkDocId(null)}
                 >
                     <div
-                        className="bg-white rounded-2xl shadow-2xl w-full max-w-md max-h-[80vh] flex flex-col overflow-hidden"
+                        ref={linkDialogRef}
+                        className="knowledge-modal knowledge-modal--scrollable"
                         onClick={(e) => e.stopPropagation()}
+                        role="dialog"
+                        aria-modal="true"
+                        aria-labelledby="knowledge-link-bots-title"
                     >
-                        <div className="px-6 py-4 border-b border-steel-100">
-                            <h3 className="text-base font-bold text-steel-900">{t("kb.linkModalTitle")}</h3>
+                        <div className="knowledge-modal__head">
+                            <h3 id="knowledge-link-bots-title">{t("kb.linkModalTitle")}</h3>
                             <p className="text-xs text-steel-400 mt-0.5">{t("kb.linkModalDesc")}</p>
+                            <button type="button" onClick={() => setLinkDocId(null)} disabled={linkSaving} aria-label={t("common.close")}>
+                                <CloseIcon />
+                            </button>
                         </div>
-                        <div className="flex-1 overflow-y-auto px-3 py-2">
+                        <div className="knowledge-modal__body knowledge-modal__body--list">
                             {bots.length === 0 ? (
                                 <div className="py-10 text-center text-sm text-steel-400">{t("kb.noBots")}</div>
                             ) : (
                                 <ul className="divide-y divide-steel-100">
-                                    {bots.map((b) => {
+                                    {bots.map((b, index) => {
                                         const checked = linkSelection.has(b.id);
                                         return (
                                             <li key={b.id}>
                                                 <label className="flex items-center gap-3 px-3 py-2.5 hover:bg-steel-50 rounded-lg cursor-pointer">
                                                     <input
                                                         type="checkbox"
+                                                        autoFocus={index === 0}
                                                         checked={checked}
                                                         onChange={() => toggleBotSelection(b.id)}
                                                         className="w-4 h-4 accent-brand-500 cursor-pointer"
@@ -839,8 +1688,9 @@ export default function KnowledgeBasePage() {
                                 </ul>
                             )}
                         </div>
-                        <div className="px-6 py-3 border-t border-steel-100 flex items-center justify-end gap-2">
+                        <div className="knowledge-modal__footer">
                             <button
+                                type="button"
                                 onClick={() => setLinkDocId(null)}
                                 disabled={linkSaving}
                                 className="px-4 py-2 text-sm text-steel-600 hover:text-steel-900 cursor-pointer disabled:opacity-50"
@@ -848,11 +1698,12 @@ export default function KnowledgeBasePage() {
                                 {t("common.cancel")}
                             </button>
                             <button
+                                type="button"
                                 onClick={handleSaveLinks}
                                 disabled={linkSaving}
                                 className="px-4 py-2 bg-brand-400 text-steel-900 rounded-full text-sm font-bold hover:bg-brand-500 transition-colors cursor-pointer disabled:opacity-50"
                             >
-                                {linkSaving ? t("common.saving") : t("common.save")}
+                                {linkSaving ? t("kb.saving") : t("common.save")}
                             </button>
                         </div>
                     </div>
@@ -870,6 +1721,6 @@ export default function KnowledgeBasePage() {
                 />,
                 document.body
             )}
-        </div>
+        </main>
     );
 }

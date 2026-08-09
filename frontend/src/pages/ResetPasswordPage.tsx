@@ -99,7 +99,7 @@ export default function ResetPasswordPage() {
             subscription.unsubscribe();
             clearTimeout(timeout);
         };
-    }, []);
+    }, [t]);
 
     const handleSubmit = async (e: FormEvent) => {
         e.preventDefault();

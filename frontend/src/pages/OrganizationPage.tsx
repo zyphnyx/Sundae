@@ -522,8 +522,8 @@ export default function OrganizationPage() {
             const { data } = await orgApi.get(activeOrgId);
             setOrgName(data.name);
             setOrgNameDraft(data.name);
-            setOrgLogoUrl((data as any).logo_url ?? null);
-            setOrgCreatedAt((data as any).created_at ?? null);
+            setOrgLogoUrl(data.logo_url ?? null);
+            setOrgCreatedAt(data.created_at ?? null);
             // Fetch counts
             try {
                 const [membersRes, botsRes] = await Promise.all([

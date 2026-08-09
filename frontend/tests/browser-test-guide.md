@@ -14,7 +14,7 @@ Before starting tests, ensure:
 
 1. **Backend** is running: `cd backend && uvicorn app.main:app --host 0.0.0.0 --port 8001 --reload`
 2. **Frontend** is running: `cd frontend && npm run dev` (Vite dev server on port 5173)
-3. **Ollama** is running with model loaded: `ollama serve` (model: qwen2.5:3b)
+3. **Ollama** is running with model loaded: `ollama serve` (model: qwen3.5:9b)
 4. **Supabase** is accessible (cloud or local)
 5. **SQL Migrations** 001-012 have been run
 

@@ -18,7 +18,7 @@ import { useState, useRef, useEffect, useCallback } from "react";
 import { chatApi, botsApi, inboxApi, documentsApi } from "../api/endpoints";
 import { useAuthStore } from "../store/authStore";
 import { useOrgStore } from "../store/orgStore";
-import type { Bot, SessionStatus, SourceReference } from "../types";
+import type { Bot, ChatPipelineStage, SessionStatus, SourceReference } from "../types";
 import { useT } from "../i18n";
 import DocumentViewer from "../components/DocumentViewer";
 
@@ -31,6 +31,17 @@ interface ChatBubble {
     sources?: SourceReference[];
     timestamp: Date;
 }
+
+const CHAT_STAGE_KEYS: Record<ChatPipelineStage, string> = {
+    classifying: "chat.stageClassifying",
+    rewriting: "chat.stageRewriting",
+    embedding_query: "chat.stageEmbedding",
+    retrieving: "chat.stageRetrieving",
+    generating: "chat.stageGenerating",
+    finalizing: "chat.stageFinalizing",
+    persisting: "chat.stagePersisting",
+    complete: "chat.stageComplete",
+};
 
 // ── Helpers ──────────────────────────────────────────────────────
 
@@ -106,6 +117,8 @@ export default function WebChatPage() {
     const [isLoading, setIsLoading] = useState(false);
     const [isStreaming, setIsStreaming] = useState(false);
     const [loadingSeconds, setLoadingSeconds] = useState(0);
+    const [pipelineStage, setPipelineStage] = useState<ChatPipelineStage | null>(null);
+    const [pipelineTraceId, setPipelineTraceId] = useState<string | null>(null);
     const [sessionId, setSessionId] = useState<string>("");
     const messagesEndRef = useRef<HTMLDivElement>(null);
     const messagesContainerRef = useRef<HTMLDivElement>(null);
@@ -121,10 +134,8 @@ export default function WebChatPage() {
     const activeOrgName = useOrgStore((s) => s.orgs.find((o) => o.id === s.activeOrgId)?.name);
     const userAvatarUrl = user?.avatar_url;
     const orgId = activeOrgId || user?.organization_id || import.meta.env.VITE_DEFAULT_ORG_ID || "";
-    const [platformUserId, setPlatformUserId] = useState(() => user?.id || `web-${crypto.randomUUID()}`);
-    useEffect(() => {
-        if (user?.id) setPlatformUserId(user.id);
-    }, [user?.id]);
+    const [anonymousPlatformUserId] = useState(() => `web-${crypto.randomUUID()}`);
+    const platformUserId = user?.id ?? anonymousPlatformUserId;
 
     // Bot selector
     const [bots, setBots] = useState<Bot[]>([]);
@@ -220,7 +231,8 @@ export default function WebChatPage() {
     }, [orgId]);
 
     useEffect(() => {
-        loadHistory();
+        const timer = setTimeout(() => void loadHistory(), 0);
+        return () => clearTimeout(timer);
     }, [loadHistory]);
 
     // Load bots — only show active, web-enabled bots that have ≥1 document linked
@@ -250,7 +262,8 @@ export default function WebChatPage() {
     }, [orgId]);
 
     useEffect(() => {
-        loadBots();
+        const timer = setTimeout(() => void loadBots(), 0);
+        return () => clearTimeout(timer);
     }, [loadBots]);
 
     const selectedBot = bots.find((b) => b.id === selectedBotId);
@@ -258,6 +271,7 @@ export default function WebChatPage() {
     // ── Fix 2: Session persistence — load or create sessionId per bot+org ──
     useEffect(() => {
         if (!selectedBotId) return;
+        const timer = setTimeout(() => {
         const stored = localStorage.getItem(sessionKey(selectedBotId, orgId, platformUserId));
         if (stored && sessionId === stored) {
             // Session already set (e.g. user clicked a history item) — keep it
@@ -271,7 +285,9 @@ export default function WebChatPage() {
         setMessages([]);
         setSessionStatus("active");
         lastPollTimestampRef.current = null;
-    }, [selectedBotId, orgId]);
+        }, 0);
+        return () => clearTimeout(timer);
+    }, [selectedBotId, orgId, platformUserId, sessionId]);
 
     // ── Fix 2: Reload messages + session status from DB on mount ────────
     useEffect(() => {
@@ -324,8 +340,8 @@ export default function WebChatPage() {
     // Loading timer — show elapsed seconds while waiting for AI
     useEffect(() => {
         if (!isLoading) {
-            setLoadingSeconds(0);
-            return;
+            const resetTimer = setTimeout(() => setLoadingSeconds(0), 0);
+            return () => clearTimeout(resetTimer);
         }
         const interval = setInterval(() => setLoadingSeconds((s) => s + 1), 1000);
         return () => clearInterval(interval);
@@ -586,6 +602,8 @@ export default function WebChatPage() {
 
         setIsLoading(true);
         setIsStreaming(false);
+        setPipelineStage("classifying");
+        setPipelineTraceId(null);
 
         const assistantId = crypto.randomUUID();
         let created = false;
@@ -600,6 +618,7 @@ export default function WebChatPage() {
             finished = true;
             setIsLoading(false);
             setIsStreaming(false);
+            setPipelineStage(null);
             abortControllerRef.current = null;
             inputRef.current?.focus();
             loadHistory(); // Refresh sidebar after chat completes
@@ -655,7 +674,20 @@ export default function WebChatPage() {
             },
             // onDone — re-apply sources to guarantee they're on the final message
             () => {
-                if (finalSources && finalSources.length > 0) {
+                const hadAnswer = created;
+                if (!created) {
+                    created = true;
+                    setMessages((prev) => [
+                        ...prev,
+                        {
+                            id: assistantId,
+                            role: "assistant",
+                            content: t("chat.emptyResponse"),
+                            timestamp: new Date(),
+                        },
+                    ]);
+                }
+                if (hadAnswer && finalSources && finalSources.length > 0) {
                     setMessages((prev) =>
                         prev.map((m) =>
                             m.id === assistantId ? { ...m, sources: finalSources! } : m
@@ -694,6 +726,11 @@ export default function WebChatPage() {
                         m.id === assistantId ? { ...m, content: correctedContent } : m
                     )
                 );
+            },
+            // onStatus — server-reported pipeline state, never timer guesses
+            (status) => {
+                setPipelineStage(status.stage);
+                setPipelineTraceId(status.trace_id);
             }
         );
     };
@@ -1021,15 +1058,13 @@ export default function WebChatPage() {
                                                 <span className="w-2 h-2 bg-steel-400 rounded-full animate-pulse-dot-2"></span>
                                                 <span className="w-2 h-2 bg-steel-400 rounded-full animate-pulse-dot-3"></span>
                                             </div>
-                                            {loadingSeconds >= 3 && (
-                                                <span className="text-[11px] text-steel-400 ml-1">
-                                                    {loadingSeconds < 10
-                                                        ? t("chat.searching")
-                                                        : loadingSeconds < 30
-                                                            ? t("chat.analyzing")
-                                                            : t("chat.processingTime").replace("{n}", String(loadingSeconds))}
-                                                </span>
-                                            )}
+                                            <span
+                                                className="text-[11px] text-steel-400 ml-1"
+                                                title={pipelineTraceId ? `Trace ${pipelineTraceId}` : undefined}
+                                            >
+                                                {t(CHAT_STAGE_KEYS[pipelineStage ?? "classifying"])}
+                                                {` · ${loadingSeconds}s`}
+                                            </span>
                                         </div>
                                     </div>
                                 </div>

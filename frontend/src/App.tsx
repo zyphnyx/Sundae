@@ -25,7 +25,7 @@ import ErrorBoundary from "./components/ErrorBoundary";
 
 // Pages
 import LoginPage from "./pages/LoginPage";
-import DashboardPage from "./pages/DashboardPage";
+import DashboardPage from "./pages/DashboardPageRedesign";
 import KnowledgeBasePage from "./pages/KnowledgeBasePage";
 import BotsPage from "./pages/BotsPage";
 import InboxPage from "./pages/InboxPage";
