@@ -37,9 +37,19 @@ from app.core.database import get_supabase
 from app.core.limiter import limiter
 from app.core.utils import sanitize_user_input
 from app.services.ai_models import get_embedding_service
-from app.services.citation_utils import clean_invalid_citations, inject_fallback_citations
-from app.services.llm_generator import generate_response_stream
+from app.services.grounded_answer import finalize_generated_answer
+from app.services.llm_generator import (
+    FALLBACK_MESSAGE,
+    generate_response_stream,
+)
+from app.services.query_orchestrator import (
+    build_query_plan,
+    load_previous_user_query,
+    plan_and_retrieve,
+)
+from app.services.query_transformer import transform_query
 from app.services.rag_pipeline import retrieve_and_rerank
+from app.utils.async_stream import iter_with_heartbeat
 
 logger = logging.getLogger(__name__)
 
@@ -298,6 +308,16 @@ async def widget_chat(
         except Exception as exc:
             logger.warning("Failed to create widget session inline: %s", exc)
 
+    # Resolve conversation context before persisting the current turn so a
+    # FOLLOW_UP can only see the preceding user message.
+    previous_query = await load_previous_user_query(
+        session_id=session_id,
+        organization_id=organization_id,
+        bot_id=bot_id,
+        supabase=supabase,
+    )
+    query_plan = build_query_plan(user_text, previous_query=previous_query)
+
     # ── Save user message ────────────────────────────────────────
     try:
         await (
@@ -308,6 +328,7 @@ async def widget_chat(
                 "organization_id": organization_id,
                 "role": "user",
                 "content": user_text,
+                "metadata": query_plan.user_message_metadata,
             })
         ).execute()
     except Exception as exc:
@@ -317,35 +338,22 @@ async def widget_chat(
     t0 = time.time()
 
     try:
-        embedder = get_embedding_service()
-        query_embedding = await embedder.embed_query(user_text)
-
-        rag_result = await retrieve_and_rerank(
-            query_text=user_text,
-            query_embedding=query_embedding,
+        planned = await plan_and_retrieve(
+            user_query=user_text,
             organization_id=organization_id,
             bot_id=bot_id,
+            session_id=session_id,
+            query_plan=query_plan,
+            load_history=False,
+            supabase=supabase,
             retrieval_top_k=10,
             rerank_top_k=5,
+            transform_fn=transform_query,
+            embedding_service_factory=get_embedding_service,
+            retrieve_fn=retrieve_and_rerank,
         )
-        parent_results = rag_result.parent_chunks
+        rag_result = planned.rag_result
         surviving_texts = rag_result.surviving_texts
-
-        if parent_results:
-            sources = [
-                SourceChunk(
-                    document_id=p.document_id,
-                    document_name=p.document_name,
-                    chunk_id=p.id,
-                    chunk_index=p.chunk_index,
-                    page_start=p.page_start,
-                    page_end=p.page_end,
-                    score=round(p.best_child_similarity, 4),
-                )
-                for p in parent_results
-            ]
-        else:
-            sources = []
 
     except Exception as exc:
         logger.error("[Widget] RAG pre-processing failed: %s", exc)
@@ -357,46 +365,56 @@ async def widget_chat(
     # ── Stream LLM response ──────────────────────────────────────
 
     async def event_stream():
-        # Send sources first
-        sources_data = json.dumps(
-            {"type": "sources", "sources": [s.model_dump() for s in sources]},
-            ensure_ascii=False,
-        )
-        yield f"data: {sources_data}\n\n"
-
-        # Stream tokens
+        # Buffer tokens until grounding validation completes. This prevents
+        # clients without replacement-event support from displaying rejected
+        # model output.
         full_answer = []
         try:
-            async for token in generate_response_stream(
-                user_query=user_text,
-                retrieved_contexts=surviving_texts,
-            ):
-                full_answer.append(token)
-                token_data = json.dumps(
-                    {"type": "token", "content": token},
-                    ensure_ascii=False,
+            async for token in iter_with_heartbeat(
+                generate_response_stream(
+                    user_query=planned.plan.standalone_query,
+                    retrieved_contexts=surviving_texts,
+                    query_intent=planned.plan.effective_intent,
+                    answer_contract=planned.plan.answer_contract,
+                    answer_spec=getattr(planned.plan, "answer_spec", None),
                 )
-                yield f"data: {token_data}\n\n"
+            ):
+                if token is not None:
+                    full_answer.append(token)
+                yield ": keepalive\n\n"
         except Exception as stream_exc:
             logger.error("[Widget] LLM streaming failed: %s", stream_exc)
-            err = json.dumps(
-                {"type": "token", "content": "\n\n(An error occurred while processing your request.)"},
-            )
-            yield f"data: {err}\n\n"
+            full_answer = [FALLBACK_MESSAGE]
 
         # Save assistant message
-        answer_text = "".join(full_answer)
+        finalized = finalize_generated_answer(
+            "".join(full_answer).strip() or FALLBACK_MESSAGE,
+            planned,
+        )
+        answer_text = finalized.answer
+        answer_strategy = finalized.strategy
+        answer_rejection_reason = finalized.rejection_reason
+        final_sources = [
+            SourceChunk(
+                document_id=p.document_id,
+                document_name=p.document_name,
+                chunk_id=p.id,
+                chunk_index=p.chunk_index,
+                page_start=p.page_start,
+                page_end=p.page_end,
+                score=round(p.best_child_similarity, 4),
+            )
+            for p in finalized.parent_chunks
+        ]
 
-        # Citation post-processing: clean invalid refs, inject fallback if LLM forgot
-        if answer_text and sources:
-            cleaned = clean_invalid_citations(answer_text, len(sources))
-            corrected = inject_fallback_citations(cleaned, len(sources))
-            if corrected != answer_text:
-                yield f"data: {json.dumps({'type': 'replace', 'content': corrected}, ensure_ascii=False)}\n\n"
-                answer_text = corrected
+        logger.info(
+            "[Widget] Finalized answer (bot=%s, strategy=%s)",
+            bot_id,
+            answer_strategy.value,
+        )
 
-        # Done signal with session_id, signed token, and current status
-        yield f"data: {json.dumps({'type': 'done', 'session_id': session_id, 'session_token': _sign_session(session_id), 'session_status': 'active'})}\n\n"
+        # Persist before exposing terminal SSE frames. Clients may close the
+        # connection immediately after the `done` event.
         try:
             sb = get_supabase()
             await (
@@ -408,8 +426,13 @@ async def widget_chat(
                     "role": "assistant",
                     "content": answer_text,
                     "metadata": {
-                        "sources": [s.model_dump() for s in sources],
-                        "reranked_count": len(sources),
+                        "sources": [s.model_dump() for s in final_sources],
+                        "reranked_count": len(final_sources),
+                        "query_intent": planned.plan.intent.value,
+                        "effective_query_intent": planned.plan.effective_intent.value,
+                        "answer_contract": planned.plan.answer_contract.value,
+                        "answer_strategy": answer_strategy.value,
+                        "answer_rejection_reason": answer_rejection_reason,
                     },
                 })
             ).execute()
@@ -422,7 +445,25 @@ async def widget_chat(
         except Exception as log_exc:
             logger.warning("[Widget] Failed to save assistant message: %s", log_exc)
 
+        sources_data = json.dumps(
+            {
+                "type": "sources",
+                "sources": [source.model_dump() for source in final_sources],
+            },
+            ensure_ascii=False,
+        )
+        yield f"data: {sources_data}\n\n"
+        if answer_text:
+            token_data = json.dumps(
+                {"type": "token", "content": answer_text},
+                ensure_ascii=False,
+            )
+            yield f"data: {token_data}\n\n"
+
         logger.info("[Widget] Stream complete: %.1fs total (bot=%s)", time.time() - t0, bot_id)
+
+        # The protocol-completion event must be the final SSE frame.
+        yield f"data: {json.dumps({'type': 'done', 'session_id': session_id, 'session_token': _sign_session(session_id), 'session_status': 'active'})}\n\n"
 
     return StreamingResponse(
         event_stream(),

@@ -37,7 +37,9 @@ FAKE_USER = CurrentUser(
     role="user",
     is_approved=True,
     organization_id=FAKE_ORG_ID,
-    full_name="Test User",
+    first_name="Test",
+    last_name="User",
+    active_org_id=FAKE_ORG_ID,
 )
 
 FAKE_ADMIN = CurrentUser(
@@ -46,7 +48,9 @@ FAKE_ADMIN = CurrentUser(
     role="admin",
     is_approved=True,
     organization_id=FAKE_ORG_ID,
-    full_name="Test Admin",
+    first_name="Test",
+    last_name="Admin",
+    active_org_id=FAKE_ORG_ID,
 )
 
 FAKE_SUPPORT = CurrentUser(
@@ -55,7 +59,9 @@ FAKE_SUPPORT = CurrentUser(
     role="support",
     is_approved=True,
     organization_id=FAKE_ORG_ID,
-    full_name="Test Support",
+    first_name="Test",
+    last_name="Support",
+    active_org_id=FAKE_ORG_ID,
 )
 
 FAKE_UNAPPROVED = CurrentUser(
@@ -64,7 +70,9 @@ FAKE_UNAPPROVED = CurrentUser(
     role="user",
     is_approved=False,
     organization_id=FAKE_ORG_ID,
-    full_name="Pending User",
+    first_name="Pending",
+    last_name="User",
+    active_org_id=FAKE_ORG_ID,
 )
 
 
@@ -99,38 +107,50 @@ def _override_auth_as(user: CurrentUser):
     app.dependency_overrides[get_current_user] = _fake_get_current_user
     app.dependency_overrides[require_approved] = _fake_require_approved
 
-    # Override each role-check dependency that's actually used
-    # Since require_role is a factory, we override the inner function instances
-    # The cleanest approach: patch at module level in individual tests
+
+@pytest.fixture(autouse=True)
+def mock_auth_verification():
+    with patch("app.routers.chat.verify_organization", new_callable=AsyncMock), \
+         patch("app.routers.chat.verify_session_access", new_callable=AsyncMock), \
+         patch("app.routers.inbox.verify_organization", new_callable=AsyncMock), \
+         patch("app.routers.inbox.verify_session_access", new_callable=AsyncMock):
+        yield
 
 
 def _clear_overrides():
     app.dependency_overrides.clear()
 
 
+def _make_smart_chain(data=None):
+    """Create a chainable mock response where execute() is always an AsyncMock."""
+    chain = MagicMock()
+    mock_response = MagicMock()
+    mock_response.data = data if data is not None else []
+    if isinstance(mock_response.data, list):
+        mock_response.count = len(mock_response.data)
+    else:
+        mock_response.count = 1
+    chain.execute = AsyncMock(return_value=mock_response)
+    chain.select.return_value = chain
+    chain.eq.return_value = chain
+    chain.gt.return_value = chain
+    chain.limit.return_value = chain
+    chain.order.return_value = chain
+    chain.insert.return_value = chain
+    chain.update.return_value = chain
+    chain.upsert.return_value = chain
+    chain.single.return_value = chain
+    chain.range.return_value = chain
+    chain.in_.return_value = chain
+    return chain
+
+
 def _mock_supabase() -> MagicMock:
     """Create a mock Supabase client with chainable query builder."""
     mock_client = MagicMock()
+    mock_client.table.side_effect = lambda name: _make_smart_chain()
+    return mock_client
 
-    mock_response = MagicMock()
-    mock_response.data = []
-
-    # Make all chained methods return a new chainable mock
-    def make_chain():
-        chain = MagicMock()
-        chain.execute = AsyncMock(return_value=mock_response)
-        chain.select.return_value = chain
-        chain.eq.return_value = chain
-        chain.gt.return_value = chain
-        chain.limit.return_value = chain
-        chain.order.return_value = chain
-        chain.insert.return_value = chain
-        chain.update.return_value = chain
-        chain.upsert.return_value = chain
-        chain.single.return_value = chain
-        return chain
-
-    mock_client.table.side_effect = lambda name: make_chain()
     return mock_client
 
 
@@ -281,27 +301,23 @@ class TestAdminSendMessage:
             "created_at": "2026-03-03T10:00:00Z",
         }]
 
-        call_count = {"n": 0}
+        session_call_count = {"n": 0}
         def table_side_effect(name):
-            chain = MagicMock()
-            call_count["n"] += 1
             if name == "chat_sessions":
-                if call_count["n"] == 1:
-                    chain.select.return_value = chain
-                    chain.eq.return_value = chain
-                    chain.limit.return_value = chain
-                    chain.execute = AsyncMock(return_value=session_response)
+                session_call_count["n"] += 1
+                if session_call_count["n"] == 1:
+                    return _make_smart_chain([{"id": FAKE_SESSION_ID, "status": "human_takeover"}])
                 else:
-                    chain.update.return_value = chain
-                    chain.eq.return_value = chain
-                    chain.execute = AsyncMock(return_value=update_response)
+                    return _make_smart_chain([{"id": FAKE_SESSION_ID}])
             elif name == "chat_messages":
-                chain.insert.return_value = chain
-                chain.execute = AsyncMock(return_value=insert_response)
-            return chain
+                return _make_smart_chain(insert_response.data)
+            elif name == "org_members":
+                return _make_smart_chain([{"org_role": "admin"}])
+            return _make_smart_chain()
 
         mock_sb.table.side_effect = table_side_effect
         mock_get_sb.return_value = mock_sb
+
 
         response = client.post(
             f"/api/inbox/sessions/{FAKE_SESSION_ID}/messages",
@@ -318,6 +334,10 @@ class TestAdminSendMessage:
     @patch("app.routers.inbox.get_supabase")
     def test_admin_send_empty_message_returns_400(self, mock_get_sb):
         """Empty content → 400."""
+        mock_sb = MagicMock()
+        mock_sb.table.side_effect = lambda name: _make_smart_chain([{"org_role": "admin"}])
+        mock_get_sb.return_value = mock_sb
+
         response = client.post(
             f"/api/inbox/sessions/{FAKE_SESSION_ID}/messages",
             json={"content": "   "},
@@ -326,20 +346,20 @@ class TestAdminSendMessage:
 
         assert response.status_code == 400
 
+
     @patch("app.routers.inbox.get_supabase")
     def test_admin_send_to_nonexistent_session(self, mock_get_sb):
         """Session not found → 404."""
         mock_sb = MagicMock()
-        empty_response = MagicMock()
-        empty_response.data = []
 
-        chain = MagicMock()
-        chain.select.return_value = chain
-        chain.eq.return_value = chain
-        chain.limit.return_value = chain
-        chain.execute = AsyncMock(return_value=empty_response)
-        mock_sb.table.return_value = chain
+        def table_side_effect(name):
+            if name == "org_members":
+                return _make_smart_chain([{"org_role": "admin"}])
+            return _make_smart_chain([]) # nonexistent session
+
+        mock_sb.table.side_effect = table_side_effect
         mock_get_sb.return_value = mock_sb
+
 
         response = client.post(
             f"/api/inbox/sessions/nonexistent/messages",
@@ -373,31 +393,29 @@ class TestAdminSendMessage:
         }]
 
         update_called_with = {}
-        call_count = {"n": 0}
+        session_call_count = {"n": 0}
         def table_side_effect(name):
-            chain = MagicMock()
-            call_count["n"] += 1
             if name == "chat_sessions":
-                if call_count["n"] == 1:
-                    chain.select.return_value = chain
-                    chain.eq.return_value = chain
-                    chain.limit.return_value = chain
-                    chain.execute = AsyncMock(return_value=session_response)
+                session_call_count["n"] += 1
+                if session_call_count["n"] == 1:
+                    return _make_smart_chain([{"id": FAKE_SESSION_ID, "status": "active"}])
                 else:
                     def capture_update(data):
                         update_called_with.update(data)
-                        chain2 = MagicMock()
-                        chain2.eq.return_value = chain2
-                        chain2.execute = AsyncMock(return_value=update_response)
-                        return chain2
+                        return _make_smart_chain([{"id": FAKE_SESSION_ID}])
+                    chain = _make_smart_chain()
                     chain.update.side_effect = capture_update
+                    return chain
             elif name == "chat_messages":
-                chain.insert.return_value = chain
-                chain.execute = AsyncMock(return_value=insert_response)
-            return chain
+                return _make_smart_chain(insert_response.data)
+            elif name == "org_members":
+                return _make_smart_chain([{"org_role": "admin"}])
+            return _make_smart_chain()
 
         mock_sb.table.side_effect = table_side_effect
         mock_get_sb.return_value = mock_sb
+
+
 
         response = client.post(
             f"/api/inbox/sessions/{FAKE_SESSION_ID}/messages",
@@ -440,13 +458,16 @@ class TestPollNewMessages:
             },
         ]
 
-        chain = MagicMock()
-        chain.select.return_value = chain
-        chain.eq.return_value = chain
-        chain.gt.return_value = chain
-        chain.order.return_value = chain
-        chain.execute = AsyncMock(return_value=poll_response)
-        mock_sb.table.return_value = chain
+        def table_side_effect(name):
+            if name == "chat_messages":
+                return _make_smart_chain(poll_response.data)
+            elif name == "chat_sessions":
+                return _make_smart_chain([{"status": "active"}])
+            elif name == "org_members":
+                return _make_smart_chain([{"org_role": "member"}])
+            return _make_smart_chain()
+
+        mock_sb.table.side_effect = table_side_effect
         mock_get_sb.return_value = mock_sb
 
         response = client.get(
@@ -458,7 +479,7 @@ class TestPollNewMessages:
         )
 
         assert response.status_code == 200
-        data = response.json()
+        data = response.json()["messages"]
         assert len(data) == 1
         assert data[0]["role"] == "admin"
         assert data[0]["content"] == "สวัสดีครับ"
@@ -467,16 +488,15 @@ class TestPollNewMessages:
     def test_poll_returns_empty_when_no_new(self, mock_get_sb):
         """No new messages → returns empty list."""
         mock_sb = MagicMock()
-        empty_response = MagicMock()
-        empty_response.data = []
 
-        chain = MagicMock()
-        chain.select.return_value = chain
-        chain.eq.return_value = chain
-        chain.gt.return_value = chain
-        chain.order.return_value = chain
-        chain.execute = AsyncMock(return_value=empty_response)
-        mock_sb.table.return_value = chain
+        def table_side_effect(name):
+            if name == "chat_sessions":
+                return _make_smart_chain([{"status": "active"}])
+            elif name == "org_members":
+                return _make_smart_chain([{"org_role": "member"}])
+            return _make_smart_chain([])
+
+        mock_sb.table.side_effect = table_side_effect
         mock_get_sb.return_value = mock_sb
 
         response = client.get(
@@ -488,7 +508,7 @@ class TestPollNewMessages:
         )
 
         assert response.status_code == 200
-        assert response.json() == []
+        assert response.json()["messages"] == []
 
     def test_poll_missing_after_param_returns_422(self):
         """Missing 'after' query param → 422."""
@@ -524,14 +544,18 @@ class TestPollNewMessages:
             },
         ]
 
-        chain = MagicMock()
-        chain.select.return_value = chain
-        chain.eq.return_value = chain
-        chain.gt.return_value = chain
-        chain.order.return_value = chain
-        chain.execute = AsyncMock(return_value=poll_response)
-        mock_sb.table.return_value = chain
+        def table_side_effect(name):
+            if name == "chat_messages":
+                return _make_smart_chain(poll_response.data)
+            elif name == "chat_sessions":
+                return _make_smart_chain([{"status": "active"}])
+            elif name == "org_members":
+                return _make_smart_chain([{"org_role": "member"}])
+            return _make_smart_chain()
+
+        mock_sb.table.side_effect = table_side_effect
         mock_get_sb.return_value = mock_sb
+
 
         response = client.get(
             f"/api/inbox/sessions/{FAKE_SESSION_ID}/messages/new",
@@ -542,10 +566,11 @@ class TestPollNewMessages:
         )
 
         assert response.status_code == 200
-        data = response.json()
+        data = response.json()["messages"]
         assert len(data) == 2
         assert data[0]["role"] == "system"
         assert data[1]["role"] == "admin"
+
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -579,16 +604,17 @@ class TestHandoffAuthorization:
         _override_auth_as(FAKE_USER)
 
         mock_sb = MagicMock()
-        empty_response = MagicMock()
-        empty_response.data = []
-        chain = MagicMock()
-        chain.select.return_value = chain
-        chain.eq.return_value = chain
-        chain.gt.return_value = chain
-        chain.order.return_value = chain
-        chain.execute = AsyncMock(return_value=empty_response)
-        mock_sb.table.return_value = chain
+
+        def table_side_effect(name):
+            if name == "chat_sessions":
+                return _make_smart_chain([{"status": "active"}])
+            elif name == "org_members":
+                return _make_smart_chain([{"org_role": "member"}])
+            return _make_smart_chain([])
+
+        mock_sb.table.side_effect = table_side_effect
         mock_get_sb.return_value = mock_sb
+
 
         response = client.get(
             f"/api/inbox/sessions/{FAKE_SESSION_ID}/messages/new",

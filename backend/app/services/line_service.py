@@ -13,12 +13,60 @@ References:
 from __future__ import annotations
 
 import logging
+import re
 
 import httpx
 
 logger = logging.getLogger(__name__)
 
 LINE_API_BASE = "https://api.line.me/v2/bot"
+LINE_TEXT_MAX_CHARS = 2000
+LINE_MAX_MESSAGES = 5
+LINE_TEXT_TOO_LONG_NOTICE = (
+    "คำตอบยาวเกินขีดจำกัดของ LINE กรุณาระบุหัวข้อหรือช่วงเอกสารให้แคบลง"
+)
+
+
+def _build_line_text_messages(text: str) -> list[dict[str, str]]:
+    """Pack complete lines/sentences without truncating source evidence."""
+
+    raw_units = [line.strip() for line in (text or "").splitlines() if line.strip()]
+    if not raw_units:
+        raw_units = [text or " "]
+
+    complete_units: list[str] = []
+    for unit in raw_units:
+        if len(unit) <= LINE_TEXT_MAX_CHARS:
+            complete_units.append(unit)
+            continue
+        sentence_units = [
+            part.strip()
+            for part in re.split(r"(?<=[.!?。！？])\s+", unit)
+            if part.strip()
+        ]
+        if (
+            len(sentence_units) <= 1
+            or any(len(part) > LINE_TEXT_MAX_CHARS for part in sentence_units)
+        ):
+            return [{"type": "text", "text": LINE_TEXT_TOO_LONG_NOTICE}]
+        complete_units.extend(sentence_units)
+
+    packed: list[str] = []
+    current = ""
+    for unit in complete_units:
+        candidate = f"{current}\n{unit}" if current else unit
+        if len(candidate) <= LINE_TEXT_MAX_CHARS:
+            current = candidate
+            continue
+        if current:
+            packed.append(current)
+        current = unit
+    if current:
+        packed.append(current)
+
+    if len(packed) > LINE_MAX_MESSAGES:
+        packed = packed[: LINE_MAX_MESSAGES - 1] + [LINE_TEXT_TOO_LONG_NOTICE]
+    return [{"type": "text", "text": message} for message in packed]
 
 
 async def reply_message(
@@ -38,9 +86,6 @@ async def reply_message(
     Returns:
         True if sent successfully, False otherwise.
     """
-    if len(text) > 2000:
-        text = text[:1997] + "..."
-
     url = f"{LINE_API_BASE}/message/reply"
     headers = {
         "Content-Type": "application/json",
@@ -48,7 +93,7 @@ async def reply_message(
     }
     payload = {
         "replyToken": reply_token,
-        "messages": [{"type": "text", "text": text}],
+        "messages": _build_line_text_messages(text),
     }
 
     try:
@@ -161,9 +206,6 @@ async def push_message(
     Returns:
         True if sent successfully, False otherwise.
     """
-    if len(text) > 2000:
-        text = text[:1997] + "..."
-
     url = f"{LINE_API_BASE}/message/push"
     headers = {
         "Content-Type": "application/json",
@@ -171,7 +213,7 @@ async def push_message(
     }
     payload = {
         "to": user_id,
-        "messages": [{"type": "text", "text": text}],
+        "messages": _build_line_text_messages(text),
     }
 
     try:

@@ -23,10 +23,16 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-from app.core.auth import CurrentUser, require_approved, require_org_admin, verify_organization
+from app.core.auth import CurrentUser, require_approved, verify_org_admin, verify_organization
 from app.core.database import get_supabase
+from app.services.bot_access import (
+    can_user_access_bot,
+    get_bot_access_group_map,
+    get_group_accessible_bot_ids,
+    replace_bot_access_groups,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -52,8 +58,9 @@ class BotCreateRequest(BaseModel):
     system_prompt: Optional[str] = None
     is_web_enabled: bool = True
     visibility: str = "all"
-    visible_to: list[str] = []
+    visible_to: list[str] = Field(default_factory=list)
     visibility_label: Optional[str] = None
+    access_group_ids: list[str] = Field(default_factory=list)
 
 
 class BotUpdateRequest(BaseModel):
@@ -67,6 +74,7 @@ class BotUpdateRequest(BaseModel):
     visibility: Optional[str] = None
     visible_to: Optional[list[str]] = None
     visibility_label: Optional[str] = None
+    access_group_ids: Optional[list[str]] = None
 
 
 class BotResponse(BaseModel):
@@ -80,8 +88,9 @@ class BotResponse(BaseModel):
     is_active: bool = True
     is_web_enabled: bool = True
     visibility: str = "all"
-    visible_to: list[str] = []
+    visible_to: list[str] = Field(default_factory=list)
     visibility_label: Optional[str] = None
+    access_group_ids: list[str] = Field(default_factory=list)
     created_at: str
     updated_at: str
 
@@ -93,19 +102,46 @@ class BotDeleteResponse(BaseModel):
     bot_id: str
 
 
+def _unique_ids(values: list[str] | None) -> list[str]:
+    return list(dict.fromkeys(value for value in (values or []) if value))
+
+
+async def _is_org_admin(supabase, organization_id: str, user_id: str) -> bool:
+    try:
+        membership = await (
+            supabase.table("org_members")
+            .select("org_role")
+            .eq("user_id", user_id)
+            .eq("organization_id", organization_id)
+            .single()
+            .execute()
+        )
+        return bool(membership.data and membership.data.get("org_role") == "admin")
+    except Exception:
+        return False
+
+
+def _response_with_groups(bot: dict, group_map: dict[str, list[str]]) -> BotResponse:
+    return BotResponse(
+        **bot,
+        access_group_ids=group_map.get(bot["id"], []),
+    )
+
+
 # ── Endpoints ────────────────────────────────────────────────────
 
 
 @router.post("", response_model=BotResponse, status_code=201)
 async def create_bot(
     body: BotCreateRequest,
-    user: CurrentUser = Depends(require_org_admin),
+    user: CurrentUser = Depends(require_approved),
 ) -> BotResponse:
     """Create a new bot for an organization.
 
     If no system_prompt is provided, a sensible Thai-language default is used.
     """
     await verify_organization(user, body.organization_id)
+    await verify_org_admin(user, body.organization_id)
 
     name = body.name.strip()
     if not name:
@@ -119,6 +155,9 @@ async def create_bot(
 
     if body.visibility not in ("all", "restricted"):
         raise HTTPException(status_code=400, detail="visibility must be 'all' or 'restricted'.")
+
+    direct_user_ids = _unique_ids(body.visible_to) if body.visibility == "restricted" else []
+    access_group_ids = _unique_ids(body.access_group_ids) if body.visibility == "restricted" else []
 
     # Check duplicate name within org
     try:
@@ -145,8 +184,8 @@ async def create_bot(
         "is_active": True,
         "is_web_enabled": body.is_web_enabled,
         "visibility": body.visibility,
-        "visible_to": body.visible_to,
-        "visibility_label": body.visibility_label,
+        "visible_to": direct_user_ids,
+        "visibility_label": body.visibility_label if body.visibility == "restricted" else None,
     }
 
     try:
@@ -158,9 +197,27 @@ async def create_bot(
             raise HTTPException(status_code=500, detail="Failed to create bot.")
 
         bot = result.data[0]
+        try:
+            access_group_ids = await replace_bot_access_groups(
+                supabase,
+                bot_id=bot["id"],
+                organization_id=body.organization_id,
+                group_ids=access_group_ids,
+            )
+        except Exception:
+            # Creation spans the bots table and an RPC. Compensate so callers
+            # never receive a bot whose requested group permissions were lost.
+            await (
+                supabase.table("bots")
+                .delete()
+                .eq("id", bot["id"])
+                .eq("organization_id", body.organization_id)
+                .execute()
+            )
+            raise
         logger.info("Bot created: %s (org=%s)", bot["id"], body.organization_id)
 
-        return BotResponse(**bot)
+        return BotResponse(**bot, access_group_ids=access_group_ids)
 
     except HTTPException:
         raise
@@ -174,8 +231,11 @@ async def list_bots(
     organization_id: str,
     user: CurrentUser = Depends(require_approved),
 ) -> list[BotResponse]:
-    """List bots for an organization. Org Admin sees all; members only see
-    bots with visibility='all' or their user_id in visible_to."""
+    """List bots for an organization.
+
+    Org Admin sees all. Members see organization-wide bots plus restricted
+    bots granted directly or through any reusable access group.
+    """
     await verify_organization(user, organization_id)
     supabase = get_supabase()
 
@@ -189,30 +249,31 @@ async def list_bots(
         ).execute()
 
         all_bots = result.data or []
+        group_map = await get_bot_access_group_map(
+            supabase,
+            organization_id=organization_id,
+            bot_ids=[bot["id"] for bot in all_bots],
+        )
 
-        # Check if user is Org Admin
-        try:
-            membership = await (
-                supabase.table("org_members")
-                .select("org_role")
-                .eq("user_id", user.id)
-                .eq("organization_id", organization_id)
-                .single()
-            ).execute()
-            is_admin = membership.data and membership.data.get("org_role") == "admin"
-        except Exception:
-            is_admin = False
+        is_admin = await _is_org_admin(supabase, organization_id, user.id)
 
         if is_admin:
-            return [BotResponse(**bot) for bot in all_bots]
+            return [_response_with_groups(bot, group_map) for bot in all_bots]
+
+        group_bot_ids = await get_group_accessible_bot_ids(
+            supabase,
+            organization_id=organization_id,
+            user_id=user.id,
+        )
 
         # Member: filter by visibility
         visible_bots = [
             bot for bot in all_bots
             if bot.get("visibility", "all") == "all"
             or user.id in (bot.get("visible_to") or [])
+            or bot.get("id") in group_bot_ids
         ]
-        return [BotResponse(**bot) for bot in visible_bots]
+        return [_response_with_groups(bot, group_map) for bot in visible_bots]
 
     except Exception as exc:
         logger.error("Failed to list bots (org=%s): %s", organization_id, exc)
@@ -241,7 +302,23 @@ async def get_bot(
         if not result.data:
             raise HTTPException(status_code=404, detail="Bot not found.")
 
-        return BotResponse(**result.data)
+        bot = result.data
+        is_admin = await _is_org_admin(supabase, organization_id, user.id)
+        if not await can_user_access_bot(
+            supabase,
+            bot=bot,
+            organization_id=organization_id,
+            user_id=user.id,
+            is_org_admin=is_admin,
+        ):
+            raise HTTPException(status_code=403, detail="You don't have access to this bot.")
+
+        group_map = await get_bot_access_group_map(
+            supabase,
+            organization_id=organization_id,
+            bot_ids=[bot_id],
+        )
+        return _response_with_groups(bot, group_map)
 
     except HTTPException:
         raise
@@ -255,10 +332,11 @@ async def update_bot(
     bot_id: str,
     body: BotUpdateRequest,
     organization_id: str,
-    user: CurrentUser = Depends(require_org_admin),
+    user: CurrentUser = Depends(require_approved),
 ) -> BotResponse:
-    """Update bot fields. Only non-null fields are applied."""
+    """Update bot fields. Only explicitly provided fields are applied."""
     await verify_organization(user, organization_id)
+    await verify_org_admin(user, organization_id)
     supabase = get_supabase()
 
     # Build update payload (only provided fields)
@@ -278,9 +356,21 @@ async def update_bot(
             raise HTTPException(status_code=400, detail="visibility must be 'all' or 'restricted'.")
         updates["visibility"] = body.visibility
     if body.visible_to is not None:
-        updates["visible_to"] = body.visible_to
-    if body.visibility_label is not None:
+        updates["visible_to"] = _unique_ids(body.visible_to)
+    # Unlike most optional fields, an explicit null clears a stale access label
+    # when the audience changes from selected members to everyone/admins only.
+    if "visibility_label" in body.model_fields_set:
         updates["visibility_label"] = body.visibility_label
+
+    requested_group_ids = (
+        _unique_ids(body.access_group_ids)
+        if body.access_group_ids is not None
+        else None
+    )
+    if body.visibility == "all":
+        updates["visible_to"] = []
+        updates["visibility_label"] = None
+        requested_group_ids = []
 
     # Validate fields if present
     if "name" in updates:
@@ -310,7 +400,7 @@ async def update_bot(
         if len(updates["system_prompt"]) > 10_000:
             raise HTTPException(status_code=400, detail="System prompt too long (max 10000 characters).")
 
-    if not updates:
+    if not updates and requested_group_ids is None:
         raise HTTPException(status_code=400, detail="No fields to update.")
 
     updates["updated_at"] = datetime.now(timezone.utc).isoformat()
@@ -327,8 +417,22 @@ async def update_bot(
         if not result.data:
             raise HTTPException(status_code=404, detail="Bot not found.")
 
+        if requested_group_ids is not None:
+            requested_group_ids = await replace_bot_access_groups(
+                supabase,
+                bot_id=bot_id,
+                organization_id=organization_id,
+                group_ids=requested_group_ids,
+            )
+
+        group_map = await get_bot_access_group_map(
+            supabase,
+            organization_id=organization_id,
+            bot_ids=[bot_id],
+        )
+
         logger.info("Bot updated: %s", bot_id)
-        return BotResponse(**result.data[0])
+        return _response_with_groups(result.data[0], group_map)
 
     except HTTPException:
         raise
@@ -346,10 +450,11 @@ class RenameVisibilityLabelRequest(BaseModel):
 async def rename_visibility_label(
     organization_id: str,
     body: RenameVisibilityLabelRequest,
-    user: CurrentUser = Depends(require_org_admin),
+    user: CurrentUser = Depends(require_approved),
 ):
     """Rename a visibility label across all bots in an organization."""
     await verify_organization(user, organization_id)
+    await verify_org_admin(user, organization_id)
 
     old_name = body.old_name.strip()
     new_name = body.new_name.strip()
@@ -396,7 +501,7 @@ async def rename_visibility_label(
 async def delete_bot(
     bot_id: str,
     organization_id: str,
-    user: CurrentUser = Depends(require_org_admin),
+    user: CurrentUser = Depends(require_approved),
 ) -> BotDeleteResponse:
     """Delete a bot.
 
@@ -404,6 +509,7 @@ async def delete_bot(
     (ON DELETE SET NULL).
     """
     await verify_organization(user, organization_id)
+    await verify_org_admin(user, organization_id)
     supabase = get_supabase()
 
     # Verify existence

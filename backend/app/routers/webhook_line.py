@@ -30,8 +30,20 @@ from app.core.line_auth import verify_line_signature_with_secret
 from app.core.utils import decrypt_secret
 from app.services.line_service import reply_message, reply_with_quick_reply, reply_flex_message
 from app.services.ai_models import get_embedding_service
-from app.services.llm_generator import generate_response
+from app.services.bot_access import get_group_accessible_bot_ids
+from app.services.llm_generator import FALLBACK_MESSAGE, NO_EVIDENCE_MESSAGE, generate_response
+from app.services.grounded_answer import execute_grounded_turn
+from app.services.query_orchestrator import (
+    build_query_plan,
+    load_previous_user_query,
+    plan_and_retrieve,
+)
+from app.services.query_transformer import transform_query
 from app.services.rag_pipeline import retrieve_and_rerank
+from app.services.citation_utils import (
+    build_citation_footer,
+    GroundedAnswerStrategy,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -231,11 +243,19 @@ async def _get_visible_bots(organization_id: str, line_user_id: str) -> list[dic
     if member:
         user_id = member["user_id"]
         is_admin = member.get("org_role") == "admin"
+        group_bot_ids = set()
+        if not is_admin:
+            group_bot_ids = await get_group_accessible_bot_ids(
+                supabase,
+                organization_id=organization_id,
+                user_id=user_id,
+            )
         return [
             b for b in all_bots
             if b.get("visibility", "all") == "all"
             or is_admin
             or user_id in (b.get("visible_to") or [])
+            or b.get("id") in group_bot_ids
         ]
     else:
         return [b for b in all_bots if b.get("visibility", "all") == "all"]
@@ -434,38 +454,86 @@ async def _process_line_message(
     organization_id = session["organization_id"]
     session_id = session["id"]
     t0 = time.time()
+    answer_strategy = GroundedAnswerStrategy.NO_EVIDENCE
+    answer_rejection_reason: str | None = None
 
-    await _save_message(session_id, organization_id, "user", user_text)
+    previous_query = await load_previous_user_query(
+        session_id=session_id,
+        organization_id=organization_id,
+        bot_id=bot_id,
+        platform_user_id=line_user_id,
+        supabase=get_supabase(),
+    )
+    query_plan = build_query_plan(user_text, previous_query=previous_query)
+    await _save_message(
+        session_id,
+        organization_id,
+        "user",
+        user_text,
+        query_plan.user_message_metadata,
+    )
 
     if session.get("status") == "human_takeover":
         logger.info("[LINE] Session %s is human_takeover — skipping AI", session_id)
         return
 
     try:
-        embedder = get_embedding_service()
-        query_embedding = await embedder.embed_query(user_text)
-
-        rag_result = await retrieve_and_rerank(
-            query_text=user_text,
-            query_embedding=query_embedding,
+        turn = await execute_grounded_turn(
+            user_query=user_text,
             organization_id=organization_id,
             bot_id=bot_id,
+            session_id=session_id,
+            platform_user_id=line_user_id,
+            query_plan=query_plan,
+            load_history=False,
             retrieval_top_k=10,
             rerank_top_k=5,
+            transform_fn=transform_query,
+            embedding_service_factory=get_embedding_service,
+            retrieve_fn=retrieve_and_rerank,
+            plan_and_retrieve_fn=plan_and_retrieve,
+            generate_response_fn=generate_response,
         )
-        surviving_texts = rag_result.surviving_texts
-
-        answer = await generate_response(
-            user_query=user_text,
-            retrieved_contexts=surviving_texts,
-        )
+        planned = turn.planned
+        answer = turn.answer
+        answer_strategy = turn.answer_strategy
+        answer_rejection_reason = turn.answer_rejection_reason
         logger.info("[LINE] RAG: %.1fs (org=%s, bot=%s)", time.time() - t0, organization_id[:8], bot_id[:8])
+
+        # Post-process answer with inline citations and append a footer mapping [1], [2] to documents
+        num_sources = len(turn.parent_chunks)
+        if num_sources > 0 and answer not in {NO_EVIDENCE_MESSAGE, FALLBACK_MESSAGE}:
+            # Build citation footer mapping [N] to doc name + page
+            parent_chunks = turn.parent_chunks
+            source_names = [p.document_name for p in parent_chunks]
+            source_pages = [p.page_start for p in parent_chunks]
+            footer = build_citation_footer(source_names, source_pages)
+
+            if footer:
+                answer = f"{answer}\n\n{footer}"
+
+        logger.info(
+            "[LINE] Finalized answer (org=%s, bot=%s, strategy=%s)",
+            organization_id[:8],
+            bot_id[:8],
+            answer_strategy.value,
+        )
 
     except Exception as exc:
         logger.error("[LINE] RAG pipeline failed: %s", exc)
         answer = "ขออภัยค่ะ ระบบไม่สามารถประมวลผลได้ในขณะนี้ กรุณาลองใหม่อีกครั้ง"
 
-    await _save_message(session_id, organization_id, "assistant", answer)
+    metadata = {
+        "answer_strategy": answer_strategy.value,
+        "answer_rejection_reason": answer_rejection_reason,
+    }
+    if "planned" in locals():
+        metadata.update({
+            "query_intent": planned.plan.intent.value,
+            "effective_query_intent": planned.plan.effective_intent.value,
+            "answer_contract": planned.plan.answer_contract.value,
+        })
+    await _save_message(session_id, organization_id, "assistant", answer, metadata)
     await reply_message(reply_token, answer, access_token)
 
 
@@ -668,6 +736,17 @@ async def line_webhook(
         # 5g. Existing active session → RAG with that bot
         session = await _get_active_session(line_user_id, org_id)
         if session:
+            visible_bot_ids = {bot["id"] for bot in bots}
+            if session.get("bot_id") not in visible_bot_ids:
+                # Central group changes revoke access immediately, including
+                # sessions that were already open before the change.
+                await _resolve_active_sessions(line_user_id, org_id)
+                if len(bots) == 1:
+                    session = await _create_line_session(line_user_id, bots[0]["id"], org_id)
+                else:
+                    background_tasks.add_task(_send_bot_selection, reply_token, bots, access_token)
+                    processed += 1
+                    continue
             background_tasks.add_task(
                 _process_line_message,
                 user_text=user_text,
