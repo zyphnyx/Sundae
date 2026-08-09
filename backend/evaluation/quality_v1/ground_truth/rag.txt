@@ -1,0 +1,12 @@
+ข้อกำหนดคุณภาพ RAG
+หน้า 1
+ข้อ 25. ระบบควรตอบว่าไม่พบข้อมูลในเอกสาร หรือบอกหัวข้อที่มีใน context แล้วถามผู้ใช้ว่าต้องการทราบหัวข้อใด
+ข้อ 26. Custom system prompt ไม่ควรลบหรือ override กฎ grounding/refusal และต้องถูก append ด้วยกฎ grounding เสมอ
+ข้อกำหนดคุณภาพ RAG
+หน้า 2
+ข้อ 27. ก่อน rerank ควรดึง parent candidates ประมาณ 10 หรือ 15 รายการ แล้ว rerank เหลือชุดที่เหมาะสมกว่า
+ข้อ 28. ถ้ามี parent candidates ตั้งแต่ 2 รายการขึ้นไป ระบบควรเรียก reranker เพื่อจัดอันดับผลลัพธ์ใหม่
+ข้อกำหนดคุณภาพ RAG
+หน้า 3
+ข้อ 29. chunk_id ใช้ระบุ parent chunk ที่ใช้สร้าง context จริง เพื่อให้ตรวจย้อนกลับและทำ citation validation ได้
+ข้อ 30. ระบบควร post-process citation หลังจบ stream แล้วส่ง SSE replace event เพื่อให้ UI แทนที่ข้อความเดิมด้วยคำตอบที่ citation ถูกต้อง

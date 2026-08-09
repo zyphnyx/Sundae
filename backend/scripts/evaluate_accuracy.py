@@ -149,6 +149,10 @@ async def run_rag_pipeline(
     Returns:
         The AI-generated answer string.
     """
+    raise RuntimeError(
+        "Legacy evaluator path is retired; use scripts.evaluate_quality so "
+        "evaluation executes the production planner, bot scope, and finalizer."
+    )
     # Step 1 — Embed the query
     embedder = get_embedding_service()
     query_embedding = await embedder.embed_query(question)
@@ -438,6 +442,13 @@ def export_csv(report: EvalReport, output_path: str) -> None:
 
 async def main() -> None:
     """Main entry point for the evaluation pipeline."""
+    raise SystemExit(
+        "scripts.evaluate_accuracy is retired because it bypasses bot scoping, "
+        "hybrid retrieval, and grounded finalization. Use: "
+        "python -m scripts.evaluate_quality --manifest "
+        "evaluation/quality_v1/manifest.json --org-id <ORG> --bot-id <BOT>"
+    )
+
     parser = argparse.ArgumentParser(
         description="SUNDAE RAG — Automated Accuracy Evaluation"
     )

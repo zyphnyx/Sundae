@@ -6,9 +6,8 @@ Implements the Small-to-Big chunking strategy:
   2. For each parent, split into small **Child Chunks** (for vector search).
   3. Return structured data ready for database insertion.
 
-Page sentinels (``<<<PAGE:N>>>``) injected by ``extract_text_from_pdf``
-are parsed to determine which PDF page(s) each chunk originates from,
-then stripped before storing the chunk text.
+Production OCR enters through ``StructuredTextSegment`` so page provenance is
+explicit. Sentinel parsing remains only for legacy plain-text callers.
 """
 
 from __future__ import annotations
@@ -19,6 +18,13 @@ from dataclasses import dataclass, field
 from typing import List, Tuple, Optional
 
 from app.utils.thai_text_splitter import ThaiTextSplitter
+from app.services.chunk_quality import ChunkQualityClass, classify_chunk_text
+from app.utils.text_normalization import (
+    identifier_keys_share_record,
+    leading_identifier_key,
+    normalize_extracted_text,
+    split_identifier_sections,
+)
 
 # Matches page sentinels injected by extract_text_from_pdf
 _PAGE_SENTINEL_RE = re.compile(r"<<<PAGE:(\d+)>>>")
@@ -68,6 +74,219 @@ class ParentChunk:
     page_end: Optional[int] = None
 
 
+@dataclass(frozen=True)
+class StructuredTextSegment:
+    """Parser-produced text with source pages (required by production OCR)."""
+
+    text: str
+    page_start: Optional[int] = None
+    page_end: Optional[int] = None
+    structural_owner: Optional[str] = None
+    source_block_ids: tuple[str, ...] = ()
+
+
+def create_parent_child_chunks_from_segments(
+    segments: List[StructuredTextSegment],
+    document_id: str,
+    *,
+    parent_chunk_size: int = 1500,
+) -> List[ParentChunk]:
+    """Adapt structured parser segments to Sundae's parent-child schema.
+
+    Each segment becomes one retrieval child. Contiguous children are grouped
+    into parent contexts without flattening tables, headings, or provenance.
+    """
+    candidates: List[StructuredTextSegment] = []
+    for segment in segments:
+        if not segment.text or not segment.text.strip():
+            continue
+        # Docling can place adjacent course/catalogue records in one hybrid
+        # segment. Split those records before creating retrieval children and
+        # canonicalize layout-spaced identifiers at the same boundary.
+        for section in split_identifier_sections(segment.text):
+            candidates.append(
+                StructuredTextSegment(
+                    text=section,
+                    page_start=segment.page_start,
+                    page_end=segment.page_end,
+                    structural_owner=segment.structural_owner,
+                    source_block_ids=segment.source_block_ids,
+                )
+            )
+    valid_segments: List[StructuredTextSegment] = []
+    pending_metadata: StructuredTextSegment | None = None
+    for index, segment in enumerate(candidates):
+        previous_same_page = bool(
+            valid_segments
+            and valid_segments[-1].page_start == segment.page_start
+            and valid_segments[-1].page_end == segment.page_end
+        )
+        next_segment = candidates[index + 1] if index + 1 < len(candidates) else None
+        next_same_page = bool(
+            next_segment is not None
+            and next_segment.page_start == segment.page_start
+            and next_segment.page_end == segment.page_end
+        )
+        previous_same_owner = bool(
+            previous_same_page
+            and (
+                segment.structural_owner is None
+                or valid_segments[-1].structural_owner == segment.structural_owner
+            )
+        )
+        next_same_owner = bool(
+            next_same_page
+            and (
+                segment.structural_owner is None
+                or next_segment.structural_owner == segment.structural_owner
+            )
+        )
+        decision = classify_chunk_text(
+            segment.text,
+            has_structural_owner=segment.structural_owner is not None,
+            has_adjacent_context=previous_same_page or next_same_page,
+        )
+        if decision.classification in {
+            ChunkQualityClass.NOISE,
+            ChunkQualityClass.INVALID,
+        }:
+            continue
+        if decision.classification in {
+            ChunkQualityClass.MERGEABLE_FRAGMENT,
+            ChunkQualityClass.STRUCTURAL_METADATA,
+        }:
+            if next_same_owner:
+                pending_metadata = segment
+                continue
+            if previous_same_owner:
+                previous = valid_segments[-1]
+                valid_segments[-1] = StructuredTextSegment(
+                    text=f"{previous.text.strip()}\n{segment.text.strip()}",
+                    page_start=previous.page_start,
+                    page_end=previous.page_end,
+                    structural_owner=(
+                        previous.structural_owner or segment.structural_owner
+                    ),
+                    source_block_ids=tuple(
+                        dict.fromkeys(
+                            (*previous.source_block_ids, *segment.source_block_ids)
+                        )
+                    ),
+                )
+                continue
+        if pending_metadata is not None:
+            if (
+                pending_metadata.page_start == segment.page_start
+                and pending_metadata.page_end == segment.page_end
+                and (
+                    pending_metadata.structural_owner is None
+                    or pending_metadata.structural_owner
+                    == segment.structural_owner
+                )
+            ):
+                segment = StructuredTextSegment(
+                    text=f"{pending_metadata.text.strip()}\n{segment.text.strip()}",
+                    page_start=segment.page_start,
+                    page_end=segment.page_end,
+                    structural_owner=(
+                        pending_metadata.structural_owner
+                        or segment.structural_owner
+                    ),
+                    source_block_ids=tuple(
+                        dict.fromkeys(
+                            (
+                                *pending_metadata.source_block_ids,
+                                *segment.source_block_ids,
+                            )
+                        )
+                    ),
+                )
+            pending_metadata = None
+        valid_segments.append(segment)
+    if not valid_segments:
+        return []
+
+    parent_chunks: List[ParentChunk] = []
+    current_segments: List[StructuredTextSegment] = []
+    current_size = 0
+    current_identifier_key: str | None = None
+
+    def flush_parent() -> None:
+        nonlocal current_segments, current_size, current_identifier_key
+        if not current_segments:
+            return
+
+        parent_id = str(uuid.uuid4())
+        parent_text = "\n\n".join(
+            segment.text.strip() for segment in current_segments
+        )
+        page_starts = [
+            segment.page_start
+            for segment in current_segments
+            if segment.page_start is not None
+        ]
+        page_ends = [
+            segment.page_end
+            for segment in current_segments
+            if segment.page_end is not None
+        ]
+        children = [
+            ChildChunk(
+                id=str(uuid.uuid4()),
+                parent_id=parent_id,
+                text=segment.text.strip(),
+                chunk_index=index,
+                page_start=segment.page_start,
+                page_end=segment.page_end,
+            )
+            for index, segment in enumerate(current_segments)
+        ]
+        parent_chunks.append(
+            ParentChunk(
+                id=parent_id,
+                document_id=document_id,
+                text=parent_text,
+                chunk_index=len(parent_chunks),
+                children=children,
+                page_start=min(page_starts) if page_starts else None,
+                page_end=max(page_ends) if page_ends else None,
+            )
+        )
+        current_segments = []
+        current_size = 0
+        current_identifier_key = None
+
+    for segment in valid_segments:
+        segment_size = len(segment.text.strip())
+        segment_identifier_key = leading_identifier_key(segment.text)
+        starts_new_record = (
+            bool(current_segments)
+            and segment_identifier_key is not None
+            and not identifier_keys_share_record(
+                segment_identifier_key,
+                current_identifier_key,
+            )
+        )
+        if current_segments and (
+            starts_new_record
+            or current_size + segment_size > parent_chunk_size
+        ):
+            flush_parent()
+
+        if not current_segments:
+            current_identifier_key = segment_identifier_key
+        elif (
+            current_identifier_key is None
+            and segment_identifier_key is not None
+        ):
+            current_identifier_key = segment_identifier_key
+        current_segments.append(segment)
+        current_size += segment_size
+
+    flush_parent()
+    return parent_chunks
+
+
 def create_parent_child_chunks(
     text: str,
     document_id: str,
@@ -103,7 +322,10 @@ def create_parent_child_chunks(
         chunk_overlap=child_chunk_overlap,
     )
 
-    parent_texts = parent_splitter.split_text(text)
+    # Normalize conservative extraction artifacts before splitting so the
+    # chunker never treats a detached Thai vowel/mark as a word boundary.
+    normalized_text = normalize_extracted_text(text)
+    parent_texts = parent_splitter.split_text(normalized_text)
     parent_chunks: List[ParentChunk] = []
 
     for p_idx, parent_text in enumerate(parent_texts):
@@ -111,7 +333,9 @@ def create_parent_child_chunks(
 
         # Extract page range from sentinels BEFORE stripping
         p_start, p_end = _extract_pages_from_text(parent_text)
-        clean_parent_text = _strip_sentinels(parent_text)
+        clean_parent_text = normalize_extracted_text(
+            _strip_sentinels(parent_text)
+        )
 
         # Split each parent into child chunks (use raw text with sentinels
         # so children inherit page context)
@@ -119,7 +343,9 @@ def create_parent_child_chunks(
         children = []
         for c_idx, child_text in enumerate(child_texts):
             c_start, c_end = _extract_pages_from_text(child_text)
-            clean_child_text = _strip_sentinels(child_text)
+            clean_child_text = normalize_extracted_text(
+                _strip_sentinels(child_text)
+            )
             children.append(
                 ChildChunk(
                     id=str(uuid.uuid4()),

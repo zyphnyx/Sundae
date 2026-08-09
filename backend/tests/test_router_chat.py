@@ -7,6 +7,7 @@ requiring a live database, GPU, or Ollama instance.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -14,6 +15,7 @@ from fastapi.testclient import TestClient
 
 from app.main import app
 from app.services.ai_models import RerankResult
+from app.services.llm_generator import NO_EVIDENCE_MESSAGE
 from app.services.vector_search import RetrievedParentChunk
 from app.core.auth import require_approved, CurrentUser
 
@@ -129,7 +131,7 @@ class TestChatAsk:
         parent = _make_parent_result()
         mock_rag.return_value = RerankedResult(parent_chunks=[parent], surviving_texts=[parent.text])
 
-        mock_generate.return_value = "คำตอบจากเอกสารครับ"
+        mock_generate.return_value = "เนื้อหาทดสอบจากเอกสาร [1]"
 
         response = client.post(
             "/api/chat/ask",
@@ -144,8 +146,7 @@ class TestChatAsk:
 
         assert response.status_code == 200
         data = response.json()
-        # Fallback citation [1] is injected because mock LLM output has no citation markers
-        assert data["answer"] == "คำตอบจากเอกสารครับ [1]"
+        assert data["answer"] == "เนื้อหาทดสอบจากเอกสาร [1]"
         assert len(data["sources"]) == 1
         assert data["sources"][0]["document_id"] == "doc-001"
         assert data["sources"][0]["chunk_id"] == "p1"
@@ -204,6 +205,43 @@ class TestChatAsk:
     @patch("app.routers.chat.get_embedding_service")
     @patch("app.routers.chat._validate_bot", new_callable=AsyncMock)
     @patch("app.routers.chat.verify_organization", new_callable=AsyncMock)
+    def test_refusal_variant_is_canonical_and_has_no_sources(
+        self, mock_verify, mock_val_bot, mock_get_emb, mock_rag, mock_generate
+    ):
+        mock_embedder = MagicMock()
+        mock_embedder.embed_query = AsyncMock(return_value=FAKE_EMBEDDING)
+        mock_get_emb.return_value = mock_embedder
+        mock_val_bot.return_value = {"id": "bot-001-test", "system_prompt": None}
+
+        from app.services.rag_pipeline import RerankedResult
+
+        parent = _make_parent_result()
+        mock_rag.return_value = RerankedResult(
+            parent_chunks=[parent],
+            surviving_texts=[parent.text],
+        )
+        mock_generate.return_value = "ไม่พบข้อมูลที่เกี่ยวข้องในเอกสาร [1] [2]"
+
+        response = client.post(
+            "/api/chat/ask",
+            json={
+                "user_query": "เนื้อหา หมวดที่ 5 กล่าวว่ายังไงบ้าง",
+                "organization_id": FAKE_ORG_ID,
+                "bot_id": "bot-001-test",
+                "platform_user_id": "user-001-test",
+                "platform_source": "web",
+            },
+        )
+
+        assert response.status_code == 200
+        assert response.json()["answer"] == "ไม่พบข้อมูลในเอกสาร"
+        assert response.json()["sources"] == []
+
+    @patch("app.routers.chat.generate_response", new_callable=AsyncMock)
+    @patch("app.routers.chat.retrieve_and_rerank", new_callable=AsyncMock)
+    @patch("app.routers.chat.get_embedding_service")
+    @patch("app.routers.chat._validate_bot", new_callable=AsyncMock)
+    @patch("app.routers.chat.verify_organization", new_callable=AsyncMock)
     def test_org_id_passed_to_all_services(
         self, mock_verify, mock_val_bot, mock_get_emb, mock_rag, mock_generate
     ):
@@ -239,6 +277,128 @@ class TestChatAsk:
         assert call_kwargs.get("organization_id") == "specific-org-999"
         assert call_kwargs.get("bot_id") == "specific-bot-999"
 
+    @patch("app.routers.chat.transform_query", new_callable=AsyncMock)
+    @patch("app.routers.chat.generate_response", new_callable=AsyncMock)
+    @patch("app.routers.chat.retrieve_and_rerank", new_callable=AsyncMock)
+    @patch("app.routers.chat.get_embedding_service")
+    @patch("app.routers.chat._validate_bot", new_callable=AsyncMock)
+    @patch("app.routers.chat.verify_organization", new_callable=AsyncMock)
+    def test_query_transform_feeds_embedding_and_retrieval_but_not_generation(
+        self, mock_verify, mock_val_bot, mock_get_emb, mock_rag, mock_generate, mock_transform
+    ):
+        """Transformed query is for retrieval only; final answer keeps original query."""
+        mock_embedder = MagicMock()
+        mock_embedder.embed_query = AsyncMock(return_value=FAKE_EMBEDDING)
+        mock_get_emb.return_value = mock_embedder
+        mock_val_bot.return_value = {"id": "bot-001-test", "system_prompt": None}
+        mock_transform.return_value = SimpleNamespace(
+            canonical_query="canonical LINE token query",
+            lexical_query="canonical LINE token query LINE token",
+        )
+
+        from app.services.rag_pipeline import RerankedResult
+        parent = _make_parent_result()
+        mock_rag.return_value = RerankedResult(parent_chunks=[parent], surviving_texts=[parent.text])
+        mock_generate.return_value = "answer"
+
+        response = client.post(
+            "/api/chat/ask",
+            json={
+                "user_query": "please help with LINE token",
+                "organization_id": FAKE_ORG_ID,
+                "bot_id": "bot-001-test",
+                "platform_user_id": "user-001-test",
+                "platform_source": "web",
+            },
+        )
+
+        assert response.status_code == 200
+        mock_embedder.embed_query.assert_awaited_once_with("canonical LINE token query")
+        rag_kwargs = mock_rag.call_args.kwargs
+        assert rag_kwargs["query_text"] == "canonical LINE token query"
+        assert rag_kwargs["lexical_query_text"] == "canonical LINE token query LINE token"
+        assert rag_kwargs["evidence_query_text"] == "please help with LINE token"
+        assert mock_generate.call_args.kwargs["user_query"] == "please help with LINE token"
+
+    @patch("app.routers.chat.transform_query", new_callable=AsyncMock)
+    @patch("app.routers.chat.generate_response", new_callable=AsyncMock)
+    @patch("app.routers.chat.retrieve_and_rerank", new_callable=AsyncMock)
+    @patch("app.routers.chat.get_embedding_service")
+    @patch("app.routers.chat._validate_bot", new_callable=AsyncMock)
+    @patch("app.routers.chat.verify_organization", new_callable=AsyncMock)
+    def test_document_overview_skips_transform_and_embedding(
+        self, mock_verify, mock_val_bot, mock_get_emb, mock_rag, mock_generate, mock_transform
+    ):
+        """Whole-document intent should use coverage retrieval without loading AI models."""
+        mock_val_bot.return_value = {"id": "bot-001-test", "system_prompt": None}
+
+        from app.services.rag_pipeline import RerankedResult
+
+        parent = _make_parent_result(text="Document title and section overview")
+        mock_rag.return_value = RerankedResult(
+            parent_chunks=[parent],
+            surviving_texts=[parent.text],
+        )
+        mock_generate.return_value = "Document overview [1]"
+
+        response = client.post(
+            "/api/chat/ask",
+            json={
+                "user_query": "What is this document about?",
+                "organization_id": FAKE_ORG_ID,
+                "bot_id": "bot-001-test",
+                "platform_user_id": "user-001-test",
+                "platform_source": "web",
+            },
+        )
+
+        assert response.status_code == 200
+        mock_transform.assert_not_awaited()
+        mock_get_emb.assert_not_called()
+        rag_kwargs = mock_rag.call_args.kwargs
+        assert rag_kwargs["query_embedding"] == []
+        assert rag_kwargs["query_text"] == "What is this document about?"
+        assert rag_kwargs["evidence_query_text"] == "What is this document about?"
+
+    @patch("app.routers.chat.transform_query", new_callable=AsyncMock)
+    @patch("app.routers.chat.generate_response", new_callable=AsyncMock)
+    @patch("app.routers.chat.retrieve_and_rerank", new_callable=AsyncMock)
+    @patch("app.routers.chat.get_embedding_service")
+    @patch("app.routers.chat._validate_bot", new_callable=AsyncMock)
+    @patch("app.routers.chat.verify_organization", new_callable=AsyncMock)
+    def test_query_transform_exception_falls_back_to_original_query(
+        self, mock_verify, mock_val_bot, mock_get_emb, mock_rag, mock_generate, mock_transform
+    ):
+        """A broken transformer must not break chat."""
+        mock_embedder = MagicMock()
+        mock_embedder.embed_query = AsyncMock(return_value=FAKE_EMBEDDING)
+        mock_get_emb.return_value = mock_embedder
+        mock_val_bot.return_value = {"id": "bot-001-test", "system_prompt": None}
+        mock_transform.side_effect = RuntimeError("transform down")
+
+        from app.services.rag_pipeline import RerankedResult
+        parent = _make_parent_result()
+        mock_rag.return_value = RerankedResult(parent_chunks=[parent], surviving_texts=[parent.text])
+        mock_generate.return_value = "answer"
+
+        response = client.post(
+            "/api/chat/ask",
+            json={
+                "user_query": "raw fallback query",
+                "organization_id": FAKE_ORG_ID,
+                "bot_id": "bot-001-test",
+                "platform_user_id": "user-001-test",
+                "platform_source": "web",
+            },
+        )
+
+        assert response.status_code == 200
+        mock_embedder.embed_query.assert_awaited_once_with("raw fallback query")
+        rag_kwargs = mock_rag.call_args.kwargs
+        assert rag_kwargs["query_text"] == "raw fallback query"
+        assert rag_kwargs["lexical_query_text"] == "raw fallback query"
+        assert rag_kwargs["evidence_query_text"] == "raw fallback query"
+
     @patch("app.routers.chat.get_supabase")
     @patch("app.routers.chat.generate_response", new_callable=AsyncMock)
     @patch("app.routers.chat.retrieve_and_rerank", new_callable=AsyncMock)
@@ -259,7 +419,7 @@ class TestChatAsk:
         parent = _make_parent_result()
         mock_rag.return_value = RerankedResult(parent_chunks=[parent], surviving_texts=[parent.text])
 
-        mock_generate.return_value = "คำตอบทดสอบ"
+        mock_generate.return_value = f"{parent.text} [1]"
 
         mock_sb = _mock_supabase_for_chat()
         mock_get_sb.return_value = mock_sb
@@ -287,6 +447,22 @@ class TestChatAsk:
 
         # Verify inserts were called for chat_messages (user + assistant)
         mock_sb.table.assert_any_call("chat_messages")
+        inserted_rows = [
+            call.args[0]
+            for call in mock_sb.table.return_value.insert.call_args_list
+            if call.args and isinstance(call.args[0], dict)
+        ]
+        user_row = next(row for row in inserted_rows if row.get("role") == "user")
+        assistant_row = next(
+            row for row in inserted_rows if row.get("role") == "assistant"
+        )
+        assert user_row["metadata"] == {
+            "query_intent": "FACT_QA",
+            "effective_query_intent": "FACT_QA",
+            "answer_contract": "DIRECT",
+            "standalone_query": "คำถาม",
+        }
+        assert assistant_row["metadata"]["answer_strategy"] == "validated_model"
 
     @patch("app.routers.chat.generate_response", new_callable=AsyncMock)
     @patch("app.routers.chat.retrieve_and_rerank", new_callable=AsyncMock)
@@ -314,7 +490,7 @@ class TestChatAsk:
         from app.services.rag_pipeline import RerankedResult
         mock_rag.return_value = RerankedResult(parent_chunks=parents, surviving_texts=["ข้อความ A", "ข้อความ B"])
 
-        mock_generate.return_value = "คำตอบรวม"
+        mock_generate.return_value = "ข้อความ A [1]\nข้อความ B [2]"
 
         response = client.post(
             "/api/chat/ask",
@@ -342,10 +518,10 @@ class TestChatAsk:
     @patch("app.routers.chat.get_embedding_service")
     @patch("app.routers.chat._validate_bot", new_callable=AsyncMock)
     @patch("app.routers.chat.verify_organization", new_callable=AsyncMock)
-    def test_stream_citation_replacement(
+    def test_stream_buffers_and_validates_citations_before_emitting(
         self, mock_verify, mock_val_bot, mock_get_emb, mock_rag, mock_generate_stream
     ):
-        """Streaming chat post-processing yields 'replace' SSE event if LLM streamed invalid citations."""
+        """Invalid streamed output with no relevant extract fails closed."""
         mock_embedder = MagicMock()
         mock_embedder.embed_query = AsyncMock(return_value=FAKE_EMBEDDING)
         mock_get_emb.return_value = mock_embedder
@@ -377,10 +553,241 @@ class TestChatAsk:
         # Parse the SSE output lines
         sse_lines = [line for line in response.text.split("\n") if line.strip()]
         
-        # We expect a replace event somewhere because [99] is out of range for 1 source
-        # Expected cleaned output replaces [99] with fallback [1]
+        # Buffered model output is rejected before any token is exposed.
         replace_events = [line for line in sse_lines if 'type": "replace' in line]
-        assert len(replace_events) == 1
+        assert replace_events == []
         import json
-        event_data = json.loads(replace_events[0].replace("data: ", ""))
-        assert event_data["content"] == "คำตอบทดสอบ [1]"
+        token_events = [line for line in sse_lines if 'type": "token' in line]
+        assert len(token_events) == 1
+        event_data = json.loads(token_events[0].replace("data: ", ""))
+        assert event_data["content"] == NO_EVIDENCE_MESSAGE
+        status_events = [
+            json.loads(line.replace("data: ", ""))
+            for line in sse_lines
+            if 'type": "status' in line
+        ]
+        assert any(event["stage"] == "generating" for event in status_events)
+        assert next(
+            index for index, line in enumerate(sse_lines) if 'stage": "generating' in line
+        ) < next(
+            index for index, line in enumerate(sse_lines) if 'type": "token' in line
+        )
+
+        # Clients may close immediately on this event, so it must remain the
+        # final application frame in the stream.
+        final_event = json.loads(sse_lines[-1].replace("data: ", ""))
+        assert final_event == {"type": "done"}
+
+    @patch("app.routers.chat.generate_response_stream")
+    @patch("app.routers.chat.retrieve_and_rerank", new_callable=AsyncMock)
+    @patch("app.routers.chat.get_embedding_service")
+    @patch("app.routers.chat._validate_bot", new_callable=AsyncMock)
+    @patch("app.routers.chat.verify_organization", new_callable=AsyncMock)
+    def test_stream_does_not_print_non_ascii_retrieved_text(
+        self, mock_verify, mock_val_bot, mock_get_emb, mock_rag, mock_generate_stream
+    ):
+        """A Windows CP1252 console must not turn valid Thai retrieval into HTTP 500."""
+        mock_embedder = MagicMock()
+        mock_embedder.embed_query = AsyncMock(return_value=FAKE_EMBEDDING)
+        mock_get_emb.return_value = mock_embedder
+        mock_val_bot.return_value = {"id": "bot-001-test", "system_prompt": None}
+
+        from app.services.rag_pipeline import RerankedResult
+
+        parent = _make_parent_result(text="หมวดที่ 5 การบัญชี รายงาน และการสอบบัญชี")
+        mock_rag.return_value = RerankedResult(
+            parent_chunks=[parent],
+            surviving_texts=[parent.text],
+        )
+
+        async def mock_generator(*args, **kwargs):
+            yield "คำตอบ [1]"
+
+        mock_generate_stream.return_value = mock_generator()
+
+        def cp1252_print(*args, **kwargs):
+            " ".join(str(arg) for arg in args).encode("cp1252")
+
+        with patch("app.routers.chat.print", side_effect=cp1252_print, create=True):
+            response = client.post(
+                "/api/chat/ask/stream",
+                json={
+                    "user_query": "เนื้อหา หมวดที่ 5 กล่าวว่ายังไงบ้าง",
+                    "organization_id": FAKE_ORG_ID,
+                    "bot_id": "bot-001-test",
+                    "platform_user_id": "user-001-test",
+                    "platform_source": "web",
+                },
+            )
+
+        assert response.status_code == 200
+        assert '"type": "done"' in response.text
+
+    @patch("app.routers.chat.generate_response_stream")
+    @patch("app.routers.chat.retrieve_and_rerank", new_callable=AsyncMock)
+    @patch("app.routers.chat.get_embedding_service")
+    @patch("app.routers.chat._validate_bot", new_callable=AsyncMock)
+    @patch("app.routers.chat.verify_organization", new_callable=AsyncMock)
+    def test_stream_refusal_variant_is_canonical_and_has_no_sources(
+        self, mock_verify, mock_val_bot, mock_get_emb, mock_rag, mock_generate_stream
+    ):
+        mock_embedder = MagicMock()
+        mock_embedder.embed_query = AsyncMock(return_value=FAKE_EMBEDDING)
+        mock_get_emb.return_value = mock_embedder
+        mock_val_bot.return_value = {"id": "bot-001-test", "system_prompt": None}
+
+        from app.services.rag_pipeline import RerankedResult
+
+        parent = _make_parent_result()
+        mock_rag.return_value = RerankedResult(
+            parent_chunks=[parent],
+            surviving_texts=[parent.text],
+        )
+
+        async def mock_generator(*args, **kwargs):
+            yield "ไม่พบข้อมูลที่เกี่ยวข้อง"
+            yield "ในเอกสาร [1] [2]"
+
+        mock_generate_stream.return_value = mock_generator()
+
+        response = client.post(
+            "/api/chat/ask/stream",
+            json={
+                "user_query": "เนื้อหา หมวดที่ 5 กล่าวว่ายังไงบ้าง",
+                "organization_id": FAKE_ORG_ID,
+                "bot_id": "bot-001-test",
+                "platform_user_id": "user-001-test",
+                "platform_source": "web",
+            },
+        )
+
+        assert response.status_code == 200
+        import json
+
+        events = [
+            json.loads(line.removeprefix("data: "))
+            for line in response.text.splitlines()
+            if line.startswith("data: ")
+        ]
+        sources_event = next(event for event in events if event["type"] == "sources")
+        token_event = next(event for event in events if event["type"] == "token")
+        assert sources_event["sources"] == []
+        assert token_event["content"] == "ไม่พบข้อมูลในเอกสาร"
+
+
+@patch("app.routers.chat.generate_response", new_callable=AsyncMock)
+@patch("app.routers.chat.plan_and_retrieve", new_callable=AsyncMock)
+@patch("app.routers.chat._validate_bot", new_callable=AsyncMock)
+@patch("app.routers.chat.verify_organization", new_callable=AsyncMock)
+def test_invalid_summary_does_not_fall_back_to_outline(
+    mock_verify,
+    mock_validate_bot,
+    mock_plan_and_retrieve,
+    mock_generate,
+):
+    from app.services.rag_pipeline import RerankedResult
+    from app.utils.query_intent import AnswerContract, QueryIntent
+
+    parent = _make_parent_result(text="หมวดที่ 1 บททั่วไป")
+    plan = SimpleNamespace(
+        standalone_query="สรุปเอกสารนี้",
+        intent=QueryIntent.DOCUMENT_SUMMARY,
+        effective_intent=QueryIntent.DOCUMENT_SUMMARY,
+        answer_contract=AnswerContract.DIRECT,
+    )
+    mock_plan_and_retrieve.return_value = SimpleNamespace(
+        plan=plan,
+        rag_result=RerankedResult(
+            parent_chunks=[parent],
+            surviving_texts=[parent.text],
+        ),
+    )
+    mock_validate_bot.return_value = {"id": "bot-001-test", "system_prompt": None}
+    mock_generate.return_value = "เอกสารกล่าวถึงบททั่วไป"
+
+    response = client.post(
+        "/api/chat/ask",
+        json={
+            "user_query": "สรุปเอกสารนี้",
+            "organization_id": FAKE_ORG_ID,
+            "bot_id": "bot-001-test",
+            "platform_user_id": "user-001-test",
+            "platform_source": "web",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["answer"] == NO_EVIDENCE_MESSAGE
+    assert response.json()["sources"] == []
+
+
+@patch("app.routers.chat.generate_response_stream")
+@patch("app.routers.chat.plan_and_retrieve", new_callable=AsyncMock)
+@patch("app.routers.chat._validate_bot", new_callable=AsyncMock)
+@patch("app.routers.chat.verify_organization", new_callable=AsyncMock)
+def test_stream_summary_returns_grounded_content_not_outline(
+    mock_verify,
+    mock_validate_bot,
+    mock_plan_and_retrieve,
+    mock_generate_stream,
+):
+    from app.services.rag_pipeline import RerankedResult
+    from app.utils.query_intent import AnswerContract, QueryIntent
+
+    parent = _make_parent_result(
+        text=(
+            "ผู้สอบบัญชีมีอำนาจตรวจสอบบัญชี เอกสาร และหลักฐานเกี่ยวกับรายได้ "
+            "รายจ่าย ตลอดจนทรัพย์สินและหนี้สินของบริษัทได้\n\n"
+            "หมวดที่ 1 บททั่วไป\nหมวดที่ 2 การออกหุ้นและการโอนหุ้น"
+        )
+    )
+    plan = SimpleNamespace(
+        standalone_query="สรุปเอกสารนี้",
+        intent=QueryIntent.DOCUMENT_SUMMARY,
+        effective_intent=QueryIntent.DOCUMENT_SUMMARY,
+        answer_contract=AnswerContract.DIRECT,
+    )
+    mock_plan_and_retrieve.return_value = SimpleNamespace(
+        plan=plan,
+        rag_result=RerankedResult(
+            parent_chunks=[parent],
+            surviving_texts=[parent.text],
+        ),
+    )
+    mock_validate_bot.return_value = {"id": "bot-001-test", "system_prompt": None}
+
+    async def mock_generator(*args, **kwargs):
+        yield (
+            "สรุปสาระสำคัญ:\n"
+            "- ผู้สอบบัญชีมีอำนาจตรวจสอบบัญชี เอกสาร และหลักฐานเกี่ยวกับรายได้ "
+            "รายจ่าย ตลอดจนทรัพย์สินและหนี้สินของบริษัทได้ [1]"
+        )
+
+    mock_generate_stream.return_value = mock_generator()
+
+    response = client.post(
+        "/api/chat/ask/stream",
+        json={
+            "user_query": "สรุปเอกสารนี้",
+            "organization_id": FAKE_ORG_ID,
+            "bot_id": "bot-001-test",
+            "platform_user_id": "user-001-test",
+            "platform_source": "web",
+        },
+    )
+
+    assert response.status_code == 200
+    import json
+
+    events = [
+        json.loads(line.removeprefix("data: "))
+        for line in response.text.splitlines()
+        if line.startswith("data: ")
+    ]
+    token_event = next(event for event in events if event["type"] == "token")
+    assert token_event["content"] == (
+        "สรุปสาระสำคัญ:\n"
+        "- ผู้สอบบัญชีมีอำนาจตรวจสอบบัญชี เอกสาร และหลักฐานเกี่ยวกับรายได้ "
+        "รายจ่าย ตลอดจนทรัพย์สินและหนี้สินของบริษัทได้ [1]"
+    )
+    assert "หมวดที่ 1 บททั่วไป" not in token_event["content"]

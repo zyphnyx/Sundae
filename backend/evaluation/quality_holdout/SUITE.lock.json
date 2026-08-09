@@ -1,0 +1,9 @@
+{
+  "schema_version": "1",
+  "suite_name": "sundae-thai-rag-quality-holdout",
+  "suite_version": "1.0.1-holdout",
+  "manifest_sha256": "adf0fbde07d8f3ba5fcaa261792a2068200a9e67039a6e4850bc746eeb23d51a",
+  "files": {
+    "manifest.json": "adf0fbde07d8f3ba5fcaa261792a2068200a9e67039a6e4850bc746eeb23d51a"
+  }
+}

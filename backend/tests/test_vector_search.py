@@ -12,8 +12,11 @@ from unittest.mock import AsyncMock, MagicMock
 
 from app.services.vector_search import (
     search_child_chunks,
+    search_child_chunks_hybrid,
+    fetch_document_overview_chunks,
     fetch_parent_chunks,
     search_parent_chunks,
+    search_parent_chunks_hybrid,
     MatchedChildChunk,
     RetrievedParentChunk,
 )
@@ -40,6 +43,34 @@ def _make_child_row(
         "chunk_index": chunk_index,
         "text": f"Child text for {child_id}",
         "similarity": similarity,
+    }
+
+
+def _make_hybrid_child_row(
+    child_id: str,
+    parent_id: str,
+    doc_id: str = "doc-001",
+    chunk_index: int = 0,
+    vector_similarity: float = 0.4,
+    lexical_score: float = 0.9,
+    hybrid_score: float = 0.575,
+    retrieval_source: str = "hybrid",
+) -> dict:
+    """Create a fake child chunk row as returned by the hybrid RPC."""
+    return {
+        "id": child_id,
+        "parent_id": parent_id,
+        "document_id": doc_id,
+        "document_name": "policy.pdf",
+        "chunk_index": chunk_index,
+        "text": f"Hybrid child text for {child_id}",
+        "page_start": 1,
+        "page_end": 2,
+        "similarity": hybrid_score,
+        "vector_similarity": vector_similarity,
+        "lexical_score": lexical_score,
+        "hybrid_score": hybrid_score,
+        "retrieval_source": retrieval_source,
     }
 
 
@@ -217,6 +248,54 @@ class TestSearchChildChunks:
         assert rpc_params["target_org_id"] == FAKE_ORG_ID
 
 
+class TestSearchChildChunksHybrid:
+    """Tests for hybrid child chunk search."""
+
+    @pytest.mark.asyncio
+    async def test_hybrid_rpc_called_with_correct_params(self):
+        mock_client = _mock_supabase_rpc([])
+
+        await search_child_chunks_hybrid(
+            query_embedding=FAKE_EMBEDDING,
+            query_text="deploy Friday",
+            organization_id=FAKE_ORG_ID,
+            bot_id="bot-001",
+            top_k=15,
+            supabase=mock_client,
+        )
+
+        mock_client.rpc.assert_called_once_with(
+            "match_child_chunks_hybrid",
+            {
+                "query_embedding": FAKE_EMBEDDING,
+                "query_text": "deploy Friday",
+                "target_org_id": FAKE_ORG_ID,
+                "match_count": 15,
+                "target_bot_id": "bot-001",
+            },
+        )
+
+    @pytest.mark.asyncio
+    async def test_hybrid_rows_preserve_scores_and_source(self):
+        rows = [_make_hybrid_child_row("c1", "p1", retrieval_source="lexical")]
+        mock_client = _mock_supabase_rpc(rows)
+
+        results = await search_child_chunks_hybrid(
+            query_embedding=FAKE_EMBEDDING,
+            query_text="policy code",
+            organization_id=FAKE_ORG_ID,
+            supabase=mock_client,
+        )
+
+        assert len(results) == 1
+        assert results[0].similarity == pytest.approx(0.575)
+        assert results[0].vector_similarity == pytest.approx(0.4)
+        assert results[0].lexical_score == pytest.approx(0.9)
+        assert results[0].hybrid_score == pytest.approx(0.575)
+        assert results[0].retrieval_source == "lexical"
+        assert results[0].document_name == "policy.pdf"
+
+
 # ═══════════════════════════════════════════════════════════════════
 # Tests for fetch_parent_chunks
 # ═══════════════════════════════════════════════════════════════════
@@ -275,6 +354,115 @@ class TestFetchParentChunks:
 
         assert result == {}
         mock_client.table.assert_not_called()
+
+
+class TestFetchDocumentOverviewChunks:
+    @pytest.mark.asyncio
+    async def test_filters_linked_ready_documents_and_parent_org(self):
+        documents_response = MagicMock(
+            data=[{"id": "doc-001", "name": "curriculum.pdf"}]
+        )
+        parents_response = MagicMock(
+            data=[
+                {
+                    "id": "parent-1",
+                    "document_id": "doc-001",
+                    "chunk_index": 0,
+                    "text": "Document title",
+                    "page_start": 1,
+                    "page_end": 1,
+                }
+            ]
+        )
+
+        documents_query = MagicMock()
+        documents_query.select.return_value = documents_query
+        documents_query.eq.return_value = documents_query
+        documents_query.contains.return_value = documents_query
+        documents_query.execute = AsyncMock(return_value=documents_response)
+
+        parents_query = MagicMock()
+        parents_query.select.return_value = parents_query
+        parents_query.eq.return_value = parents_query
+        parents_query.in_.return_value = parents_query
+        parents_query.order.return_value = parents_query
+        parents_query.range.return_value = parents_query
+        parents_query.execute = AsyncMock(return_value=parents_response)
+
+        mock_client = MagicMock()
+        mock_client.table.side_effect = lambda name: (
+            documents_query if name == "documents" else parents_query
+        )
+
+        result = await fetch_document_overview_chunks(
+            organization_id=FAKE_ORG_ID,
+            bot_id="bot-1",
+            supabase=mock_client,
+        )
+
+        assert result[0].document_name == "curriculum.pdf"
+        assert result[0].page_start == 1
+        assert result[0].retrieval_source == "document_coverage"
+        documents_query.contains.assert_called_once_with("bot_ids", ["bot-1"])
+        assert documents_query.eq.call_args_list[0].args == (
+            "organization_id",
+            FAKE_ORG_ID,
+        )
+        parents_query.eq.assert_called_once_with("organization_id", FAKE_ORG_ID)
+
+    @pytest.mark.asyncio
+    async def test_paginates_before_page_coverage_selection(self):
+        documents_response = MagicMock(
+            data=[{"id": "doc-001", "name": "long-curriculum.pdf"}]
+        )
+        parent_rows = [
+            {
+                "id": f"parent-{index}",
+                "document_id": "doc-001",
+                "chunk_index": index,
+                "text": f"Section {index}",
+                "page_start": index + 1,
+                "page_end": index + 1,
+            }
+            for index in range(501)
+        ]
+
+        documents_query = MagicMock()
+        documents_query.select.return_value = documents_query
+        documents_query.eq.return_value = documents_query
+        documents_query.contains.return_value = documents_query
+        documents_query.execute = AsyncMock(return_value=documents_response)
+
+        parents_query = MagicMock()
+        parents_query.select.return_value = parents_query
+        parents_query.eq.return_value = parents_query
+        parents_query.in_.return_value = parents_query
+        parents_query.order.return_value = parents_query
+        parents_query.range.return_value = parents_query
+        parents_query.execute = AsyncMock(
+            side_effect=[
+                MagicMock(data=parent_rows[:500]),
+                MagicMock(data=parent_rows[500:]),
+            ]
+        )
+
+        mock_client = MagicMock()
+        mock_client.table.side_effect = lambda name: (
+            documents_query if name == "documents" else parents_query
+        )
+
+        result = await fetch_document_overview_chunks(
+            organization_id=FAKE_ORG_ID,
+            bot_id="bot-1",
+            supabase=mock_client,
+        )
+
+        assert len(result) == 501
+        assert result[-1].page_start == 501
+        assert [call.args for call in parents_query.range.call_args_list] == [
+            (0, 499),
+            (500, 999),
+        ]
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -352,6 +540,36 @@ class TestSearchParentChunks:
         # Only p1 should be returned; p-missing should be silently skipped
         assert len(results) == 1
         assert results[0].id == "p1"
+
+
+class TestSearchParentChunksHybrid:
+    """Tests for the full hybrid parent retrieval pipeline."""
+
+    @pytest.mark.asyncio
+    async def test_hybrid_pipeline_aggregates_best_scores(self):
+        child_rows = [
+            _make_hybrid_child_row("c1", "p1", vector_similarity=0.3, lexical_score=0.9, hybrid_score=0.51, retrieval_source="lexical"),
+            _make_hybrid_child_row("c2", "p1", vector_similarity=0.8, lexical_score=0.2, hybrid_score=0.59, retrieval_source="dense"),
+            _make_hybrid_child_row("c3", "p2", vector_similarity=0.4, lexical_score=0.6, hybrid_score=0.47, retrieval_source="hybrid"),
+        ]
+        parent_rows = [_make_parent_row("p1"), _make_parent_row("p2")]
+        mock_client = _mock_supabase_full(child_rows, parent_rows)
+
+        results = await search_parent_chunks_hybrid(
+            query_embedding=FAKE_EMBEDDING,
+            query_text="exact policy term",
+            organization_id=FAKE_ORG_ID,
+            supabase=mock_client,
+        )
+
+        assert len(results) == 2
+        p1 = next(r for r in results if r.id == "p1")
+        assert p1.best_child_similarity == pytest.approx(0.59)
+        assert p1.best_vector_similarity == pytest.approx(0.8)
+        assert p1.best_lexical_score == pytest.approx(0.9)
+        assert p1.best_hybrid_score == pytest.approx(0.59)
+        assert p1.retrieval_source == "hybrid"
+        assert len(p1.matched_children) == 2
 
 
 # ═══════════════════════════════════════════════════════════════════

@@ -1,0 +1,21 @@
+{
+  "schema_version": "1",
+  "suite_name": "sundae-thai-rag-quality",
+  "suite_version": "1.0.1",
+  "manifest_sha256": "0d3258669a7b2e4f657a772f635b5e4174414ac476b1ae26e426e6a8118116f9",
+  "files": {
+    "corpus/employee-policy-th.pdf": "4797d38343d6edb05fde64ac1b5a453ace867ae7cf3a0fba88e2bb936d990f63",
+    "corpus/finance-policy-th.pdf": "b265b7f8fb8ecb32b437d23790150b3f056e881ab0cc4e6d2a895b3aaac52de1",
+    "corpus/rag-quality-spec-th.pdf": "5ecc8357cb93fe420d0632dae3d60d62df59a32a6c665d89b6f6a7d9647eabb0",
+    "corpus/security-engineering-policy-th.pdf": "1c1ef7d42af246c40415b3ce04108618ddfd9ef0968ccb7b141ff5aa48e187ed",
+    "corpus/sundae-product-guide-th.pdf": "b09ec7ff619c2307eef7aeaa155ffa1388acca93b9755325f673bb5aecbbaf85",
+    "ground_truth/employee.txt": "1371bb5ab9ca6cff231ad17ba99b0b6e1073da38e232ee53b46199216f7cf636",
+    "ground_truth/finance.txt": "460476190f2f86fbeccbd85aaf753f127b59d77bbebc4fb85921a89c0da0372c",
+    "ground_truth/product.txt": "7381c6ae60d143b7e1e25bd167bda32bb71191191cf477a08485b9c41a621b03",
+    "ground_truth/rag.txt": "1885a8d680610dd24aca56d4e1b86394bafd40b7a0a7b1c5f511455db71673f5",
+    "ground_truth/security.txt": "cf9c473f0e33a4d824da0531d4c3db923c28c8d542f16bba8fe946fc92bc31eb",
+    "manifest.json": "0d3258669a7b2e4f657a772f635b5e4174414ac476b1ae26e426e6a8118116f9",
+    "ocr_baseline.json": "084ad5a1ed31b6217c92bd0df88fbaa260b0ad83cf7603c6087c532d5a93807f",
+    "ocr_manifest.json": "632794393b65c62088ac97ee469ea5d06c9063cd4bcbebbeed3791fbd26d01aa"
+  }
+}

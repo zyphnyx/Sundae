@@ -1,0 +1,34 @@
+{
+  "documents": [
+    {
+      "id": "employee",
+      "path": "corpus/employee-policy-th.pdf",
+      "ground_truth": "ground_truth/employee.txt",
+      "expected_page_count": 3
+    },
+    {
+      "id": "finance",
+      "path": "corpus/finance-policy-th.pdf",
+      "ground_truth": "ground_truth/finance.txt",
+      "expected_page_count": 3
+    },
+    {
+      "id": "security",
+      "path": "corpus/security-engineering-policy-th.pdf",
+      "ground_truth": "ground_truth/security.txt",
+      "expected_page_count": 3
+    },
+    {
+      "id": "product",
+      "path": "corpus/sundae-product-guide-th.pdf",
+      "ground_truth": "ground_truth/product.txt",
+      "expected_page_count": 4
+    },
+    {
+      "id": "rag",
+      "path": "corpus/rag-quality-spec-th.pdf",
+      "ground_truth": "ground_truth/rag.txt",
+      "expected_page_count": 3
+    }
+  ]
+}

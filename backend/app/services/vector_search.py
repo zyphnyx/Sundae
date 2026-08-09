@@ -43,6 +43,10 @@ class MatchedChildChunk:
     page_start: Optional[int] = None
     page_end: Optional[int] = None
     similarity: float = 0.0
+    vector_similarity: float = 0.0
+    lexical_score: float = 0.0
+    hybrid_score: float = 0.0
+    retrieval_source: str = "dense"
 
 
 @dataclass
@@ -58,8 +62,37 @@ class RetrievedParentChunk:
     page_end: Optional[int] = None
     # The best similarity score among the child chunks that mapped to this parent
     best_child_similarity: float = 0.0
+    best_vector_similarity: float = 0.0
+    best_lexical_score: float = 0.0
+    best_hybrid_score: float = 0.0
+    reranker_score: Optional[float] = None
+    retrieval_source: str = "dense"
     # All child chunks that pointed to this parent
     matched_children: List[MatchedChildChunk] = field(default_factory=list)
+
+
+def _parse_child_row(row: dict) -> MatchedChildChunk:
+    """Parse an RPC row into a MatchedChildChunk."""
+    similarity = float(row.get("similarity", 0.0) or 0.0)
+    vector_similarity = float(row.get("vector_similarity", similarity) or 0.0)
+    lexical_score = float(row.get("lexical_score", 0.0) or 0.0)
+    hybrid_score = float(row.get("hybrid_score", similarity) or similarity)
+
+    return MatchedChildChunk(
+        id=row["id"],
+        parent_id=row["parent_id"],
+        document_id=row["document_id"],
+        document_name=row.get("document_name"),
+        chunk_index=row["chunk_index"],
+        text=row["text"],
+        page_start=row.get("page_start"),
+        page_end=row.get("page_end"),
+        similarity=similarity,
+        vector_similarity=vector_similarity,
+        lexical_score=lexical_score,
+        hybrid_score=hybrid_score,
+        retrieval_source=row.get("retrieval_source") or "dense",
+    )
 
 
 # ── Vector search pipeline ───────────────────────────────────────
@@ -114,20 +147,42 @@ async def search_child_chunks(
         )
         return []
 
-    return [
-        MatchedChildChunk(
-            id=row["id"],
-            parent_id=row["parent_id"],
-            document_id=row["document_id"],
-            document_name=row.get("document_name"),
-            chunk_index=row["chunk_index"],
-            text=row["text"],
-            page_start=row.get("page_start"),
-            page_end=row.get("page_end"),
-            similarity=row["similarity"],
-        )
-        for row in response.data
-    ]
+    return [_parse_child_row(row) for row in response.data]
+
+
+async def search_child_chunks_hybrid(
+    query_embedding: List[float],
+    query_text: str,
+    organization_id: str,
+    *,
+    bot_id: Optional[str] = None,
+    top_k: int = 20,
+    supabase: Optional[AsyncClient] = None,
+) -> List[MatchedChildChunk]:
+    """Execute hybrid child chunk search using vector + lexical candidates."""
+    client = supabase or get_supabase()
+
+    rpc_params: dict = {
+        "query_embedding": query_embedding,
+        "query_text": query_text,
+        "target_org_id": organization_id,
+        "match_count": top_k,
+    }
+    if bot_id:
+        rpc_params["target_bot_id"] = bot_id
+
+    try:
+        query = client.rpc("match_child_chunks_hybrid", rpc_params)
+        response = await query.execute()
+    except Exception as exc:
+        logger.error("Hybrid search RPC failed (org=%s): %s", organization_id, exc)
+        raise RuntimeError(f"Hybrid search failed: {exc}") from exc
+
+    if not response.data:
+        logger.info("Hybrid search returned 0 results for org=%s", organization_id)
+        return []
+
+    return [_parse_child_row(row) for row in response.data]
 
 
 async def fetch_parent_chunks(
@@ -165,6 +220,166 @@ async def fetch_parent_chunks(
     return {row["id"]: row for row in (response.data or [])}
 
 
+async def fetch_document_overview_chunks(
+    organization_id: str,
+    bot_id: str,
+    *,
+    max_chunks: int | None = None,
+    supabase: Optional[AsyncClient] = None,
+) -> List[RetrievedParentChunk]:
+    """Fetch linked-document parents for page-coverage overview questions.
+
+    Whole-document questions are not relevance searches: the opening and
+    closing pages can be essential even when their embedding is not similar to
+    the word "overview". This path remains tenant- and bot-scoped by resolving
+    only ready documents whose ``bot_ids`` contain the requested bot.
+    """
+
+    client = supabase or get_supabase()
+    documents_response = await (
+        client.table("documents")
+        .select("id, name")
+        .eq("organization_id", organization_id)
+        .contains("bot_ids", [bot_id])
+        .eq("status", "ready")
+    ).execute()
+    documents = documents_response.data or []
+    if not documents:
+        return []
+
+    document_names = {row["id"]: row.get("name") for row in documents}
+    if max_chunks is not None and max_chunks <= 0:
+        return []
+
+    # PostgREST commonly caps one response at 1,000 rows. Page explicitly so
+    # an overview of a long document does not sample only its first 500
+    # chunks and silently lose the closing pages before coverage selection.
+    page_size = 500
+    parent_rows: list[dict] = []
+    offset = 0
+    while max_chunks is None or len(parent_rows) < max_chunks:
+        remaining = (
+            page_size
+            if max_chunks is None
+            else min(page_size, max_chunks - len(parent_rows))
+        )
+        parent_response = await (
+            client.table("document_parent_chunks")
+            .select("id, document_id, chunk_index, text, page_start, page_end")
+            .eq("organization_id", organization_id)
+            .in_("document_id", list(document_names))
+            .order("document_id")
+            .order("page_start")
+            .order("chunk_index")
+            .range(offset, offset + remaining - 1)
+        ).execute()
+        batch = parent_response.data or []
+        parent_rows.extend(batch)
+        if len(batch) < remaining:
+            break
+        offset += remaining
+
+    return [
+        RetrievedParentChunk(
+            id=row["id"],
+            document_id=row["document_id"],
+            document_name=document_names.get(row["document_id"]),
+            chunk_index=row["chunk_index"],
+            text=row["text"],
+            page_start=row.get("page_start"),
+            page_end=row.get("page_end"),
+            retrieval_source="document_coverage",
+        )
+        for row in parent_rows
+    ]
+
+
+async def fetch_adjacent_parent_chunks(
+    anchor_chunks: List[RetrievedParentChunk],
+    organization_id: str,
+    *,
+    chunks_before: int = 0,
+    chunks_after: int = 6,
+    supabase: Optional[AsyncClient] = None,
+) -> List[RetrievedParentChunk]:
+    """Fetch same-document context surrounding trusted anchor chunks.
+
+    This helper deliberately accepts only already-retrieved anchors and keeps
+    every database lookup scoped to their document and organization.  It is
+    used by structured section lookups *after* the exact-locator evidence gate
+    succeeds, so neighbouring chunks can complete a section without weakening
+    the zero-hallucination gate.
+    """
+
+    if not anchor_chunks:
+        return []
+
+    client = supabase or get_supabase()
+    before = max(0, int(chunks_before))
+    after = max(0, int(chunks_after))
+    rows_by_id: dict[str, RetrievedParentChunk] = {}
+    document_order: dict[str, int] = {}
+
+    for anchor in anchor_chunks:
+        document_order.setdefault(anchor.document_id, len(document_order))
+        start_index = max(0, anchor.chunk_index - before)
+        end_index = anchor.chunk_index + after
+        response = await (
+            client.table("document_parent_chunks")
+            .select("id, document_id, chunk_index, text, page_start, page_end")
+            .eq("organization_id", organization_id)
+            .eq("document_id", anchor.document_id)
+            .gte("chunk_index", start_index)
+            .lte("chunk_index", end_index)
+            .order("chunk_index")
+        ).execute()
+
+        for row in response.data or []:
+            row_id = row["id"]
+            if row_id in rows_by_id:
+                continue
+            is_anchor = row_id == anchor.id
+            rows_by_id[row_id] = RetrievedParentChunk(
+                id=row_id,
+                document_id=row["document_id"],
+                document_name=anchor.document_name,
+                chunk_index=row["chunk_index"],
+                text=row["text"],
+                page_start=row.get("page_start"),
+                page_end=row.get("page_end"),
+                best_child_similarity=(
+                    anchor.best_child_similarity if is_anchor else 0.0
+                ),
+                best_vector_similarity=(
+                    anchor.best_vector_similarity if is_anchor else 0.0
+                ),
+                best_lexical_score=(
+                    anchor.best_lexical_score if is_anchor else 0.0
+                ),
+                best_hybrid_score=(
+                    anchor.best_hybrid_score if is_anchor else 0.0
+                ),
+                reranker_score=anchor.reranker_score if is_anchor else None,
+                retrieval_source=(
+                    anchor.retrieval_source if is_anchor else "section_adjacent"
+                ),
+                matched_children=anchor.matched_children if is_anchor else [],
+            )
+
+    # A mocked or eventually-consistent store may omit the anchor row from the
+    # range response. Preserve the trusted anchor rather than dropping it.
+    for anchor in anchor_chunks:
+        rows_by_id.setdefault(anchor.id, anchor)
+
+    return sorted(
+        rows_by_id.values(),
+        key=lambda parent: (
+            document_order.get(parent.document_id, len(document_order)),
+            parent.chunk_index,
+        ),
+    )
+
+
 async def search_parent_chunks(
     query_embedding: List[float],
     organization_id: str,
@@ -191,7 +406,6 @@ async def search_parent_chunks(
         List of ``RetrievedParentChunk`` sorted by best_child_similarity
         (descending). Ready for reranking.
     """
-    # Step 1 — Vector search on child chunks
     matched_children = await search_child_chunks(
         query_embedding=query_embedding,
         organization_id=organization_id,
@@ -199,6 +413,51 @@ async def search_parent_chunks(
         top_k=top_k,
         supabase=supabase,
     )
+
+    return await _parents_from_matched_children(
+        matched_children=matched_children,
+        organization_id=organization_id,
+        supabase=supabase,
+    )
+
+
+async def search_parent_chunks_hybrid(
+    query_embedding: List[float],
+    query_text: str,
+    organization_id: str,
+    *,
+    bot_id: Optional[str] = None,
+    top_k: int = 20,
+    supabase: Optional[AsyncClient] = None,
+) -> List[RetrievedParentChunk]:
+    """Full hybrid retrieval pipeline.
+
+    Merges dense and lexical child candidates, maps them to parent chunks,
+    and returns parent chunks sorted by best hybrid score.
+    """
+    matched_children = await search_child_chunks_hybrid(
+        query_embedding=query_embedding,
+        query_text=query_text,
+        organization_id=organization_id,
+        bot_id=bot_id,
+        top_k=top_k,
+        supabase=supabase,
+    )
+
+    return await _parents_from_matched_children(
+        matched_children=matched_children,
+        organization_id=organization_id,
+        supabase=supabase,
+    )
+
+
+async def _parents_from_matched_children(
+    *,
+    matched_children: List[MatchedChildChunk],
+    organization_id: str,
+    supabase: Optional[AsyncClient] = None,
+) -> List[RetrievedParentChunk]:
+    """Map matched child chunks to parent chunks and aggregate scores."""
 
     if not matched_children:
         return []
@@ -238,6 +497,16 @@ async def search_parent_chunks(
             continue
 
         best_score = max(c.similarity for c in children)
+        best_vector = max(c.vector_similarity for c in children)
+        best_lexical = max(c.lexical_score for c in children)
+        best_hybrid = max(c.hybrid_score for c in children)
+        sources = {c.retrieval_source for c in children}
+        if "hybrid" in sources or ("dense" in sources and "lexical" in sources):
+            retrieval_source = "hybrid"
+        elif "lexical" in sources:
+            retrieval_source = "lexical"
+        else:
+            retrieval_source = "dense"
         doc_name = children[0].document_name if children else None
         results.append(
             RetrievedParentChunk(
@@ -249,6 +518,10 @@ async def search_parent_chunks(
                 page_start=parent_row.get("page_start"),
                 page_end=parent_row.get("page_end"),
                 best_child_similarity=best_score,
+                best_vector_similarity=best_vector,
+                best_lexical_score=best_lexical,
+                best_hybrid_score=best_hybrid,
+                retrieval_source=retrieval_source,
                 matched_children=sorted(
                     children, key=lambda c: c.similarity, reverse=True
                 ),
@@ -267,6 +540,7 @@ async def search_parent_chunks(
 async def store_parent_chunks(
     parent_chunks: list[dict],
     organization_id: str,
+    ingestion_run_id: str,
     *,
     supabase: Optional[AsyncClient] = None,
 ) -> None:
@@ -287,6 +561,7 @@ async def store_parent_chunks(
             "id": chunk["id"],
             "document_id": chunk["document_id"],
             "organization_id": organization_id,
+            "ingestion_run_id": ingestion_run_id,
             "chunk_index": chunk["chunk_index"],
             "text": chunk["text"],
             "page_start": chunk.get("page_start"),
@@ -311,6 +586,7 @@ async def store_parent_chunks(
 async def store_child_chunks(
     child_chunks: list[dict],
     organization_id: str,
+    ingestion_run_id: str,
     *,
     supabase: Optional[AsyncClient] = None,
 ) -> None:
@@ -333,6 +609,7 @@ async def store_child_chunks(
             "parent_id": chunk["parent_id"],
             "document_id": chunk["document_id"],
             "organization_id": organization_id,
+            "ingestion_run_id": ingestion_run_id,
             "chunk_index": chunk["chunk_index"],
             "text": chunk["text"],
             "embedding": chunk["embedding"],

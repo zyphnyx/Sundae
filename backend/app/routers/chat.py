@@ -23,9 +23,11 @@ from __future__ import annotations
 
 import json
 import logging
+import asyncio
 import time
 import uuid
 from datetime import datetime, timezone
+from time import perf_counter
 from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -34,11 +36,20 @@ from pydantic import BaseModel, Field
 
 from app.core.auth import CurrentUser, require_approved, verify_organization, verify_session_access
 from app.core.database import get_supabase
+from app.core.telemetry import get_request_id, log_event, new_trace_id
 from app.core.utils import sanitize_user_input
 from app.services.ai_models import get_embedding_service
-from app.services.citation_utils import clean_invalid_citations, inject_fallback_citations
-from app.services.llm_generator import generate_response, generate_response_stream, _build_topics_response
+from app.services.bot_access import can_user_access_bot
+from app.services.grounded_answer import execute_grounded_turn, finalize_generated_answer
+from app.services.llm_generator import (
+    FALLBACK_MESSAGE,
+    generate_response,
+    generate_response_stream,
+)
+from app.services.query_transformer import transform_query
+from app.services.query_orchestrator import plan_and_retrieve
 from app.services.rag_pipeline import retrieve_and_rerank
+from app.utils.async_stream import iter_with_heartbeat
 
 logger = logging.getLogger(__name__)
 
@@ -131,25 +142,30 @@ async def _validate_bot(
             detail="Web chat is disabled for this bot.",
         )
 
-    # Visibility check for web users
+    # Visibility check for authenticated platform users. Group membership is
+    # resolved at request time so central changes take effect immediately.
     if user_id and bot.get("visibility") == "restricted":
-        visible_to = bot.get("visible_to") or []
-        if user_id not in visible_to:
-            # Check if user is Org Admin (they can always access)
-            try:
-                mem = await (
-                    supabase.table("org_members")
-                    .select("org_role")
-                    .eq("user_id", user_id)
-                    .eq("organization_id", organization_id)
-                    .single()
-                ).execute()
-                if not mem.data or mem.data.get("org_role") != "admin":
-                    raise HTTPException(status_code=403, detail="You don't have access to this bot.")
-            except HTTPException:
-                raise
-            except Exception:
-                raise HTTPException(status_code=403, detail="You don't have access to this bot.")
+        try:
+            mem = await (
+                supabase.table("org_members")
+                .select("org_role")
+                .eq("user_id", user_id)
+                .eq("organization_id", organization_id)
+                .single()
+                .execute()
+            )
+            is_admin = bool(mem.data and mem.data.get("org_role") == "admin")
+        except Exception:
+            is_admin = False
+
+        if not await can_user_access_bot(
+            supabase,
+            bot=bot,
+            organization_id=organization_id,
+            user_id=user_id,
+            is_org_admin=is_admin,
+        ):
+            raise HTTPException(status_code=403, detail="You don't have access to this bot.")
 
     return bot
 
@@ -207,52 +223,45 @@ async def ask_question(
     bot_system_prompt = bot.get("system_prompt") or None
 
     try:
-        t0 = time.time()
-
-        # ── Step 1: Encode query ────────────────────────────────
-        embedder = get_embedding_service()
-        query_embedding = await embedder.embed_query(user_query)
-
-        t1 = time.time()
-        logger.info("Step 1 Embed: %.1fs (org=%s, query_len=%d)", t1 - t0, organization_id, len(user_query))
-
-        # ── Step 2+3: Retrieve + Rerank (shared pipeline) ──────
-        rag_result = await retrieve_and_rerank(
-            query_text=user_query,
-            query_embedding=query_embedding,
+        # ── Steps 1-3: Shared query policy + retrieval ──────────
+        turn = await execute_grounded_turn(
+            user_query=user_query,
             organization_id=organization_id,
             bot_id=bot_id,
+            session_id=session_id,
+            platform_user_id=platform_user_id,
+            supabase=get_supabase() if session_id else None,
             retrieval_top_k=10,
             rerank_top_k=5,
+            transform_fn=transform_query,
+            embedding_service_factory=get_embedding_service,
+            retrieve_fn=retrieve_and_rerank,
+            system_prompt=bot_system_prompt,
+            plan_and_retrieve_fn=plan_and_retrieve,
+            generate_response_fn=generate_response,
         )
-        parent_results = rag_result.parent_chunks
-
-        t2 = time.time()
-        logger.info("Step 2+3 Search+Rerank: %.1fs — %d parent chunks (org=%s)", t2 - t1, len(parent_results), organization_id)
-
-        # ── Filter low-quality chunks & decide topic list vs LLM ──
-        # High similarity (>= 0.25) = specific question → LLM answers
-        # Low similarity + multiple chunks = broad/vague → topic list
-        SPECIFIC_THRESHOLD = 0.25
-        MIN_SIMILARITY = 0.3
-        if parent_results:
-            best_sim = parent_results[0].best_child_similarity
-            cutoff = max(MIN_SIMILARITY, best_sim * 0.6)
-            parent_results = [p for p in parent_results if p.best_child_similarity >= cutoff]
-
-        best_score = parent_results[0].best_child_similarity if parent_results else 0
-        _is_broad = len(parent_results) >= 2 and best_score < SPECIFIC_THRESHOLD
 
         logger.info(
-            "RAG decision: chunks=%d, best_score=%.4f, threshold=%.2f, is_broad=%s",
-            len(parent_results), best_score, SPECIFIC_THRESHOLD, _is_broad,
+            "Step 1-3 Plan+Retrieve: %.1fs (org=%s, query_len=%d)",
+            turn.timings.planning_seconds,
+            organization_id,
+            len(user_query),
         )
+
+        planned = turn.planned
+        parent_results = turn.parent_chunks
+
+        logger.info(
+            "Step 2+3 selected %d grounded parent chunks (org=%s)",
+            len(parent_results),
+            organization_id,
+        )
+
+        logger.info("RAG decision: chunks=%d", len(parent_results))
         for i, p in enumerate(parent_results[:5]):
             logger.info("  chunk[%d] sim=%.4f", i, p.best_child_similarity)
 
-        if parent_results:
-            surviving_texts = [p.text for p in parent_results]
-            sources = [
+        sources = [
                 SourceChunk(
                     document_id=p.document_id,
                     document_name=p.document_name,
@@ -263,30 +272,21 @@ async def ask_question(
                     score=round(p.best_child_similarity, 4),
                 )
                 for p in parent_results
-            ]
-        else:
-            surviving_texts = []
-            sources = []
+        ]
 
-        if _is_broad:
-            answer = _build_topics_response(surviving_texts)
-            t3 = t4 = time.time()
-            logger.info("Topic bypass: %d chunks → topic listing (org=%s)", len(parent_results), organization_id)
-        else:
-            t3 = time.time()
-            # ── Step 4: Generate response via LLM ───────────────────
-            answer = await generate_response(
-                user_query=user_query,
-                retrieved_contexts=surviving_texts,
-                system_prompt=bot_system_prompt,
-            )
-            # Citation post-processing: clean invalid refs, inject fallback if LLM forgot
-            answer = clean_invalid_citations(answer, len(surviving_texts))
-            answer = inject_fallback_citations(answer, len(surviving_texts))
+        # ── Step 4: Generate response or use a deterministic fast path ──
+        answer = turn.answer
+        answer_strategy = turn.answer_strategy
+        answer_rejection_reason = turn.answer_rejection_reason
 
-        t4 = time.time()
-        logger.info("Step 4 LLM: %.1fs (org=%s, answer_len=%d)", t4 - t3, organization_id, len(answer))
-        logger.info("Total RAG pipeline: %.1fs", t4 - t0)
+        logger.info(
+            "Step 4 LLM: %.1fs (org=%s, answer_len=%d, strategy=%s)",
+            turn.timings.generation_seconds + turn.timings.finalization_seconds,
+            organization_id,
+            len(answer),
+            answer_strategy.value,
+        )
+        logger.info("Total RAG pipeline: %.1fs", turn.timings.total_seconds)
 
         # ── Step 5: Log conversation ────────────────────────────
         if session_id:
@@ -327,6 +327,7 @@ async def ask_question(
                     "organization_id": organization_id,
                     "role": "user",
                     "content": user_query,
+                    "metadata": planned.plan.user_message_metadata,
                 }
                 await (supabase.table("chat_messages").insert(user_msg)).execute()
 
@@ -340,6 +341,11 @@ async def ask_question(
                     "metadata": {
                         "sources": [s.model_dump() for s in sources],
                         "reranked_count": len(sources),
+                        "query_intent": planned.plan.intent.value,
+                        "effective_query_intent": planned.plan.effective_intent.value,
+                        "answer_contract": planned.plan.answer_contract.value,
+                        "answer_strategy": answer_strategy.value,
+                        "answer_rejection_reason": answer_rejection_reason,
                     },
                 }
                 await (supabase.table("chat_messages").insert(assistant_msg)).execute()
@@ -372,8 +378,7 @@ async def ask_question(
 # ── Streaming Endpoint ──────────────────────────────────────────
 
 
-@router.post("/ask/stream")
-async def ask_question_stream(
+async def _ask_question_stream_legacy(
     request: ChatRequest,
     user: CurrentUser = Depends(require_approved),
 ) -> StreamingResponse:
@@ -411,55 +416,30 @@ async def ask_question_stream(
     t0 = time.time()
 
     try:
-        embedder = get_embedding_service()
-        query_embedding = await embedder.embed_query(user_query)
-
-        rag_result = await retrieve_and_rerank(
-            query_text=user_query,
-            query_embedding=query_embedding,
+        planned = await plan_and_retrieve(
+            user_query=user_query,
             organization_id=organization_id,
             bot_id=bot_id,
+            session_id=session_id,
+            platform_user_id=platform_user_id,
+            supabase=get_supabase() if session_id else None,
             retrieval_top_k=10,
             rerank_top_k=5,
+            transform_fn=transform_query,
+            embedding_service_factory=get_embedding_service,
+            retrieve_fn=retrieve_and_rerank,
         )
+        rag_result = planned.rag_result
         parent_results = rag_result.parent_chunks
 
-        # ── Filter low-quality chunks & decide topic list vs LLM ──
-        # High similarity (>= 0.25) = specific question → LLM answers
-        # Low similarity + multiple chunks = broad/vague → topic list
-        SPECIFIC_THRESHOLD = 0.25
-        MIN_SIMILARITY = 0.3
-        if parent_results:
-            best_sim = parent_results[0].best_child_similarity
-            cutoff = max(MIN_SIMILARITY, best_sim * 0.6)
-            parent_results = [p for p in parent_results if p.best_child_similarity >= cutoff]
+        logger.debug(
+            "RAG selection complete (org=%s, chunks=%d, top_scores=%s)",
+            organization_id,
+            len(parent_results),
+            [round(parent.best_child_similarity, 4) for parent in parent_results[:5]],
+        )
 
-        best_score = parent_results[0].best_child_similarity if parent_results else 0
-        _is_broad = len(parent_results) >= 2 and best_score < SPECIFIC_THRESHOLD
-
-        print(f"\n{'='*60}")
-        print(f"[RAG] chunks={len(parent_results)}, best_score={best_score:.4f}, threshold={SPECIFIC_THRESHOLD}, is_broad={_is_broad}")
-        for i, p in enumerate(parent_results[:5]):
-            print(f"[RAG]   chunk[{i}] sim={p.best_child_similarity:.4f} | {p.text[:50].replace(chr(10),' ')}")
-        print(f"{'='*60}\n")
-
-        if parent_results:
-            surviving_texts = [p.text for p in parent_results]
-            sources: list[SourceChunk] = [
-                SourceChunk(
-                    document_id=p.document_id,
-                    document_name=p.document_name,
-                    chunk_id=p.id,
-                    chunk_index=p.chunk_index,
-                    page_start=p.page_start,
-                    page_end=p.page_end,
-                    score=round(p.best_child_similarity, 4),
-                )
-                for p in parent_results
-            ]
-        else:
-            surviving_texts = []
-            sources = []
+        surviving_texts = rag_result.surviving_texts
     except Exception as exc:
         logger.error("Stream pre-processing failed (org=%s): %s", organization_id, exc)
         raise HTTPException(status_code=500, detail="RAG pre-processing failed. Please try again.")
@@ -511,61 +491,60 @@ async def ask_question_stream(
                 "organization_id": organization_id,
                 "role": "user",
                 "content": user_query,
+                "metadata": planned.plan.user_message_metadata,
             }
             await (supabase_msg.table("chat_messages").insert(user_msg)).execute()
         except Exception as msg_exc:
             logger.warning("Failed to save user message (session=%s): %s", session_id, msg_exc)
 
     async def event_stream():
-        # Send sources first so frontend can display them
-        sources_data = json.dumps(
-            {"type": "sources", "sources": [s.model_dump() for s in sources]},
-            ensure_ascii=False,
-        )
-        yield f"data: {sources_data}\n\n"
-
-        # Stream LLM tokens (or bypass with topic list)
+        # Buffer generation until grounding validation completes. Emitting
+        # unvalidated tokens and correcting them later is unsafe for SSE
+        # consumers that do not implement replacement events.
         full_answer = []
         try:
-            if _is_broad:
-                topics_text = _build_topics_response(surviving_texts)
-                full_answer.append(topics_text)
-                token_data = json.dumps(
-                    {"type": "token", "content": topics_text},
-                    ensure_ascii=False,
-                )
-                yield f"data: {token_data}\n\n"
-            else:
-                async for token in generate_response_stream(
-                    user_query=user_query,
+            async for token in iter_with_heartbeat(
+                generate_response_stream(
+                    user_query=planned.plan.standalone_query,
                     retrieved_contexts=surviving_texts,
                     system_prompt=bot_system_prompt,
-                ):
+                    query_intent=planned.plan.effective_intent,
+                    answer_contract=planned.plan.answer_contract,
+                    answer_spec=getattr(planned.plan, "answer_spec", None),
+                )
+            ):
+                if token is not None:
                     full_answer.append(token)
-                    token_data = json.dumps(
-                        {"type": "token", "content": token},
-                        ensure_ascii=False,
-                    )
-                    yield f"data: {token_data}\n\n"
+                # Timer-driven heartbeats also cover model load and reasoning
+                # periods where Ollama has not emitted visible content yet.
+                yield ": keepalive\n\n"
         except Exception as stream_exc:
             logger.error("LLM streaming failed: %s", stream_exc)
-            error_data = json.dumps(
-                {"type": "token", "content": "\n\n(ขออภัย เกิดข้อผิดพลาดขณะประมวลผล)"},
-                ensure_ascii=False,
-            )
-            yield f"data: {error_data}\n\n"
+            full_answer = [FALLBACK_MESSAGE]
         finally:
             # Save assistant message in finally — runs even if client disconnects
-            answer_text = "".join(full_answer)
+            finalized = finalize_generated_answer(
+                "".join(full_answer).strip() or FALLBACK_MESSAGE,
+                planned,
+            )
+            answer_text = finalized.answer
+            answer_strategy = finalized.strategy
+            answer_rejection_reason = finalized.rejection_reason
+            final_sources = [
+                SourceChunk(
+                    document_id=p.document_id,
+                    document_name=p.document_name,
+                    chunk_id=p.id,
+                    chunk_index=p.chunk_index,
+                    page_start=p.page_start,
+                    page_end=p.page_end,
+                    score=round(p.best_child_similarity, 4),
+                )
+                for p in finalized.parent_chunks
+            ]
 
-            # Citation post-processing: clean invalid refs, inject fallback if LLM forgot
-            if answer_text and not _is_broad and sources:
-                cleaned = clean_invalid_citations(answer_text, len(sources))
-                corrected = inject_fallback_citations(cleaned, len(sources))
-                if corrected != answer_text:
-                    yield f"data: {json.dumps({'type': 'replace', 'content': corrected}, ensure_ascii=False)}\n\n"
-                    answer_text = corrected
-
+            # Persist the finalized answer before exposing terminal SSE frames.
+            # A client is allowed to close as soon as it receives `done`.
             if session_id and answer_text:
                 try:
                     supabase = get_supabase()
@@ -583,15 +562,40 @@ async def ask_question_stream(
                         "role": "assistant",
                         "content": answer_text,
                         "metadata": {
-                            "sources": [s.model_dump() for s in sources],
-                            "reranked_count": len(sources),
+                            "sources": [s.model_dump() for s in final_sources],
+                            "reranked_count": len(final_sources),
+                            "query_intent": planned.plan.intent.value,
+                            "effective_query_intent": planned.plan.effective_intent.value,
+                            "answer_contract": planned.plan.answer_contract.value,
+                            "answer_strategy": answer_strategy.value,
+                            "answer_rejection_reason": answer_rejection_reason,
                         },
                     }
                     await (supabase.table("chat_messages").insert(assistant_msg)).execute()
                 except Exception as log_exc:
                     logger.warning("Failed to log assistant message (session=%s): %s", session_id, log_exc)
 
-            logger.info("Stream complete: %.1fs total (org=%s)", time.time() - t0, organization_id)
+            sources_data = json.dumps(
+                {
+                    "type": "sources",
+                    "sources": [source.model_dump() for source in final_sources],
+                },
+                ensure_ascii=False,
+            )
+            yield f"data: {sources_data}\n\n"
+            if answer_text:
+                token_data = json.dumps(
+                    {"type": "token", "content": answer_text},
+                    ensure_ascii=False,
+                )
+                yield f"data: {token_data}\n\n"
+
+            logger.info(
+                "Stream complete: %.1fs total (org=%s, strategy=%s)",
+                time.time() - t0,
+                organization_id,
+                answer_strategy.value,
+            )
 
         # ALWAYS send done signal — even if streaming errored
         yield f"data: {json.dumps({'type': 'done'})}\n\n"
@@ -603,6 +607,392 @@ async def ask_question_stream(
             "Cache-Control": "no-cache",
             "Connection": "keep-alive",
             "X-Accel-Buffering": "no",
+        },
+    )
+
+
+def _sse_frame(payload: dict) -> str:
+    return (
+        "data: "
+        + json.dumps(payload, ensure_ascii=False, default=str)
+        + "\n\n"
+    )
+
+
+@router.post("/ask/stream")
+async def ask_question_stream(
+    request: ChatRequest,
+    user: CurrentUser = Depends(require_approved),
+) -> StreamingResponse:
+    """Stream truthful RAG stages, then the validated answer and sources."""
+    user_query = sanitize_user_input(request.user_query)
+    organization_id = request.organization_id
+    bot_id = request.bot_id
+    platform_user_id = request.platform_user_id
+    platform_source = request.platform_source
+    session_id = request.session_id
+
+    await verify_organization(user, organization_id)
+    if platform_source == "web":
+        platform_user_id = user.id
+    if not user_query:
+        raise HTTPException(status_code=400, detail="user_query must not be empty.")
+
+    bot = await _validate_bot(
+        bot_id,
+        organization_id,
+        platform_source,
+        user_id=user.id,
+    )
+    bot_system_prompt = bot.get("system_prompt") or None
+    trace_id = new_trace_id()
+    request_id = get_request_id()
+    pipeline_started_at = perf_counter()
+    user_message_id = str(uuid.uuid4())
+
+    if session_id:
+        try:
+            supabase_pre = get_supabase()
+            now_iso = datetime.now(timezone.utc).isoformat()
+            session_row = {
+                "id": session_id,
+                "organization_id": organization_id,
+                "bot_id": bot_id,
+                "platform_user_id": platform_user_id,
+                "platform_source": platform_source,
+                "started_at": now_iso,
+                "last_message_at": now_iso,
+            }
+            try:
+                await supabase_pre.table("chat_sessions").insert(
+                    session_row
+                ).execute()
+            except Exception:
+                await (
+                    supabase_pre.table("chat_sessions")
+                    .update({"last_message_at": now_iso})
+                    .eq("id", session_id)
+                    .eq("organization_id", organization_id)
+                ).execute()
+
+            await supabase_pre.table("chat_messages").insert(
+                {
+                    "id": user_message_id,
+                    "session_id": session_id,
+                    "organization_id": organization_id,
+                    "role": "user",
+                    "content": user_query,
+                    "metadata": {
+                        "trace_id": trace_id,
+                        "request_id": request_id,
+                    },
+                }
+            ).execute()
+        except Exception as exc:
+            logger.warning(
+                "Pre-stream persistence failed (session=%s): %s",
+                session_id,
+                exc,
+            )
+
+    async def event_stream():
+        status_queue: asyncio.Queue[tuple[str, dict]] = asyncio.Queue()
+
+        async def report_status(stage: str, details: dict) -> None:
+            await status_queue.put((stage, details))
+
+        planning_task = asyncio.create_task(
+            plan_and_retrieve(
+                user_query=user_query,
+                organization_id=organization_id,
+                bot_id=bot_id,
+                session_id=session_id,
+                platform_user_id=platform_user_id,
+                supabase=get_supabase() if session_id else None,
+                retrieval_top_k=10,
+                rerank_top_k=5,
+                transform_fn=transform_query,
+                embedding_service_factory=get_embedding_service,
+                retrieve_fn=retrieve_and_rerank,
+                status_callback=report_status,
+            ),
+            name=f"rag-plan-{trace_id}",
+        )
+
+        try:
+            while not planning_task.done():
+                try:
+                    stage, details = await asyncio.wait_for(
+                        status_queue.get(), timeout=15.0
+                    )
+                    yield _sse_frame(
+                        {
+                            "type": "status",
+                            "stage": stage,
+                            "trace_id": trace_id,
+                            "elapsed_ms": int(
+                                (perf_counter() - pipeline_started_at) * 1000
+                            ),
+                            **details,
+                        }
+                    )
+                except asyncio.TimeoutError:
+                    yield ": keepalive\n\n"
+            while not status_queue.empty():
+                stage, details = status_queue.get_nowait()
+                yield _sse_frame(
+                    {
+                        "type": "status",
+                        "stage": stage,
+                        "trace_id": trace_id,
+                        "elapsed_ms": int(
+                            (perf_counter() - pipeline_started_at) * 1000
+                        ),
+                        **details,
+                    }
+                )
+            planned = await planning_task
+        except asyncio.CancelledError:
+            planning_task.cancel()
+            raise
+        except Exception as exc:
+            log_event(
+                logger,
+                "rag_failed",
+                level=logging.ERROR,
+                trace_id=trace_id,
+                organization_id=organization_id,
+                bot_id=bot_id,
+                phase="planning",
+                error_type=type(exc).__name__,
+            )
+            yield _sse_frame(
+                {
+                    "type": "error",
+                    "message": "RAG pre-processing failed. Please try again.",
+                    "trace_id": trace_id,
+                }
+            )
+            yield _sse_frame({"type": "done"})
+            return
+
+        rag_result = planned.rag_result
+        planning_timings = (
+            planned.timings.as_dict()
+            if hasattr(getattr(planned, "timings", None), "as_dict")
+            else {}
+        )
+        plan_metadata = getattr(planned.plan, "user_message_metadata", {})
+        if not isinstance(plan_metadata, dict):
+            plan_metadata = {}
+        if session_id:
+            try:
+                await (
+                    get_supabase()
+                    .table("chat_messages")
+                    .update(
+                        {
+                            "metadata": {
+                                **plan_metadata,
+                                "trace_id": trace_id,
+                                "request_id": request_id,
+                                "timings": planning_timings,
+                            }
+                        }
+                    )
+                    .eq("id", user_message_id)
+                    .eq("organization_id", organization_id)
+                ).execute()
+            except Exception as exc:
+                logger.warning(
+                    "Failed to enrich user message metadata (session=%s): %s",
+                    session_id,
+                    exc,
+                )
+
+        log_event(
+            logger,
+            "rag_retrieval_complete",
+            trace_id=trace_id,
+            organization_id=organization_id,
+            bot_id=bot_id,
+            intent=planned.plan.effective_intent.value,
+            decision=rag_result.decision,
+            retrieval_count=rag_result.retrieval_count,
+            evidence_count=rag_result.evidence_count,
+            timings=planning_timings,
+        )
+        yield _sse_frame(
+            {
+                "type": "status",
+                "stage": "generating",
+                "trace_id": trace_id,
+                "elapsed_ms": int((perf_counter() - pipeline_started_at) * 1000),
+            }
+        )
+
+        full_answer: list[str] = []
+        generation_started_at = perf_counter()
+        try:
+            async for token in iter_with_heartbeat(
+                generate_response_stream(
+                    user_query=planned.plan.standalone_query,
+                    retrieved_contexts=rag_result.surviving_texts,
+                    system_prompt=bot_system_prompt,
+                    query_intent=planned.plan.effective_intent,
+                    answer_contract=planned.plan.answer_contract,
+                    answer_spec=getattr(planned.plan, "answer_spec", None),
+                )
+            ):
+                if token is not None:
+                    full_answer.append(token)
+                yield ": keepalive\n\n"
+        except Exception as exc:
+            logger.error("LLM streaming failed: %s", exc)
+            full_answer = [FALLBACK_MESSAGE]
+        generation_seconds = perf_counter() - generation_started_at
+
+        yield _sse_frame(
+            {
+                "type": "status",
+                "stage": "finalizing",
+                "trace_id": trace_id,
+                "elapsed_ms": int((perf_counter() - pipeline_started_at) * 1000),
+            }
+        )
+        finalization_started_at = perf_counter()
+        finalized = finalize_generated_answer(
+            "".join(full_answer).strip() or FALLBACK_MESSAGE,
+            planned,
+        )
+        finalization_seconds = perf_counter() - finalization_started_at
+        answer_text = finalized.answer
+        final_sources = [
+            SourceChunk(
+                document_id=parent.document_id,
+                document_name=parent.document_name,
+                chunk_id=parent.id,
+                chunk_index=parent.chunk_index,
+                page_start=parent.page_start,
+                page_end=parent.page_end,
+                score=round(parent.best_child_similarity, 4),
+            )
+            for parent in finalized.parent_chunks
+        ]
+
+        persistence_seconds = 0.0
+        if session_id and answer_text:
+            yield _sse_frame(
+                {
+                    "type": "status",
+                    "stage": "persisting",
+                    "trace_id": trace_id,
+                    "elapsed_ms": int(
+                        (perf_counter() - pipeline_started_at) * 1000
+                    ),
+                }
+            )
+            persistence_started_at = perf_counter()
+            try:
+                supabase = get_supabase()
+                await (
+                    supabase.table("chat_sessions")
+                    .update({"last_message_at": datetime.now(timezone.utc).isoformat()})
+                    .eq("id", session_id)
+                    .eq("organization_id", organization_id)
+                ).execute()
+                transformed = getattr(planned, "transformed_query", None)
+                await supabase.table("chat_messages").insert(
+                    {
+                        "id": str(uuid.uuid4()),
+                        "session_id": session_id,
+                        "organization_id": organization_id,
+                        "role": "assistant",
+                        "content": answer_text,
+                        "metadata": {
+                            "trace_id": trace_id,
+                            "request_id": request_id,
+                            "sources": [source.model_dump() for source in final_sources],
+                            "reranked_count": len(final_sources),
+                            "query_intent": planned.plan.intent.value,
+                            "effective_query_intent": planned.plan.effective_intent.value,
+                            "answer_contract": planned.plan.answer_contract.value,
+                            "answer_strategy": finalized.strategy.value,
+                            "answer_rejection_reason": finalized.rejection_reason,
+                            "query_transform": {
+                                "used_llm": getattr(transformed, "used_llm", False),
+                                "reason": getattr(
+                                    transformed, "transform_reason", None
+                                ),
+                            },
+                            "retrieval": {
+                                "decision": rag_result.decision,
+                                "retrieval_count": rag_result.retrieval_count,
+                                "evidence_count": rag_result.evidence_count,
+                            },
+                            "timings": {
+                                **planning_timings,
+                                "generation_seconds": round(
+                                    generation_seconds, 6
+                                ),
+                                "finalization_seconds": round(
+                                    finalization_seconds, 6
+                                ),
+                            },
+                        },
+                    }
+                ).execute()
+            except Exception as exc:
+                logger.warning(
+                    "Failed to log assistant message (session=%s): %s",
+                    session_id,
+                    exc,
+                )
+            persistence_seconds = perf_counter() - persistence_started_at
+
+        total_seconds = perf_counter() - pipeline_started_at
+        yield _sse_frame(
+            {
+                "type": "sources",
+                "sources": [source.model_dump() for source in final_sources],
+            }
+        )
+        if answer_text:
+            yield _sse_frame({"type": "token", "content": answer_text})
+        yield _sse_frame(
+            {
+                "type": "status",
+                "stage": "complete",
+                "trace_id": trace_id,
+                "elapsed_ms": int(total_seconds * 1000),
+            }
+        )
+        log_event(
+            logger,
+            "rag_complete",
+            trace_id=trace_id,
+            organization_id=organization_id,
+            bot_id=bot_id,
+            strategy=finalized.strategy.value,
+            source_count=len(final_sources),
+            timings={
+                **planning_timings,
+                "generation_seconds": round(generation_seconds, 6),
+                "finalization_seconds": round(finalization_seconds, 6),
+                "persistence_seconds": round(persistence_seconds, 6),
+                "total_seconds": round(total_seconds, 6),
+            },
+        )
+        yield _sse_frame({"type": "done"})
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+            "X-Trace-ID": trace_id,
         },
     )
 

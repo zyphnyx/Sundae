@@ -1,0 +1,534 @@
+"""Shared query planning and retrieval for every Sundae chat channel.
+
+The orchestrator keeps intent classification, conversation-aware resolution,
+query transformation, embedding, and evidence retrieval in one place.  It
+never uses previous assistant answers as evidence; history is used only to
+turn a short user follow-up into a standalone retrieval question.
+"""
+
+from __future__ import annotations
+
+import logging
+import inspect
+import re
+from dataclasses import dataclass, field
+from time import perf_counter
+from typing import Any, Awaitable, Callable
+
+from supabase import AsyncClient
+
+from app.core.database import get_supabase
+from app.services.ai_models import get_embedding_service
+from app.services.answer_spec import AnswerSpecification, build_answer_spec
+from app.services.query_transformer import (
+    TransformedQuery,
+    fallback_transformed_query,
+    transform_query,
+)
+from app.services.rag_pipeline import RerankedResult, retrieve_and_rerank
+from app.utils.query_intent import (
+    AnswerContract,
+    QueryClassification,
+    QueryIntent,
+    QueryLocator,
+    classify_query,
+)
+
+logger = logging.getLogger(__name__)
+
+TransformFn = Callable[[str], Awaitable[TransformedQuery]]
+RetrieveFn = Callable[..., Awaitable[RerankedResult]]
+StatusFn = Callable[[str, dict[str, Any]], Awaitable[None] | None]
+
+
+@dataclass(frozen=True)
+class QueryPlan:
+    """A grounded routing decision for one user turn."""
+
+    original_query: str
+    standalone_query: str
+    classification: QueryClassification
+    effective_classification: QueryClassification
+    previous_query: str | None = None
+    history_used: bool = False
+    unresolved_follow_up: bool = False
+    answer_spec: AnswerSpecification | None = None
+
+    @property
+    def intent(self) -> QueryIntent:
+        return self.classification.intent
+
+    @property
+    def effective_intent(self) -> QueryIntent:
+        return self.effective_classification.intent
+
+    @property
+    def comparison_terms(self) -> tuple[str, str] | None:
+        return self.effective_classification.comparison_terms
+
+    @property
+    def answer_contract(self) -> AnswerContract:
+        return self.effective_classification.answer_contract
+
+    @property
+    def answer_subject(self) -> str | None:
+        return self.effective_classification.answer_subject
+
+    @property
+    def answer_shape(self) -> str:
+        """Return the shape-first answer policy for new and old callers."""
+
+        if self.answer_spec is None:
+            return "scalar"
+        return self.answer_spec.answer_shape.value
+
+    @property
+    def user_message_metadata(self) -> dict[str, Any]:
+        """Persist the resolved turn so later follow-ups can chain safely."""
+
+        metadata = {
+            "query_intent": self.intent.value,
+            "effective_query_intent": self.effective_intent.value,
+            "standalone_query": self.standalone_query,
+            "answer_contract": self.answer_contract.value,
+        }
+        if self.answer_spec is not None and self.answer_spec.is_records:
+            metadata["answer_spec"] = self.answer_spec.to_dict()
+        return metadata
+
+
+@dataclass(frozen=True)
+class PlannedRetrieval:
+    """Query plan plus its transformed query and selected document evidence."""
+
+    plan: QueryPlan
+    transformed_query: TransformedQuery
+    query_embedding: list[float]
+    rag_result: RerankedResult
+    timings: "QueryTimings" = field(default_factory=lambda: QueryTimings())
+
+
+@dataclass(frozen=True)
+class QueryTimings:
+    """Wall-clock timings for the observable query-planning seams."""
+
+    history_seconds: float = 0.0
+    classification_seconds: float = 0.0
+    transform_seconds: float = 0.0
+    embedding_seconds: float = 0.0
+    retrieval_seconds: float = 0.0
+    total_seconds: float = 0.0
+
+    def as_dict(self) -> dict[str, float]:
+        return {
+            "history_seconds": round(self.history_seconds, 6),
+            "classification_seconds": round(self.classification_seconds, 6),
+            "transform_seconds": round(self.transform_seconds, 6),
+            "embedding_seconds": round(self.embedding_seconds, 6),
+            "retrieval_seconds": round(self.retrieval_seconds, 6),
+            "total_seconds": round(self.total_seconds, 6),
+        }
+
+
+async def _emit_status(
+    callback: StatusFn | None,
+    stage: str,
+    **details: Any,
+) -> None:
+    if callback is None:
+        return
+    try:
+        result = callback(stage, details)
+        if inspect.isawaitable(result):
+            await result
+    except Exception as exc:
+        logger.debug("Query status callback failed at %s: %s", stage, exc)
+
+
+def _contains_thai(text: str) -> bool:
+    return any("\u0e00" <= character <= "\u0e7f" for character in text)
+
+
+def _roman_to_int(value: str) -> int | None:
+    values = {"I": 1, "V": 5, "X": 10, "L": 50, "C": 100, "D": 500, "M": 1000}
+    total = 0
+    previous = 0
+    for character in reversed(value.upper()):
+        current = values.get(character)
+        if current is None:
+            return None
+        if current < previous:
+            total -= current
+        else:
+            total += current
+            previous = current
+    return total or None
+
+
+def _int_to_roman(value: int) -> str:
+    pairs = (
+        (1000, "M"), (900, "CM"), (500, "D"), (400, "CD"),
+        (100, "C"), (90, "XC"), (50, "L"), (40, "XL"),
+        (10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I"),
+    )
+    output: list[str] = []
+    remaining = value
+    for amount, token in pairs:
+        while remaining >= amount:
+            output.append(token)
+            remaining -= amount
+    return "".join(output)
+
+
+def _shift_locator(locator: QueryLocator, offset: int) -> str:
+    if locator.value.isdigit():
+        shifted = max(1, int(locator.value) + offset)
+        rendered_value = str(shifted)
+    else:
+        numeric = _roman_to_int(locator.value)
+        if numeric is None:
+            return locator.raw_text
+        shifted = max(1, numeric + offset)
+        rendered_value = _int_to_roman(shifted)
+
+    return re.sub(
+        r"(?:[0-9๐-๙]{1,4}|[ivxlcdm]{1,8})\s*$",
+        rendered_value,
+        locator.raw_text,
+        flags=re.IGNORECASE,
+    )
+
+
+def resolve_follow_up_query(
+    user_query: str,
+    previous_query: str,
+    classification: QueryClassification,
+) -> str:
+    """Resolve a conservative follow-up without asking an LLM to invent context."""
+
+    normalized = " ".join(user_query.split())
+    locators = classification.locators
+    if len(locators) == 1:
+        offset = 0
+        if re.search(r"ถัดไป|ต่อไป|\bnext\b", normalized, re.IGNORECASE):
+            offset = 1
+        elif re.search(r"ก่อนหน้า|ที่แล้ว|\bprevious\b", normalized, re.IGNORECASE):
+            offset = -1
+        locator_text = _shift_locator(locators[0], offset)
+        if _contains_thai(user_query + previous_query):
+            return f"{locator_text} กล่าวถึงอะไร"
+        return f"What does {locator_text} say?"
+
+    attribute_refinement = re.fullmatch(
+        r"(?:แล้ว\s*)?(?:ชื่อ(?:อะไร|ใคร)?|ตำแหน่ง(?:อะไร|ใด)?|"
+        r"ชื่อ\s*(?:และ|กับ)\s*ตำแหน่ง)"
+        r"(?:\s*(?:และ|กับ)\s*(?:ชื่อ|ตำแหน่ง)(?:อะไร|ใด)?)?"
+        r"(?:\s*บ้าง)?[?.!]*|"
+        r"(?:and\s+)?(?:what\s+are\s+)?(?:their\s+)?"
+        r"(?:names?|positions?|roles?)"
+        r"(?:\s+and\s+(?:names?|positions?|roles?))?[?.!]*",
+        normalized,
+        re.IGNORECASE,
+    )
+    if attribute_refinement:
+        # Carry only the previous user question, never assistant prose. Keep
+        # the new requested attributes instead of silently replacing them with
+        # the prior query as the old resolver did.
+        return f"{' '.join(previous_query.split())} {normalized}"
+
+    # No single trusted locator is available. Reuse the previous *user query*
+    # verbatim; never import prior assistant prose or manufacture a subject.
+    return " ".join(previous_query.split())
+
+
+def build_query_plan(
+    user_query: str,
+    *,
+    previous_query: str | None = None,
+) -> QueryPlan:
+    """Classify a turn and resolve FOLLOW_UP into a standalone query."""
+
+    classification = classify_query(user_query, previous_query=previous_query)
+    standalone_query = user_query
+    history_used = False
+    unresolved_follow_up = (
+        previous_query is None
+        and classify_query(user_query, previous_query="context-present").intent
+        is QueryIntent.FOLLOW_UP
+    )
+
+    if classification.intent is QueryIntent.FOLLOW_UP and previous_query:
+        standalone_query = resolve_follow_up_query(
+            user_query,
+            previous_query,
+            classification,
+        )
+        history_used = True
+
+    effective = classify_query(standalone_query)
+    if effective.intent is QueryIntent.FOLLOW_UP:
+        # Defensive fallback: a standalone query cannot remain contextual.
+        effective = QueryClassification(
+            intent=QueryIntent.FACT_QA,
+            confidence=0.50,
+            reason="unresolved_follow_up_fallback",
+        )
+
+    answer_spec = build_answer_spec(standalone_query, effective)
+    return QueryPlan(
+        original_query=user_query,
+        standalone_query=standalone_query,
+        classification=classification,
+        effective_classification=effective,
+        previous_query=previous_query if history_used else None,
+        history_used=history_used,
+        unresolved_follow_up=unresolved_follow_up,
+        answer_spec=answer_spec,
+    )
+
+
+async def load_previous_user_query(
+    *,
+    session_id: str | None,
+    organization_id: str,
+    bot_id: str,
+    platform_user_id: str | None = None,
+    supabase: AsyncClient | None = None,
+) -> str | None:
+    """Load the latest user turn from an exactly scoped, authorized session."""
+
+    if not session_id:
+        return None
+    client = supabase or get_supabase()
+    try:
+        session_query = (
+            client.table("chat_sessions")
+            .select("id")
+            .eq("id", session_id)
+            .eq("organization_id", organization_id)
+            .eq("bot_id", bot_id)
+        )
+        if platform_user_id:
+            session_query = session_query.eq("platform_user_id", platform_user_id)
+        session_response = await session_query.limit(1).execute()
+        if not session_response.data:
+            return None
+
+        message_response = await (
+            client.table("chat_messages")
+            .select("content, metadata, created_at")
+            .eq("session_id", session_id)
+            .eq("organization_id", organization_id)
+            .eq("role", "user")
+            .order("created_at", desc=True)
+            .limit(1)
+        ).execute()
+        if not message_response.data:
+            return None
+        row = message_response.data[0]
+        metadata = row.get("metadata")
+        if isinstance(metadata, dict):
+            standalone_query = metadata.get("standalone_query")
+            if isinstance(standalone_query, str) and standalone_query.strip():
+                return standalone_query.strip()
+
+        content = str(row.get("content") or "").strip()
+        return content or None
+    except Exception as exc:
+        # History improves a follow-up but must never make a standalone query
+        # unavailable. The classifier will safely fall back to FACT_QA.
+        logger.warning(
+            "Could not load prior user query (session=%s, org=%s, bot=%s): %s",
+            session_id,
+            organization_id,
+            bot_id,
+            exc,
+        )
+        return None
+
+
+async def plan_and_retrieve(
+    *,
+    user_query: str,
+    organization_id: str,
+    bot_id: str,
+    session_id: str | None = None,
+    platform_user_id: str | None = None,
+    previous_query: str | None = None,
+    query_plan: QueryPlan | None = None,
+    load_history: bool = True,
+    supabase: AsyncClient | None = None,
+    retrieval_top_k: int = 10,
+    rerank_top_k: int = 5,
+    transform_fn: TransformFn | None = None,
+    embedding_service_factory: Callable[[], Any] | None = None,
+    retrieve_fn: RetrieveFn | None = None,
+    status_callback: StatusFn | None = None,
+) -> PlannedRetrieval:
+    """Plan and retrieve through one policy path shared by every channel."""
+
+    started_at = perf_counter()
+    history_seconds = 0.0
+    classification_seconds = 0.0
+    transform_seconds = 0.0
+    embedding_seconds = 0.0
+    retrieval_seconds = 0.0
+
+    def current_timings() -> QueryTimings:
+        return QueryTimings(
+            history_seconds=history_seconds,
+            classification_seconds=classification_seconds,
+            transform_seconds=transform_seconds,
+            embedding_seconds=embedding_seconds,
+            retrieval_seconds=retrieval_seconds,
+            total_seconds=perf_counter() - started_at,
+        )
+
+    if query_plan is not None:
+        if query_plan.original_query != user_query:
+            raise ValueError("query_plan does not belong to user_query")
+        plan = query_plan
+    else:
+        await _emit_status(status_callback, "classifying")
+        if load_history and previous_query is None and session_id:
+            history_started_at = perf_counter()
+            previous_query = await load_previous_user_query(
+                session_id=session_id,
+                organization_id=organization_id,
+                bot_id=bot_id,
+                platform_user_id=platform_user_id,
+                supabase=supabase,
+            )
+            history_seconds = perf_counter() - history_started_at
+        classification_started_at = perf_counter()
+        plan = build_query_plan(user_query, previous_query=previous_query)
+        classification_seconds = perf_counter() - classification_started_at
+    transform_impl = transform_fn or transform_query
+    embedding_factory = embedding_service_factory or get_embedding_service
+    retrieve_impl = retrieve_fn or retrieve_and_rerank
+
+    if plan.answer_contract in {AnswerContract.REFUSE, AnswerContract.CLARIFY}:
+        decision = (
+            "policy_refusal"
+            if plan.answer_contract is AnswerContract.REFUSE
+            else "clarification_required"
+        )
+        transformed = fallback_transformed_query(plan.standalone_query, decision)
+        rag_result = RerankedResult(
+            parent_chunks=[],
+            surviving_texts=[],
+            decision=decision,
+            retrieval_count=0,
+            evidence_count=0,
+        )
+        logger.info(
+            "Query contract short-circuited retrieval contract=%s org=%s bot=%s",
+            plan.answer_contract.value,
+            organization_id,
+            bot_id,
+        )
+        return PlannedRetrieval(
+            plan=plan,
+            transformed_query=transformed,
+            query_embedding=[],
+            rag_result=rag_result,
+            timings=current_timings(),
+        )
+
+    if plan.unresolved_follow_up:
+        transformed = fallback_transformed_query(
+            plan.original_query,
+            "follow_up_history_missing",
+        )
+        rag_result = RerankedResult(
+            parent_chunks=[],
+            surviving_texts=[],
+            decision="follow_up_history_missing",
+            retrieval_count=0,
+            evidence_count=0,
+        )
+        logger.info(
+            "Contextual follow-up has no authorized prior user turn; "
+            "refusing retrieval (org=%s, bot=%s)",
+            organization_id,
+            bot_id,
+        )
+        return PlannedRetrieval(
+            plan=plan,
+            transformed_query=transformed,
+            query_embedding=[],
+            rag_result=rag_result,
+            timings=current_timings(),
+        )
+
+    skip_primary_embedding = plan.effective_intent in {
+        QueryIntent.DOCUMENT_OUTLINE,
+        QueryIntent.DOCUMENT_SUMMARY,
+    } or (
+        plan.effective_intent is QueryIntent.COMPARISON
+        and bool(plan.comparison_terms)
+    )
+
+    if skip_primary_embedding:
+        transformed = fallback_transformed_query(
+            plan.standalone_query,
+            f"intent_{plan.effective_intent.value.lower()}",
+        )
+        query_embedding: list[float] = []
+    else:
+        await _emit_status(status_callback, "rewriting")
+        transform_started_at = perf_counter()
+        try:
+            transformed = await transform_impl(plan.standalone_query)
+        except Exception as exc:
+            logger.warning(
+                "Query transform failed; using deterministic fallback "
+                "(intent=%s): %s",
+                plan.effective_intent.value,
+                exc,
+            )
+            transformed = fallback_transformed_query(
+                plan.standalone_query,
+                "orchestrator_fallback",
+            )
+        transform_seconds = perf_counter() - transform_started_at
+        await _emit_status(status_callback, "embedding_query")
+        embedding_started_at = perf_counter()
+        query_embedding = await embedding_factory().embed_query(
+            transformed.canonical_query
+        )
+        embedding_seconds = perf_counter() - embedding_started_at
+
+    await _emit_status(status_callback, "retrieving")
+    retrieval_started_at = perf_counter()
+    rag_result = await retrieve_impl(
+        query_text=transformed.canonical_query,
+        query_embedding=query_embedding,
+        organization_id=organization_id,
+        bot_id=bot_id,
+        retrieval_top_k=retrieval_top_k,
+        rerank_top_k=rerank_top_k,
+        lexical_query_text=transformed.lexical_query,
+        evidence_query_text=plan.standalone_query,
+        query_intent=plan.effective_intent,
+        comparison_terms=plan.comparison_terms or (),
+    )
+    retrieval_seconds = perf_counter() - retrieval_started_at
+
+    logger.info(
+        "Query policy selected observed=%s effective=%s history_used=%s "
+        "decision=%s org=%s bot=%s",
+        plan.intent.value,
+        plan.effective_intent.value,
+        plan.history_used,
+        rag_result.decision,
+        organization_id,
+        bot_id,
+    )
+    return PlannedRetrieval(
+        plan=plan,
+        transformed_query=transformed,
+        query_embedding=query_embedding,
+        rag_result=rag_result,
+        timings=current_timings(),
+    )

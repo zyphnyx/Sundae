@@ -1,0 +1,37 @@
+{
+  "schema_version": "1",
+  "suite_version": "1.0.0",
+  "captured_at": "2026-08-01",
+  "parser": {
+    "name": "docling",
+    "version": "2.112.0",
+    "device": "cpu",
+    "ocr_detection_model": "PP-OCRv5_mobile_det",
+    "ocr_recognition_model": "th_PP-OCRv5_mobile_rec"
+  },
+  "corpus_sha256": {
+    "employee": "4797d38343d6edb05fde64ac1b5a453ace867ae7cf3a0fba88e2bb936d990f63",
+    "finance": "b265b7f8fb8ecb32b437d23790150b3f056e881ab0cc4e6d2a895b3aaac52de1",
+    "security": "1c1ef7d42af246c40415b3ce04108618ddfd9ef0968ccb7b141ff5aa48e187ed",
+    "product": "b09ec7ff619c2307eef7aeaa155ffa1388acca93b9755325f673bb5aecbbaf85",
+    "rag": "5ecc8357cb93fe420d0632dae3d60d62df59a32a6c665d89b6f6a7d9647eabb0"
+  },
+  "summary": {
+    "document_count": 5,
+    "success_rate": 1.0,
+    "coverage_denominator_pages": 16,
+    "covered_page_count": 16,
+    "coverage_ratio": 1.0,
+    "weighted_cer": 0.013435114503816794,
+    "cer_reference_char_count": 3275,
+    "cer_edit_distance": 44,
+    "wall_elapsed_seconds": 58.259472100000494
+  },
+  "document_cer": {
+    "employee": 0.002145922746781116,
+    "finance": 0.030534351145038167,
+    "security": 0.00196078431372549,
+    "product": 0.02054794520547945,
+    "rag": 0.006640106241699867
+  }
+}
