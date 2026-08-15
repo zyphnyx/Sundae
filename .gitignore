@@ -43,6 +43,7 @@ tmp/
 artifacts/
 backend/artifacts/
 output/
+.deepeval/
 
 # ── Node / Frontend ──────────────────────────────────────────────
 node_modules/
