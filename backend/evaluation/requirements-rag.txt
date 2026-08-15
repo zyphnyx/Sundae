@@ -1,0 +1,4 @@
+# Primary standard RAG profile.  This intentionally includes DeepEval only.
+# RAGChecker and Ragas have separate profiles because their dependency trees
+# and evaluator/model requirements should not be forced into one environment.
+-r requirements-rag-deepeval.txt

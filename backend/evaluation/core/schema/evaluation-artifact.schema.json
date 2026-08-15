@@ -1,0 +1,2062 @@
+{
+  "$defs": {
+    "ActualRun": {
+      "additionalProperties": false,
+      "properties": {
+        "active_ingestion_run_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Active Ingestion Run Id"
+        },
+        "canonical_evidence_slices": {
+          "items": {
+            "$ref": "#/$defs/EvidenceRecord"
+          },
+          "title": "Canonical Evidence Slices",
+          "type": "array"
+        },
+        "citations": {
+          "items": {
+            "$ref": "#/$defs/CitationRecord"
+          },
+          "title": "Citations",
+          "type": "array"
+        },
+        "evaluator_model": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Evaluator Model"
+        },
+        "extractor": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Extractor"
+        },
+        "generated_answer": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Generated Answer"
+        },
+        "generation_strategy": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Generation Strategy"
+        },
+        "ingestion_run_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Ingestion Run Id"
+        },
+        "latency": {
+          "$ref": "#/$defs/LatencyBreakdown"
+        },
+        "metadata": {
+          "additionalProperties": true,
+          "title": "Metadata",
+          "type": "object"
+        },
+        "parser": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Parser"
+        },
+        "query_trace": {
+          "additionalProperties": true,
+          "title": "Query Trace",
+          "type": "object"
+        },
+        "ranking": {
+          "items": {
+            "$ref": "#/$defs/RankingRecord"
+          },
+          "title": "Ranking",
+          "type": "array"
+        },
+        "raw_generated_answer": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Raw Generated Answer"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Reason"
+        },
+        "reason_codes": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Reason Codes",
+          "type": "array"
+        },
+        "retrieved_evidence": {
+          "items": {
+            "$ref": "#/$defs/EvidenceRecord"
+          },
+          "title": "Retrieved Evidence",
+          "type": "array"
+        },
+        "run_id": {
+          "title": "Run Id",
+          "type": "string"
+        },
+        "status": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Status"
+        },
+        "structural_trace": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StructuralTrace"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "run_id"
+      ],
+      "title": "ActualRun",
+      "type": "object"
+    },
+    "AggregateOutcome": {
+      "additionalProperties": false,
+      "properties": {
+        "degraded_count": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Degraded Count",
+          "type": "integer"
+        },
+        "fail_count": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Fail Count",
+          "type": "integer"
+        },
+        "pass_count": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Pass Count",
+          "type": "integer"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Reason"
+        },
+        "skipped_count": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Skipped Count",
+          "type": "integer"
+        },
+        "status": {
+          "$ref": "#/$defs/OutcomeStatus"
+        },
+        "unavailable_count": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Unavailable Count",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "status"
+      ],
+      "title": "AggregateOutcome",
+      "type": "object"
+    },
+    "BenchmarkManifest": {
+      "additionalProperties": false,
+      "properties": {
+        "bundled": {
+          "default": false,
+          "title": "Bundled",
+          "type": "boolean"
+        },
+        "ci_safe": {
+          "default": false,
+          "title": "Ci Safe",
+          "type": "boolean"
+        },
+        "language_coverage": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Language Coverage",
+          "type": "array"
+        },
+        "license_usage_notes": {
+          "title": "License Usage Notes",
+          "type": "string"
+        },
+        "local_dataset_path_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Local Dataset Path Env"
+        },
+        "manual_only": {
+          "default": true,
+          "title": "Manual Only",
+          "type": "boolean"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "purpose": {
+          "title": "Purpose",
+          "type": "string"
+        },
+        "required_adapter": {
+          "title": "Required Adapter",
+          "type": "string"
+        },
+        "required_optional_dependency_profile": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Required Optional Dependency Profile"
+        },
+        "score_family": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Score Family"
+        },
+        "supported_dimensions": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Supported Dimensions",
+          "type": "array"
+        },
+        "upstream_revision": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Upstream Revision"
+        },
+        "upstream_source": {
+          "title": "Upstream Source",
+          "type": "string"
+        },
+        "version": {
+          "title": "Version",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "version",
+        "upstream_source",
+        "purpose",
+        "license_usage_notes",
+        "required_adapter"
+      ],
+      "title": "BenchmarkManifest",
+      "type": "object"
+    },
+    "CalibrationRecord": {
+      "additionalProperties": false,
+      "properties": {
+        "case_id": {
+          "title": "Case Id",
+          "type": "string"
+        },
+        "directionally_correct": {
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "title": "Directionally Correct",
+          "type": "object"
+        },
+        "expected_order": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Expected Order"
+        },
+        "language": {
+          "title": "Language",
+          "type": "string"
+        },
+        "metadata": {
+          "additionalProperties": true,
+          "title": "Metadata",
+          "type": "object"
+        },
+        "observed_rank": {
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "title": "Observed Rank",
+          "type": "object"
+        },
+        "observed_scores": {
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "title": "Observed Scores",
+          "type": "object"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Reason"
+        },
+        "status": {
+          "$ref": "#/$defs/OutcomeStatus"
+        },
+        "variant": {
+          "title": "Variant",
+          "type": "string"
+        }
+      },
+      "required": [
+        "case_id",
+        "language",
+        "variant",
+        "status"
+      ],
+      "title": "CalibrationRecord",
+      "type": "object"
+    },
+    "CaseResult": {
+      "additionalProperties": false,
+      "properties": {
+        "actual_run": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ActualRun"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "case": {
+          "$ref": "#/$defs/EvaluationCase"
+        },
+        "metrics": {
+          "items": {
+            "$ref": "#/$defs/MetricResult"
+          },
+          "title": "Metrics",
+          "type": "array"
+        },
+        "outcome": {
+          "$ref": "#/$defs/EvaluationOutcome"
+        }
+      },
+      "required": [
+        "case",
+        "outcome"
+      ],
+      "title": "CaseResult",
+      "type": "object"
+    },
+    "CitationRecord": {
+      "additionalProperties": false,
+      "properties": {
+        "citation_id": {
+          "title": "Citation Id",
+          "type": "string"
+        },
+        "document_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Document Id"
+        },
+        "document_name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Document Name"
+        },
+        "evidence_ids": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Evidence Ids",
+          "type": "array"
+        },
+        "page_end": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Page End"
+        },
+        "page_start": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Page Start"
+        },
+        "source_owned": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Source Owned"
+        }
+      },
+      "required": [
+        "citation_id"
+      ],
+      "title": "CitationRecord",
+      "type": "object"
+    },
+    "ContentTag": {
+      "enum": [
+        "prose",
+        "tables",
+        "formulas",
+        "key_value_forms",
+        "mixed"
+      ],
+      "title": "ContentTag",
+      "type": "string"
+    },
+    "CoverageGap": {
+      "additionalProperties": false,
+      "properties": {
+        "dimension": {
+          "title": "Dimension",
+          "type": "string"
+        },
+        "notes": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Notes"
+        },
+        "observed_case_count": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Observed Case Count",
+          "type": "integer"
+        },
+        "status": {
+          "enum": [
+            "covered",
+            "missing",
+            "partial",
+            "not_applicable"
+          ],
+          "title": "Status",
+          "type": "string"
+        }
+      },
+      "required": [
+        "dimension",
+        "status"
+      ],
+      "title": "CoverageGap",
+      "type": "object"
+    },
+    "DataOrigin": {
+      "enum": [
+        "human",
+        "regression",
+        "synthetic",
+        "external"
+      ],
+      "title": "DataOrigin",
+      "type": "string"
+    },
+    "DisagreementRecord": {
+      "additionalProperties": false,
+      "properties": {
+        "agreement": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Agreement"
+        },
+        "case_id": {
+          "title": "Case Id",
+          "type": "string"
+        },
+        "external_score": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "External Score"
+        },
+        "external_status": {
+          "$ref": "#/$defs/OutcomeStatus"
+        },
+        "metadata": {
+          "additionalProperties": true,
+          "title": "Metadata",
+          "type": "object"
+        },
+        "metric_id": {
+          "title": "Metric Id",
+          "type": "string"
+        },
+        "notes": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Notes"
+        },
+        "sundae_score": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Sundae Score"
+        },
+        "sundae_status": {
+          "$ref": "#/$defs/OutcomeStatus"
+        }
+      },
+      "required": [
+        "case_id",
+        "metric_id",
+        "sundae_status",
+        "external_status"
+      ],
+      "title": "DisagreementRecord",
+      "type": "object"
+    },
+    "DocumentCapabilityMatrix": {
+      "additionalProperties": false,
+      "description": "Independent capability dimensions; values are intentionally lists.",
+      "properties": {
+        "content": {
+          "items": {
+            "$ref": "#/$defs/ContentTag"
+          },
+          "title": "Content",
+          "type": "array"
+        },
+        "language": {
+          "items": {
+            "$ref": "#/$defs/LanguageTag"
+          },
+          "title": "Language",
+          "type": "array"
+        },
+        "layout": {
+          "items": {
+            "$ref": "#/$defs/LayoutTag"
+          },
+          "title": "Layout",
+          "type": "array"
+        },
+        "notes": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Notes",
+          "type": "array"
+        },
+        "quality": {
+          "items": {
+            "$ref": "#/$defs/QualityTag"
+          },
+          "title": "Quality",
+          "type": "array"
+        },
+        "scale": {
+          "items": {
+            "$ref": "#/$defs/ScaleTag"
+          },
+          "title": "Scale",
+          "type": "array"
+        },
+        "structure": {
+          "items": {
+            "$ref": "#/$defs/StructureTag"
+          },
+          "title": "Structure",
+          "type": "array"
+        },
+        "text_source": {
+          "items": {
+            "$ref": "#/$defs/TextSource"
+          },
+          "title": "Text Source",
+          "type": "array"
+        }
+      },
+      "title": "DocumentCapabilityMatrix",
+      "type": "object"
+    },
+    "EvaluationCase": {
+      "additionalProperties": false,
+      "properties": {
+        "case_id": {
+          "title": "Case Id",
+          "type": "string"
+        },
+        "dataset": {
+          "title": "Dataset",
+          "type": "string"
+        },
+        "document_ids": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Document Ids",
+          "type": "array"
+        },
+        "document_profile": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DocumentCapabilityMatrix"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "expected_behavior": {
+          "$ref": "#/$defs/ExpectedBehavior"
+        },
+        "metadata": {
+          "additionalProperties": true,
+          "title": "Metadata",
+          "type": "object"
+        },
+        "operation": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Operation"
+        },
+        "origin": {
+          "$ref": "#/$defs/DataOrigin",
+          "default": "regression"
+        },
+        "query": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Query"
+        }
+      },
+      "required": [
+        "case_id",
+        "dataset"
+      ],
+      "title": "EvaluationCase",
+      "type": "object"
+    },
+    "EvaluationOutcome": {
+      "additionalProperties": false,
+      "properties": {
+        "classification": {
+          "$ref": "#/$defs/ResultClassification",
+          "default": "unknown"
+        },
+        "first_failing_layer": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "First Failing Layer"
+        },
+        "metric_ids": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Metric Ids",
+          "type": "array"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Reason"
+        },
+        "status": {
+          "$ref": "#/$defs/OutcomeStatus"
+        }
+      },
+      "required": [
+        "status"
+      ],
+      "title": "EvaluationOutcome",
+      "type": "object"
+    },
+    "EvidenceExpectation": {
+      "additionalProperties": false,
+      "properties": {
+        "document_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Document Id"
+        },
+        "document_name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Document Name"
+        },
+        "pages": {
+          "items": {
+            "type": "integer"
+          },
+          "title": "Pages",
+          "type": "array"
+        },
+        "span_ids": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Span Ids",
+          "type": "array"
+        },
+        "text_fragments": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Text Fragments",
+          "type": "array"
+        }
+      },
+      "title": "EvidenceExpectation",
+      "type": "object"
+    },
+    "EvidenceRecord": {
+      "additionalProperties": false,
+      "properties": {
+        "canonical_slice": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Canonical Slice"
+        },
+        "evidence_id": {
+          "title": "Evidence Id",
+          "type": "string"
+        },
+        "is_relevant": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Is Relevant"
+        },
+        "provenance": {
+          "$ref": "#/$defs/ProvenanceRecord"
+        },
+        "rank": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Rank"
+        },
+        "retrieval_source": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Retrieval Source"
+        },
+        "score": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Score"
+        },
+        "text": {
+          "default": "",
+          "title": "Text",
+          "type": "string"
+        }
+      },
+      "required": [
+        "evidence_id"
+      ],
+      "title": "EvidenceRecord",
+      "type": "object"
+    },
+    "ExpectedBehavior": {
+      "additionalProperties": false,
+      "properties": {
+        "active_ingestion_run_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Active Ingestion Run Id"
+        },
+        "answer_contract": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Answer Contract"
+        },
+        "expected_abstention": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Expected Abstention"
+        },
+        "expected_answer": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Expected Answer"
+        },
+        "expected_evidence": {
+          "items": {
+            "$ref": "#/$defs/EvidenceExpectation"
+          },
+          "title": "Expected Evidence",
+          "type": "array"
+        },
+        "expected_facts": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Expected Facts",
+          "type": "array"
+        },
+        "expected_relevant_documents": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Expected Relevant Documents",
+          "type": "array"
+        },
+        "expected_status": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Expected Status"
+        },
+        "expected_structural_scope": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StructuralExpectation"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "forbidden_behaviors": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Forbidden Behaviors",
+          "type": "array"
+        },
+        "required_behaviors": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Required Behaviors",
+          "type": "array"
+        }
+      },
+      "title": "ExpectedBehavior",
+      "type": "object"
+    },
+    "ExternalEvaluation": {
+      "additionalProperties": false,
+      "properties": {
+        "adapter": {
+          "title": "Adapter",
+          "type": "string"
+        },
+        "call_count": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Call Count"
+        },
+        "duration_seconds": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Duration Seconds"
+        },
+        "message": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Message"
+        },
+        "metadata": {
+          "additionalProperties": true,
+          "title": "Metadata",
+          "type": "object"
+        },
+        "metrics": {
+          "items": {
+            "$ref": "#/$defs/MetricResult"
+          },
+          "title": "Metrics",
+          "type": "array"
+        },
+        "raw_output": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Raw Output"
+        },
+        "status": {
+          "$ref": "#/$defs/OutcomeStatus"
+        },
+        "token_usage": {
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "title": "Token Usage",
+          "type": "object"
+        },
+        "version": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Version"
+        }
+      },
+      "required": [
+        "adapter",
+        "status"
+      ],
+      "title": "ExternalEvaluation",
+      "type": "object"
+    },
+    "LanguageTag": {
+      "enum": [
+        "th",
+        "en",
+        "mixed",
+        "unknown"
+      ],
+      "title": "LanguageTag",
+      "type": "string"
+    },
+    "LatencyBreakdown": {
+      "additionalProperties": false,
+      "properties": {
+        "evaluation_seconds": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Evaluation Seconds"
+        },
+        "generation_seconds": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Generation Seconds"
+        },
+        "ingestion_seconds": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Ingestion Seconds"
+        },
+        "retrieval_seconds": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Retrieval Seconds"
+        },
+        "total_seconds": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Total Seconds"
+        }
+      },
+      "title": "LatencyBreakdown",
+      "type": "object"
+    },
+    "LayoutTag": {
+      "enum": [
+        "simple_single_column",
+        "multi_column",
+        "complex_layout",
+        "repeated_headers_footers"
+      ],
+      "title": "LayoutTag",
+      "type": "string"
+    },
+    "MetricResult": {
+      "additionalProperties": false,
+      "properties": {
+        "first_failing_layer": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "First Failing Layer"
+        },
+        "metadata": {
+          "additionalProperties": true,
+          "title": "Metadata",
+          "type": "object"
+        },
+        "metric_id": {
+          "title": "Metric Id",
+          "type": "string"
+        },
+        "owner": {
+          "enum": [
+            "sundae",
+            "deepeval",
+            "ragchecker",
+            "ragas",
+            "docling-eval",
+            "benchmark"
+          ],
+          "title": "Owner",
+          "type": "string"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Reason"
+        },
+        "score": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Score"
+        },
+        "status": {
+          "$ref": "#/$defs/OutcomeStatus"
+        },
+        "threshold": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Threshold"
+        }
+      },
+      "required": [
+        "metric_id",
+        "owner",
+        "status"
+      ],
+      "title": "MetricResult",
+      "type": "object"
+    },
+    "OutcomeStatus": {
+      "enum": [
+        "pass",
+        "fail",
+        "degraded",
+        "skipped",
+        "unavailable"
+      ],
+      "title": "OutcomeStatus",
+      "type": "string"
+    },
+    "ProvenanceRecord": {
+      "additionalProperties": false,
+      "properties": {
+        "content_hash": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Content Hash"
+        },
+        "document_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Document Id"
+        },
+        "document_name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Document Name"
+        },
+        "extractor": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Extractor"
+        },
+        "ingestion_run_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Ingestion Run Id"
+        },
+        "page_end": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Page End"
+        },
+        "page_start": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Page Start"
+        },
+        "parser": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Parser"
+        },
+        "source_uri": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Source Uri"
+        },
+        "span_end": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Span End"
+        },
+        "span_start": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Span Start"
+        }
+      },
+      "title": "ProvenanceRecord",
+      "type": "object"
+    },
+    "QualityTag": {
+      "enum": [
+        "clean",
+        "minor_ocr_noise",
+        "moderate_degradation",
+        "severe_degradation"
+      ],
+      "title": "QualityTag",
+      "type": "string"
+    },
+    "RankingRecord": {
+      "additionalProperties": false,
+      "properties": {
+        "evidence_id": {
+          "title": "Evidence Id",
+          "type": "string"
+        },
+        "rank": {
+          "minimum": 1,
+          "title": "Rank",
+          "type": "integer"
+        },
+        "score": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Score"
+        }
+      },
+      "required": [
+        "evidence_id",
+        "rank"
+      ],
+      "title": "RankingRecord",
+      "type": "object"
+    },
+    "ResultClassification": {
+      "enum": [
+        "software_defect",
+        "source_limited",
+        "configuration",
+        "unknown"
+      ],
+      "title": "ResultClassification",
+      "type": "string"
+    },
+    "RunMetadata": {
+      "additionalProperties": false,
+      "properties": {
+        "benchmark_versions": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "title": "Benchmark Versions",
+          "type": "object"
+        },
+        "evaluator_dependencies": {
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "title": "Evaluator Dependencies",
+          "type": "object"
+        },
+        "evaluator_identity": {
+          "additionalProperties": true,
+          "title": "Evaluator Identity",
+          "type": "object"
+        },
+        "evaluator_models": {
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "title": "Evaluator Models",
+          "type": "object"
+        },
+        "git_commit": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Git Commit"
+        },
+        "metadata": {
+          "additionalProperties": true,
+          "title": "Metadata",
+          "type": "object"
+        },
+        "production_identity": {
+          "additionalProperties": true,
+          "title": "Production Identity",
+          "type": "object"
+        },
+        "profile": {
+          "title": "Profile",
+          "type": "string"
+        },
+        "run_id": {
+          "title": "Run Id",
+          "type": "string"
+        },
+        "runner_version": {
+          "title": "Runner Version",
+          "type": "string"
+        },
+        "schema_version": {
+          "default": "1.1",
+          "title": "Schema Version",
+          "type": "string"
+        },
+        "started_at_utc": {
+          "title": "Started At Utc",
+          "type": "string"
+        },
+        "worktree_status": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Worktree Status"
+        }
+      },
+      "required": [
+        "run_id",
+        "started_at_utc",
+        "runner_version",
+        "profile"
+      ],
+      "title": "RunMetadata",
+      "type": "object"
+    },
+    "ScaleTag": {
+      "enum": [
+        "short",
+        "long_document",
+        "long_structural_scope"
+      ],
+      "title": "ScaleTag",
+      "type": "string"
+    },
+    "StructuralExpectation": {
+      "additionalProperties": false,
+      "properties": {
+        "boundary_required": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Boundary Required"
+        },
+        "heading": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Heading"
+        },
+        "kind": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Kind"
+        },
+        "ordinal": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Ordinal"
+        },
+        "pages": {
+          "items": {
+            "type": "integer"
+          },
+          "title": "Pages",
+          "type": "array"
+        },
+        "scope_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Scope Id"
+        }
+      },
+      "title": "StructuralExpectation",
+      "type": "object"
+    },
+    "StructuralTrace": {
+      "additionalProperties": false,
+      "properties": {
+        "boundary_complete": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Boundary Complete"
+        },
+        "heading": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Heading"
+        },
+        "kind": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Kind"
+        },
+        "navigation_status": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Navigation Status"
+        },
+        "ordinal": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Ordinal"
+        },
+        "scope_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Scope Id"
+        },
+        "selected_evidence_ids": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Selected Evidence Ids",
+          "type": "array"
+        },
+        "selected_pages": {
+          "items": {
+            "type": "integer"
+          },
+          "title": "Selected Pages",
+          "type": "array"
+        },
+        "trace": {
+          "additionalProperties": true,
+          "title": "Trace",
+          "type": "object"
+        }
+      },
+      "title": "StructuralTrace",
+      "type": "object"
+    },
+    "StructureTag": {
+      "enum": [
+        "no_reliable_hierarchy",
+        "flat_headings",
+        "numbered_hierarchy",
+        "nested_hierarchy",
+        "repeated_ocr_headings",
+        "malformed_headings"
+      ],
+      "title": "StructureTag",
+      "type": "string"
+    },
+    "TextSource": {
+      "enum": [
+        "clean_native",
+        "degraded_native",
+        "scanned",
+        "mixed_native_scanned"
+      ],
+      "title": "TextSource",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "aggregate_metrics": {
+      "additionalProperties": {
+        "anyOf": [
+          {
+            "type": "number"
+          },
+          {
+            "type": "integer"
+          },
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "title": "Aggregate Metrics",
+      "type": "object"
+    },
+    "benchmark": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/BenchmarkManifest"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "calibration": {
+      "items": {
+        "$ref": "#/$defs/CalibrationRecord"
+      },
+      "title": "Calibration",
+      "type": "array"
+    },
+    "cases": {
+      "items": {
+        "$ref": "#/$defs/CaseResult"
+      },
+      "title": "Cases",
+      "type": "array"
+    },
+    "coverage_gaps": {
+      "items": {
+        "$ref": "#/$defs/CoverageGap"
+      },
+      "title": "Coverage Gaps",
+      "type": "array"
+    },
+    "disagreements": {
+      "items": {
+        "$ref": "#/$defs/DisagreementRecord"
+      },
+      "title": "Disagreements",
+      "type": "array"
+    },
+    "external_evaluations": {
+      "items": {
+        "$ref": "#/$defs/ExternalEvaluation"
+      },
+      "title": "External Evaluations",
+      "type": "array"
+    },
+    "outcome": {
+      "$ref": "#/$defs/AggregateOutcome"
+    },
+    "performance": {
+      "$ref": "#/$defs/LatencyBreakdown"
+    },
+    "run": {
+      "$ref": "#/$defs/RunMetadata"
+    },
+    "schema_version": {
+      "default": "1.1",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "source_artifacts": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Source Artifacts",
+      "type": "array"
+    }
+  },
+  "required": [
+    "run",
+    "outcome"
+  ],
+  "title": "EvaluationArtifact",
+  "type": "object"
+}

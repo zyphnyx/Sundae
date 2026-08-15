@@ -1,0 +1,91 @@
+{
+  "checked_at": "2026-08-15",
+  "method": "official project repositories, project documentation, and PyPI metadata",
+  "frameworks": [
+    {
+      "name": "DeepEval",
+      "package": "deepeval",
+      "version": "4.1.3",
+      "upstream_revision": "v4.1.3",
+      "source": "https://github.com/confident-ai/deepeval",
+      "api_sources": [
+        "https://deepeval.com/docs/metrics-introduction",
+        "https://deepeval.com/docs/metrics-contextual-precision",
+        "https://deepeval.com/docs/metrics-contextual-recall",
+        "https://deepeval.com/docs/metrics-contextual-relevancy",
+        "https://pypi.org/project/deepeval/4.1.3/"
+      ],
+      "python": ">=3.9,<4.0",
+      "license": "Apache-2.0",
+      "status": "adapter_ready_optional_not_installed_in_backend_venv",
+      "notes": "LLM-as-a-judge standard metrics; local execution is possible; no Confident AI login is performed by Sundae."
+    },
+    {
+      "name": "RAGChecker",
+      "package": "ragchecker",
+      "version": "0.1.9",
+      "upstream_revision": "v0.1.9",
+      "source": "https://github.com/amazon-science/RAGChecker",
+      "api_sources": [
+        "https://github.com/amazon-science/RAGChecker/blob/main/README.md",
+        "https://github.com/amazon-science/RAGChecker/blob/main/tutorial/ragchecker_tutorial_en.md",
+        "https://pypi.org/project/ragchecker/"
+      ],
+      "python": ">=3.9,<4.0",
+      "license": "Apache-2.0",
+      "status": "isolated_deep_adapter_ready_optional_not_installed_in_backend_venv",
+      "notes": "Official examples use RAGResults/RAGChecker and an English spaCy model. Thai is not treated as reliable by default."
+    },
+    {
+      "name": "Ragas",
+      "package": "ragas",
+      "version": "0.4.3",
+      "upstream_revision": "v0.4.3",
+      "source": "https://github.com/vibrantlabsai/ragas",
+      "api_sources": [
+        "https://docs.ragas.io/en/v0.4.3/howtos/customizations/",
+        "https://docs.ragas.io/en/stable/concepts/metrics/available_metrics/",
+        "https://pypi.org/project/ragas/0.4.3/"
+      ],
+      "python": ">=3.9",
+      "license": "Apache-2.0",
+      "status": "isolated_complementary_adapter_ready_optional_not_installed_in_backend_venv",
+      "notes": "Current v0.4 docs use collections metrics; RAGAS_DO_NOT_TRACK=true is set for local runs unless explicitly enabled. Synthetic cases remain non-self-certifying."
+    },
+    {
+      "name": "docling-eval",
+      "package": "docling-eval",
+      "version": "1.4.2",
+      "upstream_revision": "v1.4.2 / commit f998acba3d33fe381edf597de602f7a1d3174c1a",
+      "source": "https://github.com/docling-project/docling-eval",
+      "api_sources": [
+        "https://github.com/docling-project/docling-eval/blob/main/README.md",
+        "https://pypi.org/project/docling-eval/"
+      ],
+      "python": ">=3.10,<4.0",
+      "license": "MIT",
+      "status": "bridge_ready_optional_not_installed_in_backend_venv",
+      "notes": "Evaluator/CLI only; Sundae's production parser remains unchanged. Official CLI supports text, layout, reading-order, and table benchmarks including OmniDocBench."
+    }
+  ],
+  "benchmarks": [
+    {
+      "name": "OmniDocBench",
+      "revision": "v1.0 / README audited 2026-08-15",
+      "source": "https://github.com/opendatalab/OmniDocBench",
+      "license_usage": "research-only, not commercial per official README"
+    },
+    {
+      "name": "MIRACL",
+      "revision": "miracl-v1.0 / README audited 2026-08-15",
+      "source": "https://github.com/project-miracl/miracl",
+      "license_usage": "Apache-2.0; retrieval-only multilingual Wikipedia passage benchmark"
+    },
+    {
+      "name": "RAGBench",
+      "revision": "paper 2407.11005 / dataset card audited 2026-08-15",
+      "source": "https://huggingface.co/datasets/galileo-ai/ragbench",
+      "license_usage": "CC-BY-4.0 on current dataset card; verify before provisioning"
+    }
+  ]
+}

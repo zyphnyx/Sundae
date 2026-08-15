@@ -1,0 +1,38 @@
+{
+  "schema_version": "1",
+  "profiles": {
+    "smoke": {
+      "cost": "fast",
+      "deterministic_invariants": true,
+      "deepeval": "conversion_or_explicit_small_run",
+      "ragchecker": "not_run",
+      "ragas": "not_run",
+      "document_benchmarks": "not_run",
+      "ci_policy": "fast_ci"
+    },
+    "regression": {
+      "cost": "medium",
+      "deterministic_invariants": true,
+      "deepeval": "full_standard_metrics_when_enabled",
+      "ragchecker": "not_run",
+      "ragas": "not_run",
+      "document_benchmarks": "not_run",
+      "ci_policy": "scheduled_or_regression_ci"
+    },
+    "deep": {
+      "cost": "high",
+      "deterministic_invariants": true,
+      "deepeval": "full_standard_metrics_when_enabled",
+      "ragchecker": "manual_or_nightly",
+      "ragas": "manual_or_nightly",
+      "document_benchmarks": "manual_only",
+      "ci_policy": "deep_nightly_manual"
+    },
+    "baseline": {
+      "cost": "import_only",
+      "deterministic_invariants": "preserve_legacy_results",
+      "external_evaluators": "recorded_as_skipped_or_unavailable",
+      "ci_policy": "one_time_foundation_baseline"
+    }
+  }
+}

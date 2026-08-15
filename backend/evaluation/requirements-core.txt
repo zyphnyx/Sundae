@@ -1,0 +1,4 @@
+# Core schema/validation profile.  It has no RAG evaluator or document-parser
+# dependency and can be installed independently of backend production.
+pydantic==2.12.5
+jsonschema==4.26.0

@@ -1,0 +1,3 @@
+-r requirements-core.txt
+docling-eval==1.4.2
+# Benchmark datasets are external and are never installed by this profile.

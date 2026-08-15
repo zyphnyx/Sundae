@@ -1,0 +1,24 @@
+{
+  "schema_version": "1",
+  "suite_name": "sundae-retrieval-quality",
+  "suite_version": "1.0.0",
+  "cases": [
+    {
+      "id": "structural-section-smoke",
+      "question": "สรุปหมวดที่ 2",
+      "expected_locators": [
+        {"kind": "section", "ordinal": "2"}
+      ],
+      "expected_locator_status": "resolved",
+      "expected_pages": [4, 5, 6, 7],
+      "smoke": true
+    },
+    {
+      "id": "nonexistent-locator-negative",
+      "question": "อธิบายหมวดที่ 999",
+      "expected_locator_status": "not_found",
+      "expect_no_evidence": true,
+      "smoke": true
+    }
+  ]
+}

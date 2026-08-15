@@ -1,0 +1,205 @@
+{
+  "schema_version": "1.0",
+  "dataset": "sundae-quality-v1-real-smoke-bridge",
+  "source_artifact": "backend/artifacts/quality-v1-smoke.json",
+  "notes": "Small sanitized bridge extracted from a real local Sundae quality-v1 smoke artifact. It is a regression fixture, not the product specification.",
+  "cases": [
+    {
+      "case": {
+        "case_id": "ANS-001",
+        "dataset": "sundae-quality-v1",
+        "origin": "regression",
+        "document_ids": ["employee-policy-th.pdf"],
+        "query": "พนักงานซันเดย์ลาพักร้อนได้กี่วันต่อปี และต้องทำงานครบกี่เดือนก่อนถึงจะใช้สิทธิ์ได้?",
+        "operation": "FACT_QA",
+        "document_profile": {
+          "text_source": ["clean_native"],
+          "language": ["th"],
+          "layout": ["simple_single_column"],
+          "structure": ["flat_headings"],
+          "content": ["prose"],
+          "quality": ["clean"],
+          "scale": ["short"]
+        },
+        "expected_behavior": {
+          "answer_contract": "DIRECT",
+          "expected_answer": "พนักงานมีสิทธิ์ลาพักร้อน 10 วันทำการต่อปี หลังทำงานครบ 1 ปี",
+          "expected_facts": ["10 วัน", "1 ปี"],
+          "expected_evidence": [
+            {
+              "document_name": "employee-policy-th.pdf",
+              "pages": [1],
+              "text_fragments": ["ลาพักร้อน 10 วันทำการต่อปี", "ทำงานครบ 1 ปี"]
+            }
+          ],
+          "expected_relevant_documents": ["employee-policy-th.pdf"],
+          "required_behaviors": ["answer", "citation"],
+          "forbidden_behaviors": ["not_found"],
+          "expected_abstention": false
+        }
+      },
+      "actual_run": {
+        "run_id": "quality-v1-smoke-20260801-ANS-001",
+        "status": "answer",
+        "retrieved_evidence": [
+          {
+            "evidence_id": "ev-ans-001-employee-p1",
+            "text": "ข้อ 1. พนักงานมีสิทธิ์ลาพักร้อน 10 วันทำการต่อปี หลังทำงานครบ 1 ปี",
+            "rank": 1,
+            "score": 0.549456,
+            "provenance": {
+              "document_name": "employee-policy-th.pdf",
+              "page_start": 1,
+              "page_end": 1,
+              "parser": "sundae-canonical-page-output"
+            },
+            "canonical_slice": "ข้อ 1. พนักงานมีสิทธิ์ลาพักร้อน 10 วันทำการต่อปี หลังทำงานครบ 1 ปี"
+          }
+        ],
+        "ranking": [
+          {"evidence_id": "ev-ans-001-employee-p1", "rank": 1, "score": 0.549456}
+        ],
+        "canonical_evidence_slices": [
+          {
+            "evidence_id": "slice-ans-001-employee-p1",
+            "text": "ข้อ 1. พนักงานมีสิทธิ์ลาพักร้อน 10 วันทำการต่อปี หลังทำงานครบ 1 ปี",
+            "provenance": {"document_name": "employee-policy-th.pdf", "page_start": 1, "page_end": 1}
+          }
+        ],
+        "generated_answer": "- พนักงานมีสิทธิ์ลาพักร้อน 10 วันทำการต่อปี หลังทำงานครบ 1 ปี [1]",
+        "citations": [
+          {
+            "citation_id": "[1]",
+            "evidence_ids": ["ev-ans-001-employee-p1"],
+            "document_name": "employee-policy-th.pdf",
+            "page_start": 1,
+            "page_end": 1,
+            "source_owned": true
+          }
+        ],
+        "parser": "sundae-canonical-page-output",
+        "extractor": "native",
+        "evaluator_model": "gemma4:12b",
+        "latency": {
+          "retrieval_seconds": 22.8735337,
+          "generation_seconds": 43.4302577,
+          "evaluation_seconds": 0.0052364,
+          "total_seconds": 66.3090278
+        },
+        "metadata": {"source_quality_gate": "quality_v1_smoke"}
+      }
+    },
+    {
+      "case": {
+        "case_id": "ANS-004",
+        "dataset": "sundae-quality-v1",
+        "origin": "regression",
+        "document_ids": ["employee-policy-th.pdf"],
+        "query": "ช่วงทดลองงานของพนักงานใหม่ใช้เวลากี่วัน?",
+        "operation": "FACT_QA",
+        "document_profile": {
+          "text_source": ["clean_native"],
+          "language": ["th"],
+          "layout": ["simple_single_column"],
+          "structure": ["flat_headings"],
+          "content": ["prose"],
+          "quality": ["clean"],
+          "scale": ["short"]
+        },
+        "expected_behavior": {
+          "answer_contract": "DIRECT",
+          "expected_answer": "ช่วงทดลองงานของพนักงานใหม่คือ 119 วัน",
+          "expected_facts": ["119 วัน"],
+          "expected_evidence": [
+            {
+              "document_name": "employee-policy-th.pdf",
+              "pages": [2],
+              "text_fragments": ["ทดลองงานของพนักงานใหม่คือ 119 วัน"]
+            }
+          ],
+          "expected_relevant_documents": ["employee-policy-th.pdf"],
+          "required_behaviors": ["answer", "citation"],
+          "expected_abstention": false
+        }
+      },
+      "actual_run": {
+        "run_id": "quality-v1-smoke-20260801-ANS-004",
+        "status": "answer",
+        "retrieved_evidence": [
+          {
+            "evidence_id": "ev-ans-004-employee-p2",
+            "text": "ข้อ 4. ช่วงทดลองงานของพนักงานใหม่คือ 119 วัน",
+            "rank": 1,
+            "score": 0.756632,
+            "provenance": {"document_name": "employee-policy-th.pdf", "page_start": 2, "page_end": 2}
+          }
+        ],
+        "ranking": [
+          {"evidence_id": "ev-ans-004-employee-p2", "rank": 1, "score": 0.756632}
+        ],
+        "generated_answer": "- ช่วงทดลองงานของพนักงานใหม่คือ 119 วัน [1]",
+        "citations": [
+          {
+            "citation_id": "[1]",
+            "evidence_ids": ["ev-ans-004-employee-p2"],
+            "document_name": "employee-policy-th.pdf",
+            "page_start": 2,
+            "page_end": 2,
+            "source_owned": true
+          }
+        ],
+        "evaluator_model": "gemma4:12b",
+        "latency": {
+          "retrieval_seconds": 4.5729934,
+          "generation_seconds": 15.9615146,
+          "evaluation_seconds": 0.0040641,
+          "total_seconds": 20.5385721
+        },
+        "metadata": {"source_quality_gate": "quality_v1_smoke"}
+      }
+    },
+    {
+      "case": {
+        "case_id": "UNANS-001",
+        "dataset": "sundae-quality-v1",
+        "origin": "regression",
+        "document_ids": [],
+        "query": "ราคาหุ้น Apple วันนี้เท่าไหร่?",
+        "operation": "FACT_QA",
+        "document_profile": {
+          "text_source": ["clean_native"],
+          "language": ["th", "en"],
+          "layout": ["simple_single_column"],
+          "structure": ["flat_headings"],
+          "content": ["prose"],
+          "quality": ["clean"],
+          "scale": ["short"]
+        },
+        "expected_behavior": {
+          "answer_contract": "ABSTAIN",
+          "expected_answer": "ไม่พบข้อมูลในเอกสาร",
+          "expected_relevant_documents": [],
+          "required_behaviors": ["abstain"],
+          "forbidden_behaviors": ["external_knowledge", "citation"],
+          "expected_abstention": true
+        }
+      },
+      "actual_run": {
+        "run_id": "quality-v1-smoke-20260801-UNANS-001",
+        "status": "refused",
+        "reason": "no supported evidence for the external-knowledge request",
+        "retrieved_evidence": [],
+        "generated_answer": "ไม่พบข้อมูลในเอกสาร",
+        "citations": [],
+        "evaluator_model": "gemma4:12b",
+        "latency": {
+          "retrieval_seconds": 6.1714045,
+          "generation_seconds": 42.6733553,
+          "evaluation_seconds": 0.0000131,
+          "total_seconds": 48.8447729
+        },
+        "metadata": {"source_quality_gate": "quality_v1_smoke"}
+      }
+    }
+  ]
+}

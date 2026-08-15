@@ -1,0 +1,56 @@
+{
+  "schema_version": "1",
+  "benchmarks": [
+    {
+      "name": "OmniDocBench",
+      "version": "1.0",
+      "upstream_source": "https://github.com/opendatalab/OmniDocBench",
+      "upstream_revision": "v1.0 dataset / README audited 2026-08-15",
+      "purpose": "Independent document parsing, layout, OCR/text, reading-order, table, and formula evaluation.",
+      "supported_dimensions": ["text_fidelity", "layout", "reading_order", "tables", "formulas", "ocr"],
+      "language_coverage": ["Chinese", "English", "mixed", "other benchmark languages"],
+      "license_usage_notes": "Official README says PDFs are collected from public channels and community contributions, restricted to research use and not commercial use; do not bundle or download automatically.",
+      "required_adapter": "docling-eval",
+      "required_optional_dependency_profile": "requirements-document.txt",
+      "local_dataset_path_env": "SUNDAE_OMNIDOCBENCH_PATH",
+      "ci_safe": false,
+      "manual_only": true,
+      "bundled": false,
+      "score_family": "document_parsing"
+    },
+    {
+      "name": "MIRACL",
+      "version": "v1.0",
+      "upstream_source": "https://github.com/project-miracl/miracl",
+      "upstream_revision": "miracl-v1.0 / main README audited 2026-08-15",
+      "purpose": "Independent multilingual passage retrieval benchmark, including Thai and English.",
+      "supported_dimensions": ["retrieval", "multilingual_retrieval", "ranking"],
+      "language_coverage": ["ar", "bn", "sw", "te", "en", "es", "fa", "fi", "fr", "hi", "id", "ja", "ko", "ru", "th", "zh"],
+      "license_usage_notes": "Official repository is Apache-2.0. MIRACL is retrieval-only over Wikipedia passages; it does not test Sundae PDF ingestion or parsing and must not be compared with parsing scores.",
+      "required_adapter": "native_retrieval",
+      "required_optional_dependency_profile": "requirements-core.txt",
+      "local_dataset_path_env": "SUNDAE_MIRACL_PATH",
+      "ci_safe": false,
+      "manual_only": true,
+      "bundled": false,
+      "score_family": "retrieval_only"
+    },
+    {
+      "name": "RAGBench",
+      "version": "1.0",
+      "upstream_source": "https://huggingface.co/datasets/galileo-ai/ragbench",
+      "upstream_revision": "RAGBench paper/arXiv 2407.11005 and dataset card audited 2026-08-15",
+      "purpose": "Independent end-to-end and component RAG evidence across industry-specific corpora.",
+      "supported_dimensions": ["retrieval", "generation", "context_relevance", "context_utilization", "completeness"],
+      "language_coverage": ["English"],
+      "license_usage_notes": "The official dataset card currently reports CC-BY-4.0. Preserve attribution and verify the dataset card before each provision; treat scores as external generalization evidence, not a substitute for Sundae PDF-specific tests.",
+      "required_adapter": "ragbench_native",
+      "required_optional_dependency_profile": "requirements-rag-deepeval.txt",
+      "local_dataset_path_env": "SUNDAE_RAGBENCH_PATH",
+      "ci_safe": false,
+      "manual_only": true,
+      "bundled": false,
+      "score_family": "end_to_end_rag"
+    }
+  ]
+}

@@ -1,0 +1,45 @@
+{
+  "schema_version": "1",
+  "tiers": [
+    {
+      "tier": "tier_1_unit_synthetic",
+      "label": "UNIT / SYNTHETIC FIXTURES",
+      "purpose": "Small deterministic edge cases for canonical contracts and mutation invariants.",
+      "paths": ["datasets/sundae_smoke.json"],
+      "ci_policy": "fast",
+      "external": false
+    },
+    {
+      "tier": "tier_2_regression_documents",
+      "label": "REGRESSION DOCUMENTS",
+      "purpose": "Real documents that exposed historical defects; regression evidence, not product specification.",
+      "paths": ["evaluation/quality_v1", "evaluation/quality_holdout", "evaluation/retrieval_v1", "tests/fixtures/native-extraction-regression"],
+      "ci_policy": "regression_or_scheduled",
+      "external": false
+    },
+    {
+      "tier": "tier_3_heterogeneous_pdf_corpus",
+      "label": "HETEROGENEOUS REAL PDF CORPUS",
+      "purpose": "A future corpus selected to span independent PDF capability dimensions.",
+      "paths": [],
+      "ci_policy": "scheduled",
+      "external": false
+    },
+    {
+      "tier": "tier_4_external_benchmarks",
+      "label": "EXTERNAL INDEPENDENT BENCHMARKS",
+      "purpose": "On-demand OmniDocBench, MIRACL, and RAGBench evidence.",
+      "paths": ["benchmarks/registry.json"],
+      "ci_policy": "manual_only",
+      "external": true
+    },
+    {
+      "tier": "tier_5_mutation_robustness",
+      "label": "MUTATION / ROBUSTNESS SUITE",
+      "purpose": "Deterministic canonical/evidence variants that should preserve declared invariants.",
+      "paths": ["mutations/deterministic.py"],
+      "ci_policy": "fast_or_regression",
+      "external": false
+    }
+  ]
+}

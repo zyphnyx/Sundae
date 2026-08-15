@@ -1,0 +1,4 @@
+-r requirements-core.txt
+ragchecker==0.1.9
+# RAGChecker's official setup also requires an English spaCy model:
+# python -m spacy download en_core_web_sm
