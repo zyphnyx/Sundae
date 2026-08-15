@@ -421,11 +421,24 @@ function IngestionOperationsPanel({
         );
     }
 
-    const status = overview.no_healthy_worker
-        ? "offline"
-        : overview.soft_limit_exceeded || overview.stale_worker_count > 0
-            ? "warning"
-            : "healthy";
+    const attentionCount = overview.stalled_count + overview.error_count;
+    const hasActiveWork = overview.organization_queue_depth > 0
+        || overview.active_count > 0
+        || attentionCount > 0;
+    const status = attentionCount > 0 || overview.soft_limit_exceeded
+        ? "warning"
+        : overview.no_healthy_worker && hasActiveWork
+            ? "offline"
+            : overview.no_healthy_worker
+                ? "idle"
+                : "healthy";
+    const statusMessageKey = status === "warning"
+        ? "kb.operationsStatusMessage.warning"
+        : status === "offline"
+            ? "kb.operationsStatusMessage.offline"
+            : status === "idle"
+                ? "kb.operationsStatusMessage.idle"
+                : "kb.operationsStatusMessage.healthy";
     const durationSummary = overview.p50_processing_seconds === null
         ? t("kb.etaEstimating")
         : `${formatDuration(overview.p50_processing_seconds, t)} / ${
@@ -440,54 +453,62 @@ function IngestionOperationsPanel({
             aria-labelledby="knowledge-operations-heading"
         >
             <div className="knowledge-operations__head">
-                <div>
-                    <h2 id="knowledge-operations-heading">{t("kb.operationsTitle")}</h2>
-                    <p>{t("kb.operationsDescription")}</p>
+                <div className="knowledge-operations__identity">
+                    <span className="knowledge-operations__status-dot" aria-hidden="true" />
+                    <div>
+                        <h2 id="knowledge-operations-heading">{t("kb.operationsTitle")}</h2>
+                        <p>{t(statusMessageKey)}</p>
+                    </div>
                 </div>
                 <span className="knowledge-operations__status">
                     {t(`kb.operationsStatus.${status}`)}
                 </span>
             </div>
-            <dl className="knowledge-operations__metrics">
-                <div>
-                    <dt>{t("kb.operationsOrgQueue")}</dt>
-                    <dd>{overview.organization_queue_depth}/{overview.organization_hard_limit}</dd>
-                    <small>
-                        {t("kb.operationsGlobalQueue")}: {overview.global_queue_depth}/{overview.global_hard_limit}
-                        {overview.oldest_queued_age_seconds !== null && (
-                            <> · {t("kb.operationsOldestQueued")}: {formatDuration(overview.oldest_queued_age_seconds, t)}</>
-                        )}
-                    </small>
+            <details className="knowledge-operations__details">
+                <summary>{t("kb.operationsDetails")}</summary>
+                <div className="knowledge-operations__details-body">
+                    <dl className="knowledge-operations__metrics">
+                        <div>
+                            <dt>{t("kb.operationsOrgQueue")}</dt>
+                            <dd>{overview.organization_queue_depth}/{overview.organization_hard_limit}</dd>
+                            <small>
+                                {t("kb.operationsGlobalQueue")}: {overview.global_queue_depth}/{overview.global_hard_limit}
+                                {overview.oldest_queued_age_seconds !== null && (
+                                    <> · {t("kb.operationsOldestQueued")}: {formatDuration(overview.oldest_queued_age_seconds, t)}</>
+                                )}
+                            </small>
+                        </div>
+                        <div>
+                            <dt>{t("kb.operationsWorkers")}</dt>
+                            <dd>{overview.healthy_worker_count}</dd>
+                            <small>
+                                {t("kb.operationsCapacity")}: {overview.available_capacity}/{overview.total_concurrency}
+                                {overview.stale_worker_count > 0 && (
+                                    <> · {t("kb.operationsStaleWorkers")}: {overview.stale_worker_count}</>
+                                )}
+                            </small>
+                        </div>
+                        <div>
+                            <dt>{t("kb.operationsAttention")}</dt>
+                            <dd>{overview.stalled_count + overview.error_count}</dd>
+                            <small>
+                                {t("kb.operationsStalled")}: {overview.stalled_count} · {t("kb.operationsErrors")}: {overview.error_count}
+                                {overview.retryable_error_count > 0 && (
+                                    <> · {t("kb.operationsRetryable")}: {overview.retryable_error_count}</>
+                                )}
+                            </small>
+                        </div>
+                        <div>
+                            <dt>{t("kb.operationsDuration")}</dt>
+                            <dd>{durationSummary}</dd>
+                            <small>
+                                {t("kb.operationsThroughput").replace("{n}", String(overview.throughput_last_hour))}
+                            </small>
+                        </div>
+                    </dl>
                 </div>
-                <div>
-                    <dt>{t("kb.operationsWorkers")}</dt>
-                    <dd>{overview.healthy_worker_count}</dd>
-                    <small>
-                        {t("kb.operationsCapacity")}: {overview.available_capacity}/{overview.total_concurrency}
-                        {overview.stale_worker_count > 0 && (
-                            <> · {t("kb.operationsStaleWorkers")}: {overview.stale_worker_count}</>
-                        )}
-                    </small>
-                </div>
-                <div>
-                    <dt>{t("kb.operationsAttention")}</dt>
-                    <dd>{overview.stalled_count + overview.error_count}</dd>
-                    <small>
-                        {t("kb.operationsStalled")}: {overview.stalled_count} · {t("kb.operationsErrors")}: {overview.error_count}
-                        {overview.retryable_error_count > 0 && (
-                            <> · {t("kb.operationsRetryable")}: {overview.retryable_error_count}</>
-                        )}
-                    </small>
-                </div>
-                <div>
-                    <dt>{t("kb.operationsDuration")}</dt>
-                    <dd>{durationSummary}</dd>
-                    <small>
-                        {t("kb.operationsThroughput").replace("{n}", String(overview.throughput_last_hour))}
-                    </small>
-                </div>
-            </dl>
-            {overview.no_healthy_worker && (
+            </details>
+            {overview.no_healthy_worker && hasActiveWork && (
                 <p className="knowledge-operations__alert">{t("kb.noHealthyWorker")}</p>
             )}
             {!overview.no_healthy_worker && overview.soft_limit_exceeded && (

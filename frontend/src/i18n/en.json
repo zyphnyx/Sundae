@@ -955,5 +955,11 @@
 
   "errorBoundary.title": "Something went wrong",
   "errorBoundary.desc": "An error occurred. Please try again.",
-  "errorBoundary.retry": "Retry"
+  "errorBoundary.retry": "Retry",
+  "kb.operationsStatus.idle": "No pending work",
+  "kb.operationsStatusMessage.healthy": "Ready to process new documents",
+  "kb.operationsStatusMessage.warning": "Some work needs attention",
+  "kb.operationsStatusMessage.offline": "Jobs will stay queued until a worker is available",
+  "kb.operationsStatusMessage.idle": "There is nothing in the queue right now",
+  "kb.operationsDetails": "View system details"
 }

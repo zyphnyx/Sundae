@@ -955,5 +955,11 @@
 
   "errorBoundary.title": "เกิดข้อผิดพลาด",
   "errorBoundary.desc": "มีบางอย่างผิดพลาด กรุณาลองใหม่อีกครั้ง",
-  "errorBoundary.retry": "ลองใหม่"
+  "errorBoundary.retry": "ลองใหม่",
+  "kb.operationsStatus.idle": "ยังไม่มีงาน",
+  "kb.operationsStatusMessage.healthy": "ระบบพร้อมประมวลผลเอกสารใหม่",
+  "kb.operationsStatusMessage.warning": "มีงานที่ต้องตรวจสอบ",
+  "kb.operationsStatusMessage.offline": "งานจะรอในคิวจนกว่าจะมีตัวประมวลผลพร้อม",
+  "kb.operationsStatusMessage.idle": "ยังไม่มีงานในคิวตอนนี้",
+  "kb.operationsDetails": "ดูรายละเอียดระบบ"
 }
