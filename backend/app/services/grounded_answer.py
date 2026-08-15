@@ -11,6 +11,11 @@ import time
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
+from app.services.answer_acceptance import (
+    AnswerAcceptance,
+    AnswerAcceptanceStatus,
+    failed_answer_acceptance,
+)
 from app.services.citation_utils import (
     GroundedAnswerStrategy,
     finalize_grounded_answer_detailed,
@@ -28,7 +33,30 @@ from app.services.query_orchestrator import (
     plan_and_retrieve,
 )
 from app.services.vector_search import RetrievedParentChunk
+from app.utils.document_structure import StructuralReasonCode
 from app.utils.query_intent import AnswerContract
+
+
+STRUCTURE_BOUNDARY_INCOMPLETE_MESSAGE = (
+    "พบหัวข้อที่ระบุในเอกสาร แต่ยังยืนยันขอบเขตเนื้อหาได้ไม่ครบ "
+    "จึงยังไม่สามารถตอบอย่างน่าเชื่อถือได้"
+)
+STRUCTURAL_GENERATION_FAILED_MESSAGE = (
+    "พบเนื้อหาในขอบเขตที่ระบุแล้ว "
+    "แต่ระบบยังสังเคราะห์คำตอบที่ผ่านการตรวจสอบไม่ได้ กรุณาลองอีกครั้ง"
+)
+INSUFFICIENT_EVIDENCE_MESSAGE = (
+    "พบข้อมูลที่เกี่ยวข้องในเอกสาร แต่หลักฐานที่มีไม่เพียงพอ"
+    "สำหรับตอบคำถามนี้อย่างน่าเชื่อถือ"
+)
+SOURCE_QUALITY_DEGRADED_MESSAGE = (
+    "พบขอบเขตข้อมูลในเอกสารแล้ว แต่คุณภาพข้อความต้นฉบับเสื่อมสภาพ"
+    "จนไม่สามารถสรุปคำตอบที่น่าเชื่อถือได้"
+)
+SOURCE_QUALITY_WARNING = (
+    "สถานะ: ข้อความต้นฉบับมีความคลาดเคลื่อนจากการสกัด/OCR "
+    "จึงแสดงตามหลักฐานโดยไม่รับรองความสมบูรณ์ของถ้อยคำ"
+)
 
 
 PlanAndRetrieveFn = Callable[..., Awaitable[PlannedRetrieval]]
@@ -53,6 +81,7 @@ class FinalizedGeneratedAnswer:
     parent_chunks: tuple[RetrievedParentChunk, ...]
     strategy: GroundedAnswerStrategy
     rejection_reason: str | None = None
+    acceptance: AnswerAcceptance | None = None
 
     @property
     def has_evidence(self) -> bool:
@@ -69,6 +98,7 @@ class GroundedTurnResult:
     answer_strategy: GroundedAnswerStrategy
     answer_rejection_reason: str | None
     timings: GroundedAnswerTimings
+    answer_acceptance: AnswerAcceptance | None = None
 
     @property
     def surviving_texts(self) -> list[str]:
@@ -77,6 +107,28 @@ class GroundedTurnResult:
     @property
     def has_evidence(self) -> bool:
         return bool(self.parent_chunks)
+
+
+def _proven_structure_failure(
+    planned: PlannedRetrieval,
+) -> tuple[str, str] | None:
+    """Map proven structure failures without claiming the content is absent."""
+
+    navigation = getattr(planned, "structural_navigation", None)
+    if navigation is None:
+        return None
+    reason_code = navigation.reason_code
+    if reason_code is StructuralReasonCode.STRUCTURE_BOUNDARY_INCOMPLETE:
+        return STRUCTURE_BOUNDARY_INCOMPLETE_MESSAGE, reason_code.value
+    if reason_code in {
+        StructuralReasonCode.STRUCTURE_FOUND,
+        StructuralReasonCode.STRUCTURE_TOO_LARGE_FOR_SINGLE_PASS,
+    } or any(group.parent_chunks for group in navigation.groups):
+        return (
+            STRUCTURAL_GENERATION_FAILED_MESSAGE,
+            StructuralReasonCode.GENERATION_VALIDATION_FAILED.value,
+        )
+    return None
 
 
 def finalize_generated_answer(
@@ -92,40 +144,89 @@ def finalize_generated_answer(
 
     if planned.plan.answer_contract is AnswerContract.CLARIFY:
         return FinalizedGeneratedAnswer(
-            answer=build_clarification_response(planned.plan.standalone_query),
+            answer=build_clarification_response(
+                planned.plan.standalone_query,
+                locator_plan=planned.locator_plan,
+            ),
             parent_chunks=(),
             strategy=GroundedAnswerStrategy.DETERMINISTIC_CLARIFICATION,
         )
 
     answer = normalize_grounded_refusal(raw_answer.strip() or FALLBACK_MESSAGE)
     if answer in {NO_EVIDENCE_MESSAGE, FALLBACK_MESSAGE}:
+        structural_failure = _proven_structure_failure(planned)
+        if structural_failure is not None:
+            message, reason = structural_failure
+            return FinalizedGeneratedAnswer(
+                answer=message,
+                parent_chunks=(),
+                strategy=GroundedAnswerStrategy.STRUCTURE_STATUS,
+                rejection_reason=reason,
+                acceptance=failed_answer_acceptance(reason),
+            )
         return FinalizedGeneratedAnswer(
             answer=answer,
             parent_chunks=(),
             strategy=GroundedAnswerStrategy.NO_EVIDENCE,
+            acceptance=failed_answer_acceptance("no_generated_answer"),
         )
 
     finalization = finalize_grounded_answer_detailed(
         answer,
         planned.rag_result.surviving_texts,
+        source_metadata=planned.rag_result.parent_chunks,
         query_text=planned.plan.standalone_query,
         query_intent=planned.plan.effective_intent,
         answer_contract=planned.plan.answer_contract,
         answer_spec=getattr(planned.plan, "answer_spec", None),
     )
     if finalization.answer is None:
+        if finalization.strategy is GroundedAnswerStrategy.SOURCE_QUALITY_DEGRADED:
+            return FinalizedGeneratedAnswer(
+                answer=SOURCE_QUALITY_DEGRADED_MESSAGE,
+                parent_chunks=(),
+                strategy=finalization.strategy,
+                rejection_reason=finalization.rejection_reason,
+                acceptance=finalization.acceptance,
+            )
+        if finalization.strategy is GroundedAnswerStrategy.INSUFFICIENT_EVIDENCE:
+            return FinalizedGeneratedAnswer(
+                answer=INSUFFICIENT_EVIDENCE_MESSAGE,
+                parent_chunks=(),
+                strategy=finalization.strategy,
+                rejection_reason=finalization.rejection_reason,
+                acceptance=finalization.acceptance,
+            )
+        structural_failure = _proven_structure_failure(planned)
+        if structural_failure is not None:
+            message, reason = structural_failure
+            return FinalizedGeneratedAnswer(
+                answer=message,
+                parent_chunks=(),
+                strategy=GroundedAnswerStrategy.STRUCTURE_STATUS,
+                rejection_reason=reason,
+                acceptance=finalization.acceptance or failed_answer_acceptance(reason),
+            )
         return FinalizedGeneratedAnswer(
             answer=NO_EVIDENCE_MESSAGE,
             parent_chunks=(),
             strategy=finalization.strategy,
             rejection_reason=finalization.rejection_reason,
+            acceptance=finalization.acceptance,
         )
 
+    delivered_answer = finalization.answer
+    if (
+        finalization.acceptance is not None
+        and finalization.acceptance.status is AnswerAcceptanceStatus.DEGRADED
+    ):
+        delivered_answer = f"{SOURCE_QUALITY_WARNING}\n{delivered_answer}"
     return FinalizedGeneratedAnswer(
-        answer=finalization.answer,
+        answer=delivered_answer,
         parent_chunks=tuple(planned.rag_result.parent_chunks),
         strategy=finalization.strategy,
         rejection_reason=finalization.rejection_reason,
+        acceptance=finalization.acceptance,
     )
 
 
@@ -176,14 +277,24 @@ async def execute_grounded_turn(
     generator_kwargs: dict[str, Any] = {
         "user_query": planned.plan.standalone_query,
         "retrieved_contexts": planned.rag_result.surviving_texts,
+        "retrieved_sources": planned.rag_result.parent_chunks,
         "system_prompt": system_prompt,
         "query_intent": planned.plan.effective_intent,
         "answer_contract": planned.plan.answer_contract,
     }
+    context_budget = getattr(planned.rag_result, "context_budget_chars", 0)
+    if context_budget:
+        generator_kwargs["context_max_chars"] = context_budget
     answer_spec = getattr(planned.plan, "answer_spec", None)
-    if answer_spec is not None and answer_spec.is_records:
+    if answer_spec is not None:
         generator_kwargs["answer_spec"] = answer_spec
-    raw_answer = await generator(**generator_kwargs)
+    if planned.plan.answer_contract is AnswerContract.CLARIFY:
+        raw_answer = build_clarification_response(
+            planned.plan.standalone_query,
+            locator_plan=planned.locator_plan,
+        )
+    else:
+        raw_answer = await generator(**generator_kwargs)
     generated_at = time.perf_counter()
 
     finalized = finalize_generated_answer(raw_answer, planned)
@@ -201,4 +312,5 @@ async def execute_grounded_turn(
             finalization_seconds=finished_at - generated_at,
             total_seconds=finished_at - started_at,
         ),
+        answer_acceptance=finalized.acceptance,
     )

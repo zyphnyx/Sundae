@@ -374,9 +374,13 @@ async def widget_chat(
                 generate_response_stream(
                     user_query=planned.plan.standalone_query,
                     retrieved_contexts=surviving_texts,
+                    retrieved_sources=planned.rag_result.parent_chunks,
                     query_intent=planned.plan.effective_intent,
                     answer_contract=planned.plan.answer_contract,
                     answer_spec=getattr(planned.plan, "answer_spec", None),
+                    context_max_chars=(
+                        planned.rag_result.context_budget_chars or None
+                    ),
                 )
             ):
                 if token is not None:
@@ -433,6 +437,11 @@ async def widget_chat(
                         "answer_contract": planned.plan.answer_contract.value,
                         "answer_strategy": answer_strategy.value,
                         "answer_rejection_reason": answer_rejection_reason,
+                        "answer_acceptance": (
+                            finalized.acceptance.to_dict()
+                            if finalized.acceptance is not None
+                            else None
+                        ),
                     },
                 })
             ).execute()

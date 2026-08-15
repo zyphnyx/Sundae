@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import re
 
+from app.utils.document_structure import canonical_structural_heading
+
 
 _THAI_DIGIT_TRANSLATION = str.maketrans("๐๑๒๓๔๕๖๗๘๙", "0123456789")
 _MAX_TOPIC_CHARS = 180
@@ -19,22 +21,10 @@ _LEADING_DECORATION_RE = re.compile(
 _MARKDOWN_HEADING_RE = re.compile(r"^\s*#{1,6}\s+\S")
 _TITLE_BULLET_RE = re.compile(r"^\s*[•·●▪◦]\s*\S")
 
-_THAI_MARKER_FIRST_RE = re.compile(
-    r"^(?P<kind>หมวด|บท|ส่วน)\s*ที่\s*"
-    r"(?P<number>[0-9๐-๙]+)"
-    r"(?:\s*[:\-–—]?\s*(?P<topic>.*))?$",
-    re.IGNORECASE,
-)
 _THAI_TOPIC_FIRST_RE = re.compile(
     r"^(?P<topic>.+?)\s+"
     r"(?P<kind>หมวด|บท|ส่วน)\s*ที่\s*"
     r"(?P<number>[0-9๐-๙]+)\s*$",
-    re.IGNORECASE,
-)
-_ENGLISH_MARKER_RE = re.compile(
-    r"^(?P<kind>chapter|section|part)\s+"
-    r"(?P<number>\d+)"
-    r"(?:\s*[:\-–—]?\s*(?P<topic>.*))?$",
     re.IGNORECASE,
 )
 _IDENTIFIER_LED_RE = re.compile(
@@ -104,11 +94,25 @@ def _is_safe_title(text: str, *, max_chars: int = _MAX_TOPIC_CHARS) -> bool:
 
 
 def _canonical_structural_heading(line: str) -> str | None:
-    """Return a canonical marker-led heading, if *line* contains one."""
+    """Return a canonical heading through the shared structural parser."""
 
-    match = _THAI_MARKER_FIRST_RE.fullmatch(line)
-    if match is None:
-        match = _THAI_TOPIC_FIRST_RE.fullmatch(line)
+    shared = canonical_structural_heading(line)
+    if shared is not None:
+        if re.match(r"^(?:ข้อ|article)\s", shared, re.IGNORECASE):
+            # Article rows are content units, not whole-document outline
+            # containers. Callers that need them use the source-unit parser.
+            return None
+        # Keep the complete shared heading only when its title remains a safe
+        # overview label. The marker itself is always useful and canonical.
+        locators = shared.split(maxsplit=2)
+        if len(locators) < 3 or _is_safe_title(locators[2]):
+            return shared
+        return " ".join(locators[:2])
+
+    # Topic-first OCR layouts are useful for an overview but are not source
+    # boundaries. Keep that presentation-only compatibility outside the
+    # canonical index parser.
+    match = _THAI_TOPIC_FIRST_RE.fullmatch(line)
     if match is not None:
         kind = match.group("kind")
         number = _normalise_number(match.group("number"))
@@ -118,17 +122,7 @@ def _canonical_structural_heading(line: str) -> str | None:
             return f"{marker} {topic}"
         return marker
 
-    english_match = _ENGLISH_MARKER_RE.fullmatch(line)
-    if english_match is None:
-        return None
-    marker = (
-        f"{english_match.group('kind').title()} "
-        f"{_normalise_number(english_match.group('number'))}"
-    )
-    topic = (english_match.group("topic") or "").strip(" \t:;,.-–—")
-    if topic and _is_safe_title(topic):
-        return f"{marker} {topic}"
-    return marker
+    return None
 
 
 def overview_topic_key(topic: str) -> str:

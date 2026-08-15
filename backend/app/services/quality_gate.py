@@ -17,6 +17,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
+from app.services.answer_acceptance import AnswerAcceptanceStatus
 from app.services.citation_utils import GroundedAnswerStrategy
 from app.services.grounded_answer import GroundedTurnResult
 from app.services.llm_generator import NO_EVIDENCE_MESSAGE
@@ -37,6 +38,8 @@ class FailureCode(str, Enum):
     EVIDENCE_GATE_REJECTED = "EVIDENCE_GATE_REJECTED"
     GENERATION_MISS = "GENERATION_MISS"
     FINALIZER_REJECTED = "FINALIZER_REJECTED"
+    ANSWER_QUALITY_REJECTED = "ANSWER_QUALITY_REJECTED"
+    SOURCE_QUALITY_DEGRADED = "SOURCE_QUALITY_DEGRADED"
     CITATION_MISMATCH = "CITATION_MISMATCH"
     REFUSAL_MISMATCH = "REFUSAL_MISMATCH"
     INFRA_FAILURE = "INFRA_FAILURE"
@@ -194,6 +197,7 @@ class CaseResult(BaseModel):
     actual_answer_contract: str
     answer_strategy: str
     answer_rejection_reason: str | None = None
+    answer_acceptance: dict[str, Any] | None = None
     retrieved_sources: list[dict[str, Any]] = Field(default_factory=list)
     checks: dict[str, bool | int | float | str | list[str]] = Field(default_factory=dict)
     timings: dict[str, float] = Field(default_factory=dict)
@@ -450,6 +454,8 @@ def evaluate_quality_case(
     finalizer_recovered = bool(
         turn.answer_rejection_reason
         and turn.answer_strategy is GroundedAnswerStrategy.EXTRACTIVE_FALLBACK
+        and turn.answer_acceptance is not None
+        and turn.answer_acceptance.status is AnswerAcceptanceStatus.PASS
         and retrieval_ok
         and facts_ok
         and citation_ok
@@ -460,6 +466,18 @@ def evaluate_quality_case(
     # suite-level rate instead of misreporting the delivered answer as wrong.
     if turn.answer_rejection_reason and (case.critical or not finalizer_recovered):
         failures.append(FailureCode.FINALIZER_REJECTED)
+
+    acceptance = turn.answer_acceptance
+    acceptance_ok = True
+    if case.behavior is ExpectedBehavior.ANSWER:
+        acceptance_ok = bool(
+            acceptance is not None
+            and acceptance.status is AnswerAcceptanceStatus.PASS
+        )
+        if acceptance is None or acceptance.status is AnswerAcceptanceStatus.FAIL:
+            failures.append(FailureCode.ANSWER_QUALITY_REJECTED)
+        elif acceptance.status is AnswerAcceptanceStatus.DEGRADED:
+            failures.append(FailureCode.SOURCE_QUALITY_DEGRADED)
 
     # Stable order with no duplicate taxonomy entries.
     failures = list(dict.fromkeys(failures))
@@ -477,6 +495,11 @@ def evaluate_quality_case(
         actual_answer_contract=plan.answer_contract.value,
         answer_strategy=turn.answer_strategy.value,
         answer_rejection_reason=turn.answer_rejection_reason,
+        answer_acceptance=(
+            turn.answer_acceptance.to_dict()
+            if turn.answer_acceptance is not None
+            else None
+        ),
         retrieved_sources=[
             {
                 "document_id": source.document_id,
@@ -503,6 +526,22 @@ def evaluate_quality_case(
             "citation_count": len(set(citations)),
             "citation_ok": citation_ok,
             "finalizer_recovered": finalizer_recovered,
+            "answer_acceptance_ok": acceptance_ok,
+            "grounded": acceptance.grounded if acceptance is not None else False,
+            "query_satisfied": (
+                acceptance.query_satisfied if acceptance is not None else False
+            ),
+            "scope_covered": (
+                acceptance.scope_covered if acceptance is not None else False
+            ),
+            "answer_coherent": (
+                acceptance.answer_coherent if acceptance is not None else False
+            ),
+            "source_quality": (
+                acceptance.source_quality.value
+                if acceptance is not None
+                else "unknown"
+            ),
         },
         timings={
             "planning_seconds": turn.timings.planning_seconds,

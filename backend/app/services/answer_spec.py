@@ -124,6 +124,15 @@ class AnswerSpecification:
         return json.dumps(self.to_dict(), ensure_ascii=False, sort_keys=True)
 
 
+LITERAL_ANSWER_OPERATIONS = frozenset({"extract", "show", "list", "direct_structure"})
+
+
+def is_literal_answer_spec(spec: AnswerSpecification | None) -> bool:
+    """Return whether grounded evidence may be rendered without synthesis."""
+
+    return spec is not None and spec.operation.casefold() in LITERAL_ANSWER_OPERATIONS
+
+
 @dataclass(frozen=True, slots=True)
 class FieldEvidence:
     source: int
@@ -259,6 +268,63 @@ _FILTER_INCOMPLETE_RE = re.compile(
     r"(?:ข้อมูลไม่ครบ|ไม่ครบ|ขาดข้อมูล|missing|incomplete)",
     re.IGNORECASE,
 )
+
+# Answer operations describe what the caller wants done with already-grounded
+# evidence.  They deliberately do not mention document structure: LocatorPlan
+# owns where evidence comes from, while this module owns how it is answered.
+_SUMMARY_OPERATION_RE = re.compile(
+    r"(?:สรุป|ย่อความ|ใจความสำคัญ|สาระสำคัญ|"
+    r"\b(?:summari[sz]e|summary|overview|recap)\b)",
+    re.IGNORECASE,
+)
+_EXPLAIN_OPERATION_RE = re.compile(
+    r"(?:อธิบาย|ขยายความ|แจกแจง|หมายความว่า|เกี่ยวกับอะไร|จำกัดอะไร|"
+    r"กำหนดอะไร|มีผลอย่างไร|เพราะอะไร|ทำไม|"
+    r"\b(?:explain|describe|elaborate|what does|how does|why)\b)",
+    re.IGNORECASE,
+)
+_ANALYZE_OPERATION_RE = re.compile(
+    r"(?:วิเคราะห์|ประเมิน|ตีความ|\b(?:analy[sz]e|assess|evaluate|interpret)\b)",
+    re.IGNORECASE,
+)
+_LITERAL_OPERATION_RE = re.compile(
+    r"(?:แสดง|คัดลอก|ยกข้อความ|อ่านข้อความ|ถอดข้อความ|"
+    r"กล่าว(?:ไว้)?ว่า(?:อย่างไร|ยังไง)(?:บ้าง)?|"
+    r"ระบุ(?:ไว้)?ว่า(?:อย่างไร|ยังไง)(?:บ้าง)?|"
+    r"เขียน(?:ไว้)?ว่า(?:อย่างไร|ยังไง)(?:บ้าง)?|"
+    r"\b(?:show|display|extract|quote|list|transcribe)\b)",
+    re.IGNORECASE,
+)
+_OPEN_QUESTION_RE = re.compile(
+    r"(?:อะไร|อย่างไร|เพราะเหตุใด|เหตุใด|\b(?:what|how|why)\b)",
+    re.IGNORECASE,
+)
+
+
+def _infer_answer_operation(
+    text: str,
+    classification: QueryClassification,
+) -> str:
+    """Infer an answer operation independently from structural location."""
+
+    if classification.intent is QueryIntent.COMPARISON:
+        return "compare"
+    if _SUMMARY_OPERATION_RE.search(text):
+        return "summarize"
+    if _ANALYZE_OPERATION_RE.search(text):
+        return "analyze"
+    if _LITERAL_OPERATION_RE.search(text):
+        return "extract"
+    if _EXPLAIN_OPERATION_RE.search(text):
+        return "explain"
+    if classification.intent is QueryIntent.DOCUMENT_SUMMARY:
+        return "summarize"
+    if (
+        classification.intent is QueryIntent.SECTION_LOOKUP
+        and _OPEN_QUESTION_RE.search(text)
+    ):
+        return "explain"
+    return "extract"
 
 
 def _compact(text: str) -> str:
@@ -604,6 +670,10 @@ def _is_generic_record_question(text: str, classification: QueryClassification) 
     semantic_record_shape = bool(
         (qualifiers or relations)
         and _identity_field(text) is not None
+        and (
+            _RECORD_CUE_RE.search(text)
+            or (relations and re.search(r"(?:ใด|\bwhich\b)", text, re.IGNORECASE))
+        )
     )
     return bool(
         semantic_record_shape
@@ -623,10 +693,9 @@ def build_answer_spec(
         confidence=0.0,
         reason="planner_default",
     )
-    if (
-        classification.intent is QueryIntent.DOCUMENT_SUMMARY
-        and not _is_generic_record_question(normalized, classification)
-    ):
+    record_question = _is_generic_record_question(normalized, classification)
+    operation = _infer_answer_operation(normalized, classification)
+    if operation == "summarize" and not record_question:
         return AnswerSpecification(
             answer_shape=AnswerShape.SUMMARY,
             operation="summarize",
@@ -635,10 +704,7 @@ def build_answer_spec(
             confidence=0.99,
             planner_reason="high_level_summary_intent",
         )
-    if (
-        classification.intent is QueryIntent.COMPARISON
-        and not _is_generic_record_question(normalized, classification)
-    ):
+    if operation == "compare" and not record_question:
         return AnswerSpecification(
             answer_shape=AnswerShape.COMPARISON,
             operation="compare",
@@ -646,6 +712,15 @@ def build_answer_spec(
             allow_partial=True,
             confidence=0.99,
             planner_reason="high_level_comparison_intent",
+        )
+    if operation in {"explain", "analyze"} and not record_question:
+        return AnswerSpecification(
+            answer_shape=AnswerShape.SCALAR,
+            operation=operation,
+            cardinality="one",
+            allow_partial=True,
+            confidence=max(0.90, classification.confidence),
+            planner_reason=f"explicit_{operation}_operation",
         )
     if classification.intent in {
         QueryIntent.DOCUMENT_OUTLINE,

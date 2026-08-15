@@ -256,6 +256,8 @@ async def _run(args: argparse.Namespace) -> int:
                 load_history=False,
                 retrieval_top_k=args.retrieval_top_k,
                 rerank_top_k=args.rerank_top_k,
+                rollout_mode=args.rollout_mode,
+                rollout_percent=args.rollout_percent,
                 status_callback=status,
             )
             result = planned.rag_result
@@ -279,6 +281,11 @@ async def _run(args: argparse.Namespace) -> int:
                         "evidence_count": result.evidence_count,
                         "selected_count": len(result.parent_chunks),
                         "timings": planned.timings.as_dict(),
+                        "rollout": (
+                            planned.rollout_trace.as_dict()
+                            if planned.rollout_trace is not None
+                            else None
+                        ),
                         "selected_parents": [
                             _parent_payload(parent, include_text=not args.compact)
                             for parent in result.parent_chunks
@@ -299,6 +306,7 @@ async def _run(args: argparse.Namespace) -> int:
                 generated = await generate_response(
                     planned.plan.standalone_query,
                     source_texts,
+                    retrieved_sources=selected_parents,
                     query_intent=planned.plan.effective_intent,
                     answer_contract=planned.plan.answer_contract,
                     timeout=args.generation_timeout,
@@ -306,6 +314,7 @@ async def _run(args: argparse.Namespace) -> int:
                 finalized = finalize_grounded_answer_detailed(
                     generated,
                     source_texts,
+                    source_metadata=selected_parents,
                     query_text=planned.plan.standalone_query,
                     query_intent=planned.plan.effective_intent,
                     answer_contract=planned.plan.answer_contract,
@@ -343,6 +352,17 @@ def main() -> int:
     parser.add_argument("--compact", action="store_true")
     parser.add_argument("--retrieval-top-k", type=int, default=20)
     parser.add_argument("--rerank-top-k", type=int, default=10)
+    parser.add_argument(
+        "--rollout-mode",
+        choices=("legacy", "candidate", "shadow"),
+        help="Override the retrieval rollout mode for this read-only trace.",
+    )
+    parser.add_argument(
+        "--rollout-percent",
+        type=int,
+        choices=range(0, 101),
+        help="Override stable rollout percentage for this read-only trace.",
+    )
     parser.add_argument(
         "--generate-answer",
         action="store_true",

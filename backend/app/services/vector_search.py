@@ -47,6 +47,8 @@ class MatchedChildChunk:
     lexical_score: float = 0.0
     hybrid_score: float = 0.0
     retrieval_source: str = "dense"
+    # Appended for positional-constructor compatibility with pre-PR3 callers.
+    ingestion_run_id: Optional[str] = None
 
 
 @dataclass
@@ -69,6 +71,33 @@ class RetrievedParentChunk:
     retrieval_source: str = "dense"
     # All child chunks that pointed to this parent
     matched_children: List[MatchedChildChunk] = field(default_factory=list)
+    # Appended for positional-constructor compatibility with pre-PR3 callers.
+    ingestion_run_id: Optional[str] = None
+    evidence_provenance: tuple[str, ...] = ("semantic",)
+    structurally_required: bool = False
+    structural_group_ids: tuple[str, ...] = ()
+    structural_scope_id: Optional[str] = None
+    structural_slice_id: Optional[str] = None
+    source_start_offset: Optional[int] = None
+    source_end_offset: Optional[int] = None
+
+
+@dataclass(frozen=True)
+class ActiveParentPage:
+    """One verified active-run page used by structural navigation."""
+
+    parents: tuple[RetrievedParentChunk, ...] = ()
+    reached_document_end: bool = True
+    status: str = "ok"
+
+
+@dataclass(frozen=True)
+class ActiveDocumentRun:
+    """One bot-authorized document and its currently published ingestion run."""
+
+    document_id: str
+    document_name: Optional[str]
+    ingestion_run_id: str
 
 
 def _parse_child_row(row: dict) -> MatchedChildChunk:
@@ -82,6 +111,7 @@ def _parse_child_row(row: dict) -> MatchedChildChunk:
         id=row["id"],
         parent_id=row["parent_id"],
         document_id=row["document_id"],
+        ingestion_run_id=row.get("ingestion_run_id"),
         document_name=row.get("document_name"),
         chunk_index=row["chunk_index"],
         text=row["text"],
@@ -185,6 +215,80 @@ async def search_child_chunks_hybrid(
     return [_parse_child_row(row) for row in response.data]
 
 
+async def search_child_chunks_parent_aware(
+    query_embedding: List[float],
+    organization_id: str,
+    *,
+    bot_id: Optional[str] = None,
+    top_k: int = 20,
+    supabase: Optional[AsyncClient] = None,
+) -> List[MatchedChildChunk]:
+    """Retrieve bounded dense representatives for up to ``top_k`` parents."""
+
+    client = supabase or get_supabase()
+    settings = get_settings()
+    rpc_params: dict = {
+        "query_embedding": query_embedding,
+        "target_org_id": organization_id,
+        "parent_match_count": max(0, int(top_k)),
+        "child_pool_multiplier": settings.retrieval_child_pool_multiplier,
+        "per_parent_child_limit": settings.retrieval_children_per_parent,
+    }
+    if bot_id:
+        rpc_params["target_bot_id"] = bot_id
+    try:
+        response = await client.rpc(
+            "match_child_chunks_parent_aware_v2",
+            rpc_params,
+        ).execute()
+    except Exception as exc:
+        logger.error(
+            "Parent-aware dense search RPC failed (org=%s): %s",
+            organization_id,
+            exc,
+        )
+        raise RuntimeError(f"Parent-aware dense search failed: {exc}") from exc
+    return [_parse_child_row(row) for row in (response.data or [])]
+
+
+async def search_child_chunks_hybrid_parent_aware(
+    query_embedding: List[float],
+    query_text: str,
+    organization_id: str,
+    *,
+    bot_id: Optional[str] = None,
+    top_k: int = 20,
+    supabase: Optional[AsyncClient] = None,
+) -> List[MatchedChildChunk]:
+    """Retrieve bounded hybrid representatives for up to ``top_k`` parents."""
+
+    client = supabase or get_supabase()
+    settings = get_settings()
+    rpc_params: dict = {
+        "query_embedding": query_embedding,
+        "query_text": query_text,
+        "target_org_id": organization_id,
+        "parent_match_count": max(0, int(top_k)),
+        "child_pool_multiplier": settings.retrieval_child_pool_multiplier,
+        "per_parent_child_limit": settings.retrieval_children_per_parent,
+    }
+    if bot_id:
+        rpc_params["target_bot_id"] = bot_id
+    try:
+        response = await client.rpc(
+            "match_child_chunks_hybrid_parent_aware_v2",
+            rpc_params,
+        ).execute()
+    except Exception as exc:
+        logger.error(
+            "Parent-aware hybrid search RPC failed (org=%s): %s",
+            organization_id,
+            exc,
+        )
+        raise RuntimeError(f"Parent-aware hybrid search failed: {exc}") from exc
+    return [_parse_child_row(row) for row in (response.data or [])]
+
+
 async def fetch_parent_chunks(
     parent_ids: List[str],
     organization_id: str,
@@ -211,13 +315,147 @@ async def fetch_parent_chunks(
     # (e.g. if a child chunk's parent_id was somehow corrupted).
     query = (
         client.table("document_parent_chunks")
-        .select("id, document_id, chunk_index, text, page_start, page_end")
+        .select(
+            "id, document_id, ingestion_run_id, chunk_index, text, "
+            "page_start, page_end"
+        )
         .in_("id", parent_ids)
         .eq("organization_id", organization_id)
     )
     response = await query.execute()
 
     return {row["id"]: row for row in (response.data or [])}
+
+
+async def fetch_active_document_parent_chunks(
+    organization_id: str,
+    bot_id: str,
+    *,
+    max_chunks: int | None = None,
+    retrieval_source: str = "active_document",
+    supabase: Optional[AsyncClient] = None,
+) -> List[RetrievedParentChunk]:
+    """Fetch only parents from ready documents' currently published runs.
+
+    The document row is resolved first so every parent query carries an exact
+    ``ingestion_run_id`` predicate.  This prevents shadow locator reads and
+    overview coverage from observing staged or stale runs during re-ingestion.
+    """
+
+    documents = await fetch_active_document_runs(
+        organization_id=organization_id,
+        bot_id=bot_id,
+        supabase=supabase,
+    )
+    if not documents:
+        return []
+
+    if max_chunks is not None and max_chunks <= 0:
+        return []
+
+    parents: list[RetrievedParentChunk] = []
+    for document in documents:
+        remaining = (
+            None if max_chunks is None else max_chunks - len(parents)
+        )
+        parents.extend(
+            await fetch_active_run_parent_chunks(
+                document,
+                organization_id=organization_id,
+                max_chunks=remaining,
+                retrieval_source=retrieval_source,
+                supabase=supabase,
+            )
+        )
+        if max_chunks is not None and len(parents) >= max_chunks:
+            break
+    return parents
+
+
+async def fetch_active_document_runs(
+    organization_id: str,
+    bot_id: str,
+    *,
+    supabase: Optional[AsyncClient] = None,
+) -> List[ActiveDocumentRun]:
+    """Resolve authorized active-run keys without reading parent text."""
+
+    client = supabase or get_supabase()
+    documents_response = await (
+        client.table("documents")
+        .select("id, name, active_ingestion_run_id")
+        .eq("organization_id", organization_id)
+        .contains("bot_ids", [bot_id])
+        .eq("status", "ready")
+    ).execute()
+    return [
+        ActiveDocumentRun(
+            document_id=str(document["id"]),
+            document_name=document.get("name"),
+            ingestion_run_id=str(document["active_ingestion_run_id"]),
+        )
+        for document in (documents_response.data or [])
+        if document.get("active_ingestion_run_id")
+    ]
+
+
+async def fetch_active_run_parent_chunks(
+    document: ActiveDocumentRun,
+    *,
+    organization_id: str,
+    max_chunks: int | None = None,
+    retrieval_source: str = "active_document",
+    supabase: Optional[AsyncClient] = None,
+) -> List[RetrievedParentChunk]:
+    """Read one exact active run in bounded PostgREST pages."""
+
+    if max_chunks is not None and max_chunks <= 0:
+        return []
+
+    client = supabase or get_supabase()
+    page_size = 500
+    parents: list[RetrievedParentChunk] = []
+    offset = 0
+    while max_chunks is None or len(parents) < max_chunks:
+        remaining = (
+            page_size
+            if max_chunks is None
+            else min(page_size, max_chunks - len(parents))
+        )
+        response = await (
+            client.table("document_parent_chunks")
+            .select(
+                "id, document_id, ingestion_run_id, chunk_index, text, "
+                "page_start, page_end"
+            )
+            .eq("organization_id", organization_id)
+            .eq("document_id", document.document_id)
+            .eq("ingestion_run_id", document.ingestion_run_id)
+            .order("page_start")
+            .order("chunk_index")
+            .range(offset, offset + remaining - 1)
+        ).execute()
+        batch = response.data or []
+        parents.extend(
+            RetrievedParentChunk(
+                id=row["id"],
+                document_id=row["document_id"],
+                ingestion_run_id=(
+                    row.get("ingestion_run_id") or document.ingestion_run_id
+                ),
+                document_name=document.document_name,
+                chunk_index=row["chunk_index"],
+                text=row["text"],
+                page_start=row.get("page_start"),
+                page_end=row.get("page_end"),
+                retrieval_source=retrieval_source,
+            )
+            for row in batch
+        )
+        if len(batch) < remaining:
+            break
+        offset += remaining
+    return parents
 
 
 async def fetch_document_overview_chunks(
@@ -227,71 +465,90 @@ async def fetch_document_overview_chunks(
     max_chunks: int | None = None,
     supabase: Optional[AsyncClient] = None,
 ) -> List[RetrievedParentChunk]:
-    """Fetch linked-document parents for page-coverage overview questions.
+    """Fetch active linked-document parents for whole-document coverage."""
 
-    Whole-document questions are not relevance searches: the opening and
-    closing pages can be essential even when their embedding is not similar to
-    the word "overview". This path remains tenant- and bot-scoped by resolving
-    only ready documents whose ``bot_ids`` contain the requested bot.
-    """
+    return await fetch_active_document_parent_chunks(
+        organization_id=organization_id,
+        bot_id=bot_id,
+        max_chunks=max_chunks,
+        retrieval_source="document_coverage",
+        supabase=supabase,
+    )
 
+
+async def fetch_active_parent_page(
+    *,
+    document_id: str,
+    ingestion_run_id: str,
+    organization_id: str,
+    bot_id: str,
+    start_chunk_index: int,
+    limit: int,
+    supabase: Optional[AsyncClient] = None,
+) -> ActiveParentPage:
+    """Read a bounded source-ordered page from one eligible active run."""
+
+    page_limit = max(1, int(limit))
     client = supabase or get_supabase()
-    documents_response = await (
+    document_response = await (
         client.table("documents")
-        .select("id, name")
+        .select("id, name, active_ingestion_run_id")
+        .eq("id", document_id)
         .eq("organization_id", organization_id)
         .contains("bot_ids", [bot_id])
         .eq("status", "ready")
+        .limit(1)
     ).execute()
-    documents = documents_response.data or []
+    documents = document_response.data or []
     if not documents:
-        return []
+        return ActiveParentPage(status="document_not_eligible")
+    active_run_id = documents[0].get("active_ingestion_run_id")
+    if not active_run_id or active_run_id != ingestion_run_id:
+        return ActiveParentPage(status="active_run_mismatch")
 
-    document_names = {row["id"]: row.get("name") for row in documents}
-    if max_chunks is not None and max_chunks <= 0:
-        return []
-
-    # PostgREST commonly caps one response at 1,000 rows. Page explicitly so
-    # an overview of a long document does not sample only its first 500
-    # chunks and silently lose the closing pages before coverage selection.
-    page_size = 500
-    parent_rows: list[dict] = []
-    offset = 0
-    while max_chunks is None or len(parent_rows) < max_chunks:
-        remaining = (
-            page_size
-            if max_chunks is None
-            else min(page_size, max_chunks - len(parent_rows))
+    response = await (
+        client.table("document_parent_chunks")
+        .select(
+            "id, document_id, ingestion_run_id, chunk_index, text, "
+            "page_start, page_end"
         )
-        parent_response = await (
-            client.table("document_parent_chunks")
-            .select("id, document_id, chunk_index, text, page_start, page_end")
-            .eq("organization_id", organization_id)
-            .in_("document_id", list(document_names))
-            .order("document_id")
-            .order("page_start")
-            .order("chunk_index")
-            .range(offset, offset + remaining - 1)
-        ).execute()
-        batch = parent_response.data or []
-        parent_rows.extend(batch)
-        if len(batch) < remaining:
-            break
-        offset += remaining
+        .eq("organization_id", organization_id)
+        .eq("document_id", document_id)
+        .eq("ingestion_run_id", ingestion_run_id)
+        .gte("chunk_index", max(0, int(start_chunk_index)))
+        .order("chunk_index")
+        # PostgREST ranges are inclusive; request one look-ahead row.
+        .range(0, page_limit)
+    ).execute()
+    raw_rows = response.data or []
+    reached_end = len(raw_rows) <= page_limit
+    rows = raw_rows[:page_limit]
+    if any(
+        row.get("document_id") != document_id
+        or (row.get("ingestion_run_id") or ingestion_run_id) != ingestion_run_id
+        for row in rows
+    ):
+        return ActiveParentPage(status="active_run_mismatch")
 
-    return [
+    parents = tuple(
         RetrievedParentChunk(
             id=row["id"],
             document_id=row["document_id"],
-            document_name=document_names.get(row["document_id"]),
+            document_name=documents[0].get("name"),
             chunk_index=row["chunk_index"],
             text=row["text"],
             page_start=row.get("page_start"),
             page_end=row.get("page_end"),
-            retrieval_source="document_coverage",
+            retrieval_source="structural_navigation",
+            ingestion_run_id=row.get("ingestion_run_id") or ingestion_run_id,
+            evidence_provenance=(),
         )
-        for row in parent_rows
-    ]
+        for row in rows
+    )
+    return ActiveParentPage(
+        parents=parents,
+        reached_document_end=reached_end,
+    )
 
 
 async def fetch_adjacent_parent_chunks(
@@ -319,16 +576,57 @@ async def fetch_adjacent_parent_chunks(
     after = max(0, int(chunks_after))
     rows_by_id: dict[str, RetrievedParentChunk] = {}
     document_order: dict[str, int] = {}
+    active_runs: dict[str, str] = {}
+    eligible_anchors: list[RetrievedParentChunk] = []
 
     for anchor in anchor_chunks:
         document_order.setdefault(anchor.document_id, len(document_order))
+        if anchor.document_id not in active_runs:
+            document_response = await (
+                client.table("documents")
+                .select("id, active_ingestion_run_id")
+                .eq("id", anchor.document_id)
+                .eq("organization_id", organization_id)
+                .eq("status", "ready")
+                .limit(1)
+            ).execute()
+            document_rows = document_response.data or []
+            if not document_rows:
+                logger.warning(
+                    "Adjacent parent document is not eligible (document=%s, org=%s)",
+                    anchor.document_id,
+                    organization_id,
+                )
+                continue
+            active_run_id = document_rows[0].get("active_ingestion_run_id")
+            if not active_run_id:
+                continue
+            active_runs[anchor.document_id] = active_run_id
+
+        active_run_id = active_runs[anchor.document_id]
+        if (
+            anchor.ingestion_run_id is not None
+            and anchor.ingestion_run_id != active_run_id
+        ):
+            logger.warning(
+                "Adjacent parent anchor is stale (parent=%s, run=%s, active=%s)",
+                anchor.id,
+                anchor.ingestion_run_id,
+                active_run_id,
+            )
+            continue
+        eligible_anchors.append(anchor)
         start_index = max(0, anchor.chunk_index - before)
         end_index = anchor.chunk_index + after
         response = await (
             client.table("document_parent_chunks")
-            .select("id, document_id, chunk_index, text, page_start, page_end")
+            .select(
+                "id, document_id, ingestion_run_id, chunk_index, text, "
+                "page_start, page_end"
+            )
             .eq("organization_id", organization_id)
             .eq("document_id", anchor.document_id)
+            .eq("ingestion_run_id", active_run_id)
             .gte("chunk_index", start_index)
             .lte("chunk_index", end_index)
             .order("chunk_index")
@@ -342,6 +640,7 @@ async def fetch_adjacent_parent_chunks(
             rows_by_id[row_id] = RetrievedParentChunk(
                 id=row_id,
                 document_id=row["document_id"],
+                ingestion_run_id=row.get("ingestion_run_id") or active_run_id,
                 document_name=anchor.document_name,
                 chunk_index=row["chunk_index"],
                 text=row["text"],
@@ -367,9 +666,11 @@ async def fetch_adjacent_parent_chunks(
             )
 
     # A mocked or eventually-consistent store may omit the anchor row from the
-    # range response. Preserve the trusted anchor rather than dropping it.
-    for anchor in anchor_chunks:
-        rows_by_id.setdefault(anchor.id, anchor)
+    # range response. Preserve it only when its run ID proves that it belongs
+    # to the current publication; a run-less anchor could be a stale row.
+    for anchor in eligible_anchors:
+        if anchor.ingestion_run_id == active_runs.get(anchor.document_id):
+            rows_by_id.setdefault(anchor.id, anchor)
 
     return sorted(
         rows_by_id.values(),
@@ -390,8 +691,8 @@ async def search_parent_chunks(
 ) -> List[RetrievedParentChunk]:
     """Full Parent-Child retrieval pipeline.
 
-    1. Vector search on child chunks → Top-K children (filtered by bot_id)
-    2. Extract unique parent_ids from matched children
+    1. Search a bounded child pool and select up to Top-K unique parents
+    2. Retain bounded representative children for those parents
     3. Fetch full parent chunk text (with org_id filter)
     4. Aggregate children under their parents, keep best similarity score
 
@@ -399,14 +700,14 @@ async def search_parent_chunks(
         query_embedding:  The query vector (1024-dim).
         organization_id:  Tenant ID — **required** for data isolation.
         bot_id:           Optional bot ID — only search that bot's documents.
-        top_k:            Number of child chunks to retrieve (default 20).
+        top_k:            Maximum unique parent candidates (default 20).
         supabase:         Optional client override (for testing).
 
     Returns:
         List of ``RetrievedParentChunk`` sorted by best_child_similarity
         (descending). Ready for reranking.
     """
-    matched_children = await search_child_chunks(
+    matched_children = await search_child_chunks_parent_aware(
         query_embedding=query_embedding,
         organization_id=organization_id,
         bot_id=bot_id,
@@ -418,6 +719,8 @@ async def search_parent_chunks(
         matched_children=matched_children,
         organization_id=organization_id,
         supabase=supabase,
+        limit=top_k,
+        max_children_per_parent=get_settings().retrieval_children_per_parent,
     )
 
 
@@ -432,10 +735,10 @@ async def search_parent_chunks_hybrid(
 ) -> List[RetrievedParentChunk]:
     """Full hybrid retrieval pipeline.
 
-    Merges dense and lexical child candidates, maps them to parent chunks,
-    and returns parent chunks sorted by best hybrid score.
+    Merges bounded dense and lexical child pools, selects up to ``top_k``
+    unique parents, and returns those parents sorted by best hybrid score.
     """
-    matched_children = await search_child_chunks_hybrid(
+    matched_children = await search_child_chunks_hybrid_parent_aware(
         query_embedding=query_embedding,
         query_text=query_text,
         organization_id=organization_id,
@@ -448,6 +751,8 @@ async def search_parent_chunks_hybrid(
         matched_children=matched_children,
         organization_id=organization_id,
         supabase=supabase,
+        limit=top_k,
+        max_children_per_parent=get_settings().retrieval_children_per_parent,
     )
 
 
@@ -456,6 +761,8 @@ async def _parents_from_matched_children(
     matched_children: List[MatchedChildChunk],
     organization_id: str,
     supabase: Optional[AsyncClient] = None,
+    limit: int | None = None,
+    max_children_per_parent: int | None = None,
 ) -> List[RetrievedParentChunk]:
     """Map matched child chunks to parent chunks and aggregate scores."""
 
@@ -486,6 +793,9 @@ async def _parents_from_matched_children(
 
     results: List[RetrievedParentChunk] = []
     for parent_id, children in parent_children.items():
+        children = sorted(children, key=lambda child: child.similarity, reverse=True)
+        if max_children_per_parent is not None:
+            children = children[: max(1, int(max_children_per_parent))]
         parent_row = parent_map.get(parent_id)
         if parent_row is None:
             # Parent not found or belongs to a different org — skip silently
@@ -512,6 +822,10 @@ async def _parents_from_matched_children(
             RetrievedParentChunk(
                 id=parent_row["id"],
                 document_id=parent_row["document_id"],
+                ingestion_run_id=(
+                    parent_row.get("ingestion_run_id")
+                    or (children[0].ingestion_run_id if children else None)
+                ),
                 document_name=doc_name,
                 chunk_index=parent_row["chunk_index"],
                 text=parent_row["text"],
@@ -522,15 +836,15 @@ async def _parents_from_matched_children(
                 best_lexical_score=best_lexical,
                 best_hybrid_score=best_hybrid,
                 retrieval_source=retrieval_source,
-                matched_children=sorted(
-                    children, key=lambda c: c.similarity, reverse=True
-                ),
+                matched_children=children,
             )
         )
 
     # Sort by best child similarity (descending)
     results.sort(key=lambda r: r.best_child_similarity, reverse=True)
 
+    if limit is not None:
+        return results[: max(0, int(limit))]
     return results
 
 

@@ -12,6 +12,8 @@ import re
 from dataclasses import dataclass
 from enum import Enum
 
+from app.utils.document_structure import extract_explicit_locator_mentions
+
 
 class QueryIntent(str, Enum):
     """Supported retrieval/answer policies."""
@@ -60,7 +62,6 @@ class QueryClassification:
     answer_subject: str | None = None
 
 
-_THAI_DIGIT_TRANSLATION = str.maketrans("๐๑๒๓๔๕๖๗๘๙", "0123456789")
 _THAI_DOCUMENT_TERM = r"(?:เอกสาร|ไฟล์(?:\s*(?:pdf|พีดีเอฟ))?|pdf|พีดีเอฟ)"
 
 # Keep these patterns compatible with the original overview detector.  The
@@ -142,17 +143,6 @@ _DOCUMENT_OUTLINE_PATTERNS = (
         r"\b(?:document|file|pdf)\b.*\b(?:sections?|chapters?|headings?|topics?)\b",
         re.IGNORECASE,
     ),
-)
-
-_LOCATOR_PATTERN = re.compile(
-    r"(?:"
-    r"(?P<thai_section>(?:หมวด|ทมวด)\s*ที่)|(?P<thai_chapter>บท\s*ที่)|"
-    r"(?P<thai_part>ส่วน\s*ที่)|(?P<thai_article>ข้อ)|"
-    r"(?P<english_section>\bsection)|(?P<english_chapter>\bchapter)|"
-    r"(?P<english_article>\barticle)"
-    r")"
-    r"\s*(?P<value>[0-9๐-๙]{1,4}|[ivxlcdm]{1,8})(?![0-9๐-๙a-z])",
-    re.IGNORECASE,
 )
 
 _COMPARISON_CUES = (
@@ -330,31 +320,14 @@ def _is_document_summary(text: str) -> bool:
 
 
 def _extract_locators(text: str) -> tuple[QueryLocator, ...]:
-    locators: list[QueryLocator] = []
-    seen: set[tuple[str, str]] = set()
-
-    for match in _LOCATOR_PATTERN.finditer(text):
-        if (
-            match.group("thai_section")
-            or match.group("thai_part")
-            or match.group("english_section")
-        ):
-            kind = "section"
-        elif match.group("thai_chapter") or match.group("english_chapter"):
-            kind = "chapter"
-        else:
-            kind = "article"
-
-        value = match.group("value").translate(_THAI_DIGIT_TRANSLATION).upper()
-        key = (kind, value)
-        if key in seen:
-            continue
-        locators.append(
-            QueryLocator(kind=kind, value=value, raw_text=match.group(0).strip())
+    return tuple(
+        QueryLocator(
+            kind=mention.kind or "",
+            value=mention.ordinal or "",
+            raw_text=mention.raw_text,
         )
-        seen.add(key)
-
-    return tuple(locators)
+        for mention in extract_explicit_locator_mentions(text)
+    )
 
 
 def extract_query_locators(text: str) -> tuple[QueryLocator, ...]:

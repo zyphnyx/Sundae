@@ -1,17 +1,15 @@
-"""Deterministic answer contract and renderer for structural lookups.
+"""Deterministic renderer for literal structural extraction.
 
-``SECTION_LOOKUP`` questions already carry an exact document locator such as
-``หมวดที่ 1`` or ``ข้อ 3``.  Letting a language model rewrite that evidence is
-both slower and less reliable than rendering the selected structure directly.
-This module therefore slices the requested structure, preserves source order,
-and emits bounded, cited plain text from server-owned rules only.
+A structural locator determines evidence scope, not answer style.  Callers use
+this renderer only for literal extract/show/list operations.  Summaries,
+explanations, comparisons, and analyses use grounded generation instead.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 import re
-from typing import Sequence
+from typing import Any, Sequence
 
 from app.utils.overview_evidence import extract_overview_topics
 from app.utils.query_intent import QueryLocator, extract_query_locators
@@ -19,14 +17,65 @@ from app.utils.query_intent import QueryLocator, extract_query_locators
 
 @dataclass(frozen=True, slots=True)
 class SectionAnswerContract:
-    """Server-owned output bounds for a structural lookup answer."""
+    """Server-owned output budget for literal structural extraction."""
 
-    max_bullets: int = 5
-    max_chars_per_bullet: int = 320
+    max_response_chars: int = 8_000
+    max_bullets: int | None = None
+    # Preferred size for compact extractive units.  A longer substantive
+    # article may still be preserved when the total response budget allows it.
+    max_chars_per_bullet: int | None = 320
     max_heading_chars: int = 220
 
 
 SECTION_LOOKUP_CONTRACT = SectionAnswerContract()
+
+STRUCTURAL_CONTINUATION_NOTICE_TH = (
+    "ขอบเขตนี้ยาวเกินกว่าจะแสดงครบในคำตอบเดียว "
+    "จึงแบ่งเป็นหลายส่วนและกำลังแสดงส่วนที่ {page} จาก {total}"
+)
+STRUCTURAL_CONTINUATION_NOTICE_EN = (
+    "This scope is too long for one response; showing part {page} of {total}."
+)
+
+
+def resolved_structural_scope_sources(
+    source_texts: Sequence[str],
+    source_metadata: Sequence[Any] | None,
+) -> tuple[tuple[str, tuple[tuple[int, str], ...]], ...]:
+    """Group exact structural slices by locator with citation indexes.
+
+    This is the single handoff adapter shared by generation and finalization;
+    both therefore validate the same canonical WHERE result.
+    """
+
+    if source_metadata is None or len(source_metadata) != len(source_texts):
+        return ()
+    order: list[str] = []
+    grouped: dict[str, list[tuple[int, str]]] = {}
+    seen: dict[str, set[tuple[int, str]]] = {}
+    for source_index, (text, metadata) in enumerate(
+        zip(source_texts, source_metadata),
+        start=1,
+    ):
+        if not bool(getattr(metadata, "structurally_required", False)):
+            continue
+        group_ids = tuple(getattr(metadata, "structural_group_ids", ()) or ())
+        scope_id = getattr(metadata, "structural_scope_id", None)
+        if not group_ids and scope_id:
+            group_ids = (str(scope_id),)
+        for group_id in group_ids:
+            if not group_id:
+                continue
+            if group_id not in grouped:
+                order.append(group_id)
+                grouped[group_id] = []
+                seen[group_id] = set()
+            identity = (source_index, text)
+            if identity in seen[group_id]:
+                continue
+            seen[group_id].add(identity)
+            grouped[group_id].append(identity)
+    return tuple((group_id, tuple(grouped[group_id])) for group_id in order)
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,10 +107,23 @@ _LINE_EDGE_STRIP = " \t:;,.-–—|#*•·●▪◦"
 _MALFORMED_THAI_GLYPH_SPACING_RE = re.compile(
     r"[\u0e01-\u0e2e]\s+\u0e32(?=[\u0e01-\u0e3a\u0e40-\u0e4e])"
 )
-_DOCUMENT_ARTIFACT_RE = re.compile(
-    r"(?:^ref\s*:|^หน้า\s*\d+\s*(?:ของ|/)|\bpage\s+\d+\s+of\s+\d+\b|"
-    r"ลงลายมือชื่อ|ลายมือชื่อ|กรมพัฒนาธุรกิจการค้า|กระทรวงพาณิชย์|"
-    r"นายทะเบียน|ผู้ขอจดทะเบียน)",
+_DOCUMENT_ARTIFACT_LINE_RE = re.compile(
+    r"(?:^ref(?:erence)?\s*[:#].*$|"
+    r"^(?:หน้า|เลขหน้า)\s*[0-9๐-๙]+\s*(?:ของ|/).*$|"
+    r"^page\s+[0-9]+\s+(?:of|/)\s*[0-9]+$|"
+    r"^[_\W]*(?:ลงลายมือชื่อ|ลายมือชื่อ|ลงชื่อ|signature)"
+    r"\s*(?:[_:().\-–—]*|\([^)]{0,120}\)|"
+    r"(?:พลเอก|พลโท|พลตรี|พันเอก|พันโท|พันตรี|ร้อยเอก|ร้อยโท|ร้อยตรี)"
+    r"\s*[_:().\-–—]*)$|"
+    r"^[_\W]*(?:นายทะเบียน|(?:กรรมการ)?ผู้ขอจดทะเบียน|ผู้ลงนาม)"
+    r"\s*[_:().\-–—]*$|"
+    r"^รับจดทะเบียน.{0,80}$|"
+    r"^จ[ััต]?[ดต]พิมพ์\s+เมื่อเวลา.{0,40}$|"
+    r"^เลข?ย?ที่\s*[0-9].{0,100}$|"
+    r"^[0-9๐-๙]{1,2}\s+[^\s]+\s+[0-9๐-๙]{4}\s+เวลา\s+.{0,30}$|"
+    r"^\([^()]{1,120}\)$|"
+    r"^กรมพัฒนาธุรกิจการค้า(?:\s+กระทรวงพาณิชย์)?\s*$|"
+    r"^กระทรวงพาณิชย์\s*$)",
     re.IGNORECASE,
 )
 _DEFINITION_RE = re.compile(
@@ -231,14 +293,18 @@ def _article_blocks(lines: Sequence[_EvidenceLine]) -> list[_ArticleBlock]:
     return blocks
 
 
-def _is_safe_render_unit(text: str, *, max_chars: int) -> bool:
-    if not (12 <= len(text) <= max_chars):
+def _is_document_artifact_line(text: str) -> bool:
+    return bool(_DOCUMENT_ARTIFACT_LINE_RE.fullmatch(" ".join(text.split())))
+
+
+def _is_safe_render_unit(text: str, *, max_chars: int | None) -> bool:
+    if len(text) < 12 or (max_chars is not None and len(text) > max_chars):
         return False
     if not any(character.isalpha() for character in text):
         return False
     if _MALFORMED_THAI_GLYPH_SPACING_RE.search(text):
         return False
-    if _DOCUMENT_ARTIFACT_RE.search(text):
+    if _is_document_artifact_line(text):
         return False
     if "\ufffd" in text or "_" in text:
         return False
@@ -277,7 +343,7 @@ def _definition_summary(
     block: _ArticleBlock,
     text: str,
     *,
-    max_chars: int,
+    max_chars: int | None,
 ) -> str | None:
     terms: list[str] = []
     uses_thai = False
@@ -298,7 +364,7 @@ def _definition_summary(
         prefix = f"{label}: {len(terms)} definitions — "
         rendered_terms = [f'“{term}”' for term in terms]
     candidate = prefix + ", ".join(rendered_terms)
-    if len(candidate) <= max_chars:
+    if max_chars is None or len(candidate) <= max_chars:
         return candidate
 
     count_only = (
@@ -306,15 +372,19 @@ def _definition_summary(
         if uses_thai
         else f"{label}: contains {len(terms)} defined terms"
     )
-    return count_only if len(count_only) <= max_chars else None
+    return count_only if max_chars is None or len(count_only) <= max_chars else None
 
 
 def _render_article_block(
     block: _ArticleBlock,
     *,
-    max_chars: int,
+    max_chars: int | None,
 ) -> str | None:
-    normalized_lines = [line.text for line in block.lines if line.text]
+    normalized_lines = [
+        line.text
+        for line in block.lines
+        if line.text and not _is_document_artifact_line(line.text)
+    ]
     if not normalized_lines:
         return None
     normalized_lines[0] = _normalize_article_display(
@@ -350,14 +420,17 @@ def _render_article_block(
         candidate = f"{label}: {sentence}" if sentence else ""
         if candidate and _is_safe_render_unit(candidate, max_chars=max_chars):
             return candidate
-    return None
+    # A long substantive clause is safer than silently omitting that clause.
+    # The caller still enforces the total response budget and can route to
+    # grounded generation when the complete bounded scope does not fit.
+    return complete if _is_safe_render_unit(complete, max_chars=None) else None
 
 
 def _fallback_body_units(
     lines: Sequence[_EvidenceLine],
     *,
-    max_units: int,
-    max_chars: int,
+    max_units: int | None,
+    max_chars: int | None,
 ) -> list[tuple[int, str]]:
     selected: list[tuple[int, str]] = []
     seen: set[str] = set()
@@ -371,9 +444,264 @@ def _fallback_body_units(
             continue
         seen.add(key)
         selected.append((line.source_index, line.text))
-        if len(selected) >= max_units:
+        if max_units is not None and len(selected) >= max_units:
             break
     return selected
+
+
+def build_section_summary_evidence_catalog(
+    query_text: str,
+    source_texts: Sequence[str],
+    *,
+    max_unit_chars: int = 800,
+    max_units: int = 96,
+) -> tuple[
+    str,
+    dict[str, tuple[int, str]],
+    dict[str, tuple[str, ...]],
+]:
+    """Build source-owned units for model-selected structural operations.
+
+    The model receives IDs and exact evidence, then selects the important IDs;
+    it never authors displayed wording.  Units are scoped by the resolved
+    structural locator and retain their original source index for citations.
+    Limits here protect prompt/response budgets rather than imposing a semantic
+    item cutoff on the answer.
+    """
+
+    if max_unit_chars <= 0 or max_units <= 0:
+        return "", {}, {}
+    selectors = extract_query_locators(query_text)
+    if not selectors:
+        return "", {}, {}
+    located_structures = [
+        located
+        for selector in selectors
+        if (located := _locate_structure(selector.raw_text, source_texts)) is not None
+    ]
+    if len(located_structures) != len(selectors):
+        return "", {}, {}
+
+    catalog: dict[str, tuple[int, str]] = {}
+    catalog_labels: dict[str, str] = {}
+    selector_evidence_ids: list[list[str]] = [
+        [] for _selector in located_structures
+    ]
+    source_unit_counts: dict[int, int] = {}
+    seen_units: set[str] = set()
+    for selector_index, located in enumerate(located_structures):
+        for block in _article_blocks(located.lines):
+            if len(catalog) >= max_units:
+                break
+            label = _article_label(block.locator)
+            for line_index, evidence_line in enumerate(block.lines):
+                if len(catalog) >= max_units:
+                    break
+                unit = evidence_line.text
+                if line_index == 0:
+                    unit = _normalize_article_display(unit, block.locator)
+                if not _is_safe_render_unit(unit, max_chars=max_unit_chars):
+                    continue
+                compact = re.sub(
+                    r"[^0-9a-z\u0e00-\u0e7f]+",
+                    "",
+                    unit.casefold(),
+                )
+                if not compact or compact in seen_units:
+                    continue
+                seen_units.add(compact)
+                source_index = evidence_line.source_index
+                unit_number = source_unit_counts.get(source_index, 0) + 1
+                source_unit_counts[source_index] = unit_number
+                evidence_id = f"S{source_index}U{unit_number}"
+                catalog[evidence_id] = (source_index, unit)
+                catalog_labels[evidence_id] = label
+                selector_evidence_ids[selector_index].append(evidence_id)
+    if not catalog:
+        return "", {}, {}
+
+    coverage_bands: dict[str, tuple[str, ...]] = {}
+    id_to_band: dict[str, str] = {}
+    if len(selectors) > 1:
+        for selector_index, ids in enumerate(selector_evidence_ids, start=1):
+            if not ids:
+                return "", {}, {}
+            band = f"L{selector_index}"
+            coverage_bands[band] = tuple(ids)
+            id_to_band.update({evidence_id: band for evidence_id in ids})
+    else:
+        evidence_ids = list(catalog)
+        band_count = min(10, max(1, (len(evidence_ids) + 2) // 3))
+        band_size = (len(evidence_ids) + band_count - 1) // band_count
+        for band_index in range(band_count):
+            ids = tuple(
+                evidence_ids[band_index * band_size : (band_index + 1) * band_size]
+            )
+            if not ids:
+                continue
+            band = f"B{band_index + 1}"
+            coverage_bands[band] = ids
+            id_to_band.update({evidence_id: band for evidence_id in ids})
+
+    catalog_lines: list[str] = []
+    for evidence_id, (source_index, unit) in catalog.items():
+        label = catalog_labels.get(evidence_id, "โครงสร้างที่เลือก")
+        catalog_lines.append(
+            f"{evidence_id} | ช่วงหลักฐาน {id_to_band[evidence_id]} | "
+            f"{label} | แหล่งอ้างอิง {source_index} | {unit}"
+        )
+    return "\n".join(catalog_lines), catalog, coverage_bands
+
+
+def build_structural_scope_evidence_catalog(
+    scope_sources: Sequence[
+        tuple[str, Sequence[tuple[int, str]]]
+    ],
+    *,
+    max_unit_chars: int = 800,
+    max_units: int | None = None,
+) -> tuple[
+    str,
+    dict[str, tuple[int, str]],
+    dict[str, tuple[str, ...]],
+]:
+    """Build evidence from already-resolved canonical structural slices.
+
+    Unlike the compatibility helper above, this function never locates a scope
+    from query wording. ``scope_sources`` is the authoritative WHERE result;
+    this function only converts that exact text into source-owned units.
+    """
+
+    if max_unit_chars <= 0 or (max_units is not None and max_units <= 0):
+        return "", {}, {}
+    catalog: dict[str, tuple[int, str]] = {}
+    labels: dict[str, str] = {}
+    ids_by_scope: list[list[str]] = []
+    seen_units: set[tuple[int, str]] = set()
+
+    for scope_number, (_scope_id, indexed_sources) in enumerate(
+        scope_sources,
+        start=1,
+    ):
+        lines: list[_EvidenceLine] = []
+        container_locator: QueryLocator | None = None
+        for source_index, source_text in indexed_sources:
+            for raw_line in (source_text or "").splitlines():
+                cleaned = _clean_line(raw_line)
+                if not cleaned:
+                    continue
+                locator = _marker_first_locator(cleaned)
+                if container_locator is None and locator is not None:
+                    container_locator = locator
+                if (
+                    locator is not None
+                    and container_locator is not None
+                    and container_locator.kind in {"section", "chapter"}
+                    and locator.kind == container_locator.kind
+                    and locator.value == container_locator.value
+                ):
+                    # Contextualized chunks repeat their owner heading. The
+                    # canonical scope already proves ownership, so the repeat
+                    # is metadata rather than evidence content.
+                    continue
+                lines.append(_EvidenceLine(source_index, cleaned))
+
+        scope_ids: list[str] = []
+        source_unit_counts: dict[int, int] = {}
+        blocks = _article_blocks(lines)
+        candidates: list[tuple[int, str, str]] = []
+        if blocks:
+            for block in blocks:
+                label = _article_label(block.locator)
+                for line_index, evidence_line in enumerate(block.lines):
+                    unit = evidence_line.text
+                    if line_index == 0:
+                        unit = _normalize_article_display(unit, block.locator)
+                    candidates.append((evidence_line.source_index, unit, label))
+            represented = {
+                (source_index, re.sub(r"\s+", " ", unit).strip())
+                for source_index, unit, _label in candidates
+            }
+            for evidence_line in lines:
+                if _marker_first_locator(evidence_line.text) is not None:
+                    continue
+                key = (
+                    evidence_line.source_index,
+                    re.sub(r"\s+", " ", evidence_line.text).strip(),
+                )
+                if key not in represented:
+                    candidates.append(
+                        (
+                            evidence_line.source_index,
+                            evidence_line.text,
+                            "โครงสร้างที่เลือก",
+                        )
+                    )
+        else:
+            candidates.extend(
+                (source_index, unit, "โครงสร้างที่เลือก")
+                for source_index, unit in _fallback_body_units(
+                    lines,
+                    max_units=None,
+                    max_chars=max_unit_chars,
+                )
+            )
+
+        for source_index, unit, label in candidates:
+            if max_units is not None and len(catalog) >= max_units:
+                break
+            if not _is_safe_render_unit(unit, max_chars=max_unit_chars):
+                continue
+            compact = re.sub(
+                r"[^0-9a-z\u0e00-\u0e7f]+",
+                "",
+                unit.casefold(),
+            )
+            dedupe_key = (source_index, compact)
+            if not compact or dedupe_key in seen_units:
+                continue
+            seen_units.add(dedupe_key)
+            unit_number = source_unit_counts.get(source_index, 0) + 1
+            source_unit_counts[source_index] = unit_number
+            evidence_id = (
+                f"S{source_index}U{unit_number}"
+                if len(scope_sources) == 1
+                else f"L{scope_number}S{source_index}U{unit_number}"
+            )
+            catalog[evidence_id] = (source_index, unit)
+            labels[evidence_id] = label
+            scope_ids.append(evidence_id)
+        ids_by_scope.append(scope_ids)
+
+    if not catalog or any(not ids for ids in ids_by_scope):
+        return "", {}, {}
+
+    coverage_groups: dict[str, tuple[str, ...]] = {}
+    if len(ids_by_scope) > 1:
+        for scope_number, ids in enumerate(ids_by_scope, start=1):
+            coverage_groups[f"L{scope_number}"] = tuple(ids)
+    else:
+        ids = ids_by_scope[0]
+        band_count = min(10, max(1, (len(ids) + 2) // 3))
+        band_size = (len(ids) + band_count - 1) // band_count
+        for band_index in range(band_count):
+            band_ids = tuple(
+                ids[band_index * band_size : (band_index + 1) * band_size]
+            )
+            if band_ids:
+                coverage_groups[f"B{band_index + 1}"] = band_ids
+
+    id_to_group = {
+        evidence_id: group
+        for group, evidence_ids in coverage_groups.items()
+        for evidence_id in evidence_ids
+    }
+    catalog_lines = [
+        f"{evidence_id} | ช่วงหลักฐาน {id_to_group[evidence_id]} | "
+        f"{labels[evidence_id]} | แหล่งอ้างอิง {source_index} | {unit}"
+        for evidence_id, (source_index, unit) in catalog.items()
+    ]
+    return "\n".join(catalog_lines), catalog, coverage_groups
 
 
 def build_section_lookup_response(
@@ -384,13 +712,19 @@ def build_section_lookup_response(
 ) -> str | None:
     """Render one exact structural locator without calling an LLM.
 
-    The response contains at most five source-ordered bullets, never slices a
-    source line at an arbitrary character boundary, and cites every displayed
-    unit.  A repeated target heading is ignored; a different same-level
-    locator closes the selected range.
+    The response preserves source order, never slices a source line at an
+    arbitrary character boundary, and cites every displayed unit.  The output
+    is limited by a configurable total response budget rather than a semantic
+    five-item cutoff.  If all valid items cannot fit, the renderer fails closed
+    so the caller can use grounded generation instead of returning a partial
+    literal extract.
     """
 
-    if not source_texts or contract.max_bullets <= 0:
+    if (
+        not source_texts
+        or contract.max_response_chars <= 0
+        or (contract.max_bullets is not None and contract.max_bullets <= 0)
+    ):
         return None
     located = _locate_structure(query_text, source_texts)
     if located is None:
@@ -413,10 +747,13 @@ def build_section_lookup_response(
         )
         if text is None:
             continue
+        if (
+            contract.max_bullets is not None
+            and len(bullets) >= contract.max_bullets
+        ):
+            return None
         seen_articles.add(key)
         bullets.append((block.source_index, text))
-        if len(bullets) >= contract.max_bullets:
-            break
 
     if not bullets:
         bullets = _fallback_body_units(
@@ -438,4 +775,95 @@ def build_section_lookup_response(
             heading_locators[0].raw_text.strip().casefold()
         ):
             return None
-    return "\n".join(rendered) if rendered else None
+    answer = "\n".join(rendered) if rendered else None
+    if answer is not None and len(answer) > contract.max_response_chars:
+        return None
+    return answer
+
+
+def build_paginated_section_lookup_response(
+    query_text: str,
+    source_texts: Sequence[str],
+    *,
+    max_response_chars: int = SECTION_LOOKUP_CONTRACT.max_response_chars,
+    page_number: int = 1,
+) -> str | None:
+    """Render a complete-unit page and explicitly disclose continuation.
+
+    This is used only after canonical scope navigation has proven the full
+    structural range.  No evidence is silently dropped: if all complete units
+    do not fit, the response states the exact page count.  Page state is kept
+    out of retrieval; callers may expose a continuation control separately.
+    """
+
+    if not source_texts or max_response_chars <= 0 or page_number <= 0:
+        return None
+    generous_budget = max(
+        max_response_chars,
+        sum(len(text or "") for text in source_texts) * 2 + 1_000,
+    )
+    complete = build_section_lookup_response(
+        query_text,
+        source_texts,
+        contract=SectionAnswerContract(
+            max_response_chars=generous_budget,
+            max_bullets=None,
+            max_chars_per_bullet=None,
+            max_heading_chars=SECTION_LOOKUP_CONTRACT.max_heading_chars,
+        ),
+    )
+    if complete is None:
+        return None
+    if len(complete) <= max_response_chars:
+        return complete
+
+    units: list[str] = []
+    for line in complete.splitlines():
+        if len(line) <= max_response_chars - 200:
+            units.append(line)
+            continue
+        # Preserve source wording and citation while splitting an exceptional
+        # single-line clause at sentence boundaries.
+        citations = " ".join(f"[{value}]" for value in re.findall(r"\[(\d+)\]", line))
+        body = re.sub(r"\s*\[\d+\]\s*", " ", line).strip()
+        prefix = "- " if body.startswith("-") else ""
+        body = body.lstrip("- ")
+        sentence_units = [
+            sentence.strip()
+            for sentence in _SENTENCE_BOUNDARY_RE.split(body)
+            if sentence.strip()
+        ]
+        if len(sentence_units) <= 1:
+            # No safe complete-unit split exists. Signal continuation rather
+            # than slicing a sentence or falsely claiming missing evidence.
+            sentence_units = [body]
+        units.extend(
+            f"{prefix}{sentence} {citations}".strip()
+            for sentence in sentence_units
+        )
+
+    reserve = 180
+    pages: list[list[str]] = []
+    current: list[str] = []
+    current_chars = 0
+    for unit in units:
+        addition = len(unit) + (1 if current else 0)
+        if current and current_chars + addition > max_response_chars - reserve:
+            pages.append(current)
+            current = []
+            current_chars = 0
+        current.append(unit)
+        current_chars += len(unit) + (1 if current_chars else 0)
+    if current:
+        pages.append(current)
+    if not pages or page_number > len(pages):
+        return None
+
+    uses_thai = any("ก" <= char <= "๛" for char in query_text)
+    notice_template = (
+        STRUCTURAL_CONTINUATION_NOTICE_TH
+        if uses_thai
+        else STRUCTURAL_CONTINUATION_NOTICE_EN
+    )
+    notice = notice_template.format(page=page_number, total=len(pages))
+    return "\n".join([notice, *pages[page_number - 1]])

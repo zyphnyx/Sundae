@@ -16,8 +16,11 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import sys
+import time
+from dataclasses import asdict, is_dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, AsyncIterator
@@ -53,11 +56,26 @@ def _json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, indent=2, default=str)
 
 
+def _enum_safe(value: Any) -> Any:
+    """Convert diagnostic dataclasses/enums into JSON-safe primitives."""
+
+    if hasattr(value, "value") and not isinstance(value, (str, bytes)):
+        return _enum_safe(value.value)
+    if is_dataclass(value):
+        return _enum_safe(asdict(value))
+    if isinstance(value, dict):
+        return {str(key): _enum_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple, set)):
+        return [_enum_safe(item) for item in value]
+    return value
+
+
 def _parent_payload(parent: RetrievedParentChunk, *, include_text: bool = True) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "parent_id": parent.id,
         "document_id": parent.document_id,
         "document_name": parent.document_name,
+        "ingestion_run_id": parent.ingestion_run_id,
         "chunk_index": parent.chunk_index,
         "pages": [parent.page_start, parent.page_end],
         "best_child_similarity": _round(parent.best_child_similarity),
@@ -66,6 +84,13 @@ def _parent_payload(parent: RetrievedParentChunk, *, include_text: bool = True) 
         "best_hybrid_score": _round(parent.best_hybrid_score),
         "reranker_score": _round(parent.reranker_score),
         "retrieval_source": parent.retrieval_source,
+        "evidence_provenance": list(parent.evidence_provenance),
+        "structurally_required": parent.structurally_required,
+        "structural_group_ids": list(parent.structural_group_ids),
+        "structural_scope_id": parent.structural_scope_id,
+        "structural_slice_id": parent.structural_slice_id,
+        "source_start_offset": parent.source_start_offset,
+        "source_end_offset": parent.source_end_offset,
         "matched_children": [
             _child_payload(child) for child in parent.matched_children
         ],
@@ -81,6 +106,7 @@ def _child_payload(child: MatchedChildChunk) -> dict[str, Any]:
         "parent_id": child.parent_id,
         "chunk_index": child.chunk_index,
         "pages": [child.page_start, child.page_end],
+        "ingestion_run_id": child.ingestion_run_id,
         "similarity": _round(child.similarity),
         "vector_similarity": _round(child.vector_similarity),
         "lexical_score": _round(child.lexical_score),
@@ -109,12 +135,60 @@ def _row_payload(row: dict[str, Any], *, include_text: bool = True) -> dict[str,
     return payload
 
 
+def _structural_payload(planned: Any) -> dict[str, Any]:
+    """Serialize locator and structural navigation without changing the path."""
+
+    navigation = planned.structural_navigation
+    if navigation is None:
+        navigation_payload = None
+    else:
+        navigation_payload = {
+            "status": navigation.status.value,
+            "reason": navigation.reason,
+            "context_chars": navigation.context_chars,
+            "context_budget_chars": navigation.context_budget_chars,
+            "reason_code": navigation.reason_code.value,
+            "generation_strategy": navigation.generation_strategy,
+            "window_count": navigation.window_count,
+            "required_group_ids": list(navigation.required_group_ids),
+            "selected_parent_ids": [item.id for item in navigation.parent_chunks],
+            "groups": [],
+        }
+        for group in navigation.groups:
+            scope = group.scope
+            navigation_payload["groups"].append(
+                {
+                    "group_id": group.group_id,
+                    "status": group.status.value,
+                    "sufficient": group.sufficient,
+                    "contiguous": group.contiguous,
+                    "boundary_proven": group.boundary_proven,
+                    "boundary_reason": group.boundary_reason,
+                    "context_chars": group.context_chars,
+                    "reason_code": group.reason_code.value,
+                    "generation_strategy": group.generation_strategy,
+                    "window_count": group.window_count,
+                    "parent_ids": [item.id for item in group.parent_chunks],
+                    "resolution": _enum_safe(group.resolution),
+                    "anchor": _enum_safe(group.anchor),
+                    "scope": _enum_safe(scope) if scope is not None else None,
+                    "evidence_slices": [
+                        _enum_safe(item) for item in group.evidence_slices
+                    ],
+                }
+            )
+    return {
+        "locator_plan": planned.locator_plan.as_dict(),
+        "navigation": navigation_payload,
+    }
+
+
 async def _get_document(args: argparse.Namespace) -> dict[str, Any]:
     client = get_supabase()
     query = client.table("documents").select(
         "id,name,organization_id,bot_ids,status,page_count,file_path,mime_type,"
         "active_ingestion_run_id,parser_name,parser_version,text_char_count,"
-        "failed_pages,extraction_profile,processing_stage,progress_percent"
+        "failed_pages,extraction_profile,processing_stage,progress_percent,processing_detail"
     )
     if args.document_id:
         query = query.eq("id", args.document_id)
@@ -271,6 +345,7 @@ async def _source_trace(document: dict[str, Any], page_number: int) -> dict[str,
 
         return {
             "page": page_number,
+            "source_file_sha256": hashlib.sha256(file_bytes).hexdigest(),
             "page_bbox": [round(float(value), 2) for value in page.rect],
             "preflight_batch": page_kind,
             "native_extraction": {
@@ -415,6 +490,23 @@ class _CaptureClient:
         }
         return _CaptureStreamContext(self._real.stream(method, url, **kwargs), self._trace)
 
+    async def post(self, url: str, **kwargs: Any) -> Any:
+        """Capture validated non-streaming structural generation requests."""
+
+        self._trace["llm_request"] = {
+            "method": "POST",
+            "url": url,
+            "json": kwargs.get("json"),
+        }
+        response = await self._real.post(url, **kwargs)
+        try:
+            self._trace.setdefault("llm_post_responses", []).append(response.json())
+        except Exception:
+            self._trace.setdefault("llm_post_responses", []).append(
+                {"invalid_json": response.text[:2_000]}
+            )
+        return response
+
 
 async def _run(args: argparse.Namespace) -> int:
     await init_supabase()
@@ -456,6 +548,8 @@ async def _run(args: argparse.Namespace) -> int:
             load_history=False,
             retrieval_top_k=args.retrieval_top_k,
             rerank_top_k=args.rerank_top_k,
+            rollout_mode=args.rollout_mode,
+            rollout_percent=args.rollout_percent,
             status_callback=status,
         )
         result = planned.rag_result
@@ -485,7 +579,13 @@ async def _run(args: argparse.Namespace) -> int:
                 _parent_payload(parent) for parent in result.parent_chunks
             ],
             "timings": planned.timings.as_dict(),
+            "rollout": (
+                planned.rollout_trace.as_dict()
+                if planned.rollout_trace is not None
+                else None
+            ),
         }
+        trace["structural"] = _structural_payload(planned)
         source_texts = list(result.surviving_texts)
         trace["final_context"] = {
             "source_count": len(source_texts),
@@ -505,15 +605,18 @@ async def _run(args: argparse.Namespace) -> int:
             **kw,
         )
         raw_parts: list[str] = []
+        generation_started = time.perf_counter()
         async for token in llm.generate_response_stream(
             user_query=planned.plan.standalone_query,
             retrieved_contexts=source_texts,
+            retrieved_sources=planned.rag_result.parent_chunks,
             query_intent=planned.plan.effective_intent,
             answer_contract=planned.plan.answer_contract,
             answer_spec=planned.plan.answer_spec,
             timeout=args.generation_timeout,
         ):
             raw_parts.append(token)
+        generation_seconds = time.perf_counter() - generation_started
         raw_answer = "".join(raw_parts).strip()
         llm.httpx.AsyncClient = original_http_client
         raw_model_content = "".join(
@@ -538,6 +641,7 @@ async def _run(args: argparse.Namespace) -> int:
         trace["llm"] = {
             "request": llm_capture.get("llm_request"),
             "stream_lines": llm_capture.get("llm_stream_lines", []),
+            "post_responses": llm_capture.get("llm_post_responses", []),
             "raw_answer_after_stream_renderer": raw_answer,
             "structured_output_before_render": {
                 "mode": "json"
@@ -547,11 +651,15 @@ async def _run(args: argparse.Namespace) -> int:
                 "raw_model_content": raw_model_content,
             },
             "structured_validation": structured_validation,
+            "timing": {
+                "generation_seconds": round(generation_seconds, 6),
+            },
         }
 
         finalization = finalize_grounded_answer_detailed(
             raw_answer,
             source_texts,
+            source_metadata=planned.rag_result.parent_chunks,
             query_text=planned.plan.standalone_query,
             query_intent=planned.plan.effective_intent,
             answer_contract=planned.plan.answer_contract,
@@ -676,6 +784,17 @@ def main() -> int:
     parser.add_argument("--query", required=True)
     parser.add_argument("--retrieval-top-k", type=int, default=20)
     parser.add_argument("--rerank-top-k", type=int, default=5)
+    parser.add_argument(
+        "--rollout-mode",
+        choices=("legacy", "candidate", "shadow"),
+        help="Override the retrieval rollout mode for this read-only trace.",
+    )
+    parser.add_argument(
+        "--rollout-percent",
+        type=int,
+        choices=range(0, 101),
+        help="Override stable rollout percentage for this read-only trace.",
+    )
     parser.add_argument("--generation-timeout", type=float, default=300.0)
     parser.add_argument("--output")
     args = parser.parse_args()

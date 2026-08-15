@@ -22,28 +22,41 @@ SECURITY:
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
+from itertools import combinations
 import logging
 import re
-from typing import AsyncIterator, List, Optional
+from typing import AsyncIterator, List, Optional, Sequence
 
 import httpx
 
 from app.core.config import get_settings
+from app.services.answer_acceptance import assess_answer_coherence
 from app.services.citation_utils import (
     extract_entity_source_units,
     extract_numbered_article_source_units,
     extract_summary_source_units,
+    synthesized_claim_support_score,
+    validate_synthesized_claim_support,
 )
 from app.services.answer_spec import (
     AnswerSpecification,
     AnswerShape,
     build_answer_spec,
+    is_literal_answer_spec,
     is_record_answer_spec,
     legacy_record_spec,
     parse_and_validate_records,
     render_structured_records,
 )
-from app.services.section_answer import build_section_lookup_response
+from app.services.section_answer import (
+    build_paginated_section_lookup_response,
+    build_section_lookup_response,
+    build_section_summary_evidence_catalog,
+    build_structural_scope_evidence_catalog,
+    resolved_structural_scope_sources,
+)
+from app.services.vector_search import RetrievedParentChunk
 from app.utils.text_normalization import (
     extract_normalized_identifiers,
     identifier_keys_share_record,
@@ -53,12 +66,15 @@ from app.utils.query_intent import (
     AnswerContract,
     QueryIntent,
     classify_query,
+    extract_query_locators,
     is_document_overview_query,
 )
 from app.utils.overview_evidence import (
     extract_overview_topics,
     is_numbered_overview_topic,
 )
+from app.utils.context_budget import assemble_context_with_budget
+from app.utils.document_structure import LocatorPlan, LocatorResolutionStatus
 
 logger = logging.getLogger(__name__)
 
@@ -91,6 +107,15 @@ SECTION_RESPONSE_FORMAT_RULES = (
     "- ตอบเฉพาะส่วนที่ถามไม่เกิน 5 bullet โดยขึ้นต้นแต่ละข้อด้วย '- '\n"
     "- แต่ละ bullet ต้องยาวไม่เกิน 320 ตัวอักษรและมี citation ในบรรทัดเดียวกัน\n"
     "- ห้ามแสดงข้อความดิบทั้งหน้า ลายเซ็น เลขหน้า header footer หรือ metadata เอกสาร\n"
+)
+
+BOUNDED_SUMMARY_RESPONSE_FORMAT_RULES = (
+    "[กฎรูปแบบคำตอบที่ห้ามละเมิด]\n"
+    "- สรุปสาระสำคัญให้ครอบคลุมขอบเขตที่ถาม โดยรวมข้อที่เกี่ยวข้องกันได้\n"
+    "- ตอบไม่เกิน 12 bullet โดยขึ้นต้นแต่ละข้อด้วย '- '\n"
+    "- แต่ละ bullet ต้องยาวไม่เกิน 420 ตัวอักษรและมี citation ในบรรทัดเดียวกัน\n"
+    "- ห้ามละสาระสำคัญเพียงเพราะหลักฐานมีมากกว่า 5 รายการ\n"
+    "- ห้ามแสดงลายเซ็น เลขหน้า header footer หรือ metadata เอกสาร\n"
 )
 
 COMPARISON_RESPONSE_FORMAT_RULES = (
@@ -201,6 +226,78 @@ SYSTEM_PROMPT_SECTION = (
     "ห้ามนำหัวข้อถัดไปมาปะปน\n"
 ) + SECTION_RESPONSE_FORMAT_RULES
 
+SYSTEM_PROMPT_BOUNDED_SUMMARY = (
+    "คุณคือ SUNDAE ผู้ช่วยเลือกหลักฐานสำคัญสำหรับคำตอบจากขอบเขตเอกสารที่ระบุ\n"
+    "ข้อความจริงและ citation จะแสดงโดยระบบจาก Evidence ID ที่คุณเลือก "
+    "จึงห้ามเขียน แก้ไข หรือสรุปข้อความเอง\n\n"
+    "[รูปแบบผลลัพธ์บังคับ]\n"
+    '{"selected":["S1U1","S2U3"]}\n\n'
+    "- ตอบ JSON object เพียงหนึ่ง object เท่านั้น ห้ามมี Markdown หรือคำอธิบาย\n"
+    "- เลือกทุก Evidence ID ที่จำเป็นต่อการสรุปสาระสำคัญที่แตกต่างกันในขอบเขตทั้งหมด\n"
+    "- ต้องเลือกหนึ่ง ID จากทุก 'ช่วงหลักฐาน B...' หรือกลุ่ม locator L... ที่ปรากฏ "
+    "เพื่อให้ครอบคลุมขอบเขตตั้งแต่ต้นถึงท้าย\n"
+    "- ไม่ต้องจำกัดไว้ที่ 5 รายการ แต่หลีกเลี่ยงข้อความซ้ำและ document metadata\n"
+    "- ใช้เฉพาะ Evidence ID ที่ให้มาเท่านั้น\n"
+)
+
+_STRUCTURAL_SYNTHESIS_OPERATION_RULES = {
+    "summarize": (
+        "- ข้อความแรกต้องอธิบายความหมายโดยรวมของขอบเขตจากหลักฐานหลายช่วงเมื่อมีหลายช่วง\n"
+        "- รวมหลักฐานที่เกี่ยวข้องกันเป็นประเด็นเดียวเมื่อเหมาะสม ห้ามทำหนึ่งข้อสรุปต่อหนึ่งข้อหลักฐานแบบกลไก\n"
+        "- ให้ความสำคัญกับกฎ แนวคิด และความสัมพันธ์หลัก พร้อมคงข้อยกเว้น ข้อจำกัด ตัวเลข และกำหนดเวลา\n"
+    ),
+    "compare": (
+        "- ต้องมีอย่างน้อยหนึ่งข้อความที่อ้างหลักฐานจาก locator ทั้งสองด้านและอธิบายความแตกต่างหรือความสัมพันธ์โดยตรง\n"
+        "- ระบุว่าแต่ละด้านกำกับเรื่องใด รวมถึงความเหมือน ความต่าง หรือผลเชิงปฏิบัติเมื่อหลักฐานรองรับ\n"
+        "- ห้ามเพียงคัดลอกคำอธิบายของสองด้านมาเรียงต่อกัน\n"
+        "- ให้เน้นความแตกต่างหลักว่าทั้งสองด้านกำกับเรื่องใด; รายละเอียดรอง เช่น กำหนดเวลา ให้ใส่เฉพาะเมื่อคงเงื่อนไขของรายละเอียดนั้นได้ครบ\n"
+    ),
+    "analyze": (
+        "- เชื่อมโยงกฎ เงื่อนไข ข้อยกเว้น และผลที่หลักฐานระบุอย่างชัดเจน\n"
+        "- แยกข้อสังเกตที่หลักฐานรองรับจากข้อมูลที่เอกสารไม่ได้ระบุ\n"
+    ),
+}
+
+
+def _structural_synthesis_prompt(operation: str) -> str:
+    if operation == "compare":
+        return (
+            "คุณคือ SUNDAE ผู้ช่วยเปรียบเทียบหลักฐานสองด้านจากเอกสาร โดยห้ามใช้ความรู้ภายนอก\n\n"
+            "[รูปแบบผลลัพธ์บังคับ]\n"
+            '{"sides":{"L1":{"text":"ด้านแรกกำกับเรื่องใด","evidence_ids":["S1U1"]},'
+            '"L2":{"text":"ด้านที่สองกำกับเรื่องใด","evidence_ids":["S2U1"]}}}\n\n'
+            "- ตอบ JSON object เดียวตาม schema เท่านั้น\n"
+            "- ใช้ key L... ทุก key ที่ระบุใน Coverage requirement ให้ครบและตรงตัว แต่ห้ามเขียน L1/L2 ใน text\n"
+            "- text ของแต่ละ side อธิบายเฉพาะว่าด้านนั้นกำกับเรื่องใด โดยใช้ ID จากกลุ่มนั้นเท่านั้น\n"
+            "- ระบบจะเชื่อม side ทุกด้านเป็นประโยคเปรียบเทียบเดียว จึงห้ามเพิ่ม relationship หรือ key อื่น\n"
+            "- ห้ามนำเงื่อนไขของด้านหนึ่งไปเป็นเงื่อนไขของอีกด้าน\n"
+            "- คงตัวเลข ข้อยกเว้น และเงื่อนไขตามหลักฐาน; หากย่อรายละเอียดพร้อมบริบทไม่ได้ให้ตัดรายละเอียดรองออก\n"
+            "- แต่ละ text ต้องเป็นประโยคสมบูรณ์ กระชับ ไม่เกิน 240 ตัวอักษร และห้ามมี citation หรือ Markdown\n"
+        )
+    operation_rules = _STRUCTURAL_SYNTHESIS_OPERATION_RULES.get(operation, "")
+    return (
+        "คุณคือ SUNDAE ผู้ช่วยสังเคราะห์คำตอบจากหลักฐานในขอบเขตเอกสารที่ระบุ\n"
+        "ใช้เฉพาะ Evidence ID ที่ให้มา และห้ามใช้ความรู้ภายนอกหรือแต่งข้อเท็จจริง\n\n"
+        "[รูปแบบผลลัพธ์บังคับ]\n"
+        '{"groups":{"B1":{"text":"ข้อความสังเคราะห์จากช่วง B1",'
+        '"evidence_ids":["S1U1"]},"B2":{"text":"ข้อความสังเคราะห์จากช่วง B2",'
+        '"evidence_ids":["S2U1"]}}}\n\n'
+        "- ตอบ JSON object เพียงหนึ่ง objectเท่านั้น ห้ามมี Markdown หรือคำอธิบายนอก JSON\n"
+        "- ใช้ key ทุกกลุ่มที่ schema บังคับให้ครบและตรงตัว ห้ามเพิ่มหรือละกลุ่ม\n"
+        "- แต่ละกลุ่มต้องเป็นข้อสรุปที่สมบูรณ์ กระชับ และใช้ evidence_ids เฉพาะจากกลุ่มนั้นซึ่งรองรับข้อความโดยตรง\n"
+        "- text แต่ละกลุ่มต้องกล่าวถึงประเด็นเดียวและยาวไม่เกิน 420 ตัวอักษร ห้ามรวมหลายเรื่องที่ไม่เกี่ยวข้องเป็นย่อหน้ายาว\n"
+        "- ห้ามกล่าวข้อเท็จจริงจาก Evidence ID อื่นที่ไม่ได้ใส่ใน evidence_ids ของกลุ่มนั้น\n"
+        "- evidence_ids เป็นแหล่งรองรับข้อความ ไม่ใช่ช่องสำหรับทำ coverage: ห้ามใส่ ID ที่ข้อความไม่ได้ใช้\n"
+        "- B1, B2, L1, L2 และป้ายกลุ่มลักษณะเดียวกันเป็น metadata ของระบบ ห้ามเขียนป้ายเหล่านี้ใน text\n"
+        "- ห้ามนำเงื่อนไขจากหลักฐานหนึ่งไปต่อท้ายข้อเท็จจริงของอีกหลักฐานจนความสัมพันธ์เปลี่ยนไป; หากย่อเงื่อนไขพร้อมบริบทไม่ได้ให้ตัดรายละเอียดรองนั้นออก\n"
+        "- ก่อนตอบ ให้ตรวจแต่ละกลุ่มแยกกันโดยอ่านเฉพาะ evidence_ids ของกลุ่มนั้น: ทุกข้อเท็จจริงใน text ต้องพบในหลักฐานชุดย่อยนั้น และทุก ID ต้องเกี่ยวข้องกับ text โดยตรง\n"
+        "- ใช้คำนาม กริยา ตัวเลข และเงื่อนไขให้ใกล้ข้อความหลักฐาน ห้ามเปลี่ยนเป็นถ้อยคำที่กว้างกว่าหรือแรงกว่า\n"
+        "- ทุกตัวเลข ชื่อ รหัส ข้อยกเว้น เงื่อนไข และกำหนดเวลาต้องปรากฏในหลักฐานที่อ้าง\n"
+        "- ครอบคลุมทุกกลุ่ม B... หรือ L... ที่ระบบระบุผ่าน object ของกลุ่มนั้น\n"
+        "- หลีกเลี่ยง metadata ลายเซ็น เลขหน้า และข้อความ OCR ที่อ่านไม่เป็นสาระ\n"
+        + operation_rules
+    )
+
 SYSTEM_PROMPT_COMPARISON = (
     "คุณคือ SUNDAE ผู้ช่วย AI เปรียบเทียบข้อมูลจากเอกสารองค์กร\n"
     + GROUNDING_RULES
@@ -282,18 +379,39 @@ def _record_prompt(
 def _prompt_for_intent(
     intent: QueryIntent,
     custom_prompt: str | None,
+    answer_spec: AnswerSpecification | None = None,
+    *,
+    structural_evidence_selector: bool = False,
+    structural_synthesis_operation: str | None = None,
 ) -> str:
-    intent_rules = {
-        QueryIntent.DOCUMENT_SUMMARY: SYSTEM_PROMPT_SUMMARY,
-        QueryIntent.SECTION_LOOKUP: SYSTEM_PROMPT_SECTION,
-        QueryIntent.COMPARISON: SYSTEM_PROMPT_COMPARISON,
-    }.get(intent)
+    intent_rules = (
+        _structural_synthesis_prompt(structural_synthesis_operation)
+        if structural_synthesis_operation
+        else SYSTEM_PROMPT_BOUNDED_SUMMARY
+        if structural_evidence_selector
+        else {
+            QueryIntent.DOCUMENT_SUMMARY: SYSTEM_PROMPT_SUMMARY,
+            QueryIntent.SECTION_LOOKUP: SYSTEM_PROMPT_SECTION,
+            QueryIntent.COMPARISON: SYSTEM_PROMPT_COMPARISON,
+        }.get(intent)
+    )
     if custom_prompt:
         if intent is QueryIntent.DOCUMENT_SUMMARY:
             # The ordinary answer rules demand prose plus inline citations,
-            # which conflicts with the summary selector's JSON-only contract.
-            # Server-side rendering supplies the citations and exact text.
+            # which conflicts with the document-summary JSON-only contract.
             return custom_prompt + "\n\n[กฎเฉพาะรูปแบบคำถาม]\n" + SYSTEM_PROMPT_SUMMARY
+        if structural_evidence_selector or structural_synthesis_operation:
+            # Server-side rendering supplies citations and exact source text;
+            # structural model output remains subject to server validation.
+            return (
+                custom_prompt
+                + "\n\n[กฎเฉพาะรูปแบบคำถาม]\n"
+                + (
+                    _structural_synthesis_prompt(structural_synthesis_operation)
+                    if structural_synthesis_operation
+                    else SYSTEM_PROMPT_BOUNDED_SUMMARY
+                )
+            )
         immutable_intent_rules = intent_rules or DIRECT_RESPONSE_FORMAT_RULES
         return (
             custom_prompt
@@ -732,6 +850,11 @@ def _render_summary_selection(
     evidence_catalog: dict[str, tuple[int, str]],
     *,
     user_query: str,
+    max_items: int | None = 5,
+    max_response_chars: int | None = None,
+    required_id_groups: dict[str, tuple[str, ...]] | None = None,
+    max_items_per_group: int | None = None,
+    include_heading: bool = True,
 ) -> str | None:
     """Parse model-selected IDs and render only server-owned source text."""
 
@@ -759,7 +882,57 @@ def _render_summary_selection(
         # never displays any model-authored text.
         selected_ids = re.findall(r"\bS\d+U\d+\b", cleaned)
 
-    rendered: list[tuple[int, str]] = []
+    selected_known_ids = {
+        evidence_id for evidence_id in selected_ids if evidence_id in evidence_catalog
+    }
+    if required_id_groups and any(
+        not selected_known_ids.intersection(group_ids)
+        for group_ids in required_id_groups.values()
+    ):
+        return None
+
+    if required_id_groups and max_items_per_group is not None:
+        if max_items_per_group <= 0:
+            return None
+        if max_items_per_group == 1:
+            selected_set = set(selected_ids)
+            groups = list(required_id_groups.values())
+            bounded_ids = []
+            for group_index, group_ids in enumerate(groups):
+                matched = [
+                    evidence_id
+                    for evidence_id in group_ids
+                    if evidence_id in selected_set
+                ]
+                if not matched:
+                    continue
+                if group_index == 0:
+                    bounded_ids.append(matched[0])
+                elif group_index == len(groups) - 1:
+                    bounded_ids.append(matched[-1])
+                else:
+                    bounded_ids.append(matched[(len(matched) - 1) // 2])
+            selected_ids = bounded_ids
+        else:
+            id_to_group = {
+                evidence_id: group
+                for group, group_ids in required_id_groups.items()
+                for evidence_id in group_ids
+            }
+            group_counts: dict[str, int] = {}
+            bounded_ids = []
+            for evidence_id in selected_ids:
+                group = id_to_group.get(evidence_id)
+                if group is None:
+                    continue
+                count = group_counts.get(group, 0)
+                if count >= max_items_per_group:
+                    continue
+                group_counts[group] = count + 1
+                bounded_ids.append(evidence_id)
+            selected_ids = bounded_ids
+
+    rendered: list[tuple[str, int, str]] = []
     seen_ids: set[str] = set()
     seen_units: set[str] = set()
     for evidence_id in selected_ids:
@@ -771,15 +944,515 @@ def _render_summary_selection(
             continue
         seen_ids.add(evidence_id)
         seen_units.add(unit_key)
-        rendered.append((source_index, unit))
-        if len(rendered) >= 5:
+        rendered.append((evidence_id, source_index, unit))
+        if max_items is not None and len(rendered) >= max_items:
             break
 
     if not rendered:
         return None
     heading = "สรุปสาระสำคัญ:" if _contains_thai(user_query) else "Key points:"
-    bullets = [f"- {unit} [{source_index}]" for source_index, unit in rendered]
-    return "\n".join([heading, *bullets])
+    prefix = [heading] if include_heading else []
+    bullets: list[str] = []
+    rendered_ids: set[str] = set()
+    for evidence_id, source_index, unit in rendered:
+        candidate = f"- {unit} [{source_index}]"
+        proposed = "\n".join([*prefix, *bullets, candidate])
+        if max_response_chars is not None and len(proposed) > max_response_chars:
+            break
+        bullets.append(candidate)
+        rendered_ids.add(evidence_id)
+    if required_id_groups and any(
+        not rendered_ids.intersection(group_ids)
+        for group_ids in required_id_groups.values()
+    ):
+        return None
+    return "\n".join([*prefix, *bullets]) if bullets else None
+
+
+_COMPARISON_SYNTHESIS_CUE_RE = re.compile(
+    r"(?:ขณะที่|แตกต่าง|ความเหมือน|เหมือนกัน|สัมพันธ์|ในทางกลับกัน|แต่|ส่วน|"
+    r"whereas|while|difference|similar|relationship|in contrast)",
+    re.IGNORECASE,
+)
+_SYNTHESIS_UNIT_MATCH_MIN_SCORE = 0.15
+_SYNTHESIS_INCOMPLETE_END_RE = re.compile(
+    r"(?:ซึ่ง(?:ทั้ง)?|และ|หรือ|โดย|เมื่อ|หาก|ถ้า|ส่วน|ขณะที่|while|whereas|and|or|which)\s*$",
+    re.IGNORECASE,
+)
+
+
+def _render_structural_comparison_payload(
+    payload: dict,
+    evidence_catalog: dict[str, tuple[int, str]],
+    *,
+    required_id_groups: dict[str, tuple[str, ...]],
+    max_response_chars: int,
+) -> str | None:
+    if set(payload) != {"sides"}:
+        return None
+    sides = payload.get("sides")
+    if not isinstance(sides, dict):
+        return None
+    if set(sides) != set(required_id_groups) or len(required_id_groups) < 2:
+        return None
+
+    def exact_fallback(
+        allowed_ids: set[str],
+        *,
+        claim_text: str = "",
+        preferred_ids: Sequence[str] = (),
+    ) -> tuple[str, list[int]] | None:
+        candidate_ids = list(
+            dict.fromkeys(
+                [item for item in preferred_ids if item in allowed_ids]
+                + [item for item in evidence_catalog if item in allowed_ids]
+            )
+        )
+        candidate_ids.sort(
+            key=lambda evidence_id: (
+                -synthesized_claim_support_score(
+                    claim_text,
+                    [evidence_catalog[evidence_id][1]],
+                )
+                if claim_text
+                else 0.0,
+                len(evidence_catalog[evidence_id][1]),
+                evidence_id,
+            )
+        )
+        for evidence_id in candidate_ids:
+            unit = " ".join(evidence_catalog[evidence_id][1].split()).strip()
+            if 12 <= len(unit) <= 800:
+                return unit, [evidence_catalog[evidence_id][0]]
+        return None
+
+    def validate_part(
+        raw_part: object,
+        *,
+        allowed_ids: set[str],
+        required_groups: set[str],
+    ) -> tuple[str, list[int]] | None:
+        if not isinstance(raw_part, dict):
+            return exact_fallback(allowed_ids)
+        raw_text = raw_part.get("text")
+        raw_ids = raw_part.get("evidence_ids")
+        if not isinstance(raw_text, str) or not isinstance(raw_ids, list):
+            return exact_fallback(allowed_ids)
+        claim_text = " ".join(raw_text.split()).strip(" \t-*•·●▪◦")
+        claim_text = re.sub(
+            r"(?:ของ)?ช่วงหลักฐาน\s+[BL]\d+\b|\([BL]\d+\)",
+            "",
+            claim_text,
+            flags=re.IGNORECASE,
+        )
+        claim_text = " ".join(claim_text.split())
+        if not (12 <= len(claim_text) <= 300):
+            return exact_fallback(
+                allowed_ids,
+                claim_text=claim_text,
+                preferred_ids=[item for item in raw_ids if isinstance(item, str)],
+            )
+        if re.search(r"\[\d+\]", claim_text) or _SYNTHESIS_INCOMPLETE_END_RE.search(claim_text):
+            return exact_fallback(
+                allowed_ids,
+                claim_text=claim_text,
+                preferred_ids=[item for item in raw_ids if isinstance(item, str)],
+            )
+
+        evidence_ids: list[str] = []
+        for evidence_id in raw_ids:
+            if not isinstance(evidence_id, str) or evidence_id not in allowed_ids:
+                continue
+            if evidence_id not in evidence_ids:
+                evidence_ids.append(evidence_id)
+        if not evidence_ids or len(evidence_ids) > 5:
+            return exact_fallback(
+                allowed_ids,
+                claim_text=claim_text,
+                preferred_ids=evidence_ids,
+            )
+
+        candidate_sources = sorted(
+            {
+                evidence_catalog[evidence_id][0]
+                for evidence_id in allowed_ids
+                if evidence_id in evidence_catalog
+            }
+        )
+        for source_count in range(1, len(candidate_sources) + 1):
+            valid_scopes: list[tuple[float, tuple[int, ...]]] = []
+            for source_scope in combinations(candidate_sources, source_count):
+                supporting_ids = [
+                    catalog_id
+                    for catalog_id, (source_index, _unit) in evidence_catalog.items()
+                    if source_index in source_scope
+                ]
+                evidence_texts = [
+                    evidence_catalog[evidence_id][1] for evidence_id in supporting_ids
+                ]
+                if not validate_synthesized_claim_support(claim_text, evidence_texts):
+                    continue
+                matched_ids = {
+                    evidence_id
+                    for evidence_id in allowed_ids
+                    if evidence_id in evidence_catalog
+                    and evidence_catalog[evidence_id][0] in source_scope
+                    and synthesized_claim_support_score(
+                        claim_text,
+                        [evidence_catalog[evidence_id][1]],
+                    )
+                    >= _SYNTHESIS_UNIT_MATCH_MIN_SCORE
+                }
+                matched_groups = {
+                    group
+                    for group, group_ids in required_id_groups.items()
+                    if matched_ids.intersection(group_ids)
+                }
+                if not required_groups.issubset(matched_groups):
+                    continue
+                relevance = sum(
+                    synthesized_claim_support_score(
+                        claim_text,
+                        [evidence_catalog[evidence_id][1]],
+                    )
+                    for evidence_id in matched_ids
+                )
+                valid_scopes.append((relevance, source_scope))
+            if valid_scopes:
+                _score, source_indices = max(valid_scopes, key=lambda item: item[0])
+                return claim_text, list(source_indices)
+        return exact_fallback(
+            allowed_ids,
+            claim_text=claim_text,
+            preferred_ids=evidence_ids,
+        )
+
+    rendered_sides: list[str] = []
+    rendered_sources: set[int] = set()
+    for group, group_ids in required_id_groups.items():
+        result = validate_part(
+            sides[group],
+            allowed_ids=set(group_ids),
+            required_groups={group},
+        )
+        if result is None:
+            return None
+        claim_text, source_indices = result
+        rendered_sides.append(claim_text)
+        rendered_sources.update(source_indices)
+
+    contains_thai = any(re.search(r"[\u0e00-\u0e7f]", text) for text in rendered_sides)
+    connector = " ขณะที่" if contains_thai else "; whereas "
+    comparison_text = connector.join(rendered_sides)
+    citations = " ".join(f"[{source_index}]" for source_index in sorted(rendered_sources))
+    answer = f"- {comparison_text} {citations}"
+    return answer if len(answer) <= max_response_chars else None
+
+
+def _render_structural_synthesis(
+    raw_response: str,
+    evidence_catalog: dict[str, tuple[int, str]],
+    *,
+    user_query: str,
+    operation: str,
+    required_id_groups: dict[str, tuple[str, ...]],
+    max_response_chars: int = 8_000,
+) -> str | None:
+    """Validate model synthesis against selected IDs and add citations safely."""
+
+    cleaned = re.sub(
+        r"<think>[\s\S]*?</think>\s*",
+        "",
+        raw_response or "",
+    ).strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned).strip()
+    try:
+        payload = json.loads(cleaned)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return None
+    if operation == "compare" and isinstance(payload, dict):
+        return _render_structural_comparison_payload(
+            payload,
+            evidence_catalog,
+            required_id_groups=required_id_groups,
+            max_response_chars=max_response_chars,
+        )
+    raw_items = None
+    if isinstance(payload, dict):
+        raw_groups = payload.get("groups")
+        if isinstance(raw_groups, dict):
+            # The production schema owns coverage: every structural band has
+            # one required object whose evidence IDs are restricted to that
+            # band.  Accept the legacy ``items`` shape below only for
+            # compatibility with recorded/evaluator responses.
+            if set(raw_groups) != set(required_id_groups):
+                return None
+            raw_items = []
+            for group, allowed_ids in required_id_groups.items():
+                item = raw_groups.get(group)
+                if not isinstance(item, dict):
+                    return None
+                item_ids = item.get("evidence_ids")
+                if not isinstance(item_ids, list) or any(
+                    evidence_id not in allowed_ids for evidence_id in item_ids
+                ):
+                    return None
+                raw_items.append({**item, "_required_group": group})
+        else:
+            raw_items = payload.get("items")
+    if not isinstance(raw_items, list) or not raw_items:
+        return None
+
+    id_to_group = {
+        evidence_id: group
+        for group, evidence_ids in required_id_groups.items()
+        for evidence_id in evidence_ids
+    }
+    used_ids: set[str] = set()
+    seen_claims: set[str] = set()
+    rendered_items: list[str] = []
+    comparison_cross_group = False
+
+    def fallback_group_unit(
+        group: str,
+        preferred_ids: Sequence[str],
+        failed_claim: str,
+    ) -> tuple[str, list[str], list[int]] | None:
+        allowed = required_id_groups.get(group, ())
+        candidate_ids = list(
+            dict.fromkeys(
+                [item for item in preferred_ids if item in allowed] + list(allowed)
+            )
+        )
+        candidate_ids.sort(
+            key=lambda evidence_id: (
+                -synthesized_claim_support_score(
+                    failed_claim,
+                    [evidence_catalog[evidence_id][1]],
+                ),
+                len(evidence_catalog[evidence_id][1]),
+                evidence_id,
+            )
+        )
+        for evidence_id in candidate_ids:
+            unit = " ".join(evidence_catalog[evidence_id][1].split()).strip()
+            key = re.sub(r"\s+", "", unit).casefold()
+            if (
+                not (12 <= len(unit) <= 420)
+                or key in seen_claims
+                or not assess_answer_coherence(unit, operation="summarize")
+            ):
+                continue
+            return unit, [evidence_id], [evidence_catalog[evidence_id][0]]
+        return None
+
+    for raw_item in raw_items:
+        if not isinstance(raw_item, dict):
+            return None
+        raw_text = raw_item.get("text")
+        raw_ids = raw_item.get("evidence_ids")
+        required_group = raw_item.get("_required_group")
+        if not isinstance(raw_text, str) or not isinstance(raw_ids, list):
+            return None
+        claim_text = " ".join(raw_text.split()).strip(" \t-*•·●▪◦")
+        if operation == "compare":
+            claim_text = re.sub(
+                r"(?:ของ)?ช่วงหลักฐาน\s+[BL]\d+\b|\([BL]\d+\)",
+                "",
+                claim_text,
+                flags=re.IGNORECASE,
+            )
+            claim_text = " ".join(claim_text.split())
+        if not (12 <= len(claim_text) <= 420):
+            return None
+        if re.search(r"\[\d+\]", claim_text):
+            return None
+
+        evidence_ids: list[str] = []
+        for evidence_id in raw_ids:
+            if not isinstance(evidence_id, str):
+                return None
+            if evidence_id not in evidence_catalog:
+                return None
+            if evidence_id not in evidence_ids:
+                evidence_ids.append(evidence_id)
+        if not evidence_ids:
+            return None
+        if len(evidence_ids) > 5:
+            return None
+        source_indices = sorted(
+            {evidence_catalog[evidence_id][0] for evidence_id in evidence_ids}
+        )
+        supporting_ids = [
+            catalog_id
+            for catalog_id, (source_index, _unit) in evidence_catalog.items()
+            if source_index in source_indices
+        ]
+        # Citations resolve to complete parent sources. Validate against the
+        # complete cited parents, not only the model's unit-level bookkeeping.
+        evidence_texts = [
+            evidence_catalog[evidence_id][1] for evidence_id in supporting_ids
+        ]
+        support_valid = validate_synthesized_claim_support(
+            claim_text,
+            evidence_texts,
+        )
+        matched_supporting_ids = [
+            evidence_id
+            for evidence_id in supporting_ids
+            if synthesized_claim_support_score(
+                claim_text,
+                [evidence_catalog[evidence_id][1]],
+            )
+            >= _SYNTHESIS_UNIT_MATCH_MIN_SCORE
+        ]
+        group_support_valid = (
+            required_group is None
+            or bool(
+                set(matched_supporting_ids).intersection(
+                    required_id_groups.get(required_group, ())
+                )
+            )
+        )
+        claim_coherent = assess_answer_coherence(
+            claim_text,
+            operation="summarize",
+        )
+        if (
+            not claim_coherent
+            or not support_valid
+            or not matched_supporting_ids
+            or not group_support_valid
+        ):
+            if required_group is None:
+                return None
+            fallback = fallback_group_unit(
+                required_group,
+                evidence_ids,
+                claim_text,
+            )
+            if fallback is None:
+                return None
+            claim_text, matched_supporting_ids, source_indices = fallback
+
+        claim_key = re.sub(r"\s+", "", claim_text).casefold()
+        if claim_key in seen_claims:
+            return None
+        seen_claims.add(claim_key)
+        used_ids.update(matched_supporting_ids)
+        item_groups = {
+            id_to_group[evidence_id]
+            for evidence_id in matched_supporting_ids
+            if evidence_id in id_to_group
+        }
+        if operation == "compare" and len(item_groups) >= 2:
+            comparison_cross_group = True
+
+        citations = " ".join(f"[{source_index}]" for source_index in source_indices)
+        rendered_items.append(f"- {claim_text} {citations}")
+
+    if required_id_groups and any(
+        not used_ids.intersection(group_ids)
+        for group_ids in required_id_groups.values()
+    ):
+        return None
+    if len(required_id_groups) > 2 and len(rendered_items) < 2:
+        return None
+    if operation == "compare":
+        if not comparison_cross_group:
+            return None
+        if not any(_COMPARISON_SYNTHESIS_CUE_RE.search(item) for item in rendered_items):
+            return None
+
+    prefix = (
+        ["สรุปสาระสำคัญ:" if _contains_thai(user_query) else "Key points:"]
+        if operation == "summarize"
+        else []
+    )
+    answer = "\n".join([*prefix, *rendered_items])
+    return answer if len(answer) <= max_response_chars else None
+
+
+def _structural_synthesis_schema(
+    evidence_catalog: dict[str, tuple[int, str]],
+    required_id_groups: dict[str, tuple[str, ...]],
+    *,
+    operation: str,
+) -> dict:
+    """Constrain Ollama output to real evidence IDs and bounded theme items."""
+
+    comparison_mode = operation == "compare"
+    if comparison_mode:
+        side_schema_properties = {
+            group: {
+                "type": "object",
+                "properties": {
+                    "text": {"type": "string", "minLength": 12, "maxLength": 240},
+                    "evidence_ids": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": min(5, max(1, len(group_ids))),
+                        "uniqueItems": True,
+                        "items": {"type": "string", "enum": list(group_ids)},
+                    },
+                },
+                "required": ["text", "evidence_ids"],
+                "additionalProperties": False,
+            }
+            for group, group_ids in required_id_groups.items()
+        }
+        return {
+            "type": "object",
+            "properties": {
+                "sides": {
+                    "type": "object",
+                    "properties": side_schema_properties,
+                    "required": list(required_id_groups),
+                    "additionalProperties": False,
+                },
+            },
+            "required": ["sides"],
+            "additionalProperties": False,
+        }
+    group_schema_properties = {
+        group: {
+            "type": "object",
+            "properties": {
+                "text": {
+                    "type": "string",
+                    "minLength": 12,
+                    "maxLength": 420,
+                },
+                "evidence_ids": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": min(5, max(1, len(group_ids))),
+                    "uniqueItems": True,
+                    "items": {
+                        "type": "string",
+                        "enum": list(group_ids),
+                    },
+                },
+            },
+            "required": ["text", "evidence_ids"],
+            "additionalProperties": False,
+        }
+        for group, group_ids in required_id_groups.items()
+    }
+    return {
+        "type": "object",
+        "properties": {
+            "groups": {
+                "type": "object",
+                "properties": group_schema_properties,
+                "required": list(required_id_groups),
+                "additionalProperties": False,
+            }
+        },
+        "required": ["groups"],
+        "additionalProperties": False,
+    }
 
 
 _ENTITY_IDENTITY_HINT_RE = re.compile(
@@ -1155,8 +1828,71 @@ FALLBACK_MESSAGE = "ไม่สามารถเชื่อมต่อกั
 NO_EVIDENCE_MESSAGE = "ไม่พบข้อมูลในเอกสาร"
 
 
-def build_clarification_response(user_query: str) -> str:
+def _locator_candidate_label(candidate, *, include_document: bool) -> str:
+    label = " ".join((candidate.raw_heading or candidate.title or "").split())
+    if not label:
+        kind_labels = {
+            "section": "หมวดที่",
+            "chapter": "บทที่",
+            "article": "ข้อ",
+        }
+        label = f"{kind_labels.get(candidate.kind, candidate.kind)} {candidate.ordinal or ''}".strip()
+    if len(label) > 120:
+        label = label[:117].rstrip() + "..."
+    if include_document:
+        document = candidate.document_name or candidate.document_id
+        label = f"{label} ในไฟล์ {document}"
+    return label
+
+
+def _locator_clarification_candidates(locator_plan: LocatorPlan | None) -> list[str]:
+    if locator_plan is None:
+        return []
+    candidates = [
+        candidate
+        for resolution in locator_plan.resolutions
+        if resolution.status is LocatorResolutionStatus.AMBIGUOUS
+        for candidate in resolution.candidates
+    ]
+    if not candidates:
+        return []
+    include_document = len({candidate.document_id for candidate in candidates}) > 1
+    labels: list[str] = []
+    seen: set[tuple[str, str]] = set()
+    for candidate in candidates:
+        label = _locator_candidate_label(
+            candidate,
+            include_document=include_document,
+        )
+        key = (candidate.document_id, label.casefold())
+        if key in seen:
+            continue
+        seen.add(key)
+        labels.append(label)
+    return labels
+
+
+def build_clarification_response(
+    user_query: str,
+    *,
+    locator_plan: LocatorPlan | None = None,
+    max_candidates: int = 5,
+) -> str:
     """Return a deterministic, scope-specific clarification question."""
+
+    candidate_labels = _locator_clarification_candidates(locator_plan)
+    if candidate_labels:
+        visible = candidate_labels[: max(1, max_candidates)]
+        quoted = [f'“{label}”' for label in visible]
+        if len(candidate_labels) == 2:
+            return f"คุณหมายถึง {quoted[0]} หรือ {quoted[1]} ครับ?"
+        options = ", ".join(quoted[:-1]) + f" หรือ {quoted[-1]}"
+        if len(candidate_labels) > len(visible):
+            return (
+                f"พบ {len(candidate_labels)} ตำแหน่งที่เป็นไปได้ เช่น {options} "
+                "กรุณาระบุหัวข้อหรือชื่อเอกสารที่ต้องการครับ?"
+            )
+        return f"คุณหมายถึง {options} ครับ?"
 
     normalized = " ".join((user_query or "").split()).casefold()
     if "อนุมัติ" in normalized:
@@ -1206,7 +1942,11 @@ def normalize_grounded_refusal(response: str) -> str:
 # ═══════════════════════════════════════════════════════════════════
 
 
-def assemble_context(retrieved_contexts: List[str]) -> str:
+def assemble_context(
+    retrieved_contexts: List[str],
+    *,
+    max_chars: int | None = None,
+) -> str:
     """Concatenate parent chunks into a clean context block for the prompt.
 
     Each chunk is separated by a numbered divider for clarity.
@@ -1219,17 +1959,19 @@ def assemble_context(retrieved_contexts: List[str]) -> str:
         A formatted context string ready for injection into the prompt.
         Returns empty string if no valid contexts are provided.
     """
-    # Filter out empty/whitespace chunks
-    valid = [c.strip() for c in retrieved_contexts if c and c.strip()]
-
-    if not valid:
-        return ""
-
-    sections: List[str] = []
-    for i, text in enumerate(valid, start=1):
-        sections.append(f"[เอกสารอ้างอิง {i}]\n{text}")
-
-    return "\n\n".join(sections)
+    budget = 32_000 if max_chars is None else max(0, int(max_chars))
+    assembly = assemble_context_with_budget(
+        retrieved_contexts,
+        max_chars=budget,
+    )
+    if not assembly.fits:
+        logger.warning(
+            "Rejecting over-budget generation context required_chars=%d "
+            "max_chars=%d; no source unit was truncated.",
+            assembly.required_chars,
+            assembly.max_chars,
+        )
+    return assembly.text
 
 
 def _extract_heading(chunk: str) -> str:
@@ -1274,6 +2016,524 @@ def _build_user_message(query: str, context: str, topics_mode: bool = False) -> 
         )
 
 
+@dataclass(frozen=True, slots=True)
+class _GroundedIntermediate:
+    """One generated statement with provenance to original parent sources."""
+
+    text: str
+    source_indices: tuple[int, ...]
+
+
+_RENDERED_CITATION_RE = re.compile(r"\[(\d+)\]")
+
+
+def _bounded_source_parts(text: str, *, max_chars: int) -> list[str]:
+    """Split source text in order without dropping content.
+
+    Paragraphs and lines are preferred.  An exceptionally long line is split
+    at whitespace, which affects only the model window; citation ownership and
+    canonical source offsets remain on the original structural slice.
+    """
+
+    limit = max(256, int(max_chars))
+    logical_parts = [part for part in re.split(r"(?<=\n)\s*", text or "") if part]
+    if not logical_parts and text:
+        logical_parts = [text]
+    bounded: list[str] = []
+    for part in logical_parts:
+        remainder = part.strip()
+        while len(remainder) > limit:
+            split_at = remainder.rfind(" ", 0, limit + 1)
+            if split_at < limit // 2:
+                split_at = limit
+            bounded.append(remainder[:split_at].strip())
+            remainder = remainder[split_at:].strip()
+        if remainder:
+            bounded.append(remainder)
+    return bounded
+
+
+def _partition_structural_scope(
+    scope_id: str,
+    indexed_sources: Sequence[tuple[int, str]],
+    *,
+    max_chars: int,
+) -> list[tuple[str, tuple[tuple[int, str], ...]]]:
+    """Partition one canonical scope into complete, ordered map windows."""
+
+    windows: list[tuple[str, tuple[tuple[int, str], ...]]] = []
+    current: list[tuple[int, str]] = []
+    current_chars = 0
+    for source_index, source_text in indexed_sources:
+        for part in _bounded_source_parts(source_text, max_chars=max_chars):
+            separator_chars = 2 if current else 0
+            if current and current_chars + separator_chars + len(part) > max_chars:
+                windows.append((f"{scope_id}:window:{len(windows) + 1}", tuple(current)))
+                current = []
+                current_chars = 0
+                separator_chars = 0
+            current.append((source_index, part))
+            current_chars += separator_chars + len(part)
+    if current:
+        windows.append((f"{scope_id}:window:{len(windows) + 1}", tuple(current)))
+    return windows
+
+
+def _rendered_intermediates(answer: str) -> list[_GroundedIntermediate]:
+    intermediates: list[_GroundedIntermediate] = []
+    for raw_line in (answer or "").splitlines():
+        line = raw_line.strip()
+        if not line.startswith("-"):
+            continue
+        source_indices = tuple(
+            dict.fromkeys(int(value) for value in _RENDERED_CITATION_RE.findall(line))
+        )
+        text = _RENDERED_CITATION_RE.sub("", line[1:]).strip()
+        if text and source_indices:
+            intermediates.append(
+                _GroundedIntermediate(text=text, source_indices=source_indices)
+            )
+    return intermediates
+
+
+async def _post_ollama_json(
+    *,
+    base_url: str,
+    timeout: float,
+    payload: dict,
+    purpose: str,
+) -> str | None:
+    """Execute one bounded local Ollama JSON request."""
+
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            response = await client.post(f"{base_url}/api/chat", json=payload)
+            response.raise_for_status()
+        data = response.json()
+        raw = str(data.get("message", {}).get("content", "") or "").strip()
+        return re.sub(r"<think>[\s\S]*?</think>\s*", "", raw).strip() or None
+    except Exception as exc:
+        logger.error("Structural %s generation failed: %s", purpose, exc)
+        return None
+
+
+def _structural_catalog_user_message(
+    user_query: str,
+    catalog_text: str,
+    groups: dict[str, tuple[str, ...]],
+    *,
+    operation: str,
+) -> str:
+    message = _build_summary_user_message(user_query, catalog_text)
+    message += (
+        "\n\n[Coverage requirement]\n"
+        "Return every required group object and cite at least one Evidence ID "
+        f"from that same group: {', '.join(groups)}"
+    )
+    if operation == "compare":
+        message += (
+            "\nEach side must use only its own L group. The system will join "
+            "the independently grounded sides into one comparison."
+        )
+    return message
+
+
+async def _generate_structural_catalog_answer(
+    *,
+    user_query: str,
+    operation: str,
+    prompt: str,
+    catalog_text: str,
+    catalog: dict[str, tuple[int, str]],
+    groups: dict[str, tuple[str, ...]],
+    target_model: str,
+    base_url: str,
+    timeout: float,
+) -> str | None:
+    payload = {
+        "model": target_model,
+        "messages": [
+            {"role": "system", "content": prompt},
+            {
+                "role": "user",
+                "content": _structural_catalog_user_message(
+                    user_query,
+                    catalog_text,
+                    groups,
+                    operation=operation,
+                ),
+            },
+        ],
+        "stream": False,
+        "think": False,
+        "options": {
+            "temperature": 0.0,
+            "num_predict": 768 if operation == "compare" else 1024,
+        },
+        "keep_alive": "4h",
+        "format": _structural_synthesis_schema(
+            catalog,
+            groups,
+            operation=operation,
+        ),
+    }
+    raw = await _post_ollama_json(
+        base_url=base_url,
+        timeout=timeout,
+        payload=payload,
+        purpose="scope",
+    )
+    if raw is None:
+        return None
+    return _render_structural_synthesis(
+        raw,
+        catalog,
+        user_query=user_query,
+        operation=operation,
+        required_id_groups=groups,
+    )
+
+
+async def _reduce_grounded_intermediates(
+    intermediates: Sequence[_GroundedIntermediate],
+    *,
+    user_query: str,
+    target_model: str,
+    base_url: str,
+    timeout: float,
+) -> _GroundedIntermediate | None:
+    """Reduce a bounded batch while requiring every input to be represented."""
+
+    if not intermediates:
+        return None
+    if len(intermediates) == 1:
+        return intermediates[0]
+    evidence_ids = [f"I{index}" for index in range(1, len(intermediates) + 1)]
+    evidence_text = "\n".join(
+        f"{evidence_id} | {item.text}"
+        for evidence_id, item in zip(evidence_ids, intermediates)
+    )
+    schema = {
+        "type": "object",
+        "properties": {
+            "text": {"type": "string", "minLength": 12, "maxLength": 420},
+            "evidence_ids": {
+                "type": "array",
+                "minItems": len(evidence_ids),
+                "maxItems": len(evidence_ids),
+                "uniqueItems": True,
+                "items": {"type": "string", "enum": evidence_ids},
+            },
+        },
+        "required": ["text", "evidence_ids"],
+        "additionalProperties": False,
+    }
+    payload = {
+        "model": target_model,
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "Synthesize only the supplied grounded intermediate evidence. "
+                    "Represent every Evidence ID, preserve material numbers, "
+                    "deadlines, restrictions, exceptions, and identifiers, and "
+                    "return only the required JSON object."
+                ),
+            },
+            {
+                "role": "user",
+                "content": (
+                    f"[Question]\n{user_query}\n\n"
+                    f"[Grounded intermediates]\n{evidence_text}"
+                ),
+            },
+        ],
+        "stream": False,
+        "think": False,
+        "options": {"temperature": 0.0, "num_predict": 512},
+        "keep_alive": "4h",
+        "format": schema,
+    }
+    raw = await _post_ollama_json(
+        base_url=base_url,
+        timeout=timeout,
+        payload=payload,
+        purpose="hierarchical-reduce",
+    )
+    if raw is None:
+        return None
+    try:
+        decoded = json.loads(raw)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return None
+    text_value = decoded.get("text") if isinstance(decoded, dict) else None
+    selected_ids = decoded.get("evidence_ids") if isinstance(decoded, dict) else None
+    if not isinstance(text_value, str) or not isinstance(selected_ids, list):
+        return None
+    if set(selected_ids) != set(evidence_ids) or len(selected_ids) != len(evidence_ids):
+        return None
+    claim = " ".join(text_value.split()).strip(" \t-*•·●▪◦")
+    if not (12 <= len(claim) <= 420):
+        return None
+    if not assess_answer_coherence(claim, operation="summarize"):
+        return None
+    if not validate_synthesized_claim_support(
+        claim,
+        [item.text for item in intermediates],
+    ):
+        return None
+    return _GroundedIntermediate(
+        text=claim,
+        source_indices=tuple(
+            sorted(
+                {
+                    source_index
+                    for item in intermediates
+                    for source_index in item.source_indices
+                }
+            )
+        ),
+    )
+
+
+async def _collapse_intermediates(
+    intermediates: Sequence[_GroundedIntermediate],
+    *,
+    target_count: int,
+    fan_in: int,
+    user_query: str,
+    target_model: str,
+    base_url: str,
+    timeout: float,
+) -> list[_GroundedIntermediate] | None:
+    current = list(intermediates)
+    while len(current) > max(1, target_count):
+        reduced: list[_GroundedIntermediate] = []
+        for start in range(0, len(current), fan_in):
+            item = await _reduce_grounded_intermediates(
+                current[start : start + fan_in],
+                user_query=user_query,
+                target_model=target_model,
+                base_url=base_url,
+                timeout=timeout,
+            )
+            if item is None:
+                return None
+            reduced.append(item)
+        current = reduced
+    return current
+
+
+async def _compare_grounded_intermediates(
+    sides: Sequence[_GroundedIntermediate],
+    *,
+    user_query: str,
+    target_model: str,
+    base_url: str,
+    timeout: float,
+) -> str | None:
+    if len(sides) < 2:
+        return None
+    side_keys = [f"L{index}" for index in range(1, len(sides) + 1)]
+    schema = {
+        "type": "object",
+        "properties": {
+            "sides": {
+                "type": "object",
+                "properties": {
+                    key: {
+                        "type": "object",
+                        "properties": {
+                            "text": {
+                                "type": "string",
+                                "minLength": 12,
+                                "maxLength": 240,
+                            },
+                            "evidence_ids": {
+                                "type": "array",
+                                "minItems": 1,
+                                "maxItems": 1,
+                                "items": {"type": "string", "enum": [key]},
+                            },
+                        },
+                        "required": ["text", "evidence_ids"],
+                        "additionalProperties": False,
+                    }
+                    for key in side_keys
+                },
+                "required": side_keys,
+                "additionalProperties": False,
+            }
+        },
+        "required": ["sides"],
+        "additionalProperties": False,
+    }
+    evidence_text = "\n".join(
+        f"{key} | {side.text}" for key, side in zip(side_keys, sides)
+    )
+    payload = {
+        "model": target_model,
+        "messages": [
+            {"role": "system", "content": _structural_synthesis_prompt("compare")},
+            {
+                "role": "user",
+                "content": f"[Question]\n{user_query}\n\n[Evidence]\n{evidence_text}",
+            },
+        ],
+        "stream": False,
+        "think": False,
+        "options": {"temperature": 0.0, "num_predict": 768},
+        "keep_alive": "4h",
+        "format": schema,
+    }
+    raw = await _post_ollama_json(
+        base_url=base_url,
+        timeout=timeout,
+        payload=payload,
+        purpose="hierarchical-compare",
+    )
+    if raw is None:
+        return None
+    try:
+        decoded = json.loads(raw)
+        raw_sides = decoded["sides"]
+    except (TypeError, ValueError, KeyError, json.JSONDecodeError):
+        return None
+    rendered: list[str] = []
+    citations: set[int] = set()
+    for key, side in zip(side_keys, sides):
+        value = raw_sides.get(key) if isinstance(raw_sides, dict) else None
+        if not isinstance(value, dict) or value.get("evidence_ids") != [key]:
+            return None
+        claim = " ".join(str(value.get("text", "")).split()).strip()
+        if not (12 <= len(claim) <= 240):
+            return None
+        if not validate_synthesized_claim_support(claim, [side.text]):
+            return None
+        rendered.append(claim)
+        citations.update(side.source_indices)
+    connector = " ขณะที่" if _contains_thai(user_query) else "; whereas "
+    citation_text = " ".join(f"[{index}]" for index in sorted(citations))
+    return f"- {connector.join(rendered)} {citation_text}"
+
+
+async def _generate_long_structural_answer(
+    *,
+    user_query: str,
+    operation: str,
+    prompt: str,
+    scope_sources: Sequence[tuple[str, Sequence[tuple[int, str]]]],
+    target_model: str,
+    base_url: str,
+    timeout: float,
+    window_chars: int,
+    fan_in: int,
+) -> str | None:
+    """Map every canonical window, then reduce grounded intermediates."""
+
+    mapped_by_scope: list[list[_GroundedIntermediate]] = []
+    for scope_id, indexed_sources in scope_sources:
+        scope_items: list[_GroundedIntermediate] = []
+        windows = _partition_structural_scope(
+            scope_id,
+            indexed_sources,
+            max_chars=window_chars,
+        )
+        if not windows:
+            return None
+        for window_id, window_sources in windows:
+            catalog_text, catalog, groups = build_structural_scope_evidence_catalog(
+                ((window_id, window_sources),)
+            )
+            if not catalog:
+                return None
+            answer = await _generate_structural_catalog_answer(
+                user_query=user_query,
+                operation=("summarize" if operation == "compare" else operation),
+                prompt=(
+                    _structural_synthesis_prompt("summarize")
+                    if operation == "compare"
+                    else prompt
+                ),
+                catalog_text=catalog_text,
+                catalog=catalog,
+                groups=groups,
+                target_model=target_model,
+                base_url=base_url,
+                timeout=timeout,
+            )
+            if answer is None:
+                return None
+            window_items = _rendered_intermediates(answer)
+            if not window_items:
+                return None
+            collapsed_window = await _collapse_intermediates(
+                window_items,
+                target_count=1,
+                fan_in=fan_in,
+                user_query=user_query,
+                target_model=target_model,
+                base_url=base_url,
+                timeout=timeout,
+            )
+            if not collapsed_window:
+                return None
+            scope_items.append(collapsed_window[0])
+        mapped_by_scope.append(scope_items)
+
+    if operation == "compare":
+        collapsed_sides: list[_GroundedIntermediate] = []
+        for scope_items in mapped_by_scope:
+            collapsed = await _collapse_intermediates(
+                scope_items,
+                target_count=1,
+                fan_in=fan_in,
+                user_query=user_query,
+                target_model=target_model,
+                base_url=base_url,
+                timeout=timeout,
+            )
+            if not collapsed:
+                return None
+            collapsed_sides.append(collapsed[0])
+        return await _compare_grounded_intermediates(
+            collapsed_sides,
+            user_query=user_query,
+            target_model=target_model,
+            base_url=base_url,
+            timeout=timeout,
+        )
+
+    all_items = [item for scope_items in mapped_by_scope for item in scope_items]
+    final_target_count = (
+        1
+        if len(all_items) <= fan_in
+        else min(12, (len(all_items) + fan_in - 1) // fan_in)
+    )
+    collapsed = await _collapse_intermediates(
+        all_items,
+        target_count=final_target_count,
+        fan_in=fan_in,
+        user_query=user_query,
+        target_model=target_model,
+        base_url=base_url,
+        timeout=timeout,
+    )
+    if not collapsed:
+        return None
+    lines = [
+        f"- {item.text} "
+        + " ".join(f"[{index}]" for index in item.source_indices)
+        for item in collapsed
+    ]
+    if operation == "summarize":
+        lines.insert(
+            0,
+            "สรุปสาระสำคัญ:" if _contains_thai(user_query) else "Key points:",
+        )
+    return "\n".join(lines)
+
+
 # ═══════════════════════════════════════════════════════════════════
 # LLM Generation
 # ═══════════════════════════════════════════════════════════════════
@@ -1283,6 +2543,7 @@ async def generate_response(
     user_query: str,
     retrieved_contexts: List[str],
     *,
+    retrieved_sources: Sequence[RetrievedParentChunk] | None = None,
     model: Optional[str] = None,
     temperature: float = 0.1,
     ollama_base_url: Optional[str] = None,
@@ -1291,6 +2552,7 @@ async def generate_response(
     query_intent: QueryIntent | str | None = None,
     answer_contract: AnswerContract | str | None = None,
     answer_spec: AnswerSpecification | None = None,
+    context_max_chars: int | None = None,
 ) -> str:
     """Generate a grounded response using a local Ollama LLM.
 
@@ -1320,17 +2582,58 @@ async def generate_response(
         logger.info("Skipping LLM generation due to clarification contract.")
         return build_clarification_response(user_query)
 
+    intent = _coerce_query_intent(query_intent, user_query)
+    canonical_scope_sources = resolved_structural_scope_sources(
+        retrieved_contexts,
+        retrieved_sources,
+    )
+    structural_selection_mode = (
+        spec.operation.casefold() in {"summarize", "explain", "compare", "analyze"}
+        and (
+            bool(canonical_scope_sources)
+            or (
+                intent in {QueryIntent.SECTION_LOOKUP, QueryIntent.COMPARISON}
+                and bool(extract_query_locators(user_query))
+            )
+        )
+    )
+    structural_synthesis_mode = (
+        structural_selection_mode
+        and spec.operation.casefold() in {"summarize", "compare", "analyze"}
+    )
+    if (
+        is_literal_answer_spec(spec)
+        and canonical_scope_sources
+    ):
+        scoped_texts = [
+            text
+            for _scope_id, indexed_sources in canonical_scope_sources
+            for _source_index, text in indexed_sources
+        ]
+        section_answer = build_section_lookup_response(user_query, scoped_texts)
+        if section_answer is None:
+            section_answer = build_paginated_section_lookup_response(
+                user_query,
+                scoped_texts,
+            )
+        if section_answer is not None:
+            logger.info("Using canonical deterministic section extraction response.")
+            return section_answer
+
     generation_contexts = (
         _focus_record_contexts(user_query, retrieved_contexts, spec)
         if record_mode
         else retrieved_contexts
     )
-    context = assemble_context(generation_contexts)
-    if not context:
+    context = assemble_context(
+        generation_contexts,
+        max_chars=context_max_chars,
+    )
+    if not context and not (
+        structural_selection_mode and canonical_scope_sources
+    ):
         logger.info("Skipping LLM generation because no document evidence survived.")
         return NO_EVIDENCE_MESSAGE
-
-    intent = _coerce_query_intent(query_intent, user_query)
     if intent is QueryIntent.DOCUMENT_OUTLINE:
         structural_answer = _build_structural_outline_response(
             user_query,
@@ -1347,7 +2650,7 @@ async def generate_response(
         )
         return NO_EVIDENCE_MESSAGE
 
-    if intent is QueryIntent.SECTION_LOOKUP:
+    if intent is QueryIntent.SECTION_LOOKUP and is_literal_answer_spec(spec):
         section_answer = build_section_lookup_response(
             user_query,
             retrieved_contexts,
@@ -1359,19 +2662,10 @@ async def generate_response(
             "No reliable bounded structure survived; using grounded LLM fallback."
         )
 
-    if intent is QueryIntent.COMPARISON:
-        comparison_answer = _build_deterministic_comparison_response(
-            user_query,
-            retrieved_contexts,
-        )
-        if comparison_answer is not None:
-            logger.info("Using deterministic same-source comparison response.")
-            return comparison_answer
-
     extractive_answer = (
-        None
-        if intent is QueryIntent.DOCUMENT_SUMMARY
-        else build_identifier_lookup_response(user_query, retrieved_contexts)
+        build_identifier_lookup_response(user_query, retrieved_contexts)
+        if is_literal_answer_spec(spec)
+        else None
     )
     if extractive_answer is not None:
         logger.info("Using deterministic identifier lookup response.")
@@ -1381,8 +2675,17 @@ async def generate_response(
     target_model = model or settings.llm_model
     base_url = ollama_base_url or settings.ollama_base_url
 
-    prompt = _prompt_for_intent(intent, system_prompt)
+    prompt = _prompt_for_intent(
+        intent,
+        system_prompt,
+        spec,
+        structural_evidence_selector=structural_selection_mode,
+        structural_synthesis_operation=(
+            spec.operation.casefold() if structural_synthesis_mode else None
+        ),
+    )
     summary_catalog: dict[str, tuple[int, str]] = {}
+    structural_evidence_groups: dict[str, tuple[str, ...]] = {}
     entity_catalog: dict[str, tuple[int, str]] = {}
     entity_fallback_ids: list[str] = []
     if record_mode:
@@ -1416,6 +2719,120 @@ async def generate_response(
             user_query,
             summary_catalog_text,
         )
+    elif structural_selection_mode:
+        if canonical_scope_sources:
+            (
+                summary_catalog_text,
+                summary_catalog,
+                structural_evidence_groups,
+            ) = build_structural_scope_evidence_catalog(canonical_scope_sources)
+        else:
+            (
+                summary_catalog_text,
+                summary_catalog,
+                structural_evidence_groups,
+            ) = build_section_summary_evidence_catalog(
+                user_query,
+                retrieved_contexts,
+            )
+        if not summary_catalog:
+            logger.info(
+                "No source-owned structural evidence units survived for summary."
+            )
+            return NO_EVIDENCE_MESSAGE
+        if structural_synthesis_mode:
+            structural_budget = max(
+                1,
+                int(
+                    context_max_chars
+                    if context_max_chars is not None
+                    else settings.rag_context_max_chars
+                ),
+            )
+            canonical_chars = sum(
+                len(text)
+                for _scope_id, sources in canonical_scope_sources
+                for _source_index, text in sources
+            )
+            requires_multi_pass = bool(canonical_scope_sources) and (
+                canonical_chars > structural_budget
+                or len(summary_catalog_text) > structural_budget
+            )
+            if requires_multi_pass:
+                configured_window = getattr(
+                    settings,
+                    "rag_structural_generation_window_chars",
+                    12_000,
+                )
+                if not isinstance(configured_window, int):
+                    configured_window = 12_000
+                configured_fan_in = getattr(
+                    settings,
+                    "rag_structural_synthesis_fan_in",
+                    4,
+                )
+                if not isinstance(configured_fan_in, int):
+                    configured_fan_in = 4
+                window_chars = max(
+                    256,
+                    min(configured_window, max(256, int(structural_budget * 0.60))),
+                )
+                logger.info(
+                    "Structural scope requires hierarchical generation "
+                    "(chars=%d, budget=%d, window=%d).",
+                    canonical_chars,
+                    structural_budget,
+                    window_chars,
+                )
+                generated = await _generate_long_structural_answer(
+                    user_query=user_query,
+                    operation=spec.operation.casefold(),
+                    prompt=prompt,
+                    scope_sources=canonical_scope_sources,
+                    target_model=target_model,
+                    base_url=base_url,
+                    timeout=timeout,
+                    window_chars=window_chars,
+                    fan_in=max(2, min(8, configured_fan_in)),
+                )
+            else:
+                generated = await _generate_structural_catalog_answer(
+                    user_query=user_query,
+                    operation=spec.operation.casefold(),
+                    prompt=prompt,
+                    catalog_text=summary_catalog_text,
+                    catalog=summary_catalog,
+                    groups=structural_evidence_groups,
+                    target_model=target_model,
+                    base_url=base_url,
+                    timeout=timeout,
+                )
+            if generated is None:
+                logger.warning(
+                    "Structural generation failed validation (model=%s).",
+                    target_model,
+                )
+                return NO_EVIDENCE_MESSAGE
+            return generated
+        user_message = _build_summary_user_message(
+            user_query,
+            summary_catalog_text,
+        )
+        user_message += (
+            "\n\n[Coverage requirement]\n"
+            + (
+                "Across all items, reference at least one Evidence ID "
+                if structural_synthesis_mode
+                else "Select at least one Evidence ID "
+            )
+            + f"from every group: {', '.join(structural_evidence_groups)}"
+        )
+        if structural_synthesis_mode and spec.operation.casefold() == "compare":
+            user_message += (
+                "\nThe single comparison item MUST cite at least one Evidence ID "
+                "from every listed L group and its text MUST explicitly state the "
+                "difference or relationship between those groups."
+            )
     else:
         user_message = _build_user_message(user_query, context)
     output_budget = (
@@ -1427,6 +2844,9 @@ async def generate_response(
         if intent is QueryIntent.DOCUMENT_SUMMARY
         else 768
         if intent is QueryIntent.COMPARISON
+        else 1024
+        if spec.operation.casefold() == "summarize"
+        and intent is QueryIntent.SECTION_LOOKUP
         else 640
         if intent is QueryIntent.SECTION_LOOKUP
         else 512
@@ -1447,6 +2867,7 @@ async def generate_response(
             "temperature": (
                 0.0
                 if intent is QueryIntent.DOCUMENT_SUMMARY
+                or spec.operation.casefold() == "summarize"
                 or contract is AnswerContract.ENTITY_OVERVIEW
                 or record_mode
                 else temperature
@@ -1455,8 +2876,15 @@ async def generate_response(
         },
         "keep_alive": "4h",
     }
-    if (
+    if structural_synthesis_mode:
+        payload["format"] = _structural_synthesis_schema(
+            summary_catalog,
+            structural_evidence_groups,
+            operation=spec.operation.casefold(),
+        )
+    elif (
         intent is QueryIntent.DOCUMENT_SUMMARY
+        or structural_selection_mode
         or contract is AnswerContract.ENTITY_OVERVIEW
         or record_mode
     ):
@@ -1548,6 +2976,35 @@ async def generate_response(
                 )
                 return NO_EVIDENCE_MESSAGE
             assistant_message = rendered_summary
+        elif structural_selection_mode:
+            rendered_summary = (
+                _render_structural_synthesis(
+                    assistant_message,
+                    summary_catalog,
+                    user_query=user_query,
+                    operation=spec.operation.casefold(),
+                    required_id_groups=structural_evidence_groups,
+                )
+                if structural_synthesis_mode
+                else _render_summary_selection(
+                    assistant_message,
+                    summary_catalog,
+                    user_query=user_query,
+                    max_items=None,
+                    max_response_chars=8_000,
+                    required_id_groups=structural_evidence_groups,
+                    max_items_per_group=1,
+                    include_heading=False,
+                )
+            )
+            if rendered_summary is None:
+                logger.warning(
+                    "Ollama returned no valid structural summary evidence IDs "
+                    "(model=%s)",
+                    target_model,
+                )
+                return NO_EVIDENCE_MESSAGE
+            assistant_message = rendered_summary
         else:
             assistant_message = normalize_grounded_refusal(assistant_message)
 
@@ -1629,6 +3086,7 @@ async def generate_response_stream(
     user_query: str,
     retrieved_contexts: List[str],
     *,
+    retrieved_sources: Sequence[RetrievedParentChunk] | None = None,
     model: Optional[str] = None,
     temperature: float = 0.1,
     ollama_base_url: Optional[str] = None,
@@ -1637,6 +3095,7 @@ async def generate_response_stream(
     query_intent: QueryIntent | str | None = None,
     answer_contract: AnswerContract | str | None = None,
     answer_spec: AnswerSpecification | None = None,
+    context_max_chars: int | None = None,
 ) -> AsyncIterator[str]:
     """Stream tokens from Ollama as they are generated.
 
@@ -1655,18 +3114,80 @@ async def generate_response_stream(
         yield build_clarification_response(user_query)
         return
 
+    intent = _coerce_query_intent(query_intent, user_query)
+    canonical_scope_sources = resolved_structural_scope_sources(
+        retrieved_contexts,
+        retrieved_sources,
+    )
+    structural_selection_mode = (
+        spec.operation.casefold() in {"summarize", "explain", "compare", "analyze"}
+        and (
+            bool(canonical_scope_sources)
+            or (
+                intent in {QueryIntent.SECTION_LOOKUP, QueryIntent.COMPARISON}
+                and bool(extract_query_locators(user_query))
+            )
+        )
+    )
+    structural_synthesis_mode = (
+        structural_selection_mode
+        and spec.operation.casefold() in {"summarize", "compare", "analyze"}
+    )
+    if (
+        is_literal_answer_spec(spec)
+        and canonical_scope_sources
+    ):
+        yield await generate_response(
+            user_query=user_query,
+            retrieved_contexts=retrieved_contexts,
+            retrieved_sources=retrieved_sources,
+            model=model,
+            temperature=temperature,
+            ollama_base_url=ollama_base_url,
+            timeout=timeout,
+            system_prompt=system_prompt,
+            query_intent=intent,
+            answer_contract=contract,
+            answer_spec=spec,
+            context_max_chars=context_max_chars,
+        )
+        return
+
+    # Production buffers structural responses until validation completes, so
+    # canonical structural synthesis can share the non-streaming map/reduce
+    # implementation and never expose an unvalidated partial answer.
+    if structural_synthesis_mode and canonical_scope_sources:
+        yield await generate_response(
+            user_query=user_query,
+            retrieved_contexts=retrieved_contexts,
+            retrieved_sources=retrieved_sources,
+            model=model,
+            temperature=temperature,
+            ollama_base_url=ollama_base_url,
+            timeout=timeout,
+            system_prompt=system_prompt,
+            query_intent=intent,
+            answer_contract=contract,
+            answer_spec=spec,
+            context_max_chars=context_max_chars,
+        )
+        return
+
     generation_contexts = (
         _focus_record_contexts(user_query, retrieved_contexts, spec)
         if record_mode
         else retrieved_contexts
     )
-    context = assemble_context(generation_contexts)
-    if not context:
+    context = assemble_context(
+        generation_contexts,
+        max_chars=context_max_chars,
+    )
+    if not context and not (
+        structural_selection_mode and canonical_scope_sources
+    ):
         logger.info("Skipping streaming LLM because no document evidence survived.")
         yield NO_EVIDENCE_MESSAGE
         return
-
-    intent = _coerce_query_intent(query_intent, user_query)
     if intent is QueryIntent.DOCUMENT_OUTLINE:
         structural_answer = _build_structural_outline_response(
             user_query,
@@ -1686,7 +3207,7 @@ async def generate_response_stream(
         yield NO_EVIDENCE_MESSAGE
         return
 
-    if intent is QueryIntent.SECTION_LOOKUP:
+    if intent is QueryIntent.SECTION_LOOKUP and is_literal_answer_spec(spec):
         section_answer = build_section_lookup_response(
             user_query,
             retrieved_contexts,
@@ -1700,22 +3221,10 @@ async def generate_response_stream(
             "LLM fallback."
         )
 
-    if intent is QueryIntent.COMPARISON:
-        comparison_answer = _build_deterministic_comparison_response(
-            user_query,
-            retrieved_contexts,
-        )
-        if comparison_answer is not None:
-            logger.info(
-                "Using deterministic streaming same-source comparison response."
-            )
-            yield comparison_answer
-            return
-
     extractive_answer = (
-        None
-        if intent is QueryIntent.DOCUMENT_SUMMARY
-        else build_identifier_lookup_response(user_query, retrieved_contexts)
+        build_identifier_lookup_response(user_query, retrieved_contexts)
+        if is_literal_answer_spec(spec)
+        else None
     )
     if extractive_answer is not None:
         logger.info("Using deterministic streaming identifier lookup response.")
@@ -1726,8 +3235,17 @@ async def generate_response_stream(
     target_model = model or settings.llm_model
     base_url = ollama_base_url or settings.ollama_base_url
 
-    prompt = _prompt_for_intent(intent, system_prompt)
+    prompt = _prompt_for_intent(
+        intent,
+        system_prompt,
+        spec,
+        structural_evidence_selector=structural_selection_mode,
+        structural_synthesis_operation=(
+            spec.operation.casefold() if structural_synthesis_mode else None
+        ),
+    )
     summary_catalog: dict[str, tuple[int, str]] = {}
+    structural_evidence_groups: dict[str, tuple[str, ...]] = {}
     entity_catalog: dict[str, tuple[int, str]] = {}
     entity_fallback_ids: list[str] = []
     if record_mode:
@@ -1763,6 +3281,47 @@ async def generate_response_stream(
             user_query,
             summary_catalog_text,
         )
+    elif structural_selection_mode:
+        if canonical_scope_sources:
+            (
+                summary_catalog_text,
+                summary_catalog,
+                structural_evidence_groups,
+            ) = build_structural_scope_evidence_catalog(canonical_scope_sources)
+        else:
+            (
+                summary_catalog_text,
+                summary_catalog,
+                structural_evidence_groups,
+            ) = build_section_summary_evidence_catalog(
+                user_query,
+                retrieved_contexts,
+            )
+        if not summary_catalog:
+            logger.info(
+                "No source-owned streaming structural evidence units survived."
+            )
+            yield NO_EVIDENCE_MESSAGE
+            return
+        user_message = _build_summary_user_message(
+            user_query,
+            summary_catalog_text,
+        )
+        user_message += (
+            "\n\n[Coverage requirement]\n"
+            + (
+                "Across all items, reference at least one Evidence ID "
+                if structural_synthesis_mode
+                else "Select at least one Evidence ID "
+            )
+            + f"from every group: {', '.join(structural_evidence_groups)}"
+        )
+        if structural_synthesis_mode and spec.operation.casefold() == "compare":
+            user_message += (
+                "\nThe single comparison item MUST cite at least one Evidence ID "
+                "from every listed L group and its text MUST explicitly state the "
+                "difference or relationship between those groups."
+            )
     else:
         user_message = _build_user_message(user_query, context)
     output_budget = (
@@ -1774,6 +3333,9 @@ async def generate_response_stream(
         if intent is QueryIntent.DOCUMENT_SUMMARY
         else 768
         if intent is QueryIntent.COMPARISON
+        else 1024
+        if spec.operation.casefold() == "summarize"
+        and intent is QueryIntent.SECTION_LOOKUP
         else 640
         if intent is QueryIntent.SECTION_LOOKUP
         else 512
@@ -1791,6 +3353,7 @@ async def generate_response_stream(
             "temperature": (
                 0.0
                 if intent is QueryIntent.DOCUMENT_SUMMARY
+                or spec.operation.casefold() == "summarize"
                 or contract is AnswerContract.ENTITY_OVERVIEW
                 or record_mode
                 else temperature
@@ -1799,8 +3362,15 @@ async def generate_response_stream(
         },
         "keep_alive": "4h",
     }
-    if (
+    if structural_synthesis_mode:
+        payload["format"] = _structural_synthesis_schema(
+            summary_catalog,
+            structural_evidence_groups,
+            operation=spec.operation.casefold(),
+        )
+    elif (
         intent is QueryIntent.DOCUMENT_SUMMARY
+        or structural_selection_mode
         or contract is AnswerContract.ENTITY_OVERVIEW
         or record_mode
     ):
@@ -1826,6 +3396,7 @@ async def generate_response_stream(
                         token = data.get("message", {}).get("content", "")
                         if (
                             intent is QueryIntent.DOCUMENT_SUMMARY
+                            or structural_selection_mode
                             or contract is AnswerContract.ENTITY_OVERVIEW
                             or record_mode
                         ):
@@ -1890,6 +3461,38 @@ async def generate_response_stream(
                 logger.warning(
                     "Ollama stream returned no valid summary evidence IDs "
                     "(model=%s)",
+                    target_model,
+                )
+                yield NO_EVIDENCE_MESSAGE
+            else:
+                yield rendered_summary
+            return
+
+        if structural_selection_mode:
+            rendered_summary = (
+                _render_structural_synthesis(
+                    "".join(summary_parts),
+                    summary_catalog,
+                    user_query=user_query,
+                    operation=spec.operation.casefold(),
+                    required_id_groups=structural_evidence_groups,
+                )
+                if structural_synthesis_mode
+                else _render_summary_selection(
+                    "".join(summary_parts),
+                    summary_catalog,
+                    user_query=user_query,
+                    max_items=None,
+                    max_response_chars=8_000,
+                    required_id_groups=structural_evidence_groups,
+                    max_items_per_group=1,
+                    include_heading=False,
+                )
+            )
+            if rendered_summary is None:
+                logger.warning(
+                    "Ollama stream returned no valid structural summary evidence "
+                    "IDs (model=%s)",
                     target_model,
                 )
                 yield NO_EVIDENCE_MESSAGE

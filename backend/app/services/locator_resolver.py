@@ -1,0 +1,301 @@
+"""Shadow-mode structural locator resolution against active document parents."""
+
+from __future__ import annotations
+
+from collections import OrderedDict
+from dataclasses import dataclass, replace
+from difflib import SequenceMatcher
+from threading import RLock
+from time import monotonic, perf_counter
+from typing import Sequence
+
+from supabase import AsyncClient
+
+from app.services.vector_search import (
+    RetrievedParentChunk,
+    fetch_active_document_runs,
+    fetch_active_run_parent_chunks,
+)
+from app.utils.document_structure import (
+    DocumentStructureIndex,
+    LocatorMention,
+    LocatorPlan,
+    LocatorResolution,
+    LocatorResolutionStatus,
+    LocatorSpecificity,
+    StructuralAnchor,
+    StructuralScope,
+    build_document_structure_indexes,
+    normalized_heading_key,
+)
+
+
+_STRUCTURE_CACHE_TTL_SECONDS = 300.0
+_STRUCTURE_CACHE_MAX_ENTRIES = 64
+
+
+@dataclass(frozen=True)
+class _CachedStructureIndex:
+    index: DocumentStructureIndex
+    cached_at: float
+
+
+_STRUCTURE_INDEX_CACHE: OrderedDict[
+    tuple[str, str],
+    _CachedStructureIndex,
+] = OrderedDict()
+_STRUCTURE_INDEX_CACHE_LOCK = RLock()
+
+
+def clear_structure_index_cache() -> None:
+    """Clear process-local structural indexes (tests and controlled reloads)."""
+
+    with _STRUCTURE_INDEX_CACHE_LOCK:
+        _STRUCTURE_INDEX_CACHE.clear()
+
+
+def _cached_index(key: tuple[str, str]) -> DocumentStructureIndex | None:
+    now = monotonic()
+    with _STRUCTURE_INDEX_CACHE_LOCK:
+        entry = _STRUCTURE_INDEX_CACHE.get(key)
+        if entry is None:
+            return None
+        if now - entry.cached_at > _STRUCTURE_CACHE_TTL_SECONDS:
+            del _STRUCTURE_INDEX_CACHE[key]
+            return None
+        _STRUCTURE_INDEX_CACHE.move_to_end(key)
+        return entry.index
+
+
+def _store_cached_index(index: DocumentStructureIndex) -> None:
+    key = (index.document_id, index.ingestion_run_id)
+    with _STRUCTURE_INDEX_CACHE_LOCK:
+        # A newly published run naturally invalidates the prior run's index.
+        for existing_key in tuple(_STRUCTURE_INDEX_CACHE):
+            if existing_key[0] == index.document_id and existing_key != key:
+                del _STRUCTURE_INDEX_CACHE[existing_key]
+        _STRUCTURE_INDEX_CACHE[key] = _CachedStructureIndex(index, monotonic())
+        _STRUCTURE_INDEX_CACHE.move_to_end(key)
+        while len(_STRUCTURE_INDEX_CACHE) > _STRUCTURE_CACHE_MAX_ENTRIES:
+            _STRUCTURE_INDEX_CACHE.popitem(last=False)
+
+
+async def load_active_structure_indexes(
+    *,
+    organization_id: str,
+    bot_id: str,
+    supabase: AsyncClient | None = None,
+) -> tuple[tuple[DocumentStructureIndex, ...], tuple[dict[str, object], ...]]:
+    """Load bot-authorized indexes, reading parent rows only on cache misses."""
+
+    documents = await fetch_active_document_runs(
+        organization_id=organization_id,
+        bot_id=bot_id,
+        supabase=supabase,
+    )
+    indexes: list[DocumentStructureIndex] = []
+    metrics: list[dict[str, object]] = []
+    for document in documents:
+        load_started_at = perf_counter()
+        key = (document.document_id, document.ingestion_run_id)
+        index = _cached_index(key)
+        cache_hit = index is not None
+        rows_read = 0
+        if index is None:
+            parents = await fetch_active_run_parent_chunks(
+                document,
+                organization_id=organization_id,
+                retrieval_source="structure_index",
+                supabase=supabase,
+            )
+            rows_read = len(parents)
+            if not parents:
+                continue
+            index = build_document_structure_indexes(parents)[0]
+            _store_cached_index(index)
+        indexes.append(index)
+        metrics.append(
+            {
+                "document_id": document.document_id,
+                "ingestion_run_id": document.ingestion_run_id,
+                "cache_hit": cache_hit,
+                "rows_read": rows_read,
+                "index_build_seconds": 0.0 if cache_hit else index.build_seconds,
+                "load_seconds": perf_counter() - load_started_at,
+                "parent_count": index.parent_count,
+                "anchor_count": len(index.anchors),
+            }
+        )
+    return tuple(indexes), tuple(metrics)
+
+
+def _indexes_from_parents(
+    parents: Sequence[RetrievedParentChunk],
+) -> tuple[DocumentStructureIndex, ...]:
+    return build_document_structure_indexes(parents)
+
+
+def _anchors_from_parents(
+    parents: Sequence[RetrievedParentChunk],
+) -> tuple[StructuralAnchor, ...]:
+    """Compatibility helper backed by the canonical active-run indexes."""
+
+    return tuple(
+        anchor
+        for index in _indexes_from_parents(parents)
+        for anchor in index.anchors
+    )
+
+
+def _scope_by_anchor_id(
+    indexes: Sequence[DocumentStructureIndex],
+) -> dict[str, StructuralScope]:
+    return {
+        scope.anchor.anchor_id: scope
+        for index in indexes
+        for scope in index.scopes
+    }
+
+
+def _named_candidates(
+    mention: LocatorMention,
+    anchors: Sequence[StructuralAnchor],
+) -> tuple[tuple[StructuralAnchor, ...], str, float]:
+    wanted = normalized_heading_key(mention.name)
+    if not wanted:
+        return (), "named_heading_empty", 0.0
+
+    exact = tuple(
+        anchor
+        for anchor in anchors
+        if wanted
+        in {
+            normalized_heading_key(anchor.title),
+            normalized_heading_key(anchor.raw_heading),
+        }
+    )
+    if exact:
+        return exact, "named_heading_exact", 0.95
+
+    scored: list[tuple[float, StructuralAnchor]] = []
+    for anchor in anchors:
+        candidate = normalized_heading_key(anchor.title or anchor.raw_heading)
+        if not candidate:
+            continue
+        score = SequenceMatcher(None, wanted, candidate).ratio()
+        if score >= 0.90:
+            scored.append((score, anchor))
+    scored.sort(key=lambda item: (-item[0], item[1].chunk_index))
+    if not scored:
+        return (), "named_heading_not_found", 0.0
+    strongest = scored[0][0]
+    candidates = tuple(anchor for score, anchor in scored if score >= strongest - 0.03)
+    return candidates, "named_heading_ocr_tolerant", strongest
+
+
+def _resolve_one(
+    mention: LocatorMention,
+    anchors: Sequence[StructuralAnchor],
+    scopes_by_anchor_id: dict[str, StructuralScope] | None = None,
+) -> LocatorResolution:
+    confidence = 0.0
+    if mention.specificity is LocatorSpecificity.NAMED:
+        candidates, reason, confidence = _named_candidates(mention, anchors)
+    elif mention.kind is not None and mention.ordinal is not None:
+        candidates = tuple(
+            anchor
+            for anchor in anchors
+            if anchor.kind == mention.kind and anchor.ordinal == mention.ordinal
+        )
+        reason = "exact_kind_and_ordinal"
+        confidence = 1.0
+    elif mention.ordinal is not None:
+        candidates = tuple(
+            anchor for anchor in anchors if anchor.ordinal == mention.ordinal
+        )
+        reason = "unknown_kind_ordinal_candidates"
+        confidence = 0.85
+    else:
+        candidates = ()
+        reason = "unsupported_locator_mention"
+
+    candidate_scopes = tuple(
+        scope
+        for anchor in candidates
+        if (scope := (scopes_by_anchor_id or {}).get(anchor.anchor_id)) is not None
+    )
+    if not candidates:
+        return LocatorResolution(
+            mention=mention,
+            status=LocatorResolutionStatus.NOT_FOUND,
+            reason=f"{reason}_not_found",
+        )
+    if len(candidates) == 1:
+        return LocatorResolution(
+            mention=mention,
+            status=LocatorResolutionStatus.RESOLVED,
+            candidates=candidates,
+            selected=candidates,
+            candidate_scopes=candidate_scopes,
+            selected_scopes=candidate_scopes,
+            confidence=confidence,
+            reason=reason,
+        )
+    return LocatorResolution(
+        mention=mention,
+        status=LocatorResolutionStatus.AMBIGUOUS,
+        candidates=candidates,
+        candidate_scopes=candidate_scopes,
+        confidence=0.0,
+        reason=f"{reason}_ambiguous",
+    )
+
+
+def resolve_locator_plan_against_parents(
+    plan: LocatorPlan,
+    parents: Sequence[RetrievedParentChunk],
+) -> LocatorPlan:
+    """Resolve mentions using only proven anchors from active parent rows."""
+
+    if not plan.mentions:
+        return plan
+    indexes = _indexes_from_parents(parents)
+    return resolve_locator_plan_against_indexes(plan, indexes)
+
+
+def resolve_locator_plan_against_indexes(
+    plan: LocatorPlan,
+    indexes: Sequence[DocumentStructureIndex],
+) -> LocatorPlan:
+    """Resolve mentions against canonical, active-run-isolated indexes."""
+
+    if not plan.mentions:
+        return plan
+    anchors = tuple(anchor for index in indexes for anchor in index.anchors)
+    scopes_by_anchor_id = _scope_by_anchor_id(indexes)
+    return plan.with_resolutions(
+        _resolve_one(mention, anchors, scopes_by_anchor_id)
+        for mention in plan.mentions
+    )
+
+
+async def resolve_locator_plan(
+    plan: LocatorPlan,
+    *,
+    organization_id: str,
+    bot_id: str,
+    supabase: AsyncClient | None = None,
+) -> LocatorPlan:
+    """Resolve a plan in shadow mode without altering retrieval inputs."""
+
+    if not plan.mentions:
+        return plan
+    indexes, metrics = await load_active_structure_indexes(
+        organization_id=organization_id,
+        bot_id=bot_id,
+        supabase=supabase,
+    )
+    return resolve_locator_plan_against_indexes(
+        replace(plan, index_metrics=metrics),
+        indexes,
+    )

@@ -346,6 +346,11 @@ async def ask_question(
                         "answer_contract": planned.plan.answer_contract.value,
                         "answer_strategy": answer_strategy.value,
                         "answer_rejection_reason": answer_rejection_reason,
+                        "answer_acceptance": (
+                            turn.answer_acceptance.to_dict()
+                            if turn.answer_acceptance is not None
+                            else None
+                        ),
                     },
                 }
                 await (supabase.table("chat_messages").insert(assistant_msg)).execute()
@@ -507,10 +512,14 @@ async def _ask_question_stream_legacy(
                 generate_response_stream(
                     user_query=planned.plan.standalone_query,
                     retrieved_contexts=surviving_texts,
+                    retrieved_sources=planned.rag_result.parent_chunks,
                     system_prompt=bot_system_prompt,
                     query_intent=planned.plan.effective_intent,
                     answer_contract=planned.plan.answer_contract,
                     answer_spec=getattr(planned.plan, "answer_spec", None),
+                    context_max_chars=(
+                        planned.rag_result.context_budget_chars or None
+                    ),
                 )
             ):
                 if token is not None:
@@ -569,6 +578,11 @@ async def _ask_question_stream_legacy(
                             "answer_contract": planned.plan.answer_contract.value,
                             "answer_strategy": answer_strategy.value,
                             "answer_rejection_reason": answer_rejection_reason,
+                            "answer_acceptance": (
+                                finalized.acceptance.to_dict()
+                                if finalized.acceptance is not None
+                                else None
+                            ),
                         },
                     }
                     await (supabase.table("chat_messages").insert(assistant_msg)).execute()
@@ -838,10 +852,12 @@ async def ask_question_stream(
                 generate_response_stream(
                     user_query=planned.plan.standalone_query,
                     retrieved_contexts=rag_result.surviving_texts,
+                    retrieved_sources=rag_result.parent_chunks,
                     system_prompt=bot_system_prompt,
                     query_intent=planned.plan.effective_intent,
                     answer_contract=planned.plan.answer_contract,
                     answer_spec=getattr(planned.plan, "answer_spec", None),
+                    context_max_chars=(rag_result.context_budget_chars or None),
                 )
             ):
                 if token is not None:
@@ -919,6 +935,11 @@ async def ask_question_stream(
                             "answer_contract": planned.plan.answer_contract.value,
                             "answer_strategy": finalized.strategy.value,
                             "answer_rejection_reason": finalized.rejection_reason,
+                            "answer_acceptance": (
+                                finalized.acceptance.to_dict()
+                                if finalized.acceptance is not None
+                                else None
+                            ),
                             "query_transform": {
                                 "used_llm": getattr(transformed, "used_llm", False),
                                 "reason": getattr(

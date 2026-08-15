@@ -1,0 +1,1017 @@
+"""Document-aware structural locator models and conservative text parsing.
+
+This module describes *where* evidence may exist.  It deliberately has no
+answer-routing, retrieval, or generation dependencies so locator extraction
+cannot be erased by an unrelated answer-intent classification.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from dataclasses import asdict, dataclass, replace
+from enum import Enum
+from time import perf_counter
+from typing import Any, Iterable, Sequence
+
+
+class LocatorSpecificity(str, Enum):
+    EXACT = "exact"
+    UNDERSPECIFIED = "underspecified"
+    NAMED = "named"
+
+
+class LocatorResolutionStatus(str, Enum):
+    NOT_APPLICABLE = "not_applicable"
+    UNRESOLVED = "unresolved"
+    RESOLVED = "resolved"
+    AMBIGUOUS = "ambiguous"
+    NOT_FOUND = "not_found"
+    ERROR = "error"
+
+
+class StructuralReasonCode(str, Enum):
+    """Stable reasons that keep structural existence separate from failures."""
+
+    NOT_APPLICABLE = "NOT_APPLICABLE"
+    LOCATOR_NOT_FOUND = "LOCATOR_NOT_FOUND"
+    LOCATOR_AMBIGUOUS = "LOCATOR_AMBIGUOUS"
+    STRUCTURE_FOUND = "STRUCTURE_FOUND"
+    STRUCTURE_BOUNDARY_INCOMPLETE = "STRUCTURE_BOUNDARY_INCOMPLETE"
+    STRUCTURE_TOO_LARGE_FOR_SINGLE_PASS = "STRUCTURE_TOO_LARGE_FOR_SINGLE_PASS"
+    EVIDENCE_INSUFFICIENT = "EVIDENCE_INSUFFICIENT"
+    GENERATION_VALIDATION_FAILED = "GENERATION_VALIDATION_FAILED"
+    ACTIVE_RUN_MISMATCH = "ACTIVE_RUN_MISMATCH"
+    ERROR = "ERROR"
+
+
+@dataclass(frozen=True)
+class LocatorMention:
+    """A query span that may identify a document location."""
+
+    raw_text: str
+    span: tuple[int, int]
+    kind: str | None = None
+    ordinal: str | None = None
+    name: str | None = None
+    specificity: LocatorSpecificity = LocatorSpecificity.EXACT
+
+    @property
+    def value(self) -> str:
+        """Compatibility alias used by existing typed-locator code."""
+
+        return self.ordinal or ""
+
+
+@dataclass(frozen=True)
+class StructuralAnchor:
+    """A structure marker proven to occur in an active parent chunk."""
+
+    document_id: str
+    ingestion_run_id: str
+    parent_id: str
+    chunk_index: int
+    raw_heading: str
+    kind: str
+    ordinal: str | None = None
+    title: str | None = None
+    document_name: str | None = None
+    page_start: int | None = None
+    page_end: int | None = None
+    structural_level: int | None = None
+    detection_source: str = "text_heading"
+    char_offset: int = 0
+    line_end_offset: int = 0
+    parent_order: int = 0
+    source_order: int = 0
+    normalized_title: str = ""
+    anchor_id: str = ""
+    scope_id: str = ""
+    continuation_count: int = 0
+    continuation_parent_ids: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class StructuralSpan:
+    """Half-open source range owned by one canonical structural anchor."""
+
+    start_parent_id: str
+    start_chunk_index: int
+    start_offset: int
+    end_parent_id: str
+    end_chunk_index: int
+    end_offset: int
+    page_start: int | None = None
+    page_end: int | None = None
+    boundary_complete: bool = True
+    boundary_reason: str = "document_end"
+
+
+@dataclass(frozen=True)
+class StructuralEvidenceSlice:
+    """A text-precise slice that retains citation ownership of its parent."""
+
+    slice_id: str
+    scope_id: str
+    anchor_id: str
+    parent_id: str
+    document_id: str
+    ingestion_run_id: str
+    document_name: str | None
+    chunk_index: int
+    page_start: int | None
+    page_end: int | None
+    start_offset: int
+    end_offset: int
+    text: str
+
+
+@dataclass(frozen=True)
+class StructuralScope:
+    """Canonical source-ordered evidence owned by one structural anchor."""
+
+    scope_id: str
+    anchor: StructuralAnchor
+    span: StructuralSpan
+    evidence_slices: tuple[StructuralEvidenceSlice, ...]
+    child_anchor_ids: tuple[str, ...] = ()
+    next_boundary_anchor_id: str | None = None
+    parent_count: int = 0
+    char_count: int = 0
+    reason_code: StructuralReasonCode = StructuralReasonCode.STRUCTURE_FOUND
+
+    @property
+    def boundary_complete(self) -> bool:
+        return self.span.boundary_complete
+
+    @property
+    def text(self) -> str:
+        return "\n\n".join(
+            item.text for item in self.evidence_slices if item.text.strip()
+        )
+
+
+@dataclass(frozen=True)
+class DocumentStructureIndex:
+    """One active-run structural inventory and its exact source spans."""
+
+    document_id: str
+    ingestion_run_id: str
+    document_name: str | None
+    anchors: tuple[StructuralAnchor, ...]
+    scopes: tuple[StructuralScope, ...]
+    raw_anchors: tuple[StructuralAnchor, ...] = ()
+    parent_count: int = 0
+    rows_read: int = 0
+    source_char_count: int = 0
+    source_digest: str = ""
+    build_seconds: float = 0.0
+
+    def scope_for_anchor(self, anchor: StructuralAnchor) -> StructuralScope | None:
+        return next(
+            (scope for scope in self.scopes if scope.scope_id == anchor.scope_id),
+            None,
+        )
+
+    def as_dict(self, *, include_text: bool = False) -> dict[str, Any]:
+        def anchor_payload(anchor: StructuralAnchor) -> dict[str, Any]:
+            return asdict(anchor)
+
+        def slice_payload(item: StructuralEvidenceSlice) -> dict[str, Any]:
+            payload = asdict(item)
+            if not include_text:
+                payload.pop("text", None)
+            return payload
+
+        return {
+            "document_id": self.document_id,
+            "ingestion_run_id": self.ingestion_run_id,
+            "document_name": self.document_name,
+            "parent_count": self.parent_count,
+            "rows_read": self.rows_read,
+            "source_char_count": self.source_char_count,
+            "source_digest": self.source_digest,
+            "build_seconds": self.build_seconds,
+            "raw_anchor_count": len(self.raw_anchors),
+            "canonical_anchor_count": len(self.anchors),
+            "anchors": [anchor_payload(anchor) for anchor in self.anchors],
+            "scopes": [
+                {
+                    "scope_id": scope.scope_id,
+                    "anchor_id": scope.anchor.anchor_id,
+                    "kind": scope.anchor.kind,
+                    "ordinal": scope.anchor.ordinal,
+                    "title": scope.anchor.title,
+                    "span": asdict(scope.span),
+                    "parent_count": scope.parent_count,
+                    "char_count": scope.char_count,
+                    "reason_code": scope.reason_code.value,
+                    "child_anchor_ids": list(scope.child_anchor_ids),
+                    "next_boundary_anchor_id": scope.next_boundary_anchor_id,
+                    "evidence_slices": [
+                        slice_payload(item) for item in scope.evidence_slices
+                    ],
+                }
+                for scope in self.scopes
+            ],
+        }
+
+
+@dataclass(frozen=True)
+class LocatorResolution:
+    mention: LocatorMention
+    status: LocatorResolutionStatus
+    candidates: tuple[StructuralAnchor, ...] = ()
+    selected: tuple[StructuralAnchor, ...] = ()
+    candidate_scopes: tuple[StructuralScope, ...] = ()
+    selected_scopes: tuple[StructuralScope, ...] = ()
+    confidence: float = 0.0
+    reason: str = "unresolved"
+
+
+@dataclass(frozen=True)
+class LocatorPlan:
+    """Shadow-safe location plan carried independently from answer intent."""
+
+    mentions: tuple[LocatorMention, ...] = ()
+    resolutions: tuple[LocatorResolution, ...] = ()
+    status: LocatorResolutionStatus = LocatorResolutionStatus.NOT_APPLICABLE
+    shadow_mode: bool = True
+    error: str | None = None
+    index_metrics: tuple[dict[str, Any], ...] = ()
+
+    def with_resolutions(
+        self,
+        resolutions: Iterable[LocatorResolution],
+    ) -> "LocatorPlan":
+        resolved = tuple(resolutions)
+        if not self.mentions:
+            status = LocatorResolutionStatus.NOT_APPLICABLE
+        elif any(item.status is LocatorResolutionStatus.AMBIGUOUS for item in resolved):
+            status = LocatorResolutionStatus.AMBIGUOUS
+        elif any(item.status is LocatorResolutionStatus.NOT_FOUND for item in resolved):
+            status = LocatorResolutionStatus.NOT_FOUND
+        elif resolved and all(
+            item.status is LocatorResolutionStatus.RESOLVED for item in resolved
+        ):
+            status = LocatorResolutionStatus.RESOLVED
+        else:
+            status = LocatorResolutionStatus.UNRESOLVED
+        return replace(self, resolutions=resolved, status=status, error=None)
+
+    def with_error(self, message: str) -> "LocatorPlan":
+        return replace(
+            self,
+            status=LocatorResolutionStatus.ERROR,
+            error=" ".join((message or "unknown locator resolver error").split()),
+        )
+
+    def as_dict(self) -> dict:
+        """Return enum-safe trace data without exposing it through chat APIs."""
+
+        payload = asdict(self)
+        payload["status"] = self.status.value
+        for mention, serialized in zip(self.mentions, payload["mentions"]):
+            serialized["specificity"] = mention.specificity.value
+        for resolution, serialized in zip(self.resolutions, payload["resolutions"]):
+            serialized["status"] = resolution.status.value
+            serialized["mention"]["specificity"] = (
+                resolution.mention.specificity.value
+            )
+
+        def enum_safe(value: Any) -> Any:
+            if isinstance(value, Enum):
+                return value.value
+            if isinstance(value, dict):
+                return {key: enum_safe(item) for key, item in value.items()}
+            if isinstance(value, list):
+                return [enum_safe(item) for item in value]
+            if isinstance(value, tuple):
+                return [enum_safe(item) for item in value]
+            return value
+
+        return enum_safe(payload)
+
+
+_THAI_DIGIT_TRANSLATION = str.maketrans("๐๑๒๓๔๕๖๗๘๙", "0123456789")
+_ORDINAL_VALUE = r"[0-9๐-๙]{1,4}|[ivxlcdm]{1,8}"
+
+# This is intentionally the existing production syntax.  Query classification
+# continues to consume only these exact markers, preserving PR1 behavior.
+_EXPLICIT_LOCATOR_PATTERN = re.compile(
+    r"(?:"
+    r"(?P<thai_section>(?:หมวด|ทมวด)\s*ที่)|(?P<thai_chapter>บท\s*ที่)|"
+    r"(?P<thai_part>ส่วน\s*ที่)|(?P<thai_article>ข้อ)|"
+    r"(?P<english_section>\bsection)|(?P<english_part>\bpart)|"
+    r"(?P<english_chapter>\bchapter)|"
+    r"(?P<english_article>\barticle)"
+    r")"
+    rf"\s*(?P<value>{_ORDINAL_VALUE})(?![0-9๐-๙a-z])",
+    re.IGNORECASE,
+)
+
+# These nouns signal only that an ordinal may be structural.  They never map
+# to a concrete anchor kind; actual active-document anchors must resolve that.
+_UNDERSPECIFIED_ORDINAL_PATTERN = re.compile(
+    r"(?P<label>ข้อกำหนด|หัวข้อ|รายการ|ลำดับ|requirement|item)"
+    r"\s*(?:ที่|หมายเลข|number|no\.?\s*)?\s*"
+    rf"(?P<value>{_ORDINAL_VALUE})(?![0-9๐-๙a-z])",
+    re.IGNORECASE,
+)
+
+_NAMED_HEADING_PATTERNS = (
+    re.compile(
+        r"(?:หัวข้อ|เรื่อง)\s*[\"“](?P<name>[^\"”]{2,160})[\"”]",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:heading|section|chapter)\s+(?:named|titled)\s+"
+        r"[\"“](?P<name>[^\"”]{2,160})[\"”]",
+        re.IGNORECASE,
+    ),
+)
+
+_LEADING_HEADING_DECORATION_RE = re.compile(
+    r"^\s*(?:(?:#{1,6})\s*|[•·●▪◦]\s*|[-*]\s+)",
+)
+_MARKER_PREFIX_STRIP = " \t:;,.-–—|#*•·●▪◦()[]"
+_MARKDOWN_HEADING_RE = re.compile(r"^\s*#{1,6}\s+(?P<title>\S.*)$")
+_STRUCTURAL_LEVELS = {"chapter": 1, "section": 2, "article": 3, "named": None}
+
+
+def _normalise_ordinal(value: str) -> str:
+    return value.translate(_THAI_DIGIT_TRANSLATION).upper()
+
+
+def extract_explicit_locator_mentions(text: str) -> tuple[LocatorMention, ...]:
+    mentions: list[LocatorMention] = []
+    seen: set[tuple[str, str]] = set()
+    for match in _EXPLICIT_LOCATOR_PATTERN.finditer(text or ""):
+        if (
+            match.group("thai_section")
+            or match.group("thai_part")
+            or match.group("english_section")
+            or match.group("english_part")
+        ):
+            kind = "section"
+        elif match.group("thai_chapter") or match.group("english_chapter"):
+            kind = "chapter"
+        else:
+            kind = "article"
+        ordinal = _normalise_ordinal(match.group("value"))
+        key = (kind, ordinal)
+        if key in seen:
+            continue
+        seen.add(key)
+        mentions.append(
+            LocatorMention(
+                raw_text=match.group(0).strip(),
+                span=match.span(),
+                kind=kind,
+                ordinal=ordinal,
+                specificity=LocatorSpecificity.EXACT,
+            )
+        )
+    return tuple(mentions)
+
+
+def _overlaps(span: tuple[int, int], occupied: list[tuple[int, int]]) -> bool:
+    return any(span[0] < other[1] and other[0] < span[1] for other in occupied)
+
+
+def extract_locator_mentions(text: str) -> tuple[LocatorMention, ...]:
+    """Extract exact and provisional locations without inferring anchor kind."""
+
+    source = text or ""
+    provisional_matches = list(_UNDERSPECIFIED_ORDINAL_PATTERN.finditer(source))
+    provisional_spans = [match.span() for match in provisional_matches]
+    mentions = [
+        mention
+        for mention in extract_explicit_locator_mentions(source)
+        if not _overlaps(mention.span, provisional_spans)
+    ]
+    occupied = [item.span for item in mentions]
+
+    # Prefer the full provisional phrase over an exact-looking substring.
+    # For example, the existing ``ข้อ 2`` parser sees that substring inside
+    # ``หัวข้อ 2``; the locator layer must still leave the anchor kind unknown.
+    for match in provisional_matches:
+        mentions.append(
+            LocatorMention(
+                raw_text=match.group(0).strip(),
+                span=match.span(),
+                ordinal=_normalise_ordinal(match.group("value")),
+                specificity=LocatorSpecificity.UNDERSPECIFIED,
+            )
+        )
+        occupied.append(match.span())
+
+    for pattern in _NAMED_HEADING_PATTERNS:
+        for match in pattern.finditer(source):
+            if _overlaps(match.span(), occupied):
+                continue
+            name = " ".join(match.group("name").split()).strip()
+            if not name:
+                continue
+            mentions.append(
+                LocatorMention(
+                    raw_text=match.group(0).strip(),
+                    span=match.span(),
+                    name=name,
+                    specificity=LocatorSpecificity.NAMED,
+                )
+            )
+            occupied.append(match.span())
+
+    return tuple(sorted(mentions, key=lambda item: item.span))
+
+
+def build_locator_plan(text: str) -> LocatorPlan:
+    mentions = extract_locator_mentions(text)
+    return LocatorPlan(
+        mentions=mentions,
+        status=(
+            LocatorResolutionStatus.UNRESOLVED
+            if mentions
+            else LocatorResolutionStatus.NOT_APPLICABLE
+        ),
+    )
+
+
+def _marker_first_lines(text: str) -> list[tuple[LocatorMention, str]]:
+    accepted: list[tuple[LocatorMention, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for raw_line in (text or "").splitlines() or [text or ""]:
+        line = " ".join(raw_line.split())
+        line = _LEADING_HEADING_DECORATION_RE.sub("", line, count=1)
+        if not line:
+            continue
+        for mention in extract_explicit_locator_mentions(line):
+            index = line.casefold().find(mention.raw_text.casefold())
+            if index < 0 or line[:index].strip(_MARKER_PREFIX_STRIP):
+                continue
+            key = (mention.kind or "", mention.ordinal or "")
+            if key not in seen:
+                accepted.append((mention, line))
+                seen.add(key)
+    return accepted
+
+
+def extract_heading_locators(text: str) -> tuple[LocatorMention, ...]:
+    """Return exact locators positioned at the beginning of source lines."""
+
+    return tuple(mention for mention, _line in _marker_first_lines(text))
+
+
+def canonical_structural_heading(raw_line: str) -> str | None:
+    """Return one marker-first canonical heading using the shared parser.
+
+    This is the display-level companion to structural anchor extraction.  It
+    intentionally accepts the same marker syntax and position rules as the
+    index so overview rendering cannot disagree with navigation boundaries.
+    """
+
+    line = _LEADING_HEADING_DECORATION_RE.sub("", raw_line or "", count=1)
+    line = re.sub(r"ทมวด[ \t]*ที่", "หมวดที่", line)
+    compact = " ".join(line.split()).strip(" \t|#*•·●▪◦")
+    if not compact:
+        return None
+    for mention in extract_explicit_locator_mentions(compact):
+        marker_index = compact.casefold().find(mention.raw_text.casefold())
+        if marker_index < 0 or compact[:marker_index].strip(_MARKER_PREFIX_STRIP):
+            continue
+        title = _title_after_marker(compact, mention)
+        if mention.kind == "section":
+            if re.match(r"^ส่วน", mention.raw_text, re.IGNORECASE):
+                marker = f"ส่วนที่ {mention.ordinal}"
+            elif re.match(r"^(?:หมวด|ทมวด)", mention.raw_text, re.IGNORECASE):
+                marker = f"หมวดที่ {mention.ordinal}"
+            elif re.match(r"^part", mention.raw_text, re.IGNORECASE):
+                marker = f"Part {mention.ordinal}"
+            else:
+                marker = f"Section {mention.ordinal}"
+        elif mention.kind == "chapter":
+            marker = (
+                f"บทที่ {mention.ordinal}"
+                if re.match(r"^บท", mention.raw_text, re.IGNORECASE)
+                else f"Chapter {mention.ordinal}"
+            )
+        else:
+            marker = (
+                f"ข้อ {mention.ordinal}"
+                if re.match(r"^ข้อ", mention.raw_text, re.IGNORECASE)
+                else f"Article {mention.ordinal}"
+            )
+        return f"{marker} {title}" if title else marker
+    return None
+
+
+def _title_after_marker(line: str, mention: LocatorMention) -> str | None:
+    index = line.casefold().find(mention.raw_text.casefold())
+    if index < 0:
+        return None
+    title = line[index + len(mention.raw_text) :].strip(" \t:;,.-–—|#*")
+    return title or None
+
+
+def extract_structural_anchors(
+    text: str,
+    *,
+    document_id: str,
+    ingestion_run_id: str,
+    parent_id: str,
+    chunk_index: int,
+    document_name: str | None = None,
+    page_start: int | None = None,
+    page_end: int | None = None,
+) -> tuple[StructuralAnchor, ...]:
+    """Extract conservative marker-first and Markdown anchors from one parent."""
+
+    anchors: list[StructuralAnchor] = []
+    seen: set[tuple[str, str | None, str]] = set()
+    for mention, line in _marker_first_lines(text):
+        title = _title_after_marker(line, mention)
+        key = (mention.kind or "", mention.ordinal, (title or "").casefold())
+        if key in seen:
+            continue
+        seen.add(key)
+        anchors.append(
+            StructuralAnchor(
+                document_id=document_id,
+                ingestion_run_id=ingestion_run_id,
+                parent_id=parent_id,
+                chunk_index=chunk_index,
+                raw_heading=line,
+                kind=mention.kind or "named",
+                ordinal=mention.ordinal,
+                title=title,
+                document_name=document_name,
+                page_start=page_start,
+                page_end=page_end,
+                structural_level=_STRUCTURAL_LEVELS.get(mention.kind or "named"),
+            )
+        )
+
+    for raw_line in (text or "").splitlines():
+        match = _MARKDOWN_HEADING_RE.match(raw_line)
+        if match is None:
+            continue
+        title = " ".join(match.group("title").split()).strip(" #")
+        if len(title) < 2 or extract_explicit_locator_mentions(title):
+            continue
+        key = ("named", None, title.casefold())
+        if key in seen:
+            continue
+        seen.add(key)
+        anchors.append(
+            StructuralAnchor(
+                document_id=document_id,
+                ingestion_run_id=ingestion_run_id,
+                parent_id=parent_id,
+                chunk_index=chunk_index,
+                raw_heading=title,
+                kind="named",
+                title=title,
+                document_name=document_name,
+                page_start=page_start,
+                page_end=page_end,
+                detection_source="markdown_heading",
+            )
+        )
+    return tuple(anchors)
+
+
+def normalized_heading_key(value: str | None) -> str:
+    return re.sub(
+        r"[^0-9a-z\u0e00-\u0e7f]+",
+        "",
+        (value or "").casefold(),
+    )
+
+
+def structural_level_for_kind(kind: str | None) -> int | None:
+    """Return the generic hierarchy level used for boundary navigation."""
+
+    return _STRUCTURAL_LEVELS.get(kind or "")
+
+
+def starts_peer_or_higher_boundary(
+    text: str,
+    *,
+    current_kind: str,
+    current_ordinal: str | None,
+) -> bool:
+    """Prove that a neighbouring parent starts a peer/higher-level anchor.
+
+    Only marker-first headings in the leading source lines count. References
+    later in prose are deliberately excluded from structural navigation.
+    """
+
+    current_level = structural_level_for_kind(current_kind)
+    if current_level is None:
+        return False
+    leading_text = "\n".join((text or "").splitlines()[:4])[:500]
+    for mention in extract_heading_locators(leading_text):
+        if mention.kind == current_kind and mention.ordinal == current_ordinal:
+            continue
+        candidate_level = structural_level_for_kind(mention.kind)
+        if candidate_level is not None and candidate_level <= current_level:
+            return True
+    return False
+
+
+@dataclass(frozen=True)
+class _StructureSourceParent:
+    parent_id: str
+    document_id: str
+    ingestion_run_id: str
+    document_name: str | None
+    chunk_index: int
+    page_start: int | None
+    page_end: int | None
+    text: str
+
+
+def _stable_structure_id(prefix: str, *parts: object) -> str:
+    payload = "\x1f".join(str(part) for part in parts)
+    digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:20]
+    return f"{prefix}:{digest}"
+
+
+def _source_parent(parent: Any) -> _StructureSourceParent:
+    run_id = str(getattr(parent, "ingestion_run_id", "") or "")
+    if not run_id:
+        raise ValueError("Structural indexing requires an active ingestion run ID.")
+    return _StructureSourceParent(
+        parent_id=str(getattr(parent, "id")),
+        document_id=str(getattr(parent, "document_id")),
+        ingestion_run_id=run_id,
+        document_name=getattr(parent, "document_name", None),
+        chunk_index=int(getattr(parent, "chunk_index", 0)),
+        page_start=getattr(parent, "page_start", None),
+        page_end=getattr(parent, "page_end", None),
+        text=str(getattr(parent, "text", "") or ""),
+    )
+
+
+def _line_anchor_occurrences(
+    source: _StructureSourceParent,
+    *,
+    parent_order: int,
+) -> list[StructuralAnchor]:
+    """Extract every marker-first occurrence with exact parent offsets."""
+
+    anchors: list[StructuralAnchor] = []
+    line_start = 0
+    for raw_with_ending in source.text.splitlines(keepends=True):
+        raw_line = raw_with_ending.rstrip("\r\n")
+        undecorated = _LEADING_HEADING_DECORATION_RE.sub(
+            "",
+            raw_line,
+            count=1,
+        )
+        compact_line = " ".join(undecorated.split())
+        if compact_line:
+            for mention in extract_explicit_locator_mentions(undecorated):
+                marker_index = undecorated.casefold().find(
+                    mention.raw_text.casefold()
+                )
+                if marker_index < 0:
+                    continue
+                if undecorated[:marker_index].strip(_MARKER_PREFIX_STRIP):
+                    continue
+                raw_marker_index = raw_line.casefold().find(
+                    mention.raw_text.casefold()
+                )
+                if raw_marker_index < 0:
+                    raw_marker_index = max(0, len(raw_line) - len(undecorated))
+                title = _title_after_marker(compact_line, mention)
+                anchors.append(
+                    StructuralAnchor(
+                        document_id=source.document_id,
+                        ingestion_run_id=source.ingestion_run_id,
+                        parent_id=source.parent_id,
+                        chunk_index=source.chunk_index,
+                        raw_heading=compact_line,
+                        kind=mention.kind or "named",
+                        ordinal=mention.ordinal,
+                        title=title,
+                        document_name=source.document_name,
+                        page_start=source.page_start,
+                        page_end=source.page_end,
+                        structural_level=structural_level_for_kind(mention.kind),
+                        char_offset=line_start + raw_marker_index,
+                        line_end_offset=line_start + len(raw_line),
+                        parent_order=parent_order,
+                        normalized_title=normalized_heading_key(title),
+                    )
+                )
+
+        markdown_match = _MARKDOWN_HEADING_RE.match(raw_line)
+        if markdown_match is not None and not extract_explicit_locator_mentions(
+            markdown_match.group("title")
+        ):
+            title = " ".join(markdown_match.group("title").split()).strip(" #")
+            if len(title) >= 2:
+                hash_count = len(raw_line.lstrip()) - len(
+                    raw_line.lstrip().lstrip("#")
+                )
+                anchors.append(
+                    StructuralAnchor(
+                        document_id=source.document_id,
+                        ingestion_run_id=source.ingestion_run_id,
+                        parent_id=source.parent_id,
+                        chunk_index=source.chunk_index,
+                        raw_heading=title,
+                        kind="named",
+                        title=title,
+                        document_name=source.document_name,
+                        page_start=source.page_start,
+                        page_end=source.page_end,
+                        structural_level=max(1, hash_count),
+                        detection_source="markdown_heading",
+                        char_offset=line_start + len(raw_line) - len(raw_line.lstrip()),
+                        line_end_offset=line_start + len(raw_line),
+                        parent_order=parent_order,
+                        normalized_title=normalized_heading_key(title),
+                    )
+                )
+        line_start += len(raw_with_ending)
+
+    # ``splitlines(keepends=True)`` returns no rows for an empty source and
+    # correctly accounts for a final line without a newline. No fallback anchor
+    # is manufactured from arbitrary prose.
+    return anchors
+
+
+def _same_continuation_anchor(
+    current: StructuralAnchor,
+    candidate: StructuralAnchor,
+) -> bool:
+    if current.kind != candidate.kind:
+        return False
+    if current.ordinal is not None or candidate.ordinal is not None:
+        return current.ordinal == candidate.ordinal
+    return bool(
+        current.normalized_title
+        and current.normalized_title == candidate.normalized_title
+    )
+
+
+def _deduplicate_continuation_anchors(
+    raw_anchors: Sequence[StructuralAnchor],
+) -> tuple[StructuralAnchor, ...]:
+    """Collapse only repetitions inside the same still-active hierarchy."""
+
+    canonical: list[StructuralAnchor] = []
+    active_by_level: dict[int, int] = {}
+    for source_order, raw_anchor in enumerate(raw_anchors):
+        level = raw_anchor.structural_level or 100
+        active_index = active_by_level.get(level)
+        if active_index is not None and _same_continuation_anchor(
+            canonical[active_index],
+            raw_anchor,
+        ):
+            existing = canonical[active_index]
+            continuation_ids = tuple(
+                dict.fromkeys(
+                    (*existing.continuation_parent_ids, raw_anchor.parent_id)
+                )
+            )
+            richer = (
+                raw_anchor
+                if len(raw_anchor.raw_heading) > len(existing.raw_heading)
+                else existing
+            )
+            canonical[active_index] = replace(
+                existing,
+                raw_heading=richer.raw_heading,
+                title=richer.title,
+                normalized_title=richer.normalized_title,
+                continuation_count=existing.continuation_count + 1,
+                continuation_parent_ids=continuation_ids,
+            )
+            continue
+
+        for active_level in tuple(active_by_level):
+            if active_level >= level:
+                del active_by_level[active_level]
+        anchor_id = _stable_structure_id(
+            "anchor",
+            raw_anchor.document_id,
+            raw_anchor.ingestion_run_id,
+            raw_anchor.parent_id,
+            raw_anchor.char_offset,
+            raw_anchor.kind,
+            raw_anchor.ordinal or raw_anchor.normalized_title,
+        )
+        canonical.append(
+            replace(
+                raw_anchor,
+                source_order=source_order,
+                anchor_id=anchor_id,
+            )
+        )
+        active_by_level[level] = len(canonical) - 1
+    return tuple(canonical)
+
+
+def _next_scope_boundary(
+    anchors: Sequence[StructuralAnchor],
+    index: int,
+) -> StructuralAnchor | None:
+    current = anchors[index]
+    current_level = current.structural_level or 100
+    for candidate in anchors[index + 1 :]:
+        candidate_level = candidate.structural_level or 100
+        if candidate_level <= current_level:
+            return candidate
+    return None
+
+
+def _scope_slices(
+    parents: Sequence[_StructureSourceParent],
+    *,
+    anchor: StructuralAnchor,
+    boundary: StructuralAnchor | None,
+    scope_id: str,
+) -> tuple[tuple[StructuralEvidenceSlice, ...], bool]:
+    start_order = anchor.parent_order
+    end_order = boundary.parent_order if boundary is not None else len(parents) - 1
+    slices: list[StructuralEvidenceSlice] = []
+    boundary_complete = True
+    previous_chunk_index: int | None = None
+    for parent_order in range(start_order, end_order + 1):
+        parent = parents[parent_order]
+        start_offset = anchor.char_offset if parent_order == start_order else 0
+        end_offset = (
+            boundary.char_offset
+            if boundary is not None and parent_order == boundary.parent_order
+            else len(parent.text)
+        )
+        start_offset = max(0, min(start_offset, len(parent.text)))
+        end_offset = max(start_offset, min(end_offset, len(parent.text)))
+        if previous_chunk_index is not None and parent.chunk_index != previous_chunk_index + 1:
+            boundary_complete = False
+        previous_chunk_index = parent.chunk_index
+        sliced_text = parent.text[start_offset:end_offset].strip()
+        if not sliced_text:
+            continue
+        slice_id = _stable_structure_id(
+            "slice",
+            scope_id,
+            parent.parent_id,
+            start_offset,
+            end_offset,
+        )
+        slices.append(
+            StructuralEvidenceSlice(
+                slice_id=slice_id,
+                scope_id=scope_id,
+                anchor_id=anchor.anchor_id,
+                parent_id=parent.parent_id,
+                document_id=parent.document_id,
+                ingestion_run_id=parent.ingestion_run_id,
+                document_name=parent.document_name,
+                chunk_index=parent.chunk_index,
+                page_start=parent.page_start,
+                page_end=parent.page_end,
+                start_offset=start_offset,
+                end_offset=end_offset,
+                text=sliced_text,
+            )
+        )
+    return tuple(slices), boundary_complete
+
+
+def build_document_structure_index(
+    parents: Sequence[Any],
+) -> DocumentStructureIndex:
+    """Build one canonical index from source-ordered active parent rows."""
+
+    started_at = perf_counter()
+    sources = sorted(
+        (_source_parent(parent) for parent in parents),
+        key=lambda item: (item.chunk_index, item.page_start or 0, item.parent_id),
+    )
+    if not sources:
+        raise ValueError("Cannot build a document structure index without parents.")
+    identities = {
+        (source.document_id, source.ingestion_run_id) for source in sources
+    }
+    if len(identities) != 1:
+        raise ValueError(
+            "A DocumentStructureIndex must contain exactly one document and active run."
+        )
+    document_id, ingestion_run_id = next(iter(identities))
+
+    raw_anchors: list[StructuralAnchor] = []
+    for parent_order, source in enumerate(sources):
+        raw_anchors.extend(
+            _line_anchor_occurrences(source, parent_order=parent_order)
+        )
+    raw_anchors.sort(
+        key=lambda item: (item.parent_order, item.char_offset, item.line_end_offset)
+    )
+    canonical = list(_deduplicate_continuation_anchors(raw_anchors))
+    scoped_anchors: list[StructuralAnchor] = []
+    for anchor in canonical:
+        scope_id = _stable_structure_id("scope", anchor.anchor_id)
+        scoped_anchors.append(replace(anchor, scope_id=scope_id))
+
+    scopes: list[StructuralScope] = []
+    for anchor_index, anchor in enumerate(scoped_anchors):
+        boundary = _next_scope_boundary(scoped_anchors, anchor_index)
+        slices, boundary_complete = _scope_slices(
+            sources,
+            anchor=anchor,
+            boundary=boundary,
+            scope_id=anchor.scope_id,
+        )
+        if boundary is None:
+            end_parent = sources[-1]
+            end_offset = len(end_parent.text)
+            boundary_reason = "document_end"
+        else:
+            end_parent = sources[boundary.parent_order]
+            end_offset = boundary.char_offset
+            boundary_reason = "peer_or_higher_heading"
+        if not slices:
+            boundary_complete = False
+        last_slice = slices[-1] if slices else None
+        span = StructuralSpan(
+            start_parent_id=anchor.parent_id,
+            start_chunk_index=anchor.chunk_index,
+            start_offset=anchor.char_offset,
+            end_parent_id=end_parent.parent_id,
+            end_chunk_index=end_parent.chunk_index,
+            end_offset=end_offset,
+            page_start=anchor.page_start,
+            page_end=(last_slice.page_end if last_slice is not None else anchor.page_end),
+            boundary_complete=boundary_complete,
+            boundary_reason=(
+                boundary_reason if boundary_complete else "source_order_gap"
+            ),
+        )
+        current_level = anchor.structural_level or 100
+        boundary_order = (
+            boundary.source_order if boundary is not None else len(raw_anchors) + 1
+        )
+        child_anchor_ids = tuple(
+            candidate.anchor_id
+            for candidate in scoped_anchors[anchor_index + 1 :]
+            if candidate.source_order < boundary_order
+            and (candidate.structural_level or 100) > current_level
+        )
+        reason_code = (
+            StructuralReasonCode.STRUCTURE_FOUND
+            if boundary_complete
+            else StructuralReasonCode.STRUCTURE_BOUNDARY_INCOMPLETE
+        )
+        scopes.append(
+            StructuralScope(
+                scope_id=anchor.scope_id,
+                anchor=anchor,
+                span=span,
+                evidence_slices=slices,
+                child_anchor_ids=child_anchor_ids,
+                next_boundary_anchor_id=(
+                    boundary.anchor_id if boundary is not None else None
+                ),
+                parent_count=len({item.parent_id for item in slices}),
+                char_count=sum(len(item.text) for item in slices),
+                reason_code=reason_code,
+            )
+        )
+
+    source_text = "\x1e".join(source.text for source in sources)
+    return DocumentStructureIndex(
+        document_id=document_id,
+        ingestion_run_id=ingestion_run_id,
+        document_name=sources[0].document_name,
+        anchors=tuple(scoped_anchors),
+        scopes=tuple(scopes),
+        raw_anchors=tuple(raw_anchors),
+        parent_count=len(sources),
+        rows_read=len(sources),
+        source_char_count=sum(len(source.text) for source in sources),
+        source_digest=hashlib.sha256(source_text.encode("utf-8")).hexdigest(),
+        build_seconds=perf_counter() - started_at,
+    )
+
+
+def build_document_structure_indexes(
+    parents: Sequence[Any],
+) -> tuple[DocumentStructureIndex, ...]:
+    """Build isolated indexes for every ``(document_id, active_run_id)``."""
+
+    grouped: dict[tuple[str, str], list[Any]] = {}
+    for parent in parents:
+        document_id = str(getattr(parent, "document_id", "") or "")
+        run_id = str(getattr(parent, "ingestion_run_id", "") or "")
+        if not document_id or not run_id:
+            continue
+        grouped.setdefault((document_id, run_id), []).append(parent)
+    return tuple(
+        build_document_structure_index(grouped[key]) for key in sorted(grouped)
+    )

@@ -19,12 +19,26 @@ import re
 import unicodedata
 from dataclasses import dataclass
 from enum import Enum
-from typing import List, Optional
+from typing import Any, List, Optional, Sequence
 
-from app.services.section_answer import build_section_lookup_response
+from app.services.answer_acceptance import (
+    AnswerAcceptance,
+    AnswerAcceptanceStatus,
+    assess_answer_acceptance,
+    direct_answer_relevance_score,
+    failed_answer_acceptance,
+)
+from app.services.section_answer import (
+    build_paginated_section_lookup_response,
+    build_section_lookup_response,
+    build_section_summary_evidence_catalog,
+    build_structural_scope_evidence_catalog,
+    resolved_structural_scope_sources,
+)
 from app.services.answer_spec import (
     AnswerSpecification,
     build_answer_spec,
+    is_literal_answer_spec,
     is_record_answer_spec,
     legacy_record_spec,
     validate_rendered_records,
@@ -33,7 +47,12 @@ from app.utils.overview_evidence import (
     extract_overview_topics,
     is_numbered_overview_topic,
 )
-from app.utils.query_intent import AnswerContract, QueryIntent, classify_query
+from app.utils.query_intent import (
+    AnswerContract,
+    QueryIntent,
+    classify_query,
+    extract_query_locators,
+)
 from app.utils.text_normalization import (
     extract_normalized_identifiers,
     normalize_known_ocr_artifacts,
@@ -55,6 +74,9 @@ class GroundedAnswerStrategy(str, Enum):
     EVIDENCE_ENTITY_LIST = "evidence_entity_list"
     VALIDATED_MODEL = "validated_model"
     EXTRACTIVE_FALLBACK = "extractive_fallback"
+    INSUFFICIENT_EVIDENCE = "insufficient_evidence"
+    SOURCE_QUALITY_DEGRADED = "source_quality_degraded"
+    STRUCTURE_STATUS = "structure_status"
     NO_EVIDENCE = "no_evidence"
 
 
@@ -65,6 +87,7 @@ class GroundedAnswerFinalization:
     answer: str | None
     strategy: GroundedAnswerStrategy
     rejection_reason: str | None = None
+    acceptance: AnswerAcceptance | None = None
 
 
 _THAI_DIGIT_TRANSLATION = str.maketrans("๐๑๒๓๔๕๖๗๘๙", "0123456789")
@@ -150,6 +173,64 @@ _FALLBACK_ARTIFACT_RE = re.compile(
 _MALFORMED_THAI_GLYPH_SPACING_RE = re.compile(
     r"[\u0e01-\u0e2e]\s+\u0e32(?=[\u0e01-\u0e3a\u0e40-\u0e4e])"
 )
+_SYNTHESIS_DISCOURSE_PHRASES = (
+    "โดยรวม",
+    "ในภาพรวม",
+    "สาระสำคัญ",
+    "ประเด็นหลัก",
+    "กล่าวคือ",
+    "ขณะที่",
+    "ในทางกลับกัน",
+    "เมื่อเปรียบเทียบกัน",
+    "ความแตกต่างคือ",
+    "ความสัมพันธ์คือ",
+    "ส่วน",
+    "ทั้งสอง",
+    "overall",
+    "in summary",
+    "whereas",
+    "while",
+    "in contrast",
+    "the difference is",
+    "the relationship is",
+)
+_SYNTHESIS_LATIN_TOKEN_RE = re.compile(r"\b[a-z][a-z0-9._/-]{1,}\b", re.IGNORECASE)
+_SYNTHESIS_DISCOURSE_WORDS = {
+    "การ",
+    "ของ",
+    "ข้อ",
+    "กำหนด",
+    "คือ",
+    "จึง",
+    "ซึ่ง",
+    "ดังนั้น",
+    "โดย",
+    "โดยรวม",
+    "ที่",
+    "ทั้ง",
+    "เป็น",
+    "เพื่อ",
+    "เมื่อ",
+    "และ",
+    "หรือ",
+    "อยู่",
+    "อาจ",
+    "ให้",
+    "ให้การ",
+    "ได้",
+    "ไม่",
+    "มี",
+    "จาก",
+    "ใน",
+    "กับ",
+    "แต่",
+    "ส่วน",
+    "ขณะที่",
+    "ภาพรวม",
+    "สาระสำคัญ",
+    "ประเด็นหลัก",
+    "ว่าการ",
+}
 
 _INTENT_RESPONSE_LIMITS: dict[QueryIntent, tuple[int, int]] = {
     QueryIntent.DOCUMENT_OUTLINE: (12, 220),
@@ -163,6 +244,13 @@ _INTENT_RESPONSE_LIMITS: dict[QueryIntent, tuple[int, int]] = {
 _ANSWER_CONTRACT_RESPONSE_LIMITS: dict[AnswerContract, tuple[int, int]] = {
     AnswerContract.ENTITY_OVERVIEW: (3, 420),
     AnswerContract.ENTITY_LIST: (20, 440),
+}
+
+_STRUCTURAL_OPERATION_RESPONSE_LIMITS: dict[str, tuple[int, int]] = {
+    "summarize": (64, 800),
+    "explain": (10, 800),
+    "compare": (16, 800),
+    "analyze": (16, 800),
 }
 
 
@@ -274,6 +362,135 @@ def _numeric_tokens(text: str) -> set[str]:
         token.translate(_THAI_DIGIT_TRANSLATION)
         for token in _NUMERIC_TOKEN_PATTERN.findall(text)
     }
+
+
+def _synthesis_content_key(text: str) -> str:
+    normalized = unicodedata.normalize(
+        "NFC",
+        normalize_known_ocr_artifacts(text),
+    ).casefold()
+    for phrase in _SYNTHESIS_DISCOURSE_PHRASES:
+        normalized = normalized.replace(phrase, " ")
+    return re.sub(r"[^0-9a-z\u0e00-\u0e7f]+", "", normalized)
+
+
+def _character_ngrams(text: str, *, width: int = 3) -> set[str]:
+    if not text:
+        return set()
+    if len(text) <= width:
+        return {text}
+    return {text[index : index + width] for index in range(len(text) - width + 1)}
+
+
+def _unsupported_thai_synthesis_terms(
+    claim_text: str,
+    evidence_text: str,
+) -> set[str]:
+    try:
+        from pythainlp.tokenize import word_tokenize
+
+        tokens = word_tokenize(claim_text, engine="newmm", keep_whitespace=False)
+    except (ImportError, LookupError):
+        tokens = re.findall(r"[\u0e00-\u0e7f]{2,}", claim_text)
+    evidence_key = _synthesis_content_key(evidence_text)
+    unsupported: set[str] = set()
+    for raw_token in tokens:
+        token = re.sub(r"[^\u0e00-\u0e7f]+", "", raw_token).casefold()
+        if len(token) < 2 or token in _SYNTHESIS_DISCOURSE_WORDS:
+            continue
+        if token not in evidence_key:
+            unsupported.add(token)
+    return unsupported
+
+
+def _thai_synthesis_novelty_ratio(
+    claim_text: str,
+    evidence_text: str,
+) -> float:
+    """Measure novel Thai wording while tolerating ordinary paraphrase/OCR noise."""
+
+    try:
+        from pythainlp.tokenize import word_tokenize
+
+        raw_tokens = word_tokenize(claim_text, engine="newmm", keep_whitespace=False)
+    except (ImportError, LookupError):
+        raw_tokens = re.findall(r"[\u0e00-\u0e7f]{2,}", claim_text)
+    tokens = [
+        re.sub(r"[^\u0e00-\u0e7f]+", "", raw_token).casefold()
+        for raw_token in raw_tokens
+    ]
+    content_tokens = [
+        token
+        for token in tokens
+        if len(token) >= 2 and token not in _SYNTHESIS_DISCOURSE_WORDS
+    ]
+    if not content_tokens:
+        return 0.0
+    unsupported = _unsupported_thai_synthesis_terms(claim_text, evidence_text)
+    novel_chars = sum(len(token) for token in content_tokens if token in unsupported)
+    total_chars = sum(len(token) for token in content_tokens)
+    return novel_chars / total_chars if total_chars else 0.0
+
+
+def synthesized_claim_support_score(
+    claim_text: str,
+    evidence_texts: List[str],
+) -> float:
+    """Return conservative lexical support for a synthesized grounded claim.
+
+    Structural synthesis may add neutral discourse such as ``ขณะที่`` but its
+    factual vocabulary must remain anchored in the selected source units.  The
+    score uses character trigrams so Thai text does not depend on whitespace
+    tokenization.
+    """
+
+    claim_key = _synthesis_content_key(claim_text)
+    evidence_keys = [_synthesis_content_key(text) for text in evidence_texts]
+    if not claim_key or not any(evidence_keys):
+        return 0.0
+    if any(claim_key in evidence_key for evidence_key in evidence_keys):
+        return 1.0
+    claim_ngrams = _character_ngrams(claim_key)
+    evidence_ngrams: set[str] = set()
+    for evidence_key in evidence_keys:
+        evidence_ngrams.update(_character_ngrams(evidence_key))
+    if not claim_ngrams:
+        return 0.0
+    return len(claim_ngrams & evidence_ngrams) / len(claim_ngrams)
+
+
+def validate_synthesized_claim_support(
+    claim_text: str,
+    evidence_texts: List[str],
+    *,
+    minimum_score: float = 0.60,
+) -> bool:
+    """Fail closed when a synthesized claim introduces unsupported facts."""
+
+    if not claim_text.strip() or not evidence_texts:
+        return False
+    combined_evidence = "\n".join(evidence_texts)
+    if not _numeric_tokens(claim_text).issubset(_numeric_tokens(combined_evidence)):
+        return False
+    if not extract_normalized_identifiers(claim_text).issubset(
+        extract_normalized_identifiers(combined_evidence)
+    ):
+        return False
+    claim_latin = {
+        token.casefold() for token in _SYNTHESIS_LATIN_TOKEN_RE.findall(claim_text)
+    }
+    evidence_latin = {
+        token.casefold()
+        for token in _SYNTHESIS_LATIN_TOKEN_RE.findall(combined_evidence)
+    }
+    if not claim_latin.issubset(evidence_latin):
+        return False
+    # Exact Thai-token containment is too brittle for legitimate synthesis and
+    # native-PDF OCR variants (for example หุ้น/หุน). Keep a bounded novelty
+    # gate in addition to strict numeric/identifier checks and lexical support.
+    if _thai_synthesis_novelty_ratio(claim_text, combined_evidence) > 0.35:
+        return False
+    return synthesized_claim_support_score(claim_text, evidence_texts) >= minimum_score
 
 
 def validate_extractively_grounded_claims(
@@ -497,12 +714,29 @@ def _validate_intent_response_bounds(
     intent: QueryIntent,
     answer_contract: AnswerContract = AnswerContract.DIRECT,
     answer_spec: AnswerSpecification | None = None,
+    *,
+    canonical_structural_scope: bool = False,
 ) -> bool:
     """Enforce server-owned response size limits after model generation."""
 
+    structural_selection = (
+        answer_spec is not None
+        and answer_spec.operation.casefold()
+        in _STRUCTURAL_OPERATION_RESPONSE_LIMITS
+        and (
+            canonical_structural_scope
+            or intent in {QueryIntent.SECTION_LOOKUP, QueryIntent.COMPARISON}
+        )
+    )
+    if structural_selection and len(text) > 8_000:
+        return False
     if is_record_answer_spec(answer_spec):
         max_units = answer_spec.max_records
         max_chars = 440
+    elif structural_selection:
+        max_units, max_chars = _STRUCTURAL_OPERATION_RESPONSE_LIMITS[
+            answer_spec.operation.casefold()
+        ]
     else:
         max_units, max_chars = _ANSWER_CONTRACT_RESPONSE_LIMITS.get(
             answer_contract,
@@ -722,6 +956,156 @@ def validate_summary_grounded_claims(
     return bool(claims)
 
 
+def validate_structural_summary_grounded_claims(
+    text: str,
+    source_texts: List[str],
+    *,
+    query_text: str,
+    source_metadata: Sequence[Any] | None = None,
+) -> bool:
+    """Validate exact model-selected units from resolved structural spans."""
+
+    if not source_texts or not query_text:
+        return False
+    canonical_sources = resolved_structural_scope_sources(
+        source_texts,
+        source_metadata,
+    )
+    if canonical_sources:
+        _catalog_text, catalog, _coverage_bands = (
+            build_structural_scope_evidence_catalog(canonical_sources)
+        )
+    else:
+        _catalog_text, catalog, _coverage_bands = (
+            build_section_summary_evidence_catalog(query_text, source_texts)
+        )
+    allowed_by_source: dict[int, set[str]] = {}
+    for source_index, unit in catalog.values():
+        compact = _compact_claim_text(unit)
+        if compact:
+            allowed_by_source.setdefault(source_index, set()).add(compact)
+    if not allowed_by_source:
+        return False
+
+    saw_claim = False
+    for segment in text.splitlines():
+        candidate = segment.strip()
+        if not candidate:
+            continue
+        without_citations = CITATION_PATTERN.sub("", candidate).strip()
+        if without_citations.endswith((":", "：")) and len(without_citations) <= 120:
+            continue
+        if not candidate.startswith("- "):
+            return False
+        claim_text = without_citations[2:].strip()
+        if not (12 <= len(claim_text) <= 1_600):
+            return False
+        if _MALFORMED_THAI_GLYPH_SPACING_RE.search(claim_text):
+            return False
+        cited_indices = sorted(
+            index
+            for index in extract_citations(candidate)
+            if 1 <= index <= len(source_texts)
+        )
+        if len(cited_indices) != 1:
+            return False
+        source_index = cited_indices[0]
+        compact_claim = _compact_claim_text(claim_text)
+        if compact_claim not in allowed_by_source.get(source_index, set()):
+            return False
+        if not _numeric_tokens(claim_text).issubset(
+            _numeric_tokens(source_texts[source_index - 1])
+        ):
+            return False
+        if not extract_normalized_identifiers(claim_text).issubset(
+            extract_normalized_identifiers(source_texts[source_index - 1])
+        ):
+            return False
+        saw_claim = True
+    return saw_claim
+
+
+def validate_structural_synthesis_grounded_claims(
+    text: str,
+    source_texts: List[str],
+    *,
+    query_text: str,
+    source_metadata: Sequence[Any] | None = None,
+) -> bool:
+    """Validate synthesized structural claims against only their cited scope.
+
+    Evidence IDs are validated before rendering by the generation service. This
+    final backstop reconstructs the same locator-scoped catalog, verifies every
+    number and identifier, and requires strong Thai-safe lexical support from
+    the cited source-owned units. Extra unrelated citations are rejected.
+    """
+
+    if not source_texts or not query_text:
+        return False
+    canonical_sources = resolved_structural_scope_sources(
+        source_texts,
+        source_metadata,
+    )
+    if canonical_sources:
+        _catalog_text, catalog, _coverage_groups = (
+            build_structural_scope_evidence_catalog(canonical_sources)
+        )
+    else:
+        _catalog_text, catalog, _coverage_groups = (
+            build_section_summary_evidence_catalog(query_text, source_texts)
+        )
+    allowed_by_source: dict[int, list[str]] = {}
+    for source_index, unit in catalog.values():
+        allowed_by_source.setdefault(source_index, []).append(unit)
+    if not allowed_by_source:
+        return False
+
+    saw_claim = False
+    for segment in text.splitlines():
+        candidate = segment.strip()
+        if not candidate:
+            continue
+        without_citations = CITATION_PATTERN.sub("", candidate).strip()
+        if without_citations.endswith((":", "：")) and len(without_citations) <= 120:
+            continue
+        if not candidate.startswith("- "):
+            return False
+        claim_text = without_citations[2:].strip()
+        if not (12 <= len(claim_text) <= 800):
+            return False
+        if _MALFORMED_THAI_GLYPH_SPACING_RE.search(claim_text):
+            return False
+
+        cited_indices = sorted(
+            index
+            for index in extract_citations(candidate)
+            if 1 <= index <= len(source_texts)
+        )
+        if not cited_indices:
+            return False
+        cited_units = [
+            unit
+            for source_index in cited_indices
+            for unit in allowed_by_source.get(source_index, [])
+        ]
+        if not cited_units or not validate_synthesized_claim_support(
+            claim_text,
+            cited_units,
+        ):
+            return False
+        if any(
+            synthesized_claim_support_score(
+                claim_text,
+                allowed_by_source.get(source_index, []),
+            )
+            < 0.15
+            for source_index in cited_indices
+        ):
+            return False
+        saw_claim = True
+    return saw_claim
+
+
 def build_structural_summary_fallback_answer(
     query_text: str,
     source_texts: List[str],
@@ -809,6 +1193,13 @@ def build_extractive_fallback_answer(
         # Summary text is selected through the dedicated evidence-ID path.
         # Returning arbitrary paragraphs here would recreate the raw dump.
         return None
+    if (
+        intent in {QueryIntent.SECTION_LOOKUP, QueryIntent.COMPARISON}
+        and not is_literal_answer_spec(resolved_spec)
+    ):
+        # Semantic operations must not be replaced by a narrow extractive
+        # fallback that silently changes what the user asked for.
+        return None
 
     contract_max_lines, contract_max_chars = _INTENT_RESPONSE_LIMITS[intent]
     max_lines = min(max_lines, contract_max_lines)
@@ -816,6 +1207,15 @@ def build_extractive_fallback_answer(
     max_lines_per_source = min(max_lines_per_source, max_lines)
     query_grams = _trigrams(query_text)
     query_identifiers = extract_normalized_identifiers(query_text)
+    direct_fact_mode = (
+        intent is QueryIntent.FACT_QA
+        and resolved_spec.operation.casefold() == "extract"
+        and not is_record_answer_spec(resolved_spec)
+    )
+    if direct_fact_mode:
+        # A scalar fallback is one direct answer, not a diverse retrieval dump.
+        max_lines = 1
+        max_lines_per_source = 1
     candidates: list[tuple[float, int, int, str]] = []
     for source_index, source in enumerate(source_texts, start=1):
         source_units = [
@@ -836,6 +1236,9 @@ def build_extractive_fallback_answer(
             seen_source_units.add(unit_key)
             if not _is_safe_fallback_unit(unit, max_chars=max_chars_per_line):
                 continue
+            direct_relevance = direct_answer_relevance_score(query_text, unit)
+            if direct_fact_mode and direct_relevance < 0.60:
+                continue
             unit_grams = _trigrams(unit)
             overlap = len(query_grams & unit_grams)
             denominator = max(1, len(query_grams))
@@ -845,8 +1248,10 @@ def build_extractive_fallback_answer(
             )
             if identifier_match:
                 score += 10.0
+            if direct_fact_mode:
+                score = direct_relevance
             minimum_overlap = min(3, len(query_grams))
-            if identifier_match or (
+            if direct_fact_mode or identifier_match or (
                 overlap >= minimum_overlap and score >= 0.18
             ):
                 candidates.append((score, source_index, unit_index, unit))
@@ -870,7 +1275,8 @@ def build_extractive_fallback_answer(
 
     # First pass preserves document-context diversity; the second fills any
     # remaining budget with the next most relevant complete passages.
-    for diverse_only in (True, False):
+    diversity_passes = (False,) if direct_fact_mode else (True, False)
+    for diverse_only in diversity_passes:
         for _, source_index, unit_index, unit in candidates:
             unit_key = _compact_claim_text(unit)
             if not unit_key or unit_key in seen_units:
@@ -895,6 +1301,57 @@ def build_extractive_fallback_answer(
     return "\n".join(
         f"- {normalize_known_ocr_artifacts(unit)} [{source_index}]"
         for source_index, _, unit in selected
+    )
+
+
+def _quality_source_texts(
+    answer: str,
+    source_texts: Sequence[str],
+    *,
+    whole_scope: bool,
+) -> list[str]:
+    if whole_scope:
+        return list(source_texts)
+    cited = sorted(
+        index
+        for index in extract_citations(answer)
+        if 1 <= index <= len(source_texts)
+    )
+    selected = [source_texts[index - 1] for index in cited]
+    return selected or list(source_texts)
+
+
+def _structural_scope_is_covered(
+    answer: str,
+    canonical_scope_sources: Sequence[tuple[str, Sequence[tuple[int, str]]]],
+    *,
+    operation: str,
+) -> bool:
+    """Require citations from every requested scope/band independently."""
+
+    if not canonical_scope_sources:
+        return True
+    cited = set(extract_citations(answer))
+    if not cited:
+        return False
+    if operation == "compare":
+        return all(
+            cited.intersection(source_index for source_index, _ in indexed_sources)
+            for _scope_id, indexed_sources in canonical_scope_sources
+        )
+
+    _catalog_text, catalog, coverage_groups = (
+        build_structural_scope_evidence_catalog(canonical_scope_sources)
+    )
+    if not catalog or not coverage_groups:
+        return False
+    return all(
+        cited.intersection(
+            catalog[evidence_id][0]
+            for evidence_id in evidence_ids
+            if evidence_id in catalog
+        )
+        for evidence_ids in coverage_groups.values()
     )
 
 
@@ -932,6 +1389,7 @@ def finalize_grounded_answer_detailed(
     text: str,
     source_texts: List[str],
     *,
+    source_metadata: Sequence[Any] | None = None,
     query_text: str | None = None,
     query_intent: QueryIntent | str | None = None,
     answer_contract: AnswerContract | str | None = None,
@@ -952,20 +1410,102 @@ def finalize_grounded_answer_detailed(
         if contract is AnswerContract.ENTITY_LIST:
             resolved_spec = legacy_record_spec()
         elif query_text is not None:
-            resolved_spec = build_answer_spec(query_text)
-    if intent is QueryIntent.SECTION_LOOKUP and query_text is not None:
+            resolved_spec = build_answer_spec(query_text, classify_query(query_text))
+    canonical_scope_sources = resolved_structural_scope_sources(
+        source_texts,
+        source_metadata,
+    )
+    if (
+        query_text is not None
+        and is_literal_answer_spec(resolved_spec)
+        and (
+            intent is QueryIntent.SECTION_LOOKUP
+            or bool(canonical_scope_sources)
+        )
+    ):
         section_answer = build_section_lookup_response(query_text, source_texts)
+        if section_answer is None and canonical_scope_sources:
+            section_answer = build_paginated_section_lookup_response(
+                query_text,
+                source_texts,
+            )
         if section_answer is not None:
+            literal_grounded = validate_extractively_grounded_claims(
+                section_answer,
+                source_texts,
+            )
+            literal_citations = validate_citation_coverage(
+                section_answer,
+                len(source_texts),
+            )
+            acceptance = assess_answer_acceptance(
+                query_text=query_text,
+                answer=section_answer,
+                source_texts=_quality_source_texts(
+                    section_answer,
+                    source_texts,
+                    whole_scope=False,
+                ),
+                grounded=literal_grounded,
+                citation_valid=literal_citations,
+                scope_covered=True,
+                intent=intent,
+                answer_spec=resolved_spec,
+                literal=True,
+            )
+            if acceptance.status is AnswerAcceptanceStatus.FAIL:
+                return GroundedAnswerFinalization(
+                    None,
+                    GroundedAnswerStrategy.INSUFFICIENT_EVIDENCE,
+                    acceptance.failure_reason,
+                    acceptance,
+                )
             return GroundedAnswerFinalization(
                 section_answer,
-                GroundedAnswerStrategy.DETERMINISTIC_SECTION,
+                GroundedAnswerStrategy.SOURCE_QUALITY_DEGRADED
+                if acceptance.status is AnswerAcceptanceStatus.DEGRADED
+                else GroundedAnswerStrategy.DETERMINISTIC_SECTION,
+                acceptance.failure_reason,
+                acceptance,
             )
     if source_texts:
         cleaned = clean_invalid_citations(text, len(source_texts))
         citation_coverage = validate_citation_coverage(cleaned, len(source_texts))
+        structural_selection = (
+            resolved_spec is not None
+            and resolved_spec.operation.casefold()
+            in _STRUCTURAL_OPERATION_RESPONSE_LIMITS
+            and (
+                bool(canonical_scope_sources)
+                or (
+                    intent in {QueryIntent.SECTION_LOOKUP, QueryIntent.COMPARISON}
+                    and query_text is not None
+                    and bool(extract_query_locators(query_text))
+                )
+            )
+        )
+        structural_operation = (
+            resolved_spec.operation.casefold()
+            if structural_selection and resolved_spec is not None
+            else ""
+        )
         claims_are_grounded = (
             validate_summary_grounded_claims(cleaned, source_texts)
             if intent is QueryIntent.DOCUMENT_SUMMARY
+            else validate_structural_synthesis_grounded_claims(
+                cleaned,
+                source_texts,
+                query_text=query_text,
+                source_metadata=source_metadata,
+            )
+            if structural_operation in {"summarize", "compare", "analyze"}
+            else validate_structural_summary_grounded_claims(
+                cleaned,
+                source_texts,
+                query_text=query_text,
+                source_metadata=source_metadata,
+            )
+            if structural_selection
             else validate_rendered_records(
                 cleaned,
                 source_texts,
@@ -981,63 +1521,144 @@ def finalize_grounded_answer_detailed(
                 intent,
                 contract,
                 resolved_spec,
+                canonical_structural_scope=bool(canonical_scope_sources),
             )
         )
-        if (
-            citation_coverage
-            and claims_are_grounded
-            and response_bounds
-        ):
+        scope_covered = (
+            _structural_scope_is_covered(
+                cleaned,
+                canonical_scope_sources,
+                operation=structural_operation,
+            )
+            if structural_selection
+            else True
+        )
+        acceptance = assess_answer_acceptance(
+            query_text=query_text or "",
+            answer=cleaned,
+            source_texts=_quality_source_texts(
+                cleaned,
+                source_texts,
+                whole_scope=structural_selection,
+            ),
+            grounded=claims_are_grounded,
+            citation_valid=citation_coverage,
+            scope_covered=scope_covered,
+            intent=intent,
+            answer_spec=resolved_spec,
+            response_bounds_satisfied=response_bounds,
+        )
+        if acceptance.status is AnswerAcceptanceStatus.PASS:
             strategy = (
                 GroundedAnswerStrategy.DETERMINISTIC_OUTLINE
                 if intent is QueryIntent.DOCUMENT_OUTLINE
                 else GroundedAnswerStrategy.DETERMINISTIC_SUMMARY
                 if intent is QueryIntent.DOCUMENT_SUMMARY
-                else GroundedAnswerStrategy.DETERMINISTIC_COMPARISON
-                if intent is QueryIntent.COMPARISON
                 else GroundedAnswerStrategy.EVIDENCE_ENTITY_OVERVIEW
                 if contract is AnswerContract.ENTITY_OVERVIEW
                 else GroundedAnswerStrategy.EVIDENCE_ENTITY_LIST
                 if contract is AnswerContract.ENTITY_LIST
                 else GroundedAnswerStrategy.VALIDATED_MODEL
             )
-            return GroundedAnswerFinalization(cleaned, strategy)
+            return GroundedAnswerFinalization(
+                cleaned,
+                strategy,
+                acceptance=acceptance,
+            )
+        if acceptance.status is AnswerAcceptanceStatus.DEGRADED:
+            return GroundedAnswerFinalization(
+                None,
+                GroundedAnswerStrategy.SOURCE_QUALITY_DEGRADED,
+                acceptance.failure_reason,
+                acceptance,
+            )
         rejection_reason = (
             "missing_or_invalid_citation"
-            if not citation_coverage
+            if acceptance.failure_reason == "citation_invalid"
             else "claim_not_exactly_grounded"
-            if not claims_are_grounded
+            if acceptance.failure_reason == "answer_not_grounded"
             else "answer_contract_bounds_exceeded"
+            if not response_bounds
+            else acceptance.failure_reason
+            or "answer_quality_rejected"
         )
     else:
         rejection_reason = "no_source_evidence"
+        acceptance = failed_answer_acceptance(rejection_reason)
     if query_text is None:
         return GroundedAnswerFinalization(
             None,
             GroundedAnswerStrategy.NO_EVIDENCE,
             rejection_reason,
+            acceptance,
         )
     if contract is AnswerContract.ENTITY_OVERVIEW or is_record_answer_spec(resolved_spec):
         return GroundedAnswerFinalization(
             None,
             GroundedAnswerStrategy.NO_EVIDENCE,
             rejection_reason,
+            acceptance,
         )
     fallback = build_extractive_fallback_answer(
         query_text,
         source_texts,
         answer_spec=resolved_spec,
     )
-    if fallback and validate_extractively_grounded_claims(fallback, source_texts):
-        return GroundedAnswerFinalization(
+    if fallback:
+        fallback_grounded = validate_extractively_grounded_claims(
             fallback,
-            GroundedAnswerStrategy.EXTRACTIVE_FALLBACK,
-            rejection_reason,
+            source_texts,
         )
+        fallback_citations = validate_citation_coverage(
+            fallback,
+            len(source_texts),
+        )
+        fallback_acceptance = assess_answer_acceptance(
+            query_text=query_text,
+            answer=fallback,
+            source_texts=_quality_source_texts(
+                fallback,
+                source_texts,
+                whole_scope=False,
+            ),
+            grounded=fallback_grounded,
+            citation_valid=fallback_citations,
+            scope_covered=True,
+            intent=intent,
+            answer_spec=resolved_spec,
+            literal=is_literal_answer_spec(resolved_spec),
+        )
+        if fallback_acceptance.status is AnswerAcceptanceStatus.PASS:
+            return GroundedAnswerFinalization(
+                fallback,
+                GroundedAnswerStrategy.EXTRACTIVE_FALLBACK,
+                rejection_reason,
+                fallback_acceptance,
+            )
+        if fallback_acceptance.status is AnswerAcceptanceStatus.DEGRADED:
+            return GroundedAnswerFinalization(
+                fallback if is_literal_answer_spec(resolved_spec) else None,
+                GroundedAnswerStrategy.SOURCE_QUALITY_DEGRADED,
+                fallback_acceptance.failure_reason,
+                fallback_acceptance,
+            )
+        acceptance = fallback_acceptance
+        rejection_reason = fallback_acceptance.failure_reason or rejection_reason
+    ordinary_fact_failure = bool(
+        source_texts
+        and intent is QueryIntent.FACT_QA
+        and contract is AnswerContract.DIRECT
+        and not is_record_answer_spec(resolved_spec)
+    )
     return GroundedAnswerFinalization(
         None,
-        GroundedAnswerStrategy.NO_EVIDENCE,
+        GroundedAnswerStrategy.INSUFFICIENT_EVIDENCE
+        if ordinary_fact_failure
+        or rejection_reason in {"query_not_satisfied", "answer_incoherent"}
+        or (acceptance is not None and acceptance.failure_reason == "query_not_satisfied")
+        else GroundedAnswerStrategy.NO_EVIDENCE,
         rejection_reason,
+        acceptance,
     )
 
 

@@ -35,6 +35,14 @@
         "../sql/027_ingestion_backpressure.sql",
         "../sql/028_ingestion_observability.sql"
       ]
+    },
+    {
+      "version": "20260811_0002",
+      "name": "parent_aware_retrieval",
+      "checksum_sha256": "b0e04111b3ab3c90dda917a4c39220c74485dc875a2af8c4bf947c57955dd6e6",
+      "sources": [
+        "20260811_0002_parent_aware_retrieval.sql"
+      ]
     }
   ],
   "fingerprint": {
@@ -83,6 +91,8 @@
       "heartbeat_document_ingestion",
       "match_child_chunks",
       "match_child_chunks_hybrid",
+      "match_child_chunks_parent_aware_v2",
+      "match_child_chunks_hybrid_parent_aware_v2",
       "retry_document_ingestion_with_admission"
     ],
     "storage_buckets": {

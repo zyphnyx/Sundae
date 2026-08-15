@@ -456,6 +456,7 @@ async def _process_line_message(
     t0 = time.time()
     answer_strategy = GroundedAnswerStrategy.NO_EVIDENCE
     answer_rejection_reason: str | None = None
+    answer_acceptance: dict[str, object] | None = None
 
     previous_query = await load_previous_user_query(
         session_id=session_id,
@@ -498,6 +499,11 @@ async def _process_line_message(
         answer = turn.answer
         answer_strategy = turn.answer_strategy
         answer_rejection_reason = turn.answer_rejection_reason
+        answer_acceptance = (
+            turn.answer_acceptance.to_dict()
+            if turn.answer_acceptance is not None
+            else None
+        )
         logger.info("[LINE] RAG: %.1fs (org=%s, bot=%s)", time.time() - t0, organization_id[:8], bot_id[:8])
 
         # Post-process answer with inline citations and append a footer mapping [1], [2] to documents
@@ -526,6 +532,7 @@ async def _process_line_message(
     metadata = {
         "answer_strategy": answer_strategy.value,
         "answer_rejection_reason": answer_rejection_reason,
+        "answer_acceptance": answer_acceptance,
     }
     if "planned" in locals():
         metadata.update({

@@ -121,6 +121,73 @@ class Settings(BaseSettings):
             "reranker returns no usable indices or fails."
         ),
     )
+    retrieval_child_pool_multiplier: int = Field(
+        default=4,
+        ge=1,
+        le=8,
+        description=(
+            "Bounded internal child pool per requested unique parent candidate."
+        ),
+    )
+    retrieval_children_per_parent: int = Field(
+        default=2,
+        ge=1,
+        le=4,
+        description="Maximum representative child hits retained per parent.",
+    )
+    rag_context_max_chars: int = Field(
+        default=32_000,
+        ge=1_000,
+        le=250_000,
+        description=(
+            "Maximum fully assembled document-context characters. Evidence "
+            "units are never partially truncated to meet this budget."
+        ),
+    )
+    rag_structural_window_size: int = Field(
+        default=4,
+        ge=1,
+        le=16,
+        description="Parent rows fetched per structural-navigation step.",
+    )
+    rag_structural_max_parents: int = Field(
+        default=24,
+        ge=1,
+        le=64,
+        description="Hard parent-row cap for one structural evidence group.",
+    )
+    rag_structural_generation_window_chars: int = Field(
+        default=12_000,
+        ge=2_000,
+        le=64_000,
+        description=(
+            "Maximum source characters per grounded structural map window. "
+            "Every window is processed before hierarchical synthesis."
+        ),
+    )
+    rag_structural_synthesis_fan_in: int = Field(
+        default=4,
+        ge=2,
+        le=8,
+        description="Maximum grounded intermediate summaries per reduce call.",
+    )
+    rag_retrieval_rollout_mode: Literal["legacy", "candidate", "shadow"] = Field(
+        default="candidate",
+        description=(
+            "Retrieval architecture rollout path. Candidate is the current "
+            "parent-aware/locator-aware path; shadow evaluates it while "
+            "returning legacy evidence."
+        ),
+    )
+    rag_retrieval_rollout_percent: int = Field(
+        default=100,
+        ge=0,
+        le=100,
+        description=(
+            "Stable organization/bot percentage admitted to candidate or "
+            "shadow retrieval. The query is never part of assignment."
+        ),
+    )
 
     # ── Chunking (Parent-Child) ──────────────────────────────────
     parent_chunk_size: int = 1500

@@ -21,6 +21,10 @@ from app.utils.text_normalization import (
     extract_normalized_identifiers,
     normalize_identifier_spacing,
 )
+from app.utils.document_structure import (
+    extract_heading_locators,
+    starts_peer_or_higher_boundary,
+)
 from app.utils.query_intent import (
     extract_named_document_subject,
     extract_query_locators,
@@ -111,6 +115,14 @@ class RerankedResult:
     decision: str = "reranked"
     retrieval_count: int = 0
     evidence_count: int = 0
+    required_evidence_group_ids: tuple[str, ...] = ()
+    structural_navigation_status: str = "not_applicable"
+    structural_reason_code: str = "NOT_APPLICABLE"
+    structural_generation_strategy: str = "not_applicable"
+    structural_window_count: int = 0
+    context_budget_status: str = "not_evaluated"
+    context_chars_used: int = 0
+    context_budget_chars: int = 0
 
 
 def _result(
@@ -197,9 +209,6 @@ def _evidence_candidates(
     return qualified, "retrieval_score"
 
 
-_LEADING_HEADING_DECORATION_RE = re.compile(
-    r"^\s*(?:(?:#{1,6})\s*|[•·●▪◦]\s*|[-*]\s+)",
-)
 def _extract_heading_locators(text: str):
     """Return locators that are structurally positioned as headings.
 
@@ -208,24 +217,7 @@ def _extract_heading_locators(text: str):
     marker-first line is trustworthy enough to open adjacent section context.
     """
 
-    accepted = []
-    seen: set[tuple[str, str]] = set()
-    for raw_line in (text or "").splitlines() or [text or ""]:
-        line = " ".join(raw_line.split())
-        line = _LEADING_HEADING_DECORATION_RE.sub("", line, count=1)
-        if not line:
-            continue
-        for locator in extract_query_locators(line):
-            index = line.casefold().find(locator.raw_text.casefold())
-            if index < 0:
-                continue
-            prefix = line[:index].strip(" \t:;,.-–—|#*•·●▪◦()[]")
-            marker_first = not prefix
-            key = (locator.kind, locator.value)
-            if marker_first and key not in seen:
-                accepted.append(locator)
-                seen.add(key)
-    return tuple(accepted)
+    return extract_heading_locators(text)
 
 
 def _contains_comparison_operand(text: str, operand: str) -> bool:
@@ -567,13 +559,11 @@ def _starts_different_structured_locator(
 ) -> bool:
     """Detect a new same-level locator near the start of a neighbour chunk."""
 
-    # Only inspect the leading portion. A later reference such as "see section
-    # 6" inside the current section is not a structural boundary.
-    leading_text = "\n".join((text or "").splitlines()[:4])[:500]
-    for selector in _extract_heading_locators(leading_text):
-        if selector.kind == expected_kind and selector.value != expected_value:
-            return True
-    return False
+    return starts_peer_or_higher_boundary(
+        text,
+        current_kind=expected_kind,
+        current_ordinal=expected_value,
+    )
 
 
 async def _expand_section_context(

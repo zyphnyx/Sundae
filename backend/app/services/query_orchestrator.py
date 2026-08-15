@@ -11,21 +11,35 @@ from __future__ import annotations
 import logging
 import inspect
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from time import perf_counter
 from typing import Any, Awaitable, Callable
 
 from supabase import AsyncClient
 
+from app.core.config import get_settings
 from app.core.database import get_supabase
 from app.services.ai_models import get_embedding_service
 from app.services.answer_spec import AnswerSpecification, build_answer_spec
+from app.services.locator_navigation import (
+    StructuralNavigationResult,
+    StructuralNavigationStatus,
+    apply_context_budget,
+    merge_structural_evidence,
+    navigate_locator_plan,
+)
 from app.services.query_transformer import (
     TransformedQuery,
     fallback_transformed_query,
     transform_query,
 )
+from app.services.locator_resolver import resolve_locator_plan
 from app.services.rag_pipeline import RerankedResult, retrieve_and_rerank
+from app.services.retrieval_rollout import (
+    RetrievalRolloutMode,
+    RetrievalRolloutTrace,
+    choose_retrieval_rollout,
+)
 from app.utils.query_intent import (
     AnswerContract,
     QueryClassification,
@@ -33,11 +47,14 @@ from app.utils.query_intent import (
     QueryLocator,
     classify_query,
 )
+from app.utils.document_structure import LocatorPlan, build_locator_plan
 
 logger = logging.getLogger(__name__)
 
 TransformFn = Callable[[str], Awaitable[TransformedQuery]]
 RetrieveFn = Callable[..., Awaitable[RerankedResult]]
+LocatorResolverFn = Callable[..., Awaitable[LocatorPlan]]
+LocatorNavigationFn = Callable[..., Awaitable[StructuralNavigationResult]]
 StatusFn = Callable[[str, dict[str, Any]], Awaitable[None] | None]
 
 
@@ -53,6 +70,7 @@ class QueryPlan:
     history_used: bool = False
     unresolved_follow_up: bool = False
     answer_spec: AnswerSpecification | None = None
+    locator_plan: LocatorPlan = field(default_factory=LocatorPlan)
 
     @property
     def intent(self) -> QueryIntent:
@@ -106,6 +124,9 @@ class PlannedRetrieval:
     query_embedding: list[float]
     rag_result: RerankedResult
     timings: "QueryTimings" = field(default_factory=lambda: QueryTimings())
+    locator_plan: LocatorPlan = field(default_factory=LocatorPlan)
+    structural_navigation: StructuralNavigationResult | None = None
+    rollout_trace: RetrievalRolloutTrace | None = None
 
 
 @dataclass(frozen=True)
@@ -114,6 +135,8 @@ class QueryTimings:
 
     history_seconds: float = 0.0
     classification_seconds: float = 0.0
+    locator_resolution_seconds: float = 0.0
+    structural_navigation_seconds: float = 0.0
     transform_seconds: float = 0.0
     embedding_seconds: float = 0.0
     retrieval_seconds: float = 0.0
@@ -123,6 +146,14 @@ class QueryTimings:
         return {
             "history_seconds": round(self.history_seconds, 6),
             "classification_seconds": round(self.classification_seconds, 6),
+            "locator_resolution_seconds": round(
+                self.locator_resolution_seconds,
+                6,
+            ),
+            "structural_navigation_seconds": round(
+                self.structural_navigation_seconds,
+                6,
+            ),
             "transform_seconds": round(self.transform_seconds, 6),
             "embedding_seconds": round(self.embedding_seconds, 6),
             "retrieval_seconds": round(self.retrieval_seconds, 6),
@@ -284,6 +315,7 @@ def build_query_plan(
         history_used=history_used,
         unresolved_follow_up=unresolved_follow_up,
         answer_spec=answer_spec,
+        locator_plan=build_locator_plan(standalone_query),
     )
 
 
@@ -363,6 +395,11 @@ async def plan_and_retrieve(
     transform_fn: TransformFn | None = None,
     embedding_service_factory: Callable[[], Any] | None = None,
     retrieve_fn: RetrieveFn | None = None,
+    locator_resolver_fn: LocatorResolverFn | None = None,
+    locator_navigation_fn: LocatorNavigationFn | None = None,
+    context_budget_chars: int | None = None,
+    rollout_mode: RetrievalRolloutMode | str | None = None,
+    rollout_percent: int | None = None,
     status_callback: StatusFn | None = None,
 ) -> PlannedRetrieval:
     """Plan and retrieve through one policy path shared by every channel."""
@@ -370,6 +407,8 @@ async def plan_and_retrieve(
     started_at = perf_counter()
     history_seconds = 0.0
     classification_seconds = 0.0
+    locator_resolution_seconds = 0.0
+    structural_navigation_seconds = 0.0
     transform_seconds = 0.0
     embedding_seconds = 0.0
     retrieval_seconds = 0.0
@@ -378,6 +417,8 @@ async def plan_and_retrieve(
         return QueryTimings(
             history_seconds=history_seconds,
             classification_seconds=classification_seconds,
+            locator_resolution_seconds=locator_resolution_seconds,
+            structural_navigation_seconds=structural_navigation_seconds,
             transform_seconds=transform_seconds,
             embedding_seconds=embedding_seconds,
             retrieval_seconds=retrieval_seconds,
@@ -406,6 +447,24 @@ async def plan_and_retrieve(
     transform_impl = transform_fn or transform_query
     embedding_factory = embedding_service_factory or get_embedding_service
     retrieve_impl = retrieve_fn or retrieve_and_rerank
+    navigation_impl = locator_navigation_fn or navigate_locator_plan
+    settings = get_settings()
+    rollout_decision = choose_retrieval_rollout(
+        organization_id=organization_id,
+        bot_id=bot_id,
+        mode=rollout_mode or settings.rag_retrieval_rollout_mode,
+        percentage=(
+            settings.rag_retrieval_rollout_percent
+            if rollout_percent is None
+            else rollout_percent
+        ),
+    )
+    rollout_trace = RetrievalRolloutTrace.from_decision(rollout_decision)
+    configured_budget = (
+        settings.rag_context_max_chars
+        if context_budget_chars is None
+        else max(0, int(context_budget_chars))
+    )
 
     if plan.answer_contract in {AnswerContract.REFUSE, AnswerContract.CLARIFY}:
         decision = (
@@ -433,6 +492,8 @@ async def plan_and_retrieve(
             query_embedding=[],
             rag_result=rag_result,
             timings=current_timings(),
+            locator_plan=plan.locator_plan,
+            rollout_trace=rollout_trace,
         )
 
     if plan.unresolved_follow_up:
@@ -459,7 +520,129 @@ async def plan_and_retrieve(
             query_embedding=[],
             rag_result=rag_result,
             timings=current_timings(),
+            locator_plan=plan.locator_plan,
+            rollout_trace=rollout_trace,
         )
+
+    locator_plan = plan.locator_plan
+    structural_navigation = StructuralNavigationResult(
+        status=StructuralNavigationStatus.NOT_APPLICABLE,
+        reason="locator_not_applicable",
+        context_budget_chars=configured_budget,
+    )
+    if locator_plan.mentions and rollout_decision.candidate_evaluated:
+        resolver_impl = locator_resolver_fn or resolve_locator_plan
+        locator_started_at = perf_counter()
+        try:
+            locator_plan = await resolver_impl(
+                locator_plan,
+                organization_id=organization_id,
+                bot_id=bot_id,
+                supabase=supabase,
+            )
+        except Exception as exc:
+            locator_plan = locator_plan.with_error(str(exc))
+            logger.warning(
+                "Locator resolution failed closed (org=%s, bot=%s): %s",
+                organization_id,
+                bot_id,
+                exc,
+            )
+        finally:
+            locator_resolution_seconds = perf_counter() - locator_started_at
+        locator_plan = replace(locator_plan, shadow_mode=False)
+        plan = replace(plan, locator_plan=locator_plan)
+        logger.debug("Locator trace: %s", locator_plan.as_dict())
+
+        await _emit_status(status_callback, "navigating_structure")
+        navigation_started_at = perf_counter()
+        try:
+            structural_navigation = await navigation_impl(
+                locator_plan,
+                organization_id=organization_id,
+                bot_id=bot_id,
+                context_budget_chars=configured_budget,
+                supabase=supabase,
+            )
+        except Exception as exc:
+            structural_navigation = StructuralNavigationResult(
+                status=StructuralNavigationStatus.ERROR,
+                reason="structural_navigation_error",
+                context_budget_chars=configured_budget,
+            )
+            logger.warning(
+                "Structural navigation failed closed (org=%s, bot=%s): %s",
+                organization_id,
+                bot_id,
+                exc,
+            )
+        finally:
+            structural_navigation_seconds = perf_counter() - navigation_started_at
+
+        rollout_trace = rollout_trace.with_candidate(
+            status=structural_navigation.status.value,
+            decision=f"locator_{structural_navigation.status.value}",
+            parent_ids=(
+                parent.id for parent in structural_navigation.parent_chunks
+            ),
+        )
+
+        if (
+            structural_navigation.status is not StructuralNavigationStatus.SUFFICIENT
+            and not rollout_decision.shadow_enabled
+        ):
+            status = structural_navigation.status
+            if status is StructuralNavigationStatus.AMBIGUOUS:
+                plan = replace(
+                    plan,
+                    effective_classification=replace(
+                        plan.effective_classification,
+                        answer_contract=AnswerContract.CLARIFY,
+                        reason=(
+                            f"{plan.effective_classification.reason}:"
+                            "locator_ambiguous"
+                        ),
+                    ),
+                )
+            decision = f"locator_{status.value}"
+            transformed = fallback_transformed_query(plan.standalone_query, decision)
+            rag_result = RerankedResult(
+                parent_chunks=[],
+                surviving_texts=[],
+                decision=decision,
+                retrieval_count=0,
+                evidence_count=0,
+                structural_navigation_status=status.value,
+                structural_reason_code=structural_navigation.reason_code.value,
+                structural_generation_strategy=(
+                    structural_navigation.generation_strategy
+                ),
+                structural_window_count=structural_navigation.window_count,
+                context_budget_status=(
+                    "structural_too_broad"
+                    if status is StructuralNavigationStatus.CONTEXT_TOO_BROAD
+                    else "not_assembled"
+                ),
+                context_budget_chars=configured_budget,
+            )
+            logger.info(
+                "Locator navigation stopped retrieval status=%s reason=%s "
+                "org=%s bot=%s",
+                status.value,
+                structural_navigation.reason,
+                organization_id,
+                bot_id,
+            )
+            return PlannedRetrieval(
+                plan=plan,
+                transformed_query=transformed,
+                query_embedding=[],
+                rag_result=rag_result,
+                timings=current_timings(),
+                locator_plan=locator_plan,
+                structural_navigation=structural_navigation,
+                rollout_trace=rollout_trace,
+            )
 
     skip_primary_embedding = plan.effective_intent in {
         QueryIntent.DOCUMENT_OUTLINE,
@@ -515,13 +698,64 @@ async def plan_and_retrieve(
     )
     retrieval_seconds = perf_counter() - retrieval_started_at
 
+    legacy_result = apply_context_budget(
+        rag_result,
+        context_budget_chars=configured_budget,
+    )
+    if structural_navigation.status is StructuralNavigationStatus.SUFFICIENT:
+        candidate_result = merge_structural_evidence(
+            rag_result,
+            structural_navigation,
+            context_budget_chars=configured_budget,
+        )
+    elif locator_plan.mentions and rollout_decision.candidate_evaluated:
+        candidate_result = merge_structural_evidence(
+            rag_result,
+            structural_navigation,
+            context_budget_chars=configured_budget,
+        )
+    else:
+        candidate_result = legacy_result
+
+    if rollout_decision.candidate_evaluated:
+        rollout_trace = rollout_trace.with_candidate(
+            status=structural_navigation.status.value,
+            decision=candidate_result.decision,
+            parent_ids=(parent.id for parent in candidate_result.parent_chunks),
+        )
+    rollout_trace = rollout_trace.with_legacy(
+        parent_ids=(parent.id for parent in legacy_result.parent_chunks),
+    )
+
+    if rollout_decision.shadow_enabled:
+        rag_result = legacy_result
+        logger.info(
+            "Retrieval shadow comparison mode=%s candidate_decision=%s "
+            "candidate_parents=%d legacy_parents=%d overlap=%s org=%s bot=%s",
+            rollout_decision.mode.value,
+            candidate_result.decision,
+            len(rollout_trace.candidate_parent_ids),
+            len(rollout_trace.legacy_parent_ids),
+            rollout_trace.parent_overlap,
+            organization_id,
+            bot_id,
+        )
+    elif rollout_decision.candidate_enabled:
+        rag_result = candidate_result
+    else:
+        rag_result = legacy_result
+
     logger.info(
         "Query policy selected observed=%s effective=%s history_used=%s "
-        "decision=%s org=%s bot=%s",
+        "decision=%s locator_status=%s locator_mentions=%d rollout_path=%s "
+        "org=%s bot=%s",
         plan.intent.value,
         plan.effective_intent.value,
         plan.history_used,
         rag_result.decision,
+        locator_plan.status.value,
+        len(locator_plan.mentions),
+        rollout_decision.returned_path,
         organization_id,
         bot_id,
     )
@@ -531,4 +765,7 @@ async def plan_and_retrieve(
         query_embedding=query_embedding,
         rag_result=rag_result,
         timings=current_timings(),
+        locator_plan=locator_plan,
+        structural_navigation=structural_navigation,
+        rollout_trace=rollout_trace,
     )
