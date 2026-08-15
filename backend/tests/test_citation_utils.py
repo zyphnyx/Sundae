@@ -7,6 +7,7 @@ and build footers for inline citations [1], [2], [3] in RAG responses.
 
 from __future__ import annotations
 
+from app.services.answer_acceptance import AnswerAcceptanceStatus
 from app.services.citation_utils import (
     CITATION_PATTERN,
     extract_citations,
@@ -15,6 +16,9 @@ from app.services.citation_utils import (
     validate_extractively_grounded_claims,
     validate_entity_list_grounded_claims,
     validate_summary_grounded_claims,
+    validate_structural_summary_grounded_claims,
+    validate_structural_synthesis_grounded_claims,
+    validate_synthesized_claim_support,
     extract_entity_source_units,
     extract_numbered_article_source_units,
     extract_summary_source_units,
@@ -28,6 +32,7 @@ from app.services.citation_utils import (
     build_extractive_fallback_answer,
     validate_grounded_identifiers,
 )
+from app.services.vector_search import RetrievedParentChunk
 from app.utils.query_intent import AnswerContract, QueryIntent
 
 
@@ -120,7 +125,7 @@ def test_detailed_finalization_reports_deterministic_overview_paths():
     assert summary.strategy is GroundedAnswerStrategy.DETERMINISTIC_SUMMARY
 
 
-def test_section_finalizer_replaces_rejected_model_prose_with_structured_rendering():
+def test_literal_section_finalizer_replaces_rejected_model_prose_with_structured_rendering():
     source = (
         "หมวดที่ 1 บททั่วไป\n"
         "ข้อ 1. ข้อบังคับนี้เรียกว่า ข้อบังคับของบริษัท\n"
@@ -131,7 +136,7 @@ def test_section_finalizer_replaces_rejected_model_prose_with_structured_renderi
     result = finalize_grounded_answer_detailed(
         "คุณคือ SUNDAE ผู้ช่วย AI\n- ข้อ 3. ให้ใช้กฎหมายว่าด้วยบริษัทมหาชนจำกัด [1]",
         [source],
-        query_text="หมวดที่ 1 เกี่ยวกับอะไร",
+        query_text="แสดงหมวดที่ 1",
         query_intent=QueryIntent.SECTION_LOOKUP,
     )
 
@@ -142,6 +147,218 @@ def test_section_finalizer_replaces_rejected_model_prose_with_structured_renderi
         "- ข้อ 3. ให้ใช้กฎหมายว่าด้วยบริษัทมหาชนจำกัด [1]"
     )
     assert result.strategy is GroundedAnswerStrategy.DETERMINISTIC_SECTION
+
+
+def test_literal_section_finalizer_fails_closed_on_dangling_list_introduction():
+    source = (
+        "ข้อ 31. กรรมการผู้จัดการใหญ่มีอำนาจหน้าที่บริหารกิจการ "
+        "อำนาจหน้าที่ดังกล่าวให้รวมถึงกิจการดังต่อไปนี้"
+    )
+
+    result = finalize_grounded_answer_detailed(
+        f"- {source} [1]",
+        [source],
+        query_text="ข้อ 31 เขียนว่าอย่างไร",
+        query_intent=QueryIntent.SECTION_LOOKUP,
+    )
+
+    assert result.answer is None
+    assert result.strategy is GroundedAnswerStrategy.INSUFFICIENT_EVIDENCE
+    assert result.acceptance is not None
+    assert result.acceptance.answer_coherent is False
+    assert result.acceptance.status is AnswerAcceptanceStatus.FAIL
+
+
+def test_structural_summary_finalizer_accepts_grounded_synthesis_only():
+    source = (
+        "หมวดที่ 2 การออกหุ้น\n"
+        "ข้อ 4. หุ้นของบริษัทเป็นหุ้นสามัญ\n\n"
+        "ในกรณีที่บริษัทมอบหมายให้นายทะเบียนหุ้นดำเนินการ "
+        "ให้เป็นไปตามหลักเกณฑ์ที่กำหนด\n\n"
+        "ข้อ 5. บริษัทจะออกใบหุ้นให้แก่ผู้ถือหุ้น"
+    )
+    exact = (
+        "สรุปสาระสำคัญ:\n"
+        "- ในกรณีที่บริษัทมอบหมายให้นายทะเบียนหุ้นดำเนินการ "
+        "ให้เป็นไปตามหลักเกณฑ์ที่กำหนด [1]"
+    )
+    paraphrase = "- บริษัทให้นายทะเบียนดำเนินการตามกฎ [1]"
+    unsupported = "- บริษัทให้นายทะเบียนดำเนินการภายใน 30 วัน [1]"
+
+    assert validate_structural_summary_grounded_claims(
+        exact,
+        [source],
+        query_text="สรุปหมวดที่ 2",
+    )
+    assert not validate_structural_summary_grounded_claims(
+        paraphrase,
+        [source],
+        query_text="สรุปหมวดที่ 2",
+    )
+
+    finalized = finalize_grounded_answer_detailed(
+        exact,
+        [source],
+        query_text="สรุปหมวดที่ 2",
+        query_intent=QueryIntent.SECTION_LOOKUP,
+    )
+    synthesized = finalize_grounded_answer_detailed(
+        paraphrase,
+        [source],
+        query_text="สรุปหมวดที่ 2",
+        query_intent=QueryIntent.SECTION_LOOKUP,
+    )
+    rejected = finalize_grounded_answer_detailed(
+        unsupported,
+        [source],
+        query_text="สรุปหมวดที่ 2",
+        query_intent=QueryIntent.SECTION_LOOKUP,
+    )
+    assert finalized.answer == exact
+    assert finalized.strategy is GroundedAnswerStrategy.VALIDATED_MODEL
+    assert synthesized.answer == paraphrase
+    assert synthesized.strategy is GroundedAnswerStrategy.VALIDATED_MODEL
+    assert rejected.answer is None
+    assert rejected.rejection_reason == "claim_not_exactly_grounded"
+
+
+def test_structural_synthesis_preserves_grounded_limits_numbers_and_deadlines():
+    sources = [
+        "หมวดที่ 2 การโอนหุ้น\n"
+        "ข้อ 6. โอนหุ้นได้โดยไม่มีข้อจำกัด เว้นแต่คนต่างด้าวถือหุ้นเกินร้อยละ 25",
+        "ข้อ 7. บริษัทต้องตอบคำร้องภายใน 14 วัน",
+    ]
+    answer = (
+        "สรุปสาระสำคัญ:\n"
+        "- โดยรวม การโอนหุ้นไม่มีข้อจำกัด เว้นแต่คนต่างด้าวถือหุ้นเกินร้อยละ 25 [1]\n"
+        "- บริษัทต้องตอบคำร้องภายใน 14 วัน [2]"
+    )
+
+    assert validate_structural_synthesis_grounded_claims(
+        answer,
+        sources,
+        query_text="สรุปหมวดที่ 2",
+    )
+    assert not validate_synthesized_claim_support(
+        "บริษัทต้องตอบคำร้องภายใน 30 วัน",
+        [sources[1]],
+    )
+
+
+def test_structural_finalizer_uses_canonical_scope_ownership_not_query_reparse():
+    sources = [
+        "ข้อ 13. คณะกรรมการประกอบด้วยกรรมการอย่างน้อย 5 คน",
+        "ข้อ 14. กรรมการต้องมีคุณสมบัติตามกฎหมาย",
+    ]
+    metadata = [
+        RetrievedParentChunk(
+            id=f"p{index}",
+            document_id="doc-1",
+            ingestion_run_id="run-active",
+            chunk_index=index,
+            text=text,
+            structurally_required=True,
+            structural_group_ids=("scope-3",),
+            structural_scope_id="scope-3",
+            structural_slice_id=f"slice-{index}",
+        )
+        for index, text in enumerate(sources)
+    ]
+    answer = (
+        "สรุปสาระสำคัญ:\n"
+        "- ข้อ 13. คณะกรรมการประกอบด้วยกรรมการอย่างน้อย 5 คน [1]\n"
+        "- ข้อ 14. กรรมการต้องมีคุณสมบัติตามกฎหมาย [2]"
+    )
+
+    result = finalize_grounded_answer_detailed(
+        answer,
+        sources,
+        source_metadata=metadata,
+        query_text="สรุปหมวดที่ 3",
+        query_intent=QueryIntent.SECTION_LOOKUP,
+    )
+
+    assert result.answer == answer
+    assert result.strategy is GroundedAnswerStrategy.VALIDATED_MODEL
+
+
+def test_named_canonical_scope_drives_finalizer_even_with_fact_intent():
+    sources = [
+        "Risk controls. Control owners review access every quarter.",
+        "Exceptions require written approval and expire after 30 days.",
+    ]
+    metadata = [
+        RetrievedParentChunk(
+            id=f"p{index}",
+            document_id="doc-1",
+            ingestion_run_id="run-active",
+            chunk_index=index,
+            text=text,
+            structurally_required=True,
+            structural_group_ids=("risk",),
+            structural_scope_id="risk",
+            structural_slice_id=f"risk-{index}",
+        )
+        for index, text in enumerate(sources)
+    ]
+    answer = (
+        "Summary:\n"
+        "- Control owners review access every quarter. [1]\n"
+        "- Exceptions require written approval and expire after 30 days. [2]"
+    )
+
+    result = finalize_grounded_answer_detailed(
+        answer,
+        sources,
+        source_metadata=metadata,
+        query_text='Summarize heading named "Risk controls"',
+        query_intent=QueryIntent.FACT_QA,
+    )
+
+    assert result.answer == answer
+    assert result.strategy is GroundedAnswerStrategy.VALIDATED_MODEL
+
+
+def test_structural_comparison_finalizes_as_validated_model_output():
+    sources = [
+        "ข้อ 6. ผู้ถือหุ้นมีสิทธิโอนหุ้น",
+        "ข้อ 7. การโอนต้องลงลายมือชื่อโดยผู้โอน",
+    ]
+    answer = (
+        "- ข้อ 6. ผู้ถือหุ้นมีสิทธิโอนหุ้น ขณะที่ "
+        "ข้อ 7. การโอนต้องลงลายมือชื่อโดยผู้โอน [1] [2]"
+    )
+
+    result = finalize_grounded_answer_detailed(
+        answer,
+        sources,
+        query_text="เปรียบเทียบข้อ 6 กับข้อ 7",
+        query_intent=QueryIntent.COMPARISON,
+    )
+
+    assert result.answer == answer
+    assert result.strategy is GroundedAnswerStrategy.VALIDATED_MODEL
+
+
+def test_non_structural_comparison_keeps_generic_grounding_validation():
+    source = (
+        "PDF แบบ native มีข้อความโดยตรง ขณะที่ PDF แบบสแกน "
+        "ผ่านกระบวนการ OCR"
+    )
+    answer = (
+        "- PDF แบบ native มีข้อความโดยตรง ขณะที่ PDF แบบสแกน "
+        "ผ่านกระบวนการ OCR [1]"
+    )
+
+    result = finalize_grounded_answer_detailed(
+        answer,
+        [source],
+        query_text="PDF แบบ native และ PDF แบบสแกนต่างกันอย่างไรใน Sundae?",
+        query_intent=QueryIntent.COMPARISON,
+    )
+
+    assert result.answer == answer
+    assert result.strategy is GroundedAnswerStrategy.VALIDATED_MODEL
 
 
 def test_detailed_finalization_reports_no_evidence():
@@ -294,7 +511,7 @@ def test_fact_fallback_is_bounded_and_filters_document_chrome():
 
     assert answer is not None
     lines = answer.splitlines()
-    assert len(lines) == 3
+    assert len(lines) == 1
     assert all(line.startswith("- ") for line in lines)
     assert all(len(CITATION_PATTERN.sub("", line).strip("- ")) <= 280 for line in lines)
     assert "หน้า 2 ของ 18" not in answer
@@ -322,6 +539,23 @@ def test_direct_fact_fallback_rejects_weak_incidental_overlap():
         ["ข้อ 15. การเข้าถึงระบบ production ต้องทำผ่าน VPN"],
         max_lines=1,
     ) is None
+
+
+def test_definition_fallback_requires_requested_term_relation_and_value():
+    unrelated = "กรรมการต้องกำกับดูแลมิให้บริษัทฝ่าฝืนกฎหมาย"
+    definition = (
+        'ในข้อบังคับนี้ "บริษัท" หมายถึง บริษัท โทรคมนาคมแห่งชาติ '
+        "จำกัด (มหาชน)"
+    )
+
+    assert build_extractive_fallback_answer(
+        "บริษัท หมายถึงอะไร",
+        [unrelated],
+    ) is None
+    assert build_extractive_fallback_answer(
+        "บริษัท หมายถึงอะไร",
+        [unrelated, definition],
+    ) == f"- {definition} [2]"
 
 
 def test_fact_fallback_repairs_bounded_ocr_artifacts_and_remains_grounded():
@@ -360,7 +594,7 @@ def test_fact_model_output_over_limit_is_replaced_by_bounded_fallback():
     )
 
     assert answer is not None
-    assert len(answer.splitlines()) == 3
+    assert len(answer.splitlines()) == 1
     assert all(line.startswith("- ") for line in answer.splitlines())
 
 
@@ -502,7 +736,7 @@ def test_malformed_thai_glyph_spacing_is_never_rendered_from_old_chunks():
         query_intent=QueryIntent.FACT_QA,
     )
     assert finalization.answer is None
-    assert finalization.strategy is GroundedAnswerStrategy.NO_EVIDENCE
+    assert finalization.strategy is GroundedAnswerStrategy.INSUFFICIENT_EVIDENCE
 
 
 def test_strip_citations():

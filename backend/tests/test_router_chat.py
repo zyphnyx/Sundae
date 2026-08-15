@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient
 
 from app.main import app
 from app.services.ai_models import RerankResult
+from app.services.grounded_answer import INSUFFICIENT_EVIDENCE_MESSAGE
 from app.services.llm_generator import NO_EVIDENCE_MESSAGE
 from app.services.vector_search import RetrievedParentChunk
 from app.core.auth import require_approved, CurrentUser
@@ -128,15 +129,15 @@ class TestChatAsk:
         mock_val_bot.return_value = {"id": "bot-001-test", "system_prompt": None}
 
         from app.services.rag_pipeline import RerankedResult
-        parent = _make_parent_result()
+        parent = _make_parent_result(text="บริษัทมีข้อมูลทดสอบจากเอกสาร")
         mock_rag.return_value = RerankedResult(parent_chunks=[parent], surviving_texts=[parent.text])
 
-        mock_generate.return_value = "เนื้อหาทดสอบจากเอกสาร [1]"
+        mock_generate.return_value = "บริษัทมีข้อมูลทดสอบจากเอกสาร [1]"
 
         response = client.post(
             "/api/chat/ask",
             json={
-                "user_query": "ข้อมูลเกี่ยวกับบริษัท",
+                "user_query": "บริษัทมีข้อมูลอะไร",
                 "organization_id": FAKE_ORG_ID,
                 "bot_id": "bot-001-test",
                 "platform_user_id": "user-001-test",
@@ -146,7 +147,7 @@ class TestChatAsk:
 
         assert response.status_code == 200
         data = response.json()
-        assert data["answer"] == "เนื้อหาทดสอบจากเอกสาร [1]"
+        assert data["answer"] == "บริษัทมีข้อมูลทดสอบจากเอกสาร [1]"
         assert len(data["sources"]) == 1
         assert data["sources"][0]["document_id"] == "doc-001"
         assert data["sources"][0]["chunk_id"] == "p1"
@@ -215,7 +216,7 @@ class TestChatAsk:
 
         from app.services.rag_pipeline import RerankedResult
 
-        parent = _make_parent_result()
+        parent = _make_parent_result(text="บริษัทมีข้อมูลทดสอบจากเอกสาร")
         mock_rag.return_value = RerankedResult(
             parent_chunks=[parent],
             surviving_texts=[parent.text],
@@ -416,7 +417,7 @@ class TestChatAsk:
         mock_val_bot.return_value = {"id": "bot-001-test", "system_prompt": None}
 
         from app.services.rag_pipeline import RerankedResult
-        parent = _make_parent_result()
+        parent = _make_parent_result(text="บริษัทมีข้อมูลทดสอบจากเอกสาร")
         mock_rag.return_value = RerankedResult(parent_chunks=[parent], surviving_texts=[parent.text])
 
         mock_generate.return_value = f"{parent.text} [1]"
@@ -429,7 +430,7 @@ class TestChatAsk:
             response = client.post(
                 "/api/chat/ask",
                 json={
-                    "user_query": "คำถาม",
+                    "user_query": "บริษัทมีข้อมูลอะไร",
                     "organization_id": FAKE_ORG_ID,
                     "bot_id": "bot-001-test",
                     "platform_user_id": "user-001-test",
@@ -460,7 +461,7 @@ class TestChatAsk:
             "query_intent": "FACT_QA",
             "effective_query_intent": "FACT_QA",
             "answer_contract": "DIRECT",
-            "standalone_query": "คำถาม",
+            "standalone_query": "บริษัทมีข้อมูลอะไร",
         }
         assert assistant_row["metadata"]["answer_strategy"] == "validated_model"
 
@@ -480,22 +481,25 @@ class TestChatAsk:
         mock_val_bot.return_value = {"id": "bot-001-test", "system_prompt": None}
 
         parents = [
-            _make_parent_result("p1", "doc-A", 0, "ข้อความ A", 0.95),
-            _make_parent_result("p2", "doc-B", 3, "ข้อความ B", 0.80),
+            _make_parent_result("p1", "doc-A", 0, "บริษัทมีข้อมูลข้อความ A", 0.95),
+            _make_parent_result("p2", "doc-B", 3, "บริษัทมีข้อมูลข้อความ B", 0.80),
         ]
         # Set scores to show that it returns in response
         parents[0].best_child_similarity = 0.9
         parents[1].best_child_similarity = 0.6
 
         from app.services.rag_pipeline import RerankedResult
-        mock_rag.return_value = RerankedResult(parent_chunks=parents, surviving_texts=["ข้อความ A", "ข้อความ B"])
+        mock_rag.return_value = RerankedResult(
+            parent_chunks=parents,
+            surviving_texts=[parent.text for parent in parents],
+        )
 
-        mock_generate.return_value = "ข้อความ A [1]\nข้อความ B [2]"
+        mock_generate.return_value = "บริษัทมีข้อมูลข้อความ A [1]"
 
         response = client.post(
             "/api/chat/ask",
             json={
-                "user_query": "คำถาม",
+                "user_query": "บริษัทมีข้อมูลอะไร",
                 "organization_id": FAKE_ORG_ID,
                 "bot_id": "bot-001-test",
                 "platform_user_id": "user-001-test",
@@ -560,7 +564,7 @@ class TestChatAsk:
         token_events = [line for line in sse_lines if 'type": "token' in line]
         assert len(token_events) == 1
         event_data = json.loads(token_events[0].replace("data: ", ""))
-        assert event_data["content"] == NO_EVIDENCE_MESSAGE
+        assert event_data["content"] == INSUFFICIENT_EVIDENCE_MESSAGE
         status_events = [
             json.loads(line.replace("data: ", ""))
             for line in sse_lines

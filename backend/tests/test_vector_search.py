@@ -8,11 +8,12 @@ without requiring a live database connection.
 from __future__ import annotations
 
 import pytest
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, call
 
 from app.services.vector_search import (
     search_child_chunks,
     search_child_chunks_hybrid,
+    fetch_active_parent_page,
     fetch_document_overview_chunks,
     fetch_parent_chunks,
     search_parent_chunks,
@@ -71,6 +72,7 @@ def _make_hybrid_child_row(
         "lexical_score": lexical_score,
         "hybrid_score": hybrid_score,
         "retrieval_source": retrieval_source,
+        "ingestion_run_id": "run-active",
     }
 
 
@@ -85,6 +87,7 @@ def _make_parent_row(
         "document_id": doc_id,
         "chunk_index": chunk_index,
         "text": f"Full parent context for {parent_id}",
+        "ingestion_run_id": "run-active",
     }
 
 
@@ -319,7 +322,10 @@ class TestFetchParentChunks:
         # Verify the chained calls
         mock_client.table.assert_called_once_with("document_parent_chunks")
         table_mock = mock_client.table.return_value
-        table_mock.select.assert_called_once_with("id, document_id, chunk_index, text, page_start, page_end")
+        table_mock.select.assert_called_once_with(
+            "id, document_id, ingestion_run_id, chunk_index, text, "
+            "page_start, page_end"
+        )
         select_mock = table_mock.select.return_value
         select_mock.in_.assert_called_once_with("id", ["p1", "p2"])
         in_mock = select_mock.in_.return_value
@@ -360,13 +366,20 @@ class TestFetchDocumentOverviewChunks:
     @pytest.mark.asyncio
     async def test_filters_linked_ready_documents_and_parent_org(self):
         documents_response = MagicMock(
-            data=[{"id": "doc-001", "name": "curriculum.pdf"}]
+            data=[
+                {
+                    "id": "doc-001",
+                    "name": "curriculum.pdf",
+                    "active_ingestion_run_id": "run-active",
+                }
+            ]
         )
         parents_response = MagicMock(
             data=[
                 {
                     "id": "parent-1",
                     "document_id": "doc-001",
+                    "ingestion_run_id": "run-active",
                     "chunk_index": 0,
                     "text": "Document title",
                     "page_start": 1,
@@ -384,7 +397,6 @@ class TestFetchDocumentOverviewChunks:
         parents_query = MagicMock()
         parents_query.select.return_value = parents_query
         parents_query.eq.return_value = parents_query
-        parents_query.in_.return_value = parents_query
         parents_query.order.return_value = parents_query
         parents_query.range.return_value = parents_query
         parents_query.execute = AsyncMock(return_value=parents_response)
@@ -408,17 +420,28 @@ class TestFetchDocumentOverviewChunks:
             "organization_id",
             FAKE_ORG_ID,
         )
-        parents_query.eq.assert_called_once_with("organization_id", FAKE_ORG_ID)
+        assert parents_query.eq.call_args_list == [
+            call("organization_id", FAKE_ORG_ID),
+            call("document_id", "doc-001"),
+            call("ingestion_run_id", "run-active"),
+        ]
 
     @pytest.mark.asyncio
     async def test_paginates_before_page_coverage_selection(self):
         documents_response = MagicMock(
-            data=[{"id": "doc-001", "name": "long-curriculum.pdf"}]
+            data=[
+                {
+                    "id": "doc-001",
+                    "name": "long-curriculum.pdf",
+                    "active_ingestion_run_id": "run-active",
+                }
+            ]
         )
         parent_rows = [
             {
                 "id": f"parent-{index}",
                 "document_id": "doc-001",
+                "ingestion_run_id": "run-active",
                 "chunk_index": index,
                 "text": f"Section {index}",
                 "page_start": index + 1,
@@ -436,7 +459,6 @@ class TestFetchDocumentOverviewChunks:
         parents_query = MagicMock()
         parents_query.select.return_value = parents_query
         parents_query.eq.return_value = parents_query
-        parents_query.in_.return_value = parents_query
         parents_query.order.return_value = parents_query
         parents_query.range.return_value = parents_query
         parents_query.execute = AsyncMock(
@@ -463,6 +485,116 @@ class TestFetchDocumentOverviewChunks:
             (0, 499),
             (500, 999),
         ]
+
+
+class TestFetchActiveParentPage:
+    @pytest.mark.asyncio
+    async def test_scopes_page_to_eligible_document_and_exact_active_run(self):
+        documents_query = MagicMock()
+        documents_query.select.return_value = documents_query
+        documents_query.eq.return_value = documents_query
+        documents_query.contains.return_value = documents_query
+        documents_query.limit.return_value = documents_query
+        documents_query.execute = AsyncMock(
+            return_value=MagicMock(
+                data=[
+                    {
+                        "id": "doc-001",
+                        "name": "policy.pdf",
+                        "active_ingestion_run_id": "run-active",
+                    }
+                ]
+            )
+        )
+
+        parents_query = MagicMock()
+        parents_query.select.return_value = parents_query
+        parents_query.eq.return_value = parents_query
+        parents_query.gte.return_value = parents_query
+        parents_query.order.return_value = parents_query
+        parents_query.range.return_value = parents_query
+        parents_query.execute = AsyncMock(
+            return_value=MagicMock(
+                data=[
+                    {
+                        "id": f"parent-{index}",
+                        "document_id": "doc-001",
+                        "ingestion_run_id": "run-active",
+                        "chunk_index": index,
+                        "text": f"parent {index}",
+                        "page_start": index,
+                        "page_end": index,
+                    }
+                    for index in (4, 5, 6)
+                ]
+            )
+        )
+        client = MagicMock()
+        client.table.side_effect = lambda table: (
+            documents_query if table == "documents" else parents_query
+        )
+
+        result = await fetch_active_parent_page(
+            document_id="doc-001",
+            ingestion_run_id="run-active",
+            organization_id=FAKE_ORG_ID,
+            bot_id="bot-1",
+            start_chunk_index=4,
+            limit=2,
+            supabase=client,
+        )
+
+        assert [parent.id for parent in result.parents] == [
+            "parent-4",
+            "parent-5",
+        ]
+        assert result.reached_document_end is False
+        assert all(
+            parent.ingestion_run_id == "run-active" for parent in result.parents
+        )
+        documents_query.contains.assert_called_once_with("bot_ids", ["bot-1"])
+        assert parents_query.eq.call_args_list == [
+            call("organization_id", FAKE_ORG_ID),
+            call("document_id", "doc-001"),
+            call("ingestion_run_id", "run-active"),
+        ]
+        parents_query.gte.assert_called_once_with("chunk_index", 4)
+        parents_query.range.assert_called_once_with(0, 2)
+
+    @pytest.mark.asyncio
+    async def test_rejects_stale_requested_run_before_parent_query(self):
+        documents_query = MagicMock()
+        documents_query.select.return_value = documents_query
+        documents_query.eq.return_value = documents_query
+        documents_query.contains.return_value = documents_query
+        documents_query.limit.return_value = documents_query
+        documents_query.execute = AsyncMock(
+            return_value=MagicMock(
+                data=[
+                    {
+                        "id": "doc-001",
+                        "name": "policy.pdf",
+                        "active_ingestion_run_id": "run-active",
+                    }
+                ]
+            )
+        )
+        client = MagicMock()
+        client.table.return_value = documents_query
+
+        result = await fetch_active_parent_page(
+            document_id="doc-001",
+            ingestion_run_id="run-stale",
+            organization_id=FAKE_ORG_ID,
+            bot_id="bot-1",
+            start_chunk_index=0,
+            limit=4,
+            supabase=client,
+        )
+
+        assert result.status == "active_run_mismatch"
+        assert result.parents == ()
+        client.table.assert_called_once_with("documents")
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -570,6 +702,87 @@ class TestSearchParentChunksHybrid:
         assert p1.best_hybrid_score == pytest.approx(0.59)
         assert p1.retrieval_source == "hybrid"
         assert len(p1.matched_children) == 2
+        assert p1.ingestion_run_id == "run-active"
+
+    @pytest.mark.asyncio
+    async def test_top_k_is_unique_parent_budget_and_representatives_are_bounded(self):
+        child_rows = [
+            _make_hybrid_child_row(
+                f"p1-child-{index}",
+                "p1",
+                hybrid_score=0.99 - index * 0.01,
+            )
+            for index in range(5)
+        ] + [
+            _make_hybrid_child_row(
+                f"p{index}-child",
+                f"p{index}",
+                hybrid_score=0.90 - index * 0.01,
+            )
+            for index in range(2, 13)
+        ]
+        parent_rows = [_make_parent_row(f"p{index}") for index in range(1, 13)]
+        mock_client = _mock_supabase_full(child_rows, parent_rows)
+
+        results = await search_parent_chunks_hybrid(
+            query_embedding=FAKE_EMBEDDING,
+            query_text="ordinary factual query",
+            organization_id=FAKE_ORG_ID,
+            top_k=10,
+            supabase=mock_client,
+        )
+
+        assert [item.id for item in results] == [
+            "p1",
+            "p2",
+            "p3",
+            "p4",
+            "p5",
+            "p6",
+            "p7",
+            "p8",
+            "p9",
+            "p10",
+        ]
+        assert len({item.id for item in results}) == 10
+        assert len(results[0].matched_children) <= 2
+        rpc_name, params = mock_client.rpc.call_args.args
+        assert rpc_name == "match_child_chunks_hybrid_parent_aware_v2"
+        assert params["parent_match_count"] == 10
+
+    def test_ingestion_run_metadata_preserves_chat_source_contract(self):
+        from app.routers.chat import SourceChunk
+
+        parent = RetrievedParentChunk(
+            id="parent-1",
+            document_id="document-1",
+            document_name="policy.pdf",
+            chunk_index=7,
+            page_start=3,
+            page_end=4,
+            best_child_similarity=0.81234,
+            ingestion_run_id="run-active",
+        )
+
+        source = SourceChunk(
+            document_id=parent.document_id,
+            document_name=parent.document_name,
+            chunk_id=parent.id,
+            chunk_index=parent.chunk_index,
+            page_start=parent.page_start,
+            page_end=parent.page_end,
+            score=round(parent.best_child_similarity, 4),
+        )
+
+        assert source.model_dump() == {
+            "document_id": "document-1",
+            "document_name": "policy.pdf",
+            "chunk_id": "parent-1",
+            "chunk_index": 7,
+            "page_start": 3,
+            "page_end": 4,
+            "score": 0.8123,
+        }
 
 
 # ═══════════════════════════════════════════════════════════════════

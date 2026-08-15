@@ -27,6 +27,26 @@ def _spec(query: str):
     return build_answer_spec(query, classification)
 
 
+@pytest.mark.parametrize(
+    "query",
+    [
+        "ข้อ 31 เขียนว่าอย่างไร",
+        "ข้อ 31 เขียนว่ายังไงบ้าง",
+        "ข้อ 31 ระบุว่าอย่างไร",
+        "ข้อ 31 กล่าวว่ายังไง",
+    ],
+)
+def test_literal_structural_wording_is_planned_as_extract(query: str) -> None:
+    assert _spec(query).operation == "extract"
+
+
+def test_scalar_property_question_is_not_promoted_to_record_by_entity_words() -> None:
+    spec = _spec("กรรมการของบริษัทต้องมีสัญชาติอะไร")
+
+    assert spec.answer_shape is AnswerShape.SCALAR
+    assert spec.operation == "extract"
+
+
 def _records_payload(spec, values: dict[str, str], source: int = 1) -> str:
     fields = {field.key: values.get(field.key) for field in spec.requested_fields}
     evidence = {
@@ -525,3 +545,23 @@ def test_record_context_focus_retains_scope_column_for_semantic_evidence():
     assert len(focused) == 1
     assert "มหาวิทยาลัยธรรมศาสตร์" in focused[0]
     assert "Alice" in focused[0]
+
+
+@pytest.mark.parametrize(
+    ("query", "expected_operation", "expected_shape"),
+    [
+        ("สรุปหมวดที่ 2", "summarize", AnswerShape.SUMMARY),
+        ("อธิบายข้อ 6", "explain", AnswerShape.SCALAR),
+        ("เปรียบเทียบข้อ 6 กับข้อ 7", "compare", AnswerShape.COMPARISON),
+        ("แสดงข้อ 6", "extract", AnswerShape.SCALAR),
+    ],
+)
+def test_answer_operation_is_independent_from_structural_locator(
+    query,
+    expected_operation,
+    expected_shape,
+):
+    spec = _spec(query)
+
+    assert spec.operation == expected_operation
+    assert spec.answer_shape is expected_shape

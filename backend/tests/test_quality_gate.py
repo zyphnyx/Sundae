@@ -10,6 +10,12 @@ import fitz
 import pytest
 from pydantic import ValidationError
 
+from app.services.answer_acceptance import (
+    AnswerAcceptance,
+    AnswerAcceptanceStatus,
+    SourceQuality,
+    failed_answer_acceptance,
+)
 from app.services.citation_utils import GroundedAnswerStrategy
 from app.services.grounded_answer import (
     GroundedAnswerTimings,
@@ -144,6 +150,15 @@ def _turn(*, answer: str = "ทุนจดทะเบียน 16,000,000,000 
         answer_strategy=GroundedAnswerStrategy.VALIDATED_MODEL,
         answer_rejection_reason=None,
         timings=GroundedAnswerTimings(0.1, 0.2, 0.01, 0.31),
+        answer_acceptance=AnswerAcceptance(
+            grounded=True,
+            citation_valid=True,
+            query_satisfied=True,
+            scope_covered=True,
+            answer_coherent=True,
+            source_quality=SourceQuality.ACCEPTABLE,
+            status=AnswerAcceptanceStatus.PASS,
+        ),
     )
 
 
@@ -211,6 +226,7 @@ def test_evaluate_quality_case_taxonomizes_retrieval_generation_and_finalizer():
         parent_chunks=(),
         answer_strategy=GroundedAnswerStrategy.NO_EVIDENCE,
         answer_rejection_reason="missing_or_invalid_citation",
+        answer_acceptance=failed_answer_acceptance("missing_or_invalid_citation"),
     )
 
     result = evaluate_quality_case(manifest.cases[0], turn, _bindings())
@@ -222,6 +238,54 @@ def test_evaluate_quality_case_taxonomizes_retrieval_generation_and_finalizer():
     assert FailureCode.CITATION_MISMATCH in result.failure_codes
     assert FailureCode.REFUSAL_MISMATCH in result.failure_codes
     assert FailureCode.FINALIZER_REJECTED in result.failure_codes
+    assert FailureCode.ANSWER_QUALITY_REJECTED in result.failure_codes
+
+
+def test_grounded_cited_but_irrelevant_answer_fails_answer_quality_gate():
+    manifest = _manifest()
+    irrelevant = AnswerAcceptance(
+        grounded=True,
+        citation_valid=True,
+        query_satisfied=False,
+        scope_covered=True,
+        answer_coherent=True,
+        source_quality=SourceQuality.ACCEPTABLE,
+        status=AnswerAcceptanceStatus.FAIL,
+        failure_reason="query_not_satisfied",
+    )
+    turn = replace(
+        _turn(answer="กรรมการมีหน้าที่กำกับดูแลบริษัท [1]"),
+        answer_acceptance=irrelevant,
+    )
+
+    result = evaluate_quality_case(manifest.cases[0], turn, _bindings())
+
+    assert result.passed is False
+    assert FailureCode.ANSWER_QUALITY_REJECTED in result.failure_codes
+    assert result.checks["query_satisfied"] is False
+    assert result.answer_acceptance["failure_reason"] == "query_not_satisfied"
+
+
+def test_degraded_source_cannot_cleanly_pass_answer_quality_gate():
+    manifest = _manifest()
+    degraded = AnswerAcceptance(
+        grounded=True,
+        citation_valid=True,
+        query_satisfied=True,
+        scope_covered=True,
+        answer_coherent=True,
+        source_quality=SourceQuality.DEGRADED,
+        status=AnswerAcceptanceStatus.DEGRADED,
+        failure_reason="source_quality_degraded",
+        source_quality_reasons=("mixed_script_corruption",),
+    )
+    turn = replace(_turn(), answer_acceptance=degraded)
+
+    result = evaluate_quality_case(manifest.cases[0], turn, _bindings())
+
+    assert result.passed is False
+    assert FailureCode.SOURCE_QUALITY_DEGRADED in result.failure_codes
+    assert result.checks["source_quality"] == "degraded"
 
 
 def test_noncritical_valid_extractive_recovery_is_measured_not_misreported():

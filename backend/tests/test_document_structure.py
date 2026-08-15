@@ -1,0 +1,243 @@
+from __future__ import annotations
+
+import pytest
+
+from app.services.locator_resolver import resolve_locator_plan_against_indexes
+from app.services.query_orchestrator import build_query_plan
+from app.services.vector_search import RetrievedParentChunk
+from app.utils.document_structure import (
+    LocatorResolutionStatus,
+    LocatorSpecificity,
+    StructuralReasonCode,
+    build_document_structure_index,
+    build_document_structure_indexes,
+    build_locator_plan,
+    canonical_structural_heading,
+    extract_heading_locators,
+    extract_locator_mentions,
+)
+from app.utils.query_intent import QueryIntent
+
+
+def test_underspecified_ordinal_is_extracted_independently_from_intent() -> None:
+    plan = build_query_plan("สรุปข้อกำหนดที่ 2")
+
+    assert plan.effective_intent is QueryIntent.FACT_QA
+    assert plan.effective_classification.locators == ()
+    assert len(plan.locator_plan.mentions) == 1
+    mention = plan.locator_plan.mentions[0]
+    assert mention.kind is None
+    assert mention.ordinal == "2"
+    assert mention.raw_text == "ข้อกำหนดที่ 2"
+    assert mention.specificity is LocatorSpecificity.UNDERSPECIFIED
+    assert plan.locator_plan.resolutions == ()
+    assert plan.locator_plan.status is LocatorResolutionStatus.UNRESOLVED
+
+
+def test_generic_heading_noun_does_not_infer_article_kind_from_substring() -> None:
+    mentions = extract_locator_mentions("สรุปหัวข้อ 2")
+
+    assert len(mentions) == 1
+    assert mentions[0].raw_text == "หัวข้อ 2"
+    assert mentions[0].kind is None
+    assert mentions[0].ordinal == "2"
+    assert mentions[0].specificity is LocatorSpecificity.UNDERSPECIFIED
+
+
+def test_exact_locator_mentions_preserve_existing_query_classification() -> None:
+    plan = build_query_plan("หมวดที่ 2 กล่าวถึงอะไร")
+
+    assert plan.effective_intent is QueryIntent.SECTION_LOOKUP
+    assert [(item.kind, item.ordinal) for item in plan.locator_plan.mentions] == [
+        ("section", "2")
+    ]
+    assert plan.locator_plan.mentions[0].specificity is LocatorSpecificity.EXACT
+
+
+def test_comparison_and_locator_are_both_preserved() -> None:
+    plan = build_query_plan("เปรียบเทียบข้อ 6 กับข้อ 7")
+
+    assert plan.effective_intent is QueryIntent.COMPARISON
+    assert [(item.kind, item.ordinal) for item in plan.locator_plan.mentions] == [
+        ("article", "6"),
+        ("article", "7"),
+    ]
+
+
+def test_named_heading_mention_is_conservative_and_explicit() -> None:
+    mentions = extract_locator_mentions('อธิบายหัวข้อ "การบริหารความเสี่ยง"')
+
+    assert len(mentions) == 1
+    assert mentions[0].kind is None
+    assert mentions[0].name == "การบริหารความเสี่ยง"
+    assert mentions[0].specificity is LocatorSpecificity.NAMED
+
+
+def test_shared_heading_parser_requires_marker_first_structure() -> None:
+    headings = extract_heading_locators(
+        "หมวดที่ 2 การออกหุ้น\nโปรดดูหมวดที่ 3 เพิ่มเติม\nข้อ 4 หุ้นของบริษัท"
+    )
+
+    assert [(item.kind, item.ordinal) for item in headings] == [
+        ("section", "2"),
+        ("article", "4"),
+    ]
+
+
+def _parent(
+    parent_id: str,
+    text: str,
+    *,
+    chunk_index: int,
+    run_id: str = "run-active",
+) -> RetrievedParentChunk:
+    return RetrievedParentChunk(
+        id=parent_id,
+        document_id="doc-1",
+        document_name="policy.pdf",
+        ingestion_run_id=run_id,
+        chunk_index=chunk_index,
+        text=text,
+        page_start=chunk_index + 1,
+        page_end=chunk_index + 1,
+    )
+
+
+def _scope(index, kind: str, ordinal: str):
+    return next(
+        scope
+        for scope in index.scopes
+        if scope.anchor.kind == kind and scope.anchor.ordinal == ordinal
+    )
+
+
+def test_index_slices_two_sections_that_cross_the_same_parent() -> None:
+    parents = [
+        _parent(
+            "p0",
+            "หมวดที่ 2 การออกหุ้น\nข้อ 12 เนื้อหาสุดท้ายของหมวดสอง\n"
+            "หมวดที่ 3 คณะกรรมการ\nข้อ 13 เนื้อหาแรกของหมวดสาม",
+            chunk_index=0,
+        ),
+        _parent(
+            "p1",
+            "ข้อ 14 เนื้อหาต่อของหมวดสาม\nหมวดที่ 4 การประชุม\n"
+            "ข้อ 20 เนื้อหาหมวดสี่",
+            chunk_index=1,
+        ),
+    ]
+
+    index = build_document_structure_index(parents)
+    section_two = _scope(index, "section", "2")
+    section_three = _scope(index, "section", "3")
+
+    assert "ข้อ 12" in section_two.text
+    assert "หมวดที่ 3" not in section_two.text
+    assert section_two.span.end_parent_id == "p0"
+    assert section_two.span.end_offset == parents[0].text.index("หมวดที่ 3")
+
+    assert section_three.text.startswith("หมวดที่ 3")
+    assert "ข้อ 14" in section_three.text
+    assert "หมวดที่ 4" not in section_three.text
+    assert section_three.span.start_offset == parents[0].text.index("หมวดที่ 3")
+    assert section_three.span.end_offset == parents[1].text.index("หมวดที่ 4")
+    assert all(
+        item.reason_code is StructuralReasonCode.STRUCTURE_FOUND
+        for item in (section_two, section_three)
+    )
+
+
+def test_repeated_continuation_heading_is_one_scope_but_noncontiguous_repeat_is_not() -> None:
+    index = build_document_structure_index(
+        [
+            _parent("p0", "หมวดที่ 3 คณะกรรมการ\nข้อ 13 หนึ่ง", chunk_index=0),
+            _parent("p1", "หมวดที่ 3 คณะกรรมการ\nข้อ 14 สอง", chunk_index=1),
+            _parent("p2", "หมวดที่ 4 การประชุม\nข้อ 20 สาม", chunk_index=2),
+            _parent("p3", "หมวดที่ 3 คณะกรรมการ\nข้อ 30 สี่", chunk_index=3),
+        ]
+    )
+
+    section_threes = [
+        anchor
+        for anchor in index.anchors
+        if anchor.kind == "section" and anchor.ordinal == "3"
+    ]
+    assert len(section_threes) == 2
+    assert section_threes[0].continuation_count == 1
+    assert section_threes[0].continuation_parent_ids == ("p1",)
+    assert section_threes[1].continuation_count == 0
+
+
+def test_every_discovered_container_resolves_to_one_nonempty_scope() -> None:
+    index = build_document_structure_index(
+        [
+            _parent("p0", "บทที่ 1 หลัก\nหมวดที่ 1 ทั่วไป\nข้อ 1 เนื้อหา", chunk_index=0),
+            _parent("p1", "หมวดที่ 2 เฉพาะ\nข้อ 2 เนื้อหา", chunk_index=1),
+        ]
+    )
+
+    containers = [
+        anchor for anchor in index.anchors if anchor.kind in {"chapter", "section"}
+    ]
+    assert containers
+    for anchor in containers:
+        plan = resolve_locator_plan_against_indexes(
+            build_locator_plan(anchor.raw_heading),
+            (index,),
+        )
+        assert plan.status is LocatorResolutionStatus.RESOLVED
+        assert len(plan.resolutions[0].selected_scopes) == 1
+        scope = plan.resolutions[0].selected_scopes[0]
+        assert scope.text.strip()
+        assert scope.boundary_complete
+
+
+def test_final_scope_ends_at_document_end_and_malformed_title_keeps_locator() -> None:
+    parent = _parent(
+        "p0",
+        "หมวดที่ 7 ก@รบร!หาร\nข้อ 31 ข้อความสุดท้าย",
+        chunk_index=0,
+    )
+    index = build_document_structure_index([parent])
+    scope = _scope(index, "section", "7")
+
+    assert scope.anchor.ordinal == "7"
+    assert scope.anchor.title == "ก@รบร!หาร"
+    assert scope.span.boundary_reason == "document_end"
+    assert scope.span.end_offset == len(parent.text)
+    assert "ข้อ 31" in scope.text
+
+
+def test_document_without_structural_headings_builds_empty_inventory() -> None:
+    index = build_document_structure_index(
+        [_parent("p0", "ข้อความบรรยายธรรมดาที่ไม่มีหัวข้อ", chunk_index=0)]
+    )
+
+    assert index.anchors == ()
+    assert index.scopes == ()
+
+
+def test_active_runs_are_isolated_and_mixed_single_index_is_rejected() -> None:
+    active = _parent("active", "หมวดที่ 1 active", chunk_index=0)
+    stale = _parent("stale", "หมวดที่ 1 stale", chunk_index=0, run_id="run-old")
+
+    indexes = build_document_structure_indexes([stale, active])
+
+    assert {index.ingestion_run_id for index in indexes} == {
+        "run-active",
+        "run-old",
+    }
+    assert all(
+        {anchor.ingestion_run_id for anchor in index.anchors}
+        == {index.ingestion_run_id}
+        for index in indexes
+    )
+    with pytest.raises(ValueError, match="exactly one document and active run"):
+        build_document_structure_index([stale, active])
+
+
+def test_overview_display_uses_shared_canonical_heading_parser() -> None:
+    assert canonical_structural_heading("• ทมวด ที่ ๓ คณะกรรมการ") == (
+        "หมวดที่ 3 คณะกรรมการ"
+    )
+    assert canonical_structural_heading("โปรดดูหมวดที่ 3") is None

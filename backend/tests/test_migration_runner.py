@@ -11,7 +11,10 @@ from scripts import migrate
 def test_canonical_manifest_and_checksums_verify() -> None:
     manifest = migrate.load_manifest()
 
-    assert [item.version for item in manifest.migrations] == ["20260810_0001"]
+    assert [item.version for item in manifest.migrations] == [
+        "20260810_0001",
+        "20260811_0002",
+    ]
     assert manifest.migrations[0].name == "p3_baseline"
     assert manifest.fingerprint["storage_buckets"] == {
         "documents": False,

@@ -33,8 +33,87 @@ from app.services.llm_generator import (
     _prompt_for_intent,
     _render_entity_selection,
     _render_entity_list_response,
+    _render_summary_selection,
+    _render_structural_synthesis,
 )
+from app.services.query_orchestrator import build_query_plan
+from app.services.vector_search import RetrievedParentChunk
 from app.utils.query_intent import AnswerContract, QueryIntent
+
+
+async def _automatic_structural_model_post(_url, *, json):
+    """Return schema-valid source wording for structural map/reduce tests."""
+
+    evidence: dict[str, str] = {}
+    for line in json["messages"][1]["content"].splitlines():
+        if " | " not in line:
+            continue
+        evidence_id, *parts = line.split(" | ")
+        if evidence_id:
+            evidence[evidence_id] = parts[-1]
+
+    schema = json["format"]
+    properties = schema["properties"]
+    if "groups" in properties:
+        group_values = {}
+        for group, group_schema in properties["groups"]["properties"].items():
+            evidence_id = group_schema["properties"]["evidence_ids"]["items"][
+                "enum"
+            ][0]
+            group_values[group] = {
+                "text": evidence[evidence_id],
+                "evidence_ids": [evidence_id],
+            }
+        content = {"groups": group_values}
+    elif "sides" in properties:
+        side_values = {}
+        for side, side_schema in properties["sides"]["properties"].items():
+            evidence_id = side_schema["properties"]["evidence_ids"]["items"][
+                "enum"
+            ][0]
+            side_values[side] = {
+                "text": evidence[evidence_id],
+                "evidence_ids": [evidence_id],
+            }
+        content = {"sides": side_values}
+    else:
+        evidence_ids = properties["evidence_ids"]["items"]["enum"]
+        content = {
+            "text": " ".join(evidence[item] for item in evidence_ids),
+            "evidence_ids": evidence_ids,
+        }
+
+    response = MagicMock()
+    response.raise_for_status.return_value = None
+    response.json.return_value = {
+        "message": {"content": __import__("json").dumps(content, ensure_ascii=False)}
+    }
+    return response
+
+
+def _structural_source(
+    source_id: str,
+    text: str,
+    *,
+    source_index: int,
+    group_id: str,
+) -> RetrievedParentChunk:
+    return RetrievedParentChunk(
+        id=source_id,
+        document_id="doc-1",
+        document_name="policy.pdf",
+        ingestion_run_id="run-active",
+        chunk_index=source_index,
+        text=text,
+        page_start=source_index + 1,
+        page_end=source_index + 1,
+        retrieval_source="structural_scope",
+        evidence_provenance=("structural_expansion",),
+        structurally_required=True,
+        structural_group_ids=(group_id,),
+        structural_scope_id=group_id,
+        structural_slice_id=f"slice-{source_id}",
+    )
 
 
 @pytest.mark.parametrize(
@@ -140,6 +219,278 @@ def test_custom_summary_prompt_keeps_json_only_summary_contract():
     assert "3-5 Evidence ID" in prompt
     assert "ห้ามมี Markdown หรือคำอธิบาย" in prompt
     assert prompt.find("[รูปแบบผลลัพธ์บังคับ]") > prompt.find(custom_prompt)
+
+
+def test_structural_summary_selection_fails_closed_without_span_coverage():
+    catalog = {
+        "S1U1": (1, "ข้อ 4. หุ้นของบริษัทเป็นหุ้นสามัญ"),
+        "S2U1": (2, "ข้อ 8. ผู้รับโอนหุ้นอาจขอใบหุ้นใหม่"),
+        "S3U1": (3, "ข้อ 12. บริษัทอาจปิดงดรับลงทะเบียนการโอนหุ้น"),
+    }
+    groups = {
+        "B1": ("S1U1",),
+        "B2": ("S2U1",),
+        "B3": ("S3U1",),
+    }
+
+    missing_middle = _render_summary_selection(
+        '{"selected":["S1U1","S3U1"]}',
+        catalog,
+        user_query="สรุปหมวดที่ 2",
+        max_items=None,
+        max_response_chars=8_000,
+        required_id_groups=groups,
+    )
+    complete = _render_summary_selection(
+        '{"selected":["S1U1","S2U1","S3U1"]}',
+        catalog,
+        user_query="สรุปหมวดที่ 2",
+        max_items=None,
+        max_response_chars=8_000,
+        required_id_groups=groups,
+    )
+
+    assert missing_middle is None
+    assert complete is not None
+    assert all(f"ข้อ {number}." in complete for number in (4, 8, 12))
+
+
+def test_structural_summary_synthesizes_across_scope_without_one_item_per_clause():
+    catalog = {
+        "S1U1": (1, "ข้อ 4. หุ้นของบริษัทเป็นหุ้นสามัญ"),
+        "S1U2": (1, "ข้อ 5. บริษัทออกใบหุ้นให้ผู้ถือหุ้น"),
+        "S2U1": (2, "ข้อ 6. โอนหุ้นได้ เว้นแต่คนต่างด้าวถือหุ้นเกินร้อยละ 25"),
+        "S2U2": (2, "ข้อ 7. การโอนต้องลงลายมือชื่อผู้โอนและผู้รับโอน"),
+        "S3U1": (3, "ข้อ 8. บริษัทออกใบหุ้นใหม่ภายใน 1 เดือน"),
+        "S3U2": (3, "ข้อ 9. บริษัทออกใบหุ้นใหม่ภายใน 14 วันเมื่อใบหุ้นสูญหาย"),
+    }
+    groups = {
+        "B1": ("S1U1", "S1U2"),
+        "B2": ("S2U1", "S2U2"),
+        "B3": ("S3U1", "S3U2"),
+    }
+    raw = json.dumps(
+        {
+            "items": [
+                {
+                    "text": "โดยรวม หุ้นเป็นหุ้นสามัญและโอนได้ เว้นแต่คนต่างด้าวถือหุ้นเกินร้อยละ 25",
+                    "evidence_ids": ["S1U1", "S2U1"],
+                },
+                {
+                    "text": "การโอนต้องลงลายมือชื่อผู้โอนและผู้รับโอน และบริษัทออกใบหุ้นใหม่ภายใน 14 วันเมื่อใบหุ้นสูญหาย",
+                    "evidence_ids": ["S2U2", "S3U2"],
+                },
+            ]
+        },
+        ensure_ascii=False,
+    )
+
+    answer = _render_structural_synthesis(
+        raw,
+        catalog,
+        user_query="สรุปหมวดที่ 2",
+        operation="summarize",
+        required_id_groups=groups,
+    )
+
+    assert answer is not None
+    assert answer.count("\n- ") == 2
+    assert "ร้อยละ 25" in answer
+    assert "14 วัน" in answer
+    assert "[1] [2]" in answer
+    assert "[2] [3]" in answer
+
+
+def test_schema_owned_group_falls_back_to_grounded_unit_when_claim_is_unsupported():
+    catalog = {
+        "S1U1": (1, "ข้อ 13. คณะกรรมการประกอบด้วยกรรมการอย่างน้อย 5 คน"),
+        "S2U1": (2, "ข้อ 14. กรรมการต้องมีคุณสมบัติตามกฎหมาย"),
+    }
+    groups = {"B1": ("S1U1",), "B2": ("S2U1",)}
+    raw = json.dumps(
+        {
+            "groups": {
+                "B1": {
+                    "text": "กล่าวถึงกำหนดการประชุมประจำเดือน",
+                    "evidence_ids": ["S1U1"],
+                },
+                "B2": {
+                    "text": "ข้อ 14. กรรมการต้องมีคุณสมบัติตามกฎหมาย",
+                    "evidence_ids": ["S2U1"],
+                },
+            }
+        },
+        ensure_ascii=False,
+    )
+
+    answer = _render_structural_synthesis(
+        raw,
+        catalog,
+        user_query="สรุปหมวดที่ 3",
+        operation="summarize",
+        required_id_groups=groups,
+    )
+
+    assert answer is not None
+    assert "อย่างน้อย 5 คน" in answer
+    assert "กำหนดการประชุมประจำเดือน" not in answer
+    assert answer.endswith("[2]")
+
+
+def test_structural_synthesis_never_falls_back_to_incomplete_source_fragment():
+    catalog = {
+        "S1U1": (1, "ข้อ 14. กรรมการต้องเป็นบุคคลธรรมดา และ"),
+        "S1U2": (1, "กรรมการต้องมีคุณสมบัติตามที่กฎหมายกำหนด"),
+        "S2U1": (2, "ข้อ 15. ผู้ถือหุ้นเลือกตั้งกรรมการด้วยเสียงข้างมาก"),
+    }
+    groups = {"B1": ("S1U1", "S1U2"), "B2": ("S2U1",)}
+    raw = json.dumps(
+        {
+            "groups": {
+                "B1": {
+                    "text": catalog["S1U1"][1],
+                    "evidence_ids": ["S1U1"],
+                },
+                "B2": {
+                    "text": catalog["S2U1"][1],
+                    "evidence_ids": ["S2U1"],
+                },
+            }
+        },
+        ensure_ascii=False,
+    )
+
+    answer = _render_structural_synthesis(
+        raw,
+        catalog,
+        user_query="สรุปหมวดที่ 3",
+        operation="summarize",
+        required_id_groups=groups,
+    )
+
+    assert answer is not None
+    assert "กรรมการต้องเป็นบุคคลธรรมดา และ" not in answer
+    assert "กรรมการต้องมีคุณสมบัติตามที่กฎหมายกำหนด" in answer
+
+
+def test_structural_comparison_requires_relational_cross_group_synthesis():
+    catalog = {
+        "S1U1": (1, "ข้อ 6. การโอนหุ้นไม่มีข้อจำกัด เว้นแต่คนต่างด้าวถือหุ้นเกินร้อยละ 25"),
+        "S2U1": (2, "ข้อ 7. การโอนสมบูรณ์เมื่อผู้โอนและผู้รับโอนลงลายมือชื่อ"),
+    }
+    groups = {"L1": ("S1U1",), "L2": ("S2U1",)}
+    concatenated = json.dumps(
+        {
+            "sides": {
+                "L1": {"text": catalog["S1U1"][1], "evidence_ids": ["S1U1"]},
+                "L2": {"text": catalog["S2U1"][1], "evidence_ids": ["S2U1"]},
+            },
+            "unexpected": "not allowed",
+        },
+        ensure_ascii=False,
+    )
+    relational = json.dumps(
+        {
+            "sides": {
+                "L1": {"text": catalog["S1U1"][1], "evidence_ids": ["S1U1"]},
+                "L2": {"text": catalog["S2U1"][1], "evidence_ids": ["S2U1"]},
+            },
+        },
+        ensure_ascii=False,
+    )
+
+    assert _render_structural_synthesis(
+        concatenated,
+        catalog,
+        user_query="เปรียบเทียบข้อ 6 กับข้อ 7",
+        operation="compare",
+        required_id_groups=groups,
+    ) is None
+    answer = _render_structural_synthesis(
+        relational,
+        catalog,
+        user_query="เปรียบเทียบข้อ 6 กับข้อ 7",
+        operation="compare",
+        required_id_groups=groups,
+    )
+    assert answer is not None
+    assert "ขณะที่" in answer
+    assert answer.endswith("[1] [2]")
+
+
+def test_structural_comparison_falls_back_to_one_exact_unit_per_proven_side():
+    catalog = {
+        "L1S1U1": (1, "ข้อ 5. บริษัทออกใบหุ้นภายในสองเดือน"),
+        "L2S2U1": (2, "ข้อ 6. ผู้ถือหุ้นมีสิทธิโอนหุ้นตามเงื่อนไข"),
+    }
+    groups = {"L1": ("L1S1U1",), "L2": ("L2S2U1",)}
+    raw = json.dumps(
+        {
+            "sides": {
+                "L1": {"text": "ไม่ตรงหลักฐานเลย", "evidence_ids": ["L1S1U1"]},
+                "L2": {"text": "สั้น", "evidence_ids": ["L2S2U1"]},
+            }
+        },
+        ensure_ascii=False,
+    )
+
+    answer = _render_structural_synthesis(
+        raw,
+        catalog,
+        user_query="เปรียบเทียบข้อ 5 กับข้อ 6",
+        operation="compare",
+        required_id_groups=groups,
+    )
+
+    assert answer is not None
+    assert catalog["L1S1U1"][1] in answer
+    assert catalog["L2S2U1"][1] in answer
+    assert answer.endswith("[1] [2]")
+
+
+def test_structural_synthesis_validates_against_complete_cited_parent_source():
+    catalog = {
+        "S1U1": (1, "The policy governs share transfers."),
+        "S1U2": (1, "A valid transfer request must be registered within 14 days."),
+        "S2U1": (2, "Foreign ownership above 25 percent is an exception."),
+        "S3U1": (3, "Board meetings are held quarterly."),
+    }
+    groups = {"B1": ("S1U1", "S1U2"), "B2": ("S2U1",)}
+    raw = json.dumps(
+        {
+            "items": [
+                {
+                    "text": (
+                        "A valid transfer request must be registered within 14 days; "
+                        "foreign ownership above 25 percent is an exception"
+                    ),
+                    # S1U1 identifies the cited parent; the supporting deadline
+                    # is in sibling unit S1U2 from that same rendered source.
+                    "evidence_ids": ["S1U1", "S2U1"],
+                }
+            ]
+        }
+    )
+
+    answer = _render_structural_synthesis(
+        raw,
+        catalog,
+        user_query="Summarize the transfer section",
+        operation="summarize",
+        required_id_groups=groups,
+    )
+
+    assert answer is not None
+    assert answer.endswith("[1] [2]")
+
+    wrong_parent = raw.replace('"S1U1", "S2U1"', '"S2U1", "S3U1"')
+    assert _render_structural_synthesis(
+        wrong_parent,
+        catalog,
+        user_query="Summarize the transfer section",
+        operation="summarize",
+        required_id_groups=groups,
+    ) is None
 
 
 def test_summary_catalog_prioritizes_substance_over_document_metadata():
@@ -491,6 +842,18 @@ class TestAssembleContext:
 
     def test_all_empty_chunks(self):
         assert assemble_context(["", "  ", "\n"]) == ""
+
+    def test_exact_budget_keeps_every_complete_source_unit(self):
+        contexts = ["complete source A", "complete source B"]
+        rendered = assemble_context(contexts, max_chars=10_000)
+
+        assert assemble_context(contexts, max_chars=len(rendered)) == rendered
+
+    def test_over_budget_returns_no_partial_source_unit(self):
+        contexts = ["complete source A", "complete source B"]
+        rendered = assemble_context(contexts, max_chars=10_000)
+
+        assert assemble_context(contexts, max_chars=len(rendered) - 1) == ""
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -1096,7 +1459,7 @@ async def test_explicit_outline_intent_is_deterministic_and_skips_ollama():
 
 
 @pytest.mark.asyncio
-async def test_explicit_section_intent_is_deterministic_and_skips_ollama():
+async def test_literal_section_operation_is_deterministic_and_skips_ollama():
     source = (
         "หมวดที่ 1 บททั่วไป\n"
         "ข้อ 1. ข้อบังคับนี้เรียกว่า ข้อบังคับของบริษัท\n"
@@ -1106,7 +1469,7 @@ async def test_explicit_section_intent_is_deterministic_and_skips_ollama():
         "app.services.llm_generator.httpx.AsyncClient"
     ) as mock_client:
         result = await generate_response(
-            user_query="หมวดที่ 1 เกี่ยวกับอะไร",
+            user_query="แสดงหมวดที่ 1",
             retrieved_contexts=[source],
             query_intent="SECTION_LOOKUP",
         )
@@ -1118,6 +1481,188 @@ async def test_explicit_section_intent_is_deterministic_and_skips_ollama():
     )
     mock_settings.assert_not_called()
     mock_client.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_section_summary_uses_model_with_complete_structural_evidence():
+    query = "สรุปหมวดที่ 2"
+    plan = build_query_plan(query)
+    contexts = [
+        "หมวดที่ 2 การออกหุ้น\n"
+        + "\n".join(
+            f"ข้อ {number}. เนื้อหาสาระสำคัญลำดับที่ {number}"
+            for number in range(4, 9)
+        ),
+        "\n".join(
+            f"ข้อ {number}. เนื้อหาสาระสำคัญลำดับที่ {number}"
+            for number in range(9, 13)
+        ),
+    ]
+    settings = MagicMock(
+        llm_model="test-model",
+        ollama_base_url="http://localhost:11434",
+    )
+    response = MagicMock()
+    response.raise_for_status.return_value = None
+    response.json.return_value = {
+        "message": {
+            "content": json.dumps(
+                {
+                    "items": [
+                        {
+                            "text": "โดยรวม เนื้อหาสาระสำคัญลำดับที่ 4 และเนื้อหาสาระสำคัญลำดับที่ 7",
+                            "evidence_ids": ["S1U1", "S1U4"],
+                        },
+                        {
+                            "text": "เนื้อหาสาระสำคัญลำดับที่ 12",
+                            "evidence_ids": ["S2U4"],
+                        },
+                    ]
+                },
+                ensure_ascii=False,
+            )
+        }
+    }
+    client = MagicMock()
+    client.post = AsyncMock(return_value=response)
+    client.__aenter__ = AsyncMock(return_value=client)
+    client.__aexit__ = AsyncMock(return_value=False)
+
+    with patch(
+        "app.services.llm_generator.get_settings",
+        return_value=settings,
+    ), patch(
+        "app.services.llm_generator.httpx.AsyncClient",
+        return_value=client,
+    ):
+        answer = await generate_response(
+            user_query=query,
+            retrieved_contexts=contexts,
+            query_intent=plan.effective_intent,
+            answer_spec=plan.answer_spec,
+        )
+
+    assert plan.answer_spec.operation == "summarize"
+    assert "ลำดับที่ 4" in answer
+    assert "ลำดับที่ 12" in answer
+    assert answer.count("\n- ") == 2
+    payload = client.post.await_args.kwargs["json"]
+    prompt_context = payload["messages"][1]["content"]
+    assert all(f"ข้อ {number}." in prompt_context for number in range(4, 13))
+    assert "หนึ่งข้อสรุปต่อหนึ่งข้อหลักฐาน" in payload["messages"][0]["content"]
+    assert payload["options"]["num_predict"] == 1024
+    groups_schema = payload["format"]["properties"]["groups"]
+    assert set(groups_schema["required"]) == set(groups_schema["properties"])
+    assert all(
+        value["properties"]["evidence_ids"]["items"]["enum"]
+        for value in groups_schema["properties"].values()
+    )
+
+
+@pytest.mark.asyncio
+async def test_leaf_explanation_uses_only_supplied_narrow_evidence():
+    query = "อธิบายข้อ 6"
+    plan = build_query_plan(query)
+    source = "ข้อ 6. ผู้ถือหุ้นมีสิทธิโอนหุ้นตามเงื่อนไขที่กำหนด"
+    settings = MagicMock(
+        llm_model="test-model",
+        ollama_base_url="http://localhost:11434",
+    )
+    response = MagicMock()
+    response.raise_for_status.return_value = None
+    response.json.return_value = {
+        "message": {"content": '{"selected":["S1U1"]}'}
+    }
+    client = MagicMock()
+    client.post = AsyncMock(return_value=response)
+    client.__aenter__ = AsyncMock(return_value=client)
+    client.__aexit__ = AsyncMock(return_value=False)
+
+    with patch(
+        "app.services.llm_generator.get_settings",
+        return_value=settings,
+    ), patch(
+        "app.services.llm_generator.httpx.AsyncClient",
+        return_value=client,
+    ):
+        answer = await generate_response(
+            user_query=query,
+            retrieved_contexts=[source],
+            query_intent=plan.effective_intent,
+            answer_spec=plan.answer_spec,
+        )
+
+    assert plan.answer_spec.operation == "explain"
+    payload = client.post.await_args.kwargs["json"]
+    prompt_context = payload["messages"][1]["content"]
+    assert source in prompt_context
+    assert "ข้อ 7." not in prompt_context
+    assert answer == f"- {source} [1]"
+    assert payload["format"] == "json"
+
+
+@pytest.mark.asyncio
+async def test_two_locator_comparison_sends_both_evidence_groups_to_model():
+    query = "เปรียบเทียบข้อ 6 กับข้อ 7"
+    plan = build_query_plan(query)
+    contexts = [
+        "ข้อ 6. ผู้ถือหุ้นมีสิทธิโอนหุ้น",
+        "ข้อ 7. การโอนต้องลงลายมือชื่อโดยผู้โอน",
+    ]
+    settings = MagicMock(
+        llm_model="test-model",
+        ollama_base_url="http://localhost:11434",
+    )
+    response = MagicMock()
+    response.raise_for_status.return_value = None
+    response.json.return_value = {
+        "message": {
+                "content": json.dumps(
+                    {
+                        "sides": {
+                            "L1": {
+                                "text": "ข้อ 6. ผู้ถือหุ้นมีสิทธิโอนหุ้น",
+                                "evidence_ids": ["S1U1"],
+                            },
+                            "L2": {
+                                "text": "ข้อ 7. การโอนต้องลงลายมือชื่อโดยผู้โอน",
+                                "evidence_ids": ["S2U1"],
+                            },
+                        },
+                    },
+                ensure_ascii=False,
+            )
+        }
+    }
+    client = MagicMock()
+    client.post = AsyncMock(return_value=response)
+    client.__aenter__ = AsyncMock(return_value=client)
+    client.__aexit__ = AsyncMock(return_value=False)
+
+    with patch(
+        "app.services.llm_generator.get_settings",
+        return_value=settings,
+    ), patch(
+        "app.services.llm_generator.httpx.AsyncClient",
+        return_value=client,
+    ):
+        answer = await generate_response(
+            user_query=query,
+            retrieved_contexts=contexts,
+            query_intent=plan.effective_intent,
+            answer_spec=plan.answer_spec,
+        )
+
+    assert plan.answer_spec.operation == "compare"
+    payload = client.post.await_args.kwargs["json"]
+    prompt_context = payload["messages"][1]["content"]
+    assert "ข้อ 6." in prompt_context
+    assert "ข้อ 7." in prompt_context
+    assert "ขณะที่" in answer
+    assert answer.endswith("[1] [2]")
+    assert "ระบบจะเชื่อม side ทุกด้าน" in payload["messages"][0]["content"]
+    assert payload["format"]["required"] == ["sides"]
+    assert set(payload["format"]["properties"]["sides"]["required"]) == {"L1", "L2"}
 
 
 @pytest.mark.asyncio
@@ -1257,6 +1802,245 @@ async def test_explicit_summary_stream_calls_ollama():
 
 
 @pytest.mark.asyncio
+async def test_structural_summary_stream_uses_model_with_complete_evidence():
+    query = "สรุปหมวดที่ 2"
+    plan = build_query_plan(query)
+    source = "หมวดที่ 2 การออกหุ้น\n" + "\n".join(
+        f"ข้อ {number}. เนื้อหาสาระสำคัญลำดับที่ {number}"
+        for number in range(4, 13)
+    )
+    fake_client = _FakeStreamingClient(
+        [
+            {
+                "message": {
+                    "content": json.dumps(
+                        {
+                            "items": [
+                                {
+                                    "text": "โดยรวม เนื้อหาสาระสำคัญลำดับที่ 4 และเนื้อหาสาระสำคัญลำดับที่ 7",
+                                    "evidence_ids": ["S1U1", "S1U4"],
+                                },
+                                {
+                                    "text": "เนื้อหาสาระสำคัญลำดับที่ 10",
+                                    "evidence_ids": ["S1U7"],
+                                },
+                            ]
+                        },
+                        ensure_ascii=False,
+                    )
+                },
+                "done": True,
+            }
+        ]
+    )
+    settings = MagicMock(
+        llm_model="test-model",
+        ollama_base_url="http://localhost:11434",
+    )
+
+    with patch(
+        "app.services.llm_generator.get_settings",
+        return_value=settings,
+    ), patch(
+        "app.services.llm_generator.httpx.AsyncClient",
+        return_value=fake_client,
+    ):
+        tokens = [
+            token
+            async for token in generate_response_stream(
+                user_query=query,
+                retrieved_contexts=[source],
+                query_intent=plan.effective_intent,
+                answer_spec=plan.answer_spec,
+            )
+        ]
+
+    assert tokens == [
+        "สรุปสาระสำคัญ:\n"
+        "- โดยรวม เนื้อหาสาระสำคัญลำดับที่ 4 และเนื้อหาสาระสำคัญลำดับที่ 7 [1]\n"
+        "- เนื้อหาสาระสำคัญลำดับที่ 10 [1]"
+    ]
+    payload = fake_client.stream_payload
+    assert payload is not None
+    assert all(
+        f"ข้อ {number}." in payload["messages"][1]["content"]
+        for number in range(4, 13)
+    )
+    assert "หนึ่งข้อสรุปต่อหนึ่งข้อหลักฐาน" in payload["messages"][0]["content"]
+    assert payload["options"]["num_predict"] == 1024
+    groups_schema = payload["format"]["properties"]["groups"]
+    assert len(groups_schema["required"]) >= 2
+    assert set(groups_schema["required"]) == set(groups_schema["properties"])
+
+
+@pytest.mark.asyncio
+async def test_canonical_scope_generation_uses_structural_slices_as_where_source():
+    query = "สรุปหมวดที่ 3"
+    plan = build_query_plan(query)
+    contexts = [
+        "หมวดที่ 3 คณะกรรมการ\nข้อ 13 กรรมการดูแลกิจการ",
+        "ข้อ 14 กรรมการประชุมตามข้อบังคับ",
+    ]
+    sources = [
+        _structural_source("p1", contexts[0], source_index=0, group_id="scope-3"),
+        _structural_source("p2", contexts[1], source_index=1, group_id="scope-3"),
+    ]
+    settings = MagicMock(
+        llm_model="test-model",
+        ollama_base_url="http://localhost:11434",
+        rag_context_max_chars=32_000,
+        rag_structural_generation_window_chars=12_000,
+        rag_structural_synthesis_fan_in=4,
+    )
+    client = MagicMock()
+    client.post = AsyncMock(side_effect=_automatic_structural_model_post)
+    client.__aenter__ = AsyncMock(return_value=client)
+    client.__aexit__ = AsyncMock(return_value=False)
+
+    with patch(
+        "app.services.llm_generator.get_settings",
+        return_value=settings,
+    ), patch(
+        "app.services.llm_generator.httpx.AsyncClient",
+        return_value=client,
+    ):
+        answer = await generate_response(
+            user_query=query,
+            retrieved_contexts=contexts,
+            retrieved_sources=sources,
+            query_intent=plan.effective_intent,
+            answer_spec=plan.answer_spec,
+        )
+
+    assert "ข้อ 13" in answer
+    payload = client.post.await_args.kwargs["json"]
+    assert "ข้อ 14" in payload["messages"][1]["content"]
+    assert "หมวดที่ 2" not in payload["messages"][1]["content"]
+    assert set(payload["format"]["properties"]["groups"]["required"]) == {
+        "B1"
+    }
+
+
+@pytest.mark.asyncio
+async def test_named_canonical_scope_drives_generation_even_with_fact_intent():
+    query = 'Summarize heading named "Risk controls"'
+    contexts = [
+        "Risk controls\nControl owners review access every quarter.",
+        "Exceptions require written approval and expire after 30 days.",
+    ]
+    sources = [
+        _structural_source("p1", contexts[0], source_index=0, group_id="risk"),
+        _structural_source("p2", contexts[1], source_index=1, group_id="risk"),
+    ]
+    settings = MagicMock(
+        llm_model="test-model",
+        ollama_base_url="http://localhost:11434",
+        rag_context_max_chars=32_000,
+        rag_structural_generation_window_chars=12_000,
+        rag_structural_synthesis_fan_in=4,
+    )
+    client = MagicMock()
+    client.post = AsyncMock(side_effect=_automatic_structural_model_post)
+    client.__aenter__ = AsyncMock(return_value=client)
+    client.__aexit__ = AsyncMock(return_value=False)
+
+    with patch(
+        "app.services.llm_generator.get_settings",
+        return_value=settings,
+    ), patch(
+        "app.services.llm_generator.httpx.AsyncClient",
+        return_value=client,
+    ):
+        answer = await generate_response(
+            user_query=query,
+            retrieved_contexts=contexts,
+            retrieved_sources=sources,
+            query_intent=QueryIntent.FACT_QA,
+        )
+
+    assert answer != NO_EVIDENCE_MESSAGE
+    assert "Risk controls" in answer
+    payload = client.post.await_args.kwargs["json"]
+    assert "Exceptions require written approval" in payload["messages"][1]["content"]
+    assert "groups" in payload["format"]["properties"]
+
+
+@pytest.mark.asyncio
+async def test_long_canonical_scope_maps_every_window_before_grounded_reduce():
+    query = "สรุปหมวดที่ 8"
+    plan = build_query_plan(query)
+    contexts = [
+        f"ข้อ {number}. หลักเกณฑ์ลำดับ {number} ต้องดำเนินการให้ครบถ้วน"
+        for number in range(1, 9)
+    ]
+    sources = [
+        _structural_source(
+            f"p{index}",
+            text,
+            source_index=index,
+            group_id="scope-long",
+        )
+        for index, text in enumerate(contexts)
+    ]
+    settings = MagicMock(
+        llm_model="test-model",
+        ollama_base_url="http://localhost:11434",
+        rag_context_max_chars=300,
+        rag_structural_generation_window_chars=256,
+        rag_structural_synthesis_fan_in=4,
+    )
+    client = MagicMock()
+    client.post = AsyncMock(side_effect=_automatic_structural_model_post)
+    client.__aenter__ = AsyncMock(return_value=client)
+    client.__aexit__ = AsyncMock(return_value=False)
+
+    with patch(
+        "app.services.llm_generator.get_settings",
+        return_value=settings,
+    ), patch(
+        "app.services.llm_generator.httpx.AsyncClient",
+        return_value=client,
+    ):
+        answer = await generate_response(
+            user_query=query,
+            retrieved_contexts=contexts,
+            retrieved_sources=sources,
+            query_intent=plan.effective_intent,
+            answer_spec=plan.answer_spec,
+            context_max_chars=300,
+        )
+
+    assert answer != NO_EVIDENCE_MESSAGE
+    assert "หลักเกณฑ์ลำดับ 1" in answer
+    assert len(set(__import__("re").findall(r"\[(\d+)\]", answer))) >= 2
+    payloads = [call.kwargs["json"] for call in client.post.await_args_list]
+    map_calls = [
+        payload
+        for payload in payloads
+        if "groups" in payload["format"]["properties"]
+    ]
+    reduce_calls = [
+        payload
+        for payload in payloads
+        if "evidence_ids" in payload["format"]["properties"]
+    ]
+    assert len(map_calls) >= 2
+    assert reduce_calls
+    assert sum(
+        len(
+            {
+                int(value)
+                for value in __import__("re").findall(
+                    r"แหล่งอ้างอิง (\d+)",
+                    payload["messages"][1]["content"],
+                )
+            }
+        )
+        for payload in map_calls
+    ) >= len(contexts)
+
+
+@pytest.mark.asyncio
 async def test_entity_overview_renders_only_selected_source_owned_evidence():
     source = (
         "บริษัท โทรคมนาคมแห่งชาติ จำกัด (มหาชน) เป็นองค์กรที่จัดตั้งขึ้นจากการควบรวมกิจการระหว่างบริษัท ทีโอที จำกัด (มหาชน) และบริษัท กสท โทรคมนาคม จำกัด (มหาชน)\n\n"
@@ -1341,10 +2125,32 @@ def test_same_source_comparison_preserves_both_operands_and_ocr_fact():
 
 
 @pytest.mark.asyncio
-async def test_same_source_comparison_bypasses_ollama():
-    with patch("app.services.llm_generator.get_settings") as mock_settings, patch(
-        "app.services.llm_generator.httpx.AsyncClient"
-    ) as mock_client:
+async def test_same_source_comparison_uses_grounded_generation():
+    settings = MagicMock(
+        llm_model="test-model",
+        ollama_base_url="http://localhost:11434",
+    )
+    response = MagicMock()
+    response.raise_for_status.return_value = None
+    response.json.return_value = {
+        "message": {
+            "content": (
+                "- Sundae รองรับ PDF แบบ native และ PDF แบบสแกน "
+                "โดยไฟล์สแกนผ่านกระบวนการ OCR [1]"
+            )
+        }
+    }
+    client = MagicMock()
+    client.post = AsyncMock(return_value=response)
+    client.__aenter__ = AsyncMock(return_value=client)
+    client.__aexit__ = AsyncMock(return_value=False)
+    with patch(
+        "app.services.llm_generator.get_settings",
+        return_value=settings,
+    ), patch(
+        "app.services.llm_generator.httpx.AsyncClient",
+        return_value=client,
+    ):
         answer = await generate_response(
             user_query=(
                 "PDF แบบ native และ PDF แบบสแกนต่างกันอย่างไรใน Sundae?"
@@ -1359,8 +2165,7 @@ async def test_same_source_comparison_bypasses_ollama():
     assert "native" in answer
     assert "สแกน" in answer
     assert "OCR" in answer
-    mock_settings.assert_not_called()
-    mock_client.assert_not_called()
+    client.post.assert_awaited_once()
 
 
 def test_named_guide_outline_uses_numbered_source_lines_without_headings():

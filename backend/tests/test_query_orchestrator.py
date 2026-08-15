@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -10,8 +11,18 @@ from app.services.query_orchestrator import (
     load_previous_user_query,
     plan_and_retrieve,
 )
+from app.services.locator_navigation import (
+    StructuralNavigationResult,
+    StructuralNavigationStatus,
+)
+from app.services.locator_resolver import resolve_locator_plan_against_parents
 from app.services.query_transformer import TransformedQuery
 from app.services.rag_pipeline import RerankedResult
+from app.services.vector_search import RetrievedParentChunk
+from app.utils.document_structure import (
+    LocatorResolutionStatus,
+    build_locator_plan,
+)
 from app.utils.query_intent import AnswerContract, QueryIntent
 
 
@@ -23,6 +34,43 @@ def _transformed(query: str) -> TransformedQuery:
         keywords=[],
         used_llm=False,
         transform_reason="test",
+    )
+
+
+def _locator_parent(
+    text: str,
+    *,
+    parent_id: str = "parent-1",
+    chunk_index: int = 1,
+) -> RetrievedParentChunk:
+    return RetrievedParentChunk(
+        id=parent_id,
+        document_id="doc-1",
+        document_name="policy.pdf",
+        chunk_index=chunk_index,
+        text=text,
+        page_start=2,
+        page_end=2,
+        ingestion_run_id="run-active",
+    )
+
+
+def _resolved_navigation(
+    parent: RetrievedParentChunk,
+) -> StructuralNavigationResult:
+    structural = replace(
+        parent,
+        evidence_provenance=("structural_anchor",),
+        structurally_required=True,
+        structural_group_ids=("group-1",),
+    )
+    return StructuralNavigationResult(
+        status=StructuralNavigationStatus.SUFFICIENT,
+        parent_chunks=(structural,),
+        required_group_ids=("group-1",),
+        reason="all_locator_groups_sufficient",
+        context_chars=len(structural.text),
+        context_budget_chars=10_000,
     )
 
 
@@ -203,6 +251,7 @@ async def test_fact_qa_transforms_and_embeds_standalone_query():
     retrieve = AsyncMock(
         return_value=RerankedResult(parent_chunks=[], surviving_texts=[])
     )
+    locator_resolver = AsyncMock()
     statuses: list[str] = []
 
     async def report_status(stage: str, _details: dict) -> None:
@@ -215,6 +264,7 @@ async def test_fact_qa_transforms_and_embeds_standalone_query():
         transform_fn=transform,
         embedding_service_factory=lambda: embedder,
         retrieve_fn=retrieve,
+        locator_resolver_fn=locator_resolver,
         status_callback=report_status,
     )
 
@@ -222,6 +272,8 @@ async def test_fact_qa_transforms_and_embeds_standalone_query():
     transform.assert_awaited_once_with("บริษัทมีทุนเท่าไร")
     embedder.embed_query.assert_awaited_once_with("บริษัทมีทุนเท่าไร")
     assert retrieve.call_args.kwargs["query_embedding"] == [0.1, 0.2]
+    locator_resolver.assert_not_awaited()
+    assert result.locator_plan.status is LocatorResolutionStatus.NOT_APPLICABLE
     assert statuses == [
         "classifying",
         "rewriting",
@@ -232,11 +284,133 @@ async def test_fact_qa_transforms_and_embeds_standalone_query():
     assert set(result.timings.as_dict()) == {
         "history_seconds",
         "classification_seconds",
+        "locator_resolution_seconds",
+        "structural_navigation_seconds",
         "transform_seconds",
         "embedding_seconds",
         "retrieval_seconds",
         "total_seconds",
     }
+
+
+@pytest.mark.asyncio
+async def test_locator_resolver_error_fails_closed_before_models_or_retrieval():
+    transform = AsyncMock(return_value=_transformed("สรุปข้อกำหนดที่ 2"))
+    embedder = MagicMock()
+    embedder.embed_query = AsyncMock(return_value=[0.1, 0.2])
+    retrieve = AsyncMock()
+    error_plan = build_locator_plan("สรุปข้อกำหนดที่ 2").with_error(
+        "resolver fixture"
+    )
+    resolver = AsyncMock(return_value=error_plan)
+
+    result = await plan_and_retrieve(
+        user_query="สรุปข้อกำหนดที่ 2",
+        organization_id="org-1",
+        bot_id="bot-1",
+        transform_fn=transform,
+        embedding_service_factory=lambda: embedder,
+        retrieve_fn=retrieve,
+        locator_resolver_fn=resolver,
+    )
+
+    assert result.rag_result.decision == "locator_error"
+    assert result.locator_plan.status is LocatorResolutionStatus.ERROR
+    assert result.locator_plan.shadow_mode is False
+    resolver.assert_awaited_once()
+    transform.assert_not_awaited()
+    embedder.embed_query.assert_not_awaited()
+    retrieve.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_locator_requires_clarification_before_retrieval():
+    parents = [
+        _locator_parent("ข้อ 2 นิยาม", parent_id="article-2", chunk_index=2),
+        _locator_parent(
+            "หมวดที่ 2 การออกหุ้น",
+            parent_id="section-2",
+            chunk_index=10,
+        ),
+    ]
+
+    async def resolve(plan, **_kwargs):
+        return resolve_locator_plan_against_parents(plan, parents)
+
+    transform = AsyncMock()
+    embedder = MagicMock()
+    embedder.embed_query = AsyncMock()
+    retrieve = AsyncMock()
+
+    result = await plan_and_retrieve(
+        user_query="สรุปข้อกำหนดที่ 2",
+        organization_id="org-1",
+        bot_id="bot-1",
+        transform_fn=transform,
+        embedding_service_factory=lambda: embedder,
+        retrieve_fn=retrieve,
+        locator_resolver_fn=AsyncMock(side_effect=resolve),
+    )
+
+    assert result.locator_plan.status is LocatorResolutionStatus.AMBIGUOUS
+    assert result.plan.answer_contract is AnswerContract.CLARIFY
+    assert result.rag_result.decision == "locator_ambiguous"
+    assert result.rag_result.parent_chunks == []
+    transform.assert_not_awaited()
+    embedder.embed_query.assert_not_awaited()
+    retrieve.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_resolved_locator_merges_required_and_semantic_evidence():
+    anchor = _locator_parent("หมวดที่ 2 การออกหุ้น", parent_id="section-2")
+    semantic_extra = _locator_parent(
+        "ข้อมูล semantic เพิ่มเติม",
+        parent_id="semantic-1",
+        chunk_index=20,
+    )
+
+    async def resolve(plan, **_kwargs):
+        return resolve_locator_plan_against_parents(plan, [anchor])
+
+    semantic_anchor = replace(
+        anchor,
+        best_child_similarity=0.8,
+        evidence_provenance=("semantic",),
+    )
+    retrieve = AsyncMock(
+        return_value=RerankedResult(
+            parent_chunks=[semantic_anchor, semantic_extra],
+            surviving_texts=[semantic_anchor.text, semantic_extra.text],
+            decision="reranked",
+            retrieval_count=10,
+            evidence_count=2,
+        )
+    )
+    navigation = AsyncMock(return_value=_resolved_navigation(anchor))
+    embedder = MagicMock()
+    embedder.embed_query = AsyncMock(return_value=[0.1])
+
+    result = await plan_and_retrieve(
+        user_query="สรุปหมวดที่ 2",
+        organization_id="org-1",
+        bot_id="bot-1",
+        transform_fn=AsyncMock(return_value=_transformed("สรุปหมวดที่ 2")),
+        embedding_service_factory=lambda: embedder,
+        retrieve_fn=retrieve,
+        locator_resolver_fn=AsyncMock(side_effect=resolve),
+        locator_navigation_fn=navigation,
+        context_budget_chars=10_000,
+    )
+
+    assert [parent.id for parent in result.rag_result.parent_chunks] == [
+        "section-2",
+        "semantic-1",
+    ]
+    assert "both" in result.rag_result.parent_chunks[0].evidence_provenance
+    assert result.rag_result.required_evidence_group_ids == ("group-1",)
+    assert result.rag_result.structural_navigation_status == "sufficient"
+    navigation.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -272,6 +446,10 @@ async def test_follow_up_retrieval_uses_resolved_standalone_query():
     retrieve = AsyncMock(
         return_value=RerankedResult(parent_chunks=[], surviving_texts=[])
     )
+    anchor = _locator_parent("หมวดที่ 6 การบริหาร", parent_id="section-6")
+
+    async def resolve(plan, **_kwargs):
+        return resolve_locator_plan_against_parents(plan, [anchor])
 
     result = await plan_and_retrieve(
         user_query="แล้วข้อถัดไปล่ะ",
@@ -281,6 +459,10 @@ async def test_follow_up_retrieval_uses_resolved_standalone_query():
         transform_fn=transform,
         embedding_service_factory=lambda: embedder,
         retrieve_fn=retrieve,
+        locator_resolver_fn=AsyncMock(side_effect=resolve),
+        locator_navigation_fn=AsyncMock(
+            return_value=_resolved_navigation(anchor)
+        ),
     )
 
     assert result.plan.history_used is True
@@ -302,6 +484,10 @@ async def test_prebuilt_plan_is_used_without_reloading_history():
         return_value=RerankedResult(parent_chunks=[], surviving_texts=[])
     )
     client = _FakeSupabase()
+    anchor = _locator_parent("หมวดที่ 6 การบริหาร", parent_id="section-6")
+
+    async def resolve(plan, **_kwargs):
+        return resolve_locator_plan_against_parents(plan, [anchor])
 
     result = await plan_and_retrieve(
         user_query="แล้วข้อถัดไปล่ะ",
@@ -313,9 +499,14 @@ async def test_prebuilt_plan_is_used_without_reloading_history():
         transform_fn=transform,
         embedding_service_factory=lambda: embedder,
         retrieve_fn=retrieve,
+        locator_resolver_fn=AsyncMock(side_effect=resolve),
+        locator_navigation_fn=AsyncMock(
+            return_value=_resolved_navigation(anchor)
+        ),
     )
 
-    assert result.plan is query_plan
+    assert result.plan.original_query == query_plan.original_query
+    assert result.plan.standalone_query == query_plan.standalone_query
     assert client.calls == []
     transform.assert_awaited_once_with("หมวดที่ 6 กล่าวถึงอะไร")
 

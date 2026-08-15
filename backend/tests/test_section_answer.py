@@ -4,7 +4,10 @@ import re
 
 from app.services.section_answer import (
     SECTION_LOOKUP_CONTRACT,
+    SectionAnswerContract,
+    build_paginated_section_lookup_response,
     build_section_lookup_response,
+    build_section_summary_evidence_catalog,
 )
 
 
@@ -54,6 +57,7 @@ def test_section_renderer_handles_repeated_heading_and_long_definition_article()
     assert len(bullets) == 3
     for bullet in bullets:
         without_citation = re.sub(r"\s+\[\d+]$", "", bullet[2:])
+        assert SECTION_LOOKUP_CONTRACT.max_chars_per_bullet is not None
         assert len(without_citation) <= SECTION_LOOKUP_CONTRACT.max_chars_per_bullet
 
 
@@ -100,3 +104,108 @@ def test_bare_section_marker_without_body_fails_closed():
         "หมวดที่ 9 เกี่ยวกับอะไร",
         ["หมวดที่ 9"],
     ) is None
+
+
+def test_section_renderer_preserves_more_than_five_valid_articles():
+    source = "หมวดที่ 2 การออกหุ้น\n" + "\n".join(
+        f"ข้อ {number}. เนื้อหาสาระสำคัญลำดับที่ {number}"
+        for number in range(4, 13)
+    )
+
+    answer = build_section_lookup_response("แสดงหมวดที่ 2", [source])
+
+    assert answer is not None
+    assert all(f"ข้อ {number}." in answer for number in range(4, 13))
+    assert answer.count("\n- ") == 9
+
+
+def test_substantive_registration_and_signature_terms_are_not_artifacts():
+    source = (
+        "หมวดที่ 2 การออกหุ้น\n"
+        "ข้อ 5. นายทะเบียนหุ้นต้องจัดทำทะเบียนผู้ถือหุ้น\n"
+        "ข้อ 7. การโอนต้องลงลายมือชื่อโดยผู้โอนและผู้รับโอน"
+    )
+
+    answer = build_section_lookup_response("แสดงหมวดที่ 2", [source])
+
+    assert answer is not None
+    assert "ข้อ 5." in answer
+    assert "นายทะเบียนหุ้น" in answer
+    assert "ข้อ 7." in answer
+    assert "ลงลายมือชื่อ" in answer
+
+
+def test_long_substantive_article_is_not_silently_dropped():
+    long_article = "ข้อ 8. " + " ".join(
+        f"เงื่อนไขสาระสำคัญลำดับที่ {number}" for number in range(30)
+    )
+    source = f"หมวดที่ 2 การออกหุ้น\n{long_article}\nข้อ 9. ข้อถัดไป"
+
+    answer = build_section_lookup_response("แสดงหมวดที่ 2", [source])
+
+    assert answer is not None
+    assert "ข้อ 8." in answer
+    assert "เงื่อนไขสาระสำคัญลำดับที่ 29" in answer
+    assert len(long_article) > 320
+
+
+def test_section_renderer_fails_closed_when_complete_scope_exceeds_budget():
+    source = (
+        "หมวดที่ 2 การออกหุ้น\n"
+        "ข้อ 4. หุ้นของบริษัทเป็นหุ้นสามัญ\n"
+        "ข้อ 5. นายทะเบียนหุ้นต้องจัดทำทะเบียนผู้ถือหุ้น"
+    )
+
+    answer = build_section_lookup_response(
+        "แสดงหมวดที่ 2",
+        [source],
+        contract=SectionAnswerContract(max_response_chars=50),
+    )
+
+    assert answer is None
+
+
+def test_long_literal_scope_explicitly_signals_paginated_continuation():
+    source = "หมวดที่ 2 การออกหุ้น\n" + "\n".join(
+        f"ข้อ {number}. ข้อความสาระสำคัญลำดับที่ {number} ซึ่งต้องแสดงตามต้นฉบับ"
+        for number in range(1, 10)
+    )
+
+    answer = build_paginated_section_lookup_response(
+        "แสดงหมวดที่ 2",
+        [source],
+        max_response_chars=260,
+    )
+
+    assert answer is not None
+    assert "แสดงส่วนที่ 1 จาก" in answer
+    assert "ไม่พบข้อมูล" not in answer
+    assert len(answer) <= 260
+    assert "[1]" in answer
+
+
+def test_structural_summary_catalog_is_scoped_source_owned_and_artifact_free():
+    catalog_text, catalog, coverage_bands = build_section_summary_evidence_catalog(
+        "สรุปหมวดที่ 2",
+        [
+            "หมวดที่ 2 การออกหุ้น\n"
+            "ข้อ 4. หุ้นของบริษัทเป็นหุ้นสามัญ\n\n"
+            "รับจดทะเบียนเมื่อ 23 พ.ศ.2566\n"
+            "ข้อ 5. นายทะเบียนหุ้นต้องจัดทำทะเบียนผู้ถือหุ้น\n\n"
+            "ข้อ 6. การโอนต้องลงลายมือชื่อโดยผู้โอน\n\n"
+            "ลงลายมือชื่อ\n"
+            "กรรมการผู้ขอจดทะเบียน\n"
+            "หมวดที่ 3 คณะกรรมการ\n"
+            "ข้อ 7. ข้อความนอกขอบเขต"
+        ],
+    )
+
+    rendered_units = [unit for _source, unit in catalog.values()]
+    assert any("ข้อ 4." in unit for unit in rendered_units)
+    assert any("นายทะเบียนหุ้น" in unit for unit in rendered_units)
+    assert any("ลงลายมือชื่อโดยผู้โอน" in unit for unit in rendered_units)
+    assert "รับจดทะเบียน" not in catalog_text
+    assert "กรรมการผู้ขอจดทะเบียน" not in catalog_text
+    assert "ข้อ 7." not in catalog_text
+    assert coverage_bands
+    assert set().union(*map(set, coverage_bands.values())) == set(catalog)
