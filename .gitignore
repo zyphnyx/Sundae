@@ -78,6 +78,19 @@ frontend/test-results/
 
 # ── Internal Reports (ไม่ push ขึ้น Git) ────────────────────────
 code-reviews/
+docs/internal/
 
 # ── Project Documents (ตัวอย่างเอกสารโปรเจ็ค) ──────────────────
 ตัวอย่างเอกสารโปรเจ็ค/
+
+# ── Personal thesis progress notes (ไม่ push ขึ้น Git) ───────────
+PROGRESS.md
+
+# ── Runtime logs (ไม่เกี่ยวกับงาน) ──────────────────────────────
+*.log
+backend/backend-run.log
+backend/uvicorn.log
+
+# ── Local scratch / helper ไม่ใช่ส่วนหนึ่งของโปรเจกต์ ───────────
+scratch_out/
+frontend/render_svg.mjs
