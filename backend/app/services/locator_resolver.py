@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from dataclasses import dataclass, replace
 from difflib import SequenceMatcher
+import re
 from threading import RLock
 from time import monotonic, perf_counter
 from typing import Sequence
@@ -209,6 +210,30 @@ def _resolve_one(
         )
         reason = "exact_kind_and_ordinal"
         confidence = 1.0
+        if not candidates and mention.kind == "section":
+            # Native/OCR headings such as ``12. Governance section 12`` are
+            # indexed as ordinal headings even though their visible surface
+            # explicitly proves section identity.  Apply the same bounded
+            # relaxation already used by the evidence binder.  Duplicate
+            # ordinals remain ambiguous below; no arbitrary document wins.
+            candidates = tuple(
+                anchor
+                for anchor in anchors
+                if anchor.kind == "ordinal"
+                and anchor.ordinal == mention.ordinal
+                and re.search(
+                    r"\b(?:section|chapter|part)\b|หมวด|บท|ส่วน",
+                    " ".join(
+                        value
+                        for value in (anchor.raw_heading, anchor.title)
+                        if value
+                    ),
+                    re.IGNORECASE,
+                )
+            )
+            if candidates:
+                reason = "section_ordinal_visible_kind_relaxed"
+                confidence = 0.9
     elif mention.ordinal is not None:
         candidates = tuple(
             anchor for anchor in anchors if anchor.ordinal == mention.ordinal
@@ -261,6 +286,59 @@ def resolve_locator_plan_against_parents(
         return plan
     indexes = _indexes_from_parents(parents)
     return resolve_locator_plan_against_indexes(plan, indexes)
+
+
+def resolve_locator_plan_with_kind_relaxation_against_parents(
+    plan: LocatorPlan,
+    parents: Sequence[RetrievedParentChunk],
+) -> LocatorPlan:
+    """Resolve a not-found explicit kind inside semantic candidates only.
+
+    The original mention remains attached to the resolution for auditability.
+    Only kind is relaxed; ordinal/name identity, active-run isolation, and the
+    unique-candidate requirement remain unchanged. Multiple same-ordinal
+    candidates therefore produce ``AMBIGUOUS`` rather than an arbitrary pick.
+    """
+
+    if not plan.mentions or not parents:
+        return plan
+    indexes = _indexes_from_parents(parents)
+    anchors = tuple(anchor for index in indexes for anchor in index.anchors)
+    scopes_by_anchor_id = _scope_by_anchor_id(indexes)
+    resolutions: list[LocatorResolution] = []
+    for mention in plan.mentions:
+        exact = _resolve_one(mention, anchors, scopes_by_anchor_id)
+        if (
+            exact.status is LocatorResolutionStatus.NOT_FOUND
+            and mention.kind is not None
+            and mention.ordinal is not None
+        ):
+            relaxed_mention = replace(
+                mention,
+                kind=None,
+                specificity=LocatorSpecificity.UNDERSPECIFIED,
+            )
+            relaxed = _resolve_one(
+                relaxed_mention,
+                anchors,
+                scopes_by_anchor_id,
+            )
+            exact = replace(
+                relaxed,
+                mention=mention,
+                # Candidate parents only prove the anchor identity. Force
+                # navigation to read the authorized active-run window rather
+                # than treating a semantically retrieved subset as a complete
+                # canonical structural scope.
+                selected_scopes=(),
+                reason=(
+                    f"semantic_candidate_kind_relaxed_from_{mention.kind}:"
+                    f"{relaxed.reason}"
+                ),
+                confidence=min(0.80, relaxed.confidence),
+            )
+        resolutions.append(exact)
+    return plan.with_resolutions(resolutions)
 
 
 def resolve_locator_plan_against_indexes(

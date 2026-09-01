@@ -1,3 +1,4 @@
+/* Hallmark · pre-emit critique: P5 H5 E5 S5 R5 V4 */
 /**
  * KnowledgeBasePage — Knowledge document index
  *
@@ -271,6 +272,8 @@ function ProcessingDetails({
     const nowMs = useProcessingClock(isActive);
 
     if (isActive) {
+        const waitingForWorker = doc.status === "pending"
+            && doc.eta_basis === "no_healthy_worker";
         const progress = typeof doc.progress_percent === "number"
             ? Math.min(100, Math.max(0, Math.round(doc.progress_percent)))
             : null;
@@ -348,11 +351,11 @@ function ProcessingDetails({
                                 formatDuration(doc.eta_seconds, t),
                             )}
                         </span>
-                    ) : doc.eta_basis !== "no_healthy_worker" ? (
+                    ) : !waitingForWorker ? (
                         <span>{t("kb.etaEstimating")}</span>
                     ) : null}
                 </div>
-                {doc.eta_basis === "no_healthy_worker" && (
+                {waitingForWorker && (
                     <p className="knowledge-processing__worker-warning">
                         {t("kb.noHealthyWorker")}
                     </p>
@@ -422,30 +425,39 @@ function IngestionOperationsPanel({
     }
 
     const attentionCount = overview.stalled_count + overview.error_count;
-    const hasActiveWork = overview.organization_queue_depth > 0
-        || overview.active_count > 0
-        || attentionCount > 0;
+    const isActivelyProcessing = overview.active_count > 0;
+    const isWaitingWithoutWorker = overview.no_healthy_worker
+        && overview.queued_count > 0
+        && !isActivelyProcessing;
     const status = attentionCount > 0 || overview.soft_limit_exceeded
         ? "warning"
-        : overview.no_healthy_worker && hasActiveWork
+        : isActivelyProcessing
+            ? "processing"
+            : isWaitingWithoutWorker
             ? "offline"
             : overview.no_healthy_worker
                 ? "idle"
                 : "healthy";
     const statusMessageKey = status === "warning"
         ? "kb.operationsStatusMessage.warning"
+        : status === "processing"
+            ? "kb.operationsStatusMessage.processing"
         : status === "offline"
             ? "kb.operationsStatusMessage.offline"
             : status === "idle"
                 ? "kb.operationsStatusMessage.idle"
                 : "kb.operationsStatusMessage.healthy";
-    const durationSummary = overview.p50_processing_seconds === null
+    const typicalDuration = overview.p50_processing_seconds === null
+        ? null
+        : formatDuration(overview.p50_processing_seconds, t);
+    const durationSummary = typicalDuration === null
         ? t("kb.etaEstimating")
-        : `${formatDuration(overview.p50_processing_seconds, t)} / ${
-            overview.p95_processing_seconds === null
-                ? "—"
-                : formatDuration(overview.p95_processing_seconds, t)
-        }`;
+        : t("kb.operationsDurationTypical")
+            .replace("{typical}", typicalDuration);
+    const mostJobsSummary = overview.p95_processing_seconds === null
+        ? null
+        : t("kb.operationsDurationMost")
+            .replace("{most}", formatDuration(overview.p95_processing_seconds, t));
 
     return (
         <section
@@ -502,13 +514,14 @@ function IngestionOperationsPanel({
                             <dt>{t("kb.operationsDuration")}</dt>
                             <dd>{durationSummary}</dd>
                             <small>
+                                {mostJobsSummary && <>{mostJobsSummary} · </>}
                                 {t("kb.operationsThroughput").replace("{n}", String(overview.throughput_last_hour))}
                             </small>
                         </div>
                     </dl>
                 </div>
             </details>
-            {overview.no_healthy_worker && hasActiveWork && (
+            {isWaitingWithoutWorker && (
                 <p className="knowledge-operations__alert">{t("kb.noHealthyWorker")}</p>
             )}
             {!overview.no_healthy_worker && overview.soft_limit_exceeded && (

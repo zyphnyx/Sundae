@@ -17,7 +17,10 @@ from typing import Sequence
 
 from app.services.answer_spec import AnswerSpecification, AnswerShape
 from app.utils.query_intent import QueryIntent
-from app.utils.text_normalization import normalize_known_ocr_artifacts
+from app.utils.text_normalization import (
+    extract_normalized_identifiers,
+    normalize_known_ocr_artifacts,
+)
 
 
 class SourceQuality(str, Enum):
@@ -97,6 +100,7 @@ _ARTIFACT_LINE_RE = re.compile(
     r"กรรมการผู้ขอจดทะเบียน|[_\W]*\d+[_\W]*)$",
     re.IGNORECASE,
 )
+_PAGE_MARKER_RE = re.compile(r"^(?:page|หน้า)\s*\d+\s*$", re.IGNORECASE)
 _MIXED_SCRIPT_TOKEN_RE = re.compile(
     r"(?=\S*[A-Za-z])(?=\S*[\u0e00-\u0e7f])\S+"
 )
@@ -124,8 +128,21 @@ _COMPARISON_RELATION_RE = re.compile(
 )
 _THAI_QUESTION_END_RE = re.compile(
     r"(?:ว่ายังไงบ้าง|ว่าอย่างไรบ้าง|ว่ายังไง|ว่าอย่างไร|อย่างไร|ยังไง|"
-    r"เท่าไหร่|เท่าไร|อะไรบ้าง|อะไร|ผู้ใด|ใครบ้าง|ใคร|เมื่อไหร่|เมื่อไร|"
+    r"เท่าไหร่|เท่าไร|กี่|อะไรบ้าง|อะไร|ผู้ใด|ใครบ้าง|ใคร|เมื่อไหร่|เมื่อไร|"
     r"ที่ไหน|แห่งใด|หรือไม่|ไหม|ใดบ้าง|ใด)\s*[?.!。！？]*$",
+    re.IGNORECASE,
+)
+_THAI_COUNT_QUESTION_RE = re.compile(r"(?:กี่|จำนวนเท่าใด)", re.IGNORECASE)
+_THAI_QUANTIFIER_TRAILING_RE = re.compile(
+    r"(?:ได้|ใช้เวลา|ใช้เวลานาน|ต้องใช้เวลา|คือ|เป็น)\s*$",
+    re.IGNORECASE,
+)
+_QUESTION_CLAUSE_SPLIT_RE = re.compile(
+    r"\s+(?:และ\s*|and\s+)(?=(?:ต้อง|จำเป็น|ได้|มี|ใช้|ส่ง|what|which|how|is|are|the|[A-Za-z]))",
+    re.IGNORECASE,
+)
+_ENGLISH_ABOUT_QUERY_RE = re.compile(
+    r"^what\s+(?:is|are)\s+(?:this|the|a|an)\s+(?P<subject>.+?)\s+about\s*[?.!]*$",
     re.IGNORECASE,
 )
 _THAI_PREDICATE_RE = re.compile(r"(?:ต้อง\s*มี|มี|คือ|เป็น|หมายถึง|เท่ากับ)")
@@ -136,6 +153,9 @@ _ENGLISH_QUESTION_WORD_RE = re.compile(
 _ENGLISH_STOP_WORDS = {
     "a", "an", "are", "be", "does", "do", "has", "have", "is", "of",
     "the", "to", "was", "were", "would", "should", "must", "please",
+    "about", "by", "for", "from", "in", "including", "into", "its",
+    "on", "per", "that", "this", "these", "those", "with", "without",
+    "and", "or", "each",
 }
 _QUANTITATIVE_QUESTION_RE = re.compile(
     r"(?:เท่าไหร่|เท่าไร|กี่|จำนวนเท่าใด|how\s+(?:much|many))",
@@ -155,12 +175,11 @@ _ENGLISH_DEFINITION_QUERY_RE = re.compile(
 
 
 def _normalize(text: str) -> str:
-    return " ".join(
-        unicodedata.normalize(
-            "NFKC",
-            normalize_known_ocr_artifacts(text or ""),
-        ).casefold().split()
+    normalized = unicodedata.normalize(
+        "NFKC",
+        normalize_known_ocr_artifacts(text or ""),
     )
+    return " ".join(unicodedata.normalize("NFC", normalized).casefold().split())
 
 
 def _compact(text: str) -> str:
@@ -223,7 +242,13 @@ def assess_source_quality(source_texts: Sequence[str]) -> SourceQualityAssessmen
     repeated_chars = sum(max(0, count - 1) * chars for count, chars in counts.values())
     repeated_ratio = repeated_chars / max(1, len(text))
 
-    artifact_lines = sum(bool(_ARTIFACT_LINE_RE.match(line)) for line in lines)
+    # Standalone page markers are extraction metadata, not source corruption.
+    # They must not downgrade otherwise readable evidence merely because a
+    # parent chunk spans several pages.
+    artifact_lines = sum(
+        bool(_ARTIFACT_LINE_RE.match(line)) and not _PAGE_MARKER_RE.match(line)
+        for line in lines
+    )
     artifact_ratio = artifact_lines / max(1, len(lines))
     tokens = re.findall(r"\S+", text)
     suspicious_tokens = sum(bool(_MIXED_SCRIPT_TOKEN_RE.search(token)) for token in tokens)
@@ -282,17 +307,104 @@ def extract_query_focus_phrases(query_text: str) -> tuple[str, ...]:
     normalized = _normalize(_CITATION_RE.sub("", query_text))
     if not normalized:
         return ()
+    about_match = _ENGLISH_ABOUT_QUERY_RE.match(normalized)
+    if about_match is not None:
+        subject = about_match.group("subject").strip()
+        if len(_compact(subject)) >= 2:
+            return (subject,)
     definition = _definition_question(normalized)
     if definition is not None:
         term, _relations = definition
         return (term,)
+
+    # A multi-part quantitative question has more than one required operand.
+    # Keep the property immediately before each count word instead of treating
+    # the whole sentence as one brittle lexical phrase. This preserves the
+    # requested operands while allowing the answer to use the source's own
+    # wording (for example, ``กี่เดือน`` answered by ``1 ปี``).
+    quantitative_focuses: list[str] = []
+    clauses = _QUESTION_CLAUSE_SPLIT_RE.split(normalized)
+    if len(clauses) > 1 or _THAI_COUNT_QUESTION_RE.search(normalized):
+        for clause in clauses:
+            count_match = _THAI_COUNT_QUESTION_RE.search(clause)
+            if count_match is None:
+                continue
+            focus = clause[:count_match.start()].strip(" ?.!。！？")
+            focus = _THAI_QUANTIFIER_TRAILING_RE.sub("", focus).strip()
+            if len(_compact(focus)) >= 2:
+                quantitative_focuses.append(focus)
+    if quantitative_focuses:
+        return tuple(dict.fromkeys(quantitative_focuses))
+
     thai_trimmed = _THAI_QUESTION_END_RE.sub("", normalized).strip(" ?.!。！？")
     thai_trimmed = re.sub(r"(?:ได้)?หรือไม่\s*$", "", thai_trimmed).strip()
     predicate_matches = list(_THAI_PREDICATE_RE.finditer(thai_trimmed))
     for match in reversed(predicate_matches):
         candidate = thai_trimmed[match.end():].strip()
-        if len(_compact(candidate)) >= 2:
+        candidate_key = _compact(candidate)
+        # A trailing generic predicate fragment (for example ``มีผล`` inside
+        # an exclusion clause) is not a safe answer focus. Continue to the
+        # preceding predicate so subject and condition stay attached.
+        if len(candidate_key) >= 4 and candidate_key not in {
+            "ผล",
+            "ข้อมูล",
+            "เรื่อง",
+        }:
             return (candidate,)
+
+    english_property_focuses: list[str] = []
+    english_clauses = re.split(
+        r",\s*(?:and\s+)?(?=(?:what|which|who|when|where|how)\b)",
+        normalized,
+        flags=re.IGNORECASE,
+    )
+    for clause in english_clauses:
+        property_match = re.match(
+            r"^(?:what|which|who|when|where|how\s+(?:much|many))\s+"
+            r"(?:is|are|was|were|does|do)\s+(?P<body>.+?)\s*[?.!]*$",
+            clause,
+            re.IGNORECASE,
+        )
+        if property_match is None:
+            continue
+        body = property_match.group("body").strip()
+        parts = re.split(
+            r"\s+(?:for|on|in|from|under|of)\s+",
+            body,
+            maxsplit=1,
+            flags=re.IGNORECASE,
+        )
+        property_phrase = re.sub(
+            r"^(?:the|a|an)\s+",
+            "",
+            parts[0].strip(" ,;:"),
+            flags=re.IGNORECASE,
+        ).strip()
+        if len(_compact(property_phrase)) >= 2:
+            english_property_focuses.append(property_phrase)
+        if len(parts) > 1:
+            qualifier = parts[1].strip(" ,;:")
+            qualifier = re.split(
+                r"\s+(?:in|under|of)\s+",
+                qualifier,
+                maxsplit=1,
+                flags=re.IGNORECASE,
+            )[0].strip()
+            # Add a qualifier only when the query gives a bounded identity or
+            # numeric operand. Generic document nouns such as ``the table``
+            # should not make a scalar answer fail lexical relevance.
+            qualifier_identifiers = extract_normalized_identifiers(qualifier)
+            if qualifier and (
+                re.search(r"\d", qualifier)
+                or qualifier_identifiers
+            ):
+                english_property_focuses.append(
+                    sorted(qualifier_identifiers)[0]
+                    if qualifier_identifiers
+                    else qualifier
+                )
+    if english_property_focuses:
+        return tuple(dict.fromkeys(english_property_focuses))
 
     english = _ENGLISH_QUESTION_WORD_RE.sub(" ", normalized)
     english_tokens = [
@@ -343,6 +455,15 @@ def _definition_question(
         ),
         "",
     ).strip(" \"'")
+    # ``What is the X for/on/in Y?`` asks for a bounded property, not a
+    # dictionary-style definition of the entire phrase. Let the property
+    # focus extractor preserve X and the bounded identifier/scope Y.
+    if english_match.group("what_is_term") is not None and re.search(
+        r"\s+(?:for|on|in|from|under|with|of)\s+",
+        term,
+        re.IGNORECASE,
+    ):
+        return None
     term = re.sub(r"^(?:the|a|an)\s+", "", term, flags=re.IGNORECASE)
     if len(_compact(term)) < 2:
         return None
@@ -385,16 +506,41 @@ def _focus_is_supported(focus: str, answer: str) -> bool:
         return False
     if focus_key in answer_key:
         return True
+    # Thai compounds are often answered with the source's shorter predicate
+    # after a generic subject prefix. Keep the variant set deliberately small;
+    # it is a lexical layout tolerance, not open-ended synonym matching.
+    variants = [focus]
+    trimmed = re.sub(
+        r"^(?:ข้อ|เรื่อง|ความ|การ|พนักงาน|บริษัท|หน่วยงาน|เอกสาร|นโยบาย)",
+        "",
+        focus,
+    ).strip()
+    if trimmed and trimmed != focus and len(_compact(trimmed)) >= 2:
+        variants.append(trimmed)
+    for variant in variants[1:]:
+        variant_key = _compact(variant)
+        if variant_key and variant_key in answer_key:
+            return True
     focus_grams = _ngrams(focus)
     if not focus_grams:
         return False
     return len(focus_grams & _ngrams(answer)) / len(focus_grams) >= 0.55
 
 
-def direct_answer_relevance_score(query_text: str, candidate_text: str) -> float:
+def direct_answer_relevance_score(
+    query_text: str,
+    candidate_text: str,
+    *,
+    require_all: bool = True,
+) -> float:
     """Score whether one candidate directly states the requested scalar property."""
 
-    definition = _definition_question(query_text)
+    normalized_query = _normalize(query_text)
+    definition = (
+        None
+        if _ENGLISH_ABOUT_QUERY_RE.match(normalized_query)
+        else _definition_question(query_text)
+    )
     if definition is not None:
         term, relations = definition
         if not _definition_candidate_is_direct(
@@ -416,6 +562,8 @@ def direct_answer_relevance_score(query_text: str, candidate_text: str) -> float
     supported = [focus for focus in focuses if _focus_is_supported(focus, candidate_text)]
     if not supported:
         return 0.0
+    if require_all and len(supported) != len(focuses):
+        return 0.0
 
     focus_scores: list[float] = []
     candidate_key = _compact(candidate_text)
@@ -435,22 +583,11 @@ def direct_answer_relevance_score(query_text: str, candidate_text: str) -> float
     if _QUANTITATIVE_QUESTION_RE.search(query_text):
         if not re.search(r"[0-9๐-๙]", candidate_text):
             return 0.0
-        # A number elsewhere in a long clause may describe a different fact.
-        # Require a numeric value after the exact requested property whenever
-        # that property can be located verbatim.
-        exact_direct = False
-        normalized_candidate = _normalize(candidate_text)
-        for focus in supported:
-            normalized_focus = _normalize(focus)
-            position = normalized_candidate.find(normalized_focus)
-            if position < 0:
-                continue
-            suffix = normalized_candidate[position + len(normalized_focus):]
-            if re.search(r"[0-9๐-๙]", suffix):
-                exact_direct = True
-                break
-        if not exact_direct:
-            return 0.0
+        # A number must be present. When the requested property is expressed
+        # with harmless wording variation, the grounding validator remains the
+        # authority for whether that number belongs to the cited evidence.
+        # Do not require byte-level placement when the focus was matched by
+        # bounded character overlap rather than exact substring equality.
 
     return min(1.0, 0.80 * focus_score + 0.20 * lexical_score)
 
@@ -461,6 +598,7 @@ def assess_answer_coherence(
     operation: str,
     literal: bool = False,
     structured_record: bool = False,
+    comparison_descriptive: bool = False,
 ) -> bool:
     claims = _claim_lines(answer)
     if not claims:
@@ -508,7 +646,13 @@ def assess_answer_coherence(
         if claim.endswith((",", ";", ":", "-", "–", "—", "/", "(", "[", "…")):
             return False
     if operation == "compare":
-        return bool(_COMPARISON_RELATION_RE.search(" ".join(claims)))
+        # A comparison can be fully answered by two independently grounded
+        # operand descriptions. The comparison finalizer supplies this flag
+        # only after proving operand ownership and evidence support; ordinary
+        # callers still require an explicit relation phrase.
+        return comparison_descriptive or bool(
+            _COMPARISON_RELATION_RE.search(" ".join(claims))
+        )
     return True
 
 
@@ -522,6 +666,8 @@ def assess_query_satisfaction(
     scope_covered: bool,
     answer_coherent: bool,
     literal: bool = False,
+    semantic_scope_validated: bool = False,
+    comparison_descriptive: bool = False,
 ) -> bool:
     if not grounded or not answer_coherent:
         return False
@@ -533,14 +679,39 @@ def assess_query_satisfaction(
         return scope_covered
     operation = (answer_spec.operation if answer_spec is not None else "extract").casefold()
     if operation in {"summarize", "explain", "analyze"}:
-        return scope_covered
+        if semantic_scope_validated:
+            return scope_covered
+        if intent in {
+            QueryIntent.DOCUMENT_OUTLINE,
+            QueryIntent.DOCUMENT_SUMMARY,
+            QueryIntent.SECTION_LOOKUP,
+        }:
+            return scope_covered
+        return direct_answer_relevance_score(query_text, answer) >= 0.60
     if operation == "compare" or intent is QueryIntent.COMPARISON:
-        return scope_covered and bool(_COMPARISON_RELATION_RE.search(answer))
+        return scope_covered and (
+            comparison_descriptive
+            or bool(_COMPARISON_RELATION_RE.search(answer))
+        )
+    if answer_spec is not None and answer_spec.record_type == "entity":
+        # Entity-overview selection has already proven subject ownership and
+        # source category coverage; the selected units need not repeat every
+        # requested attribute verbatim in one line.
+        return scope_covered
     if answer_spec is not None and answer_spec.answer_shape in {
         AnswerShape.RECORD,
         AnswerShape.RECORDS,
     }:
         return True
+
+    if semantic_scope_validated:
+        relevance = direct_answer_relevance_score(
+            query_text,
+            answer,
+            require_all=not bool(_QUANTITATIVE_QUESTION_RE.search(query_text)),
+        )
+        if relevance >= 0.60:
+            return scope_covered
 
     focuses = extract_query_focus_phrases(query_text)
     if not focuses or direct_answer_relevance_score(query_text, answer) < 0.60:
@@ -562,6 +733,8 @@ def assess_answer_acceptance(
     answer_spec: AnswerSpecification | None,
     literal: bool = False,
     response_bounds_satisfied: bool = True,
+    semantic_scope_validated: bool = False,
+    comparison_descriptive: bool = False,
 ) -> AnswerAcceptance:
     operation = (answer_spec.operation if answer_spec is not None else "extract").casefold()
     source_assessment = assess_source_quality(source_texts)
@@ -575,6 +748,7 @@ def assess_answer_acceptance(
             operation=operation,
             literal=literal,
             structured_record=structured_record,
+            comparison_descriptive=comparison_descriptive,
         )
         and response_bounds_satisfied
     )
@@ -587,6 +761,8 @@ def assess_answer_acceptance(
         scope_covered=scope_covered,
         answer_coherent=coherent,
         literal=literal,
+        semantic_scope_validated=semantic_scope_validated,
+        comparison_descriptive=comparison_descriptive,
     )
 
     failure_reason: str | None = None

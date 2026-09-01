@@ -40,7 +40,11 @@ from app.core.telemetry import get_request_id, log_event, new_trace_id
 from app.core.utils import sanitize_user_input
 from app.services.ai_models import get_embedding_service
 from app.services.bot_access import can_user_access_bot
-from app.services.grounded_answer import execute_grounded_turn, finalize_generated_answer
+from app.services.grounded_answer import (
+    execute_grounded_turn,
+    finalize_generated_answer,
+    grounded_trace_metadata,
+)
 from app.services.llm_generator import (
     FALLBACK_MESSAGE,
     generate_response,
@@ -351,6 +355,12 @@ async def ask_question(
                             if turn.answer_acceptance is not None
                             else None
                         ),
+                        **grounded_trace_metadata(
+                            planned,
+                            claim_answer=turn.claim_answer,
+                            repair_trace=turn.repair_trace,
+                            canonical_draft=turn.canonical_draft,
+                        ),
                     },
                 }
                 await (supabase.table("chat_messages").insert(assistant_msg)).execute()
@@ -502,6 +512,8 @@ async def _ask_question_stream_legacy(
         except Exception as msg_exc:
             logger.warning("Failed to save user message (session=%s): %s", session_id, msg_exc)
 
+    generation_trace: dict = {}
+
     async def event_stream():
         # Buffer generation until grounding validation completes. Emitting
         # unvalidated tokens and correcting them later is unsafe for SSE
@@ -517,9 +529,15 @@ async def _ask_question_stream_legacy(
                     query_intent=planned.plan.effective_intent,
                     answer_contract=planned.plan.answer_contract,
                     answer_spec=getattr(planned.plan, "answer_spec", None),
+                    evidence_slot_plan=getattr(
+                        planned.plan,
+                        "evidence_slot_plan",
+                        None,
+                    ),
                     context_max_chars=(
                         planned.rag_result.context_budget_chars or None
                     ),
+                    structured_acquisition_trace=generation_trace,
                 )
             ):
                 if token is not None:
@@ -535,6 +553,7 @@ async def _ask_question_stream_legacy(
             finalized = finalize_generated_answer(
                 "".join(full_answer).strip() or FALLBACK_MESSAGE,
                 planned,
+                canonical_draft=generation_trace.get("canonical_answer_draft"),
             )
             answer_text = finalized.answer
             answer_strategy = finalized.strategy
@@ -582,6 +601,12 @@ async def _ask_question_stream_legacy(
                                 finalized.acceptance.to_dict()
                                 if finalized.acceptance is not None
                                 else None
+                            ),
+                            **grounded_trace_metadata(
+                                planned,
+                                claim_answer=finalized.claim_answer,
+                                repair_trace=finalized.repair_trace,
+                                canonical_draft=finalized.canonical_draft,
                             ),
                         },
                     }
@@ -708,6 +733,8 @@ async def ask_question_stream(
                 session_id,
                 exc,
             )
+
+    generation_trace: dict = {}
 
     async def event_stream():
         status_queue: asyncio.Queue[tuple[str, dict]] = asyncio.Queue()
@@ -857,7 +884,13 @@ async def ask_question_stream(
                     query_intent=planned.plan.effective_intent,
                     answer_contract=planned.plan.answer_contract,
                     answer_spec=getattr(planned.plan, "answer_spec", None),
+                    evidence_slot_plan=getattr(
+                        planned.plan,
+                        "evidence_slot_plan",
+                        None,
+                    ),
                     context_max_chars=(rag_result.context_budget_chars or None),
+                    structured_acquisition_trace=generation_trace,
                 )
             ):
                 if token is not None:
@@ -880,6 +913,7 @@ async def ask_question_stream(
         finalized = finalize_generated_answer(
             "".join(full_answer).strip() or FALLBACK_MESSAGE,
             planned,
+            canonical_draft=generation_trace.get("canonical_answer_draft"),
         )
         finalization_seconds = perf_counter() - finalization_started_at
         answer_text = finalized.answer
@@ -939,6 +973,12 @@ async def ask_question_stream(
                                 finalized.acceptance.to_dict()
                                 if finalized.acceptance is not None
                                 else None
+                            ),
+                            **grounded_trace_metadata(
+                                planned,
+                                claim_answer=finalized.claim_answer,
+                                repair_trace=finalized.repair_trace,
+                                canonical_draft=finalized.canonical_draft,
                             ),
                             "query_transform": {
                                 "used_llm": getattr(transformed, "used_llm", False),

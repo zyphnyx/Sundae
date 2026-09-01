@@ -41,11 +41,13 @@ DOCLING_FAILURE_PARSE_FAILED = "parse_failed"
 DOCLING_FAILURE_TIMEOUT = "timeout"
 DOCLING_FAILURE_NO_INDEXABLE_TEXT = "no_indexable_text"
 DOCLING_FAILURE_EXTRACTED_TEXT_TOO_LARGE = "extracted_text_too_large"
+DOCLING_FAILURE_MISSING_CANONICAL_PAGE = "missing_canonical_page"
 _DOCLING_FAILURE_KINDS = {
     DOCLING_FAILURE_PARSE_FAILED,
     DOCLING_FAILURE_TIMEOUT,
     DOCLING_FAILURE_NO_INDEXABLE_TEXT,
     DOCLING_FAILURE_EXTRACTED_TEXT_TOO_LARGE,
+    DOCLING_FAILURE_MISSING_CANONICAL_PAGE,
 }
 try:
     DOCLING_PARSER_VERSION = package_version("docling")
@@ -180,6 +182,37 @@ class PageExtractionMetadata:
             raise DoclingParseError("Invalid extraction quality signals.")
 
 
+def _profile_claims_indexable_content(profile: PageExtractionMetadata) -> bool:
+    """Return whether extraction metadata says this page contained text blocks.
+
+    Blank pages are valid and need no canonical segment.  The invariant below
+    therefore uses only positive extractor evidence instead of assuming every
+    source page must contribute text.
+    """
+
+    metrics = profile.quality_metrics
+    positive_count_keys = (
+        "canonical_block_count",
+        "canonical_segment_count",
+        "primary_block_count",
+        "primary_visible_characters",
+        "crosscheck_visible_characters",
+        "text_operator_visible_characters",
+    )
+    if any(
+        isinstance(metrics.get(key), (int, float))
+        and not isinstance(metrics.get(key), bool)
+        and metrics[key] > 0
+        for key in positive_count_keys
+    ):
+        return True
+    source_block_ids = metrics.get("source_block_ids")
+    return isinstance(source_block_ids, (list, tuple)) and any(
+        isinstance(source_id, str) and bool(source_id.strip())
+        for source_id in source_block_ids
+    )
+
+
 @dataclass(frozen=True)
 class ParsedDocument:
     """Successful parser output with source and provenance metadata.
@@ -273,6 +306,29 @@ class ParsedDocument:
                     "ParsedDocument has invalid page extraction metadata."
                 )
             profile_pages.add(profile.page_number)
+        covered_pages = {
+            page_number
+            for segment in self.segments
+            for page_number in range(segment.page_start, segment.page_end + 1)
+        }
+        missing_canonical_pages = tuple(
+            sorted(
+                profile.page_number
+                for profile in self.extraction_profile
+                if _profile_claims_indexable_content(profile)
+                and profile.page_number not in covered_pages
+            )
+        )
+        if missing_canonical_pages:
+            raise DoclingParseError(
+                "ParsedDocument is missing canonical segments for extracted source pages.",
+                page_count=self.page_count,
+                failed_pages=missing_canonical_pages,
+                parser_name=self.parser_name,
+                parser_version=self.parser_version,
+                failure_kind=DOCLING_FAILURE_MISSING_CANONICAL_PAGE,
+                text_char_count=self.text_char_count,
+            )
         if (
             not isinstance(self.parser_name, str)
             or not self.parser_name.strip()
@@ -585,12 +641,168 @@ def _logical_table_dividers(table: Any) -> list[float]:
     return dividers
 
 
+def _native_table_rows(
+    page: Any,
+    table: Any,
+    boundaries: list[float],
+) -> list[tuple[tuple[float, float, float, float], tuple[str, ...]]]:
+    """Read source text one physical table row and logical column at a time.
+
+    PyMuPDF's table matrix is useful for geometry, but its reconstructed cell
+    strings can damage Thai combining marks. Reading each geometry-owned band
+    from the original character map keeps both the row relation and the native
+    Unicode text.
+    """
+
+    table_bbox = tuple(float(value) for value in getattr(table, "bbox", ()) or ())
+    if len(table_bbox) != 4:
+        return []
+
+    extracted: list[
+        tuple[tuple[float, float, float, float], tuple[str, ...]]
+    ] = []
+    for row in getattr(table, "rows", ()) or ():
+        row_bbox = tuple(float(value) for value in getattr(row, "bbox", ()) or ())
+        if len(row_bbox) != 4:
+            cells = [
+                tuple(float(value) for value in cell)
+                for cell in (getattr(row, "cells", ()) or ())
+                if cell is not None and len(cell) == 4
+            ]
+            if not cells:
+                continue
+            row_bbox = (
+                table_bbox[0],
+                min(cell[1] for cell in cells),
+                table_bbox[2],
+                max(cell[3] for cell in cells),
+            )
+
+        top = max(table_bbox[1], row_bbox[1])
+        bottom = min(table_bbox[3], row_bbox[3])
+        if bottom - top < 1.0:
+            continue
+
+        values: list[str] = []
+        for left, right in zip(boundaries, boundaries[1:]):
+            # Avoid vertical border strokes while retaining all source glyphs.
+            horizontal_inset = min(0.2, max(0.0, (right - left) * 0.01))
+            cell_rect = (
+                left + horizontal_inset,
+                top,
+                right - horizontal_inset,
+                bottom,
+            )
+            cell_text, _ = _normalize_native_block_text(
+                str(page.get_textbox(cell_rect) or "")
+            )
+            values.append(cell_text)
+
+        if any(values):
+            extracted.append(
+                ((table_bbox[0], top, table_bbox[2], bottom), tuple(values))
+            )
+    return extracted
+
+
+def _native_table_is_row_relational(
+    rows: list[tuple[tuple[float, float, float, float], tuple[str, ...]]],
+) -> bool:
+    """Return whether most body rows carry values across the table schema.
+
+    Dense rows are records whose fields must remain together for retrieval.
+    Sparse parallel lists retain the legacy column-owned representation so an
+    entity in one column is never paired with a role from another column.
+    """
+
+    if len(rows) < 3:
+        return False
+    column_count = max((len(values) for _, values in rows), default=0)
+    if column_count < 2:
+        return False
+
+    header_index = next(
+        (index for index, (_, values) in enumerate(rows) if any(values)),
+        None,
+    )
+    if header_index is None:
+        return False
+    header_values = rows[header_index][1]
+    if sum(bool(value) for value in header_values) < 2:
+        return False
+
+    body_rows = [
+        values
+        for _, values in rows[header_index + 1 :]
+        if any(values)
+    ]
+    if len(body_rows) < 2:
+        return False
+
+    minimum_fields = max(2, (column_count * 3 + 3) // 4)
+    dense_rows = sum(
+        sum(bool(value) for value in values) >= minimum_fields
+        for values in body_rows
+    )
+    return dense_rows * 4 >= len(body_rows) * 3
+
+
+def _render_native_table_rows(
+    table_index: int,
+    rows: list[tuple[tuple[float, float, float, float], tuple[str, ...]]],
+) -> list[tuple[tuple[float, ...], str]]:
+    """Serialize each relational row as its own retrieval-owned region."""
+
+    header_index = next(
+        index for index, (_, values) in enumerate(rows) if any(values)
+    )
+    header_bbox, headers = rows[header_index]
+    header_id = str(table_index + 1)
+    rendered: list[tuple[tuple[float, ...], str]] = [
+        (
+            header_bbox,
+            f"[Table header {header_id}]\n"
+            + " | ".join(value for value in headers if value)
+            + f"\n[/Table header {header_id}]",
+        )
+    ]
+
+    for row_index, (row_bbox, values) in enumerate(
+        rows[header_index + 1 :],
+        start=header_index + 2,
+    ):
+        fields: list[str] = []
+        for column_index, value in enumerate(values):
+            if not value:
+                continue
+            header = headers[column_index] if column_index < len(headers) else ""
+            label = " / ".join(header.splitlines()).strip()
+            fields.append(
+                f"{label}: {value}"
+                if label
+                else f"Table column {column_index + 1}: {value}"
+            )
+        if not fields:
+            continue
+        marker_id = f"{table_index + 1}.{row_index}"
+        rendered.append(
+            (
+                row_bbox,
+                f"[Table row {marker_id}]\n"
+                + "\n".join(fields)
+                + f"\n[/Table row {marker_id}]",
+            )
+        )
+    return rendered
+
+
 def _extract_native_table_layouts(page: Any) -> list[tuple[tuple[float, ...], str]]:
-    """Extract table columns as explicit source-owned regions.
+    """Extract table rows or columns as explicit source-owned regions.
 
     Only tables with a repeated body divider are rewritten. Borderless prose
     that PyMuPDF tentatively labels as a one-column table remains ordinary
-    native text, avoiding a document-specific or content-specific heuristic.
+    native text. Dense record tables preserve row relationships; sparse
+    parallel layouts retain independent column ownership.
     """
 
     find_tables = getattr(page, "find_tables", None)
@@ -603,7 +815,7 @@ def _extract_native_table_layouts(page: Any) -> list[tuple[tuple[float, ...], st
         return []
 
     layouts: list[tuple[tuple[float, ...], str]] = []
-    for table in getattr(detected, "tables", ()) or ():
+    for table_index, table in enumerate(getattr(detected, "tables", ()) or ()):
         bbox = tuple(float(value) for value in getattr(table, "bbox", ()) or ())
         if len(bbox) != 4:
             continue
@@ -611,6 +823,11 @@ def _extract_native_table_layouts(page: Any) -> list[tuple[tuple[float, ...], st
         if not dividers:
             continue
         boundaries = [bbox[0], *dividers, bbox[2]]
+        rows = _native_table_rows(page, table, boundaries)
+        if _native_table_is_row_relational(rows):
+            layouts.extend(_render_native_table_rows(table_index, rows))
+            continue
+
         rendered_columns: list[str] = []
         for column_index, (left, right) in enumerate(
             zip(boundaries, boundaries[1:]),

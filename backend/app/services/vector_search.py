@@ -23,6 +23,7 @@ from supabase import AsyncClient
 
 from app.core.config import get_settings
 from app.core.database import get_supabase
+from app.services.evidence_slots import SlotEvidenceBinding
 
 logger = logging.getLogger(__name__)
 
@@ -80,6 +81,17 @@ class RetrievedParentChunk:
     structural_slice_id: Optional[str] = None
     source_start_offset: Optional[int] = None
     source_end_offset: Optional[int] = None
+    # Requirement ownership survives reranking and physical-parent dedupe.
+    # Appended for compatibility with positional constructors.
+    evidence_slot_ids: tuple[str, ...] = ()
+    # Additive source-unit ownership. ``evidence_slot_ids`` remains a legacy
+    # diagnostic hint; canonical support must use these bindings when present.
+    slot_evidence_bindings: tuple[SlotEvidenceBinding, ...] = ()
+    # All active-run child source units for the selected parent. Retrieval
+    # ranking remains represented by ``matched_children``; these siblings are
+    # available only for exact server-side obligation binding. Appended for
+    # positional-constructor compatibility.
+    source_children: List[MatchedChildChunk] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -160,9 +172,11 @@ async def search_child_chunks(
         "query_embedding": query_embedding,
         "target_org_id": organization_id,
         "match_count": top_k,
+        # Always include the optional scope parameter.  The database retains
+        # a legacy three-argument overload, so omitting this key makes an
+        # organization-wide request ambiguous to PostgREST.
+        "target_bot_id": bot_id,
     }
-    if bot_id:
-        rpc_params["target_bot_id"] = bot_id
 
     try:
         query = client.rpc("match_child_chunks", rpc_params)
@@ -197,9 +211,8 @@ async def search_child_chunks_hybrid(
         "query_text": query_text,
         "target_org_id": organization_id,
         "match_count": top_k,
+        "target_bot_id": bot_id,
     }
-    if bot_id:
-        rpc_params["target_bot_id"] = bot_id
 
     try:
         query = client.rpc("match_child_chunks_hybrid", rpc_params)
@@ -233,9 +246,8 @@ async def search_child_chunks_parent_aware(
         "parent_match_count": max(0, int(top_k)),
         "child_pool_multiplier": settings.retrieval_child_pool_multiplier,
         "per_parent_child_limit": settings.retrieval_children_per_parent,
+        "target_bot_id": bot_id,
     }
-    if bot_id:
-        rpc_params["target_bot_id"] = bot_id
     try:
         response = await client.rpc(
             "match_child_chunks_parent_aware_v2",
@@ -271,9 +283,8 @@ async def search_child_chunks_hybrid_parent_aware(
         "parent_match_count": max(0, int(top_k)),
         "child_pool_multiplier": settings.retrieval_child_pool_multiplier,
         "per_parent_child_limit": settings.retrieval_children_per_parent,
+        "target_bot_id": bot_id,
     }
-    if bot_id:
-        rpc_params["target_bot_id"] = bot_id
     try:
         response = await client.rpc(
             "match_child_chunks_hybrid_parent_aware_v2",
@@ -325,6 +336,41 @@ async def fetch_parent_chunks(
     response = await query.execute()
 
     return {row["id"]: row for row in (response.data or [])}
+
+
+async def fetch_active_parent_children(
+    parent_rows: dict[str, dict],
+    organization_id: str,
+    *,
+    supabase: Optional[AsyncClient] = None,
+) -> dict[str, List[MatchedChildChunk]]:
+    """Hydrate exact active-run child units for already selected parents."""
+
+    if not parent_rows:
+        return {}
+    client = supabase or get_supabase()
+    response = await (
+        client.table("document_child_chunks")
+        .select(
+            "id, parent_id, document_id, ingestion_run_id, chunk_index, text, "
+            "page_start, page_end"
+        )
+        .in_("parent_id", list(parent_rows))
+        .eq("organization_id", organization_id)
+        .order("chunk_index")
+    ).execute()
+    children: dict[str, List[MatchedChildChunk]] = {}
+    for row in response.data or []:
+        parent_id = str(row.get("parent_id") or "")
+        parent = parent_rows.get(parent_id)
+        if parent is None:
+            continue
+        active_run_id = str(parent.get("ingestion_run_id") or "")
+        row_run_id = str(row.get("ingestion_run_id") or "")
+        if not active_run_id or row_run_id != active_run_id:
+            continue
+        children.setdefault(parent_id, []).append(_parse_child_row(row))
+    return children
 
 
 async def fetch_active_document_parent_chunks(
@@ -785,6 +831,11 @@ async def _parents_from_matched_children(
         organization_id=organization_id,
         supabase=supabase,
     )
+    source_children = await fetch_active_parent_children(
+        parent_map,
+        organization_id,
+        supabase=supabase,
+    )
 
     # Step 4 — Aggregate: group children under their parents
     parent_children: dict[str, List[MatchedChildChunk]] = {}
@@ -837,6 +888,7 @@ async def _parents_from_matched_children(
                 best_hybrid_score=best_hybrid,
                 retrieval_source=retrieval_source,
                 matched_children=children,
+                source_children=source_children.get(parent_id, []),
             )
         )
 

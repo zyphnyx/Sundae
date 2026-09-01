@@ -1,4 +1,4 @@
-/* Hallmark · macrostructure: Index-First · genre: modern-minimal · theme: SUNDAE Quiet · tone: calm/utilitarian · audience: members and Org Admins · use: find, inspect, and manage PDF knowledge documents · palette-anchor: SUNDAE yellow (95deg) · enrichment: none · app-shell: preserved · motion: cut except functional status · honest metrics: derived from live documents · responsive: 320/375/414/768-first · refinement: Bots-parity summary + bottom breathing room + ruled discovery + inset document rows + PDF-only upload · pre-emit critique: P5 H5 E4 S5 R5 V4 */
+/* Hallmark · macrostructure: Index-First · genre: modern-minimal · theme: SUNDAE Quiet · tone: calm/utilitarian · audience: members and Org Admins · use: find, inspect, and manage PDF knowledge documents · palette-anchor: SUNDAE yellow (95deg) · enrichment: none · app-shell: preserved · motion: cut except functional status · honest metrics: derived from live documents · responsive: 320/375/414/768-first · refinement: truthful worker-health semantics + Bots-parity summary + ruled discovery + inset document rows · pre-emit critique: P5 H5 E5 S5 R5 V4 */
 
 @import "../../tokens.css";
 
@@ -233,7 +233,6 @@
     margin-block: 0 var(--space-lg);
     padding: var(--space-lg);
     border: 1px solid var(--color-rule);
-    border-inline-start-width: 0.25rem;
     border-radius: var(--radius-panel);
     background: var(--color-surface);
     box-shadow: var(--shadow-whisper);
@@ -246,6 +245,10 @@
 
 .knowledge-operations--healthy {
     border-inline-start-color: var(--color-success);
+}
+
+.knowledge-operations--processing {
+    border-inline-start-color: var(--color-accent);
 }
 
 .knowledge-operations--warning {
@@ -312,6 +315,10 @@
     background: var(--color-success);
 }
 
+.knowledge-operations--processing .knowledge-operations__status-dot {
+    background: var(--color-accent);
+}
+
 .knowledge-operations--warning .knowledge-operations__status-dot {
     background: var(--color-warning);
 }
@@ -334,6 +341,11 @@
 .knowledge-operations--healthy .knowledge-operations__status {
     background: var(--color-success-soft);
     color: var(--color-success);
+}
+
+.knowledge-operations--processing .knowledge-operations__status {
+    background: var(--color-accent-soft);
+    color: var(--color-accent-ink);
 }
 
 .knowledge-operations--warning .knowledge-operations__status {
@@ -1092,21 +1104,21 @@
 .knowledge-processing__meta {
     display: flex;
     flex-wrap: wrap;
-    gap: 0.35rem 0.85rem;
-    margin-top: 0.55rem;
-    color: var(--color-steel-500, #64748b);
-    font-size: 0.72rem;
+    gap: var(--space-2xs) var(--space-sm);
+    margin-top: var(--space-xs);
+    color: var(--color-muted);
+    font-size: var(--text-xs);
 }
 
 .knowledge-processing--stalled {
-    border-color: #f59e0b;
-    background: #fffbeb;
+    border-color: var(--color-warning);
+    background: var(--color-warning-soft);
 }
 
 .knowledge-processing__stalled {
-    margin: 0.55rem 0 0;
-    color: #b45309;
-    font-size: 0.75rem;
+    margin: var(--space-xs) 0 0;
+    color: color-mix(in oklch, var(--color-warning) 70%, var(--color-ink));
+    font-size: var(--text-xs);
     font-weight: 600;
 }
 

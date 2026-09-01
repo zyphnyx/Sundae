@@ -37,7 +37,10 @@ from app.core.database import get_supabase
 from app.core.limiter import limiter
 from app.core.utils import sanitize_user_input
 from app.services.ai_models import get_embedding_service
-from app.services.grounded_answer import finalize_generated_answer
+from app.services.grounded_answer import (
+    finalize_generated_answer,
+    grounded_trace_metadata,
+)
 from app.services.llm_generator import (
     FALLBACK_MESSAGE,
     generate_response_stream,
@@ -364,6 +367,8 @@ async def widget_chat(
 
     # ── Stream LLM response ──────────────────────────────────────
 
+    generation_trace: dict = {}
+
     async def event_stream():
         # Buffer tokens until grounding validation completes. This prevents
         # clients without replacement-event support from displaying rejected
@@ -378,9 +383,15 @@ async def widget_chat(
                     query_intent=planned.plan.effective_intent,
                     answer_contract=planned.plan.answer_contract,
                     answer_spec=getattr(planned.plan, "answer_spec", None),
+                    evidence_slot_plan=getattr(
+                        planned.plan,
+                        "evidence_slot_plan",
+                        None,
+                    ),
                     context_max_chars=(
                         planned.rag_result.context_budget_chars or None
                     ),
+                    structured_acquisition_trace=generation_trace,
                 )
             ):
                 if token is not None:
@@ -394,6 +405,7 @@ async def widget_chat(
         finalized = finalize_generated_answer(
             "".join(full_answer).strip() or FALLBACK_MESSAGE,
             planned,
+            canonical_draft=generation_trace.get("canonical_answer_draft"),
         )
         answer_text = finalized.answer
         answer_strategy = finalized.strategy
@@ -441,6 +453,12 @@ async def widget_chat(
                             finalized.acceptance.to_dict()
                             if finalized.acceptance is not None
                             else None
+                        ),
+                        **grounded_trace_metadata(
+                            planned,
+                            claim_answer=finalized.claim_answer,
+                            repair_trace=finalized.repair_trace,
+                            canonical_draft=finalized.canonical_draft,
                         ),
                     },
                 })

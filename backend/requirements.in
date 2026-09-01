@@ -24,6 +24,14 @@ paddlepaddle==3.3.1
 paddleocr==3.7.0
 chardet==5.2.0
 pythainlp==5.2.0
+# docling-parse/mpire also resolve this Windows-only dependency. Keep an
+# explicit marker so the Linux production image does not request it.
+pywin32==312 ; sys_platform == "win32"
+# The Linux runtime uses PyTorch's CPU wheel. PyPI's Linux wheel pulls an
+# unpinned CUDA toolkit dependency, which is neither needed nor appropriate
+# for the CPU Docker deployment.
+torch==2.13.0+cpu ; sys_platform == "linux"
+torchvision==0.28.0+cpu ; sys_platform == "linux"
 
 psutil==7.2.2
 GPUtil==1.4.0

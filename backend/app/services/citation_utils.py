@@ -15,17 +15,23 @@ Provides:
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from difflib import SequenceMatcher
 from enum import Enum
-from typing import Any, List, Optional, Sequence
+from typing import Any, Callable, List, Mapping, Optional, Sequence
 
 from app.services.answer_acceptance import (
     AnswerAcceptance,
     AnswerAcceptanceStatus,
+    SourceQuality,
     assess_answer_acceptance,
+    assess_source_quality,
     direct_answer_relevance_score,
+    extract_query_focus_phrases,
     failed_answer_acceptance,
 )
 from app.services.section_answer import (
@@ -41,7 +47,24 @@ from app.services.answer_spec import (
     is_literal_answer_spec,
     is_record_answer_spec,
     legacy_record_spec,
+    RenderedRecordProof,
+    validate_rendered_record_details,
     validate_rendered_records,
+)
+from app.services.evidence_slots import (
+    CanonicalAnswerDraft,
+    CanonicalClaimDraft,
+    ClaimEvidence,
+    ClaimEvidenceAnswer,
+    ClaimSupportState,
+    EvidenceEdge,
+    EvidenceSlotPlan,
+    RepairTrace,
+    build_evidence_slot_plan,
+    SlotEvidenceBinding,
+    edge_from_slot_binding,
+    operand_identity_proven,
+    source_surface_matches_value_types,
 )
 from app.utils.overview_evidence import (
     extract_overview_topics,
@@ -53,13 +76,42 @@ from app.utils.query_intent import (
     classify_query,
     extract_query_locators,
 )
+from app.utils.document_structure import build_locator_plan, extract_heading_locators
 from app.utils.text_normalization import (
     extract_normalized_identifiers,
+    normalize_display_surface,
     normalize_known_ocr_artifacts,
+    split_identifier_sections,
 )
 
 # Matches [1], [2], [12], etc.
 CITATION_PATTERN = re.compile(r"\[(\d+)\]")
+
+_QUERY_SCOPE_RELEVANCE_THRESHOLD = 0.60
+_QUERY_SCOPE_UNCERTAIN_FLOOR = 0.15
+_QUERY_SCOPE_SENTENCE_SPLIT_RE = re.compile(
+    r"(?<=[!?。！？])\s+|(?<!\d\.)(?<=\.)\s+"
+)
+_QUERY_SCOPE_DEPENDENT_START_RE = re.compile(
+    r"^(?:and|or|but|also|which|that|when|if|except|unless|"
+    r"และ|หรือ|แต่|รวมทั้ง|โดย|ซึ่ง|ที่|เมื่อ|หาก|ถ้า|ยกเว้น|"
+    r"ในกรณี(?:ที่)?)\b",
+    re.IGNORECASE,
+)
+_QUERY_SCOPE_DEPENDENT_END_RE = re.compile(
+    r"(?:^|\s)(?:and|or|but|which|that|when|if|except|unless|"
+    r"และ|หรือ|แต่|รวมทั้ง|โดย|ซึ่ง|ที่|เมื่อ|หาก|ถ้า|ยกเว้น|"
+    r"ในกรณี(?:ที่)?)\s*$",
+    re.IGNORECASE,
+)
+_QUERY_SCOPE_PAGE_MARKER_RE = re.compile(
+    r"^(?:หน้า|page)\s*[0-9๐-๙]+$",
+    re.IGNORECASE,
+)
+_QUERY_SCOPE_DOCUMENT_HEADING_RE = re.compile(
+    r"^(?:นโยบาย|คู่มือ|ข้อกำหนด|policy\b|manual\b|handbook\b|guide\b|document\b)",
+    re.IGNORECASE,
+)
 
 
 class GroundedAnswerStrategy(str, Enum):
@@ -88,6 +140,53 @@ class GroundedAnswerFinalization:
     strategy: GroundedAnswerStrategy
     rejection_reason: str | None = None
     acceptance: AnswerAcceptance | None = None
+    scope_validation: "QueryScopeValidation | None" = None
+    comparison_validation: dict[str, Any] | None = None
+    claim_answer: ClaimEvidenceAnswer | None = None
+    repair_trace: RepairTrace = RepairTrace()
+    canonical_draft: CanonicalAnswerDraft | None = None
+
+
+class QueryScopeStatus(str, Enum):
+    """Deterministic query-scope decision for strict scalar answers."""
+
+    NOT_APPLICABLE = "not_applicable"
+    IN_SCOPE = "in_scope"
+    PRUNED = "pruned_out_of_scope_claims"
+    REJECTED = "scope_pruning_rejected"
+
+
+@dataclass(frozen=True, slots=True)
+class QueryScopeValidation:
+    """Inspectable result of the strict grounded-answer scope guard."""
+
+    status: QueryScopeStatus
+    answer: str | None
+    reason: str | None = None
+    focus_phrases: tuple[str, ...] = ()
+    retained_claims: tuple[str, ...] = ()
+    removed_claims: tuple[str, ...] = ()
+    claim_decisions: tuple[dict[str, object], ...] = ()
+
+    @property
+    def accepted(self) -> bool:
+        return self.status in {
+            QueryScopeStatus.NOT_APPLICABLE,
+            QueryScopeStatus.IN_SCOPE,
+            QueryScopeStatus.PRUNED,
+        }
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "status": self.status.value,
+            "accepted": self.accepted,
+            "answer": self.answer,
+            "reason": self.reason,
+            "focus_phrases": list(self.focus_phrases),
+            "retained_claims": list(self.retained_claims),
+            "removed_claims": list(self.removed_claims),
+            "claim_decisions": [dict(item) for item in self.claim_decisions],
+        }
 
 
 _THAI_DIGIT_TRANSLATION = str.maketrans("๐๑๒๓๔๕๖๗๘๙", "0123456789")
@@ -103,6 +202,11 @@ _STRUCTURAL_SOURCE_LINE_RE = re.compile(
 )
 _EXPLICIT_TITLE_SOURCE_LINE_RE = re.compile(
     r"^\s*(?:#{1,6}\s+|[•·●▪◦]\s+)\S",
+)
+_DATA_BEARING_SOURCE_LINE_RE = re.compile(
+    r"^\s*(?!page\s*[0-9๐-๙]+$)(?!หน้า\s*[0-9๐-๙]+$)"
+    r"(?=.*[0-9๐-๙]).{8,320}$",
+    re.IGNORECASE,
 )
 _SUMMARY_LEADING_MARKUP_RE = re.compile(
     r"^\s*(?:(?:#{1,6})\s*|[•·●▪◦]\s*|[-*]\s+)",
@@ -195,6 +299,10 @@ _SYNTHESIS_DISCOURSE_PHRASES = (
     "the relationship is",
 )
 _SYNTHESIS_LATIN_TOKEN_RE = re.compile(r"\b[a-z][a-z0-9._/-]{1,}\b", re.IGNORECASE)
+_SYNTHESIS_NEUTRAL_LATIN_RE = re.compile(
+    r"\b(?:a|an|and|are|as|at|be|by|for|from|had|has|have|is|of|on|or|the|to|was|were|with)\b",
+    re.IGNORECASE,
+)
 _SYNTHESIS_DISCOURSE_WORDS = {
     "การ",
     "ของ",
@@ -336,6 +444,8 @@ def validate_citation_coverage(text: str, num_sources: int) -> bool:
         # rendered only to explain which requested fields were unavailable.
         if without_markup.casefold().startswith(("สถานะ:", "status:")):
             continue
+        if _SCOPED_CLAIM_HEADING_RE.fullmatch(without_markup):
+            continue
         if without_markup.endswith((":", "：")) and len(without_markup) <= 120:
             continue
         if not any(character.isalnum() for character in without_markup):
@@ -360,7 +470,7 @@ def _compact_claim_text(text: str) -> str:
 def _numeric_tokens(text: str) -> set[str]:
     return {
         token.translate(_THAI_DIGIT_TRANSLATION)
-        for token in _NUMERIC_TOKEN_PATTERN.findall(text)
+        for token in _NUMERIC_TOKEN_PATTERN.findall(text.replace("\u00ad", "-"))
     }
 
 
@@ -371,6 +481,7 @@ def _synthesis_content_key(text: str) -> str:
     ).casefold()
     for phrase in _SYNTHESIS_DISCOURSE_PHRASES:
         normalized = normalized.replace(phrase, " ")
+    normalized = _SYNTHESIS_NEUTRAL_LATIN_RE.sub(" ", normalized)
     return re.sub(r"[^0-9a-z\u0e00-\u0e7f]+", "", normalized)
 
 
@@ -493,6 +604,986 @@ def validate_synthesized_claim_support(
     return synthesized_claim_support_score(claim_text, evidence_texts) >= minimum_score
 
 
+_SEMANTIC_NEGATION_RE = re.compile(
+    r"(?:\b(?:not|no|never|cannot|can't|without|prohibited|forbidden)\b|"
+    r"ไม่|ห้าม|ไม่มี|มิได้|มิใช่)",
+    re.IGNORECASE,
+)
+_SEMANTIC_CONDITION_RE = re.compile(
+    r"(?:\b(?:unless|except|exception|if|when|before|after|within|at\s+least|"
+    r"more\s+than|less\s+than|only|provided|under)\b|"
+    r"ยกเว้น|เว้นแต่|หาก|ถ้า|เมื่อ|ก่อน|หลัง|ภายใน|อย่างน้อย|"
+    r"ตั้งแต่|เกิน|ไม่เกิน|ต่อเนื่อง|ล่วงหน้า)",
+    re.IGNORECASE,
+)
+_SEMANTIC_MODALITY_RE = re.compile(
+    r"(?:\b(?:must|shall|should|may|might|can|could|require(?:s|d)?|"
+    r"required|optional|"
+    r"support|supports)\b|ต้อง|จำเป็น|ควร|อาจ|สามารถ|รองรับ|ทำได้)",
+    re.IGNORECASE,
+)
+_SEMANTIC_LATIN_STOPWORDS = {
+    "a",
+    "allow",
+    "allows",
+    "an",
+    "and",
+    "are",
+    "as",
+    "at",
+    "after",
+    "before",
+    "be",
+    "by",
+    "can",
+    "could",
+    "does",
+    "for",
+    "from",
+    "had",
+    "has",
+    "have",
+    "in",
+    "is",
+    "it",
+    "of",
+    "on",
+    "or",
+    "may",
+    "might",
+    "must",
+    "optional",
+    "required",
+    "shall",
+    "should",
+    "support",
+    "supports",
+    "that",
+    "the",
+    "their",
+    "this",
+    "to",
+    "was",
+    "were",
+    "which",
+    "with",
+    "require",
+    "requires",
+    "requirement",
+    "required",
+}
+_SEMANTIC_EQUIVALENT_TOKEN_GROUPS = (
+    frozenset({"max", "maximum"}),
+    frozenset({"keep", "keeps", "keeping", "retained", "retains", "retain", "retention"}),
+    frozenset({"allow", "allowed", "allows", "permit", "permitted", "permits"}),
+    frozenset({"require", "required", "requires", "need", "needed", "needs"}),
+    frozenset({"state", "status"}),
+    frozenset({"complete", "completed", "completes", "completing"}),
+    frozenset({"receive", "received", "receives", "receiving"}),
+)
+
+_INLINE_REFERENCE_RE = re.compile(
+    r"(?:\b(?:document\s+reference|source\s+reference|document|source|reference)\s*"
+    r"(?:number|no\.?|#)?\s*\d+\b|เอกสารอ้างอิง\s*\d+)",
+    re.IGNORECASE,
+)
+
+_INCOMPLETE_EVIDENCE_MARKER_RE = re.compile(
+    r"<!--\s*(?:image|table|figure|ocr|unavailable)[^>]*-->",
+    re.IGNORECASE,
+)
+
+
+def _support_claim_text(text: str) -> str:
+    """Remove citation prose that is metadata, not an asserted fact."""
+
+    return _INLINE_REFERENCE_RE.sub(" ", text or "").strip()
+
+
+def _semantic_condition_signature(text: str) -> frozenset[str]:
+    """Normalize only bounded condition synonyms across source languages."""
+
+    signatures: set[str] = set()
+    for raw_match in _SEMANTIC_CONDITION_RE.findall(text or ""):
+        match = raw_match.casefold()
+        if match in {"after", "ตั้งแต่"}:
+            signatures.add("after_or_on")
+        elif match in {"before", "ก่อน"}:
+            signatures.add("before")
+        elif match in {"within", "ภายใน"}:
+            signatures.add("within")
+        elif match in {"at least", "อย่างน้อย"}:
+            signatures.add("at_least")
+        elif match in {"except", "exception", "unless", "ยกเว้น", "เว้นแต่"}:
+            signatures.add("exception")
+        else:
+            signatures.add(match)
+    return frozenset(signatures)
+
+
+def _semantic_locator_projection(text: str) -> bool:
+    """Identify prose that locates a fact without asserting its rule modality."""
+
+    return bool(
+        re.search(
+            r"(?:\b(?:page|section|heading|located|found|column)\b|"
+            r"หน้า|section|หัวข้อ|ระบุอยู่|ปรากฏ|อยู่ใน)",
+            text or "",
+            re.IGNORECASE,
+        )
+    )
+
+
+def _semantic_modality_preserved(claim_text: str, source_unit: str) -> bool:
+    """Allow only nominalized descriptions of a source requirement."""
+
+    claim_modality = _semantic_modality_signature(claim_text)
+    source_modality = _semantic_modality_signature(source_unit)
+    if claim_modality == source_modality:
+        return True
+    if (
+        not claim_modality
+        and "required" in source_modality
+        and re.search(
+            r"(?:\b(?:retention|retained|keep|keeping)\b|"
+            r"ระยะเวลาเก็บรักษา|เก็บรักษา|อายุการเก็บ)",
+            claim_text,
+            re.IGNORECASE,
+        )
+    ):
+        return True
+    if (
+        not claim_modality
+        and "required" in source_modality
+        and _semantic_locator_projection(claim_text)
+    ):
+        return True
+    return False
+
+
+def _exclusive_exception_permission_projection(text: str) -> bool:
+    """Recognize an equivalent positive rendering of a negated exception.
+
+    A source prohibition such as ``must not ... unless approved`` may be
+    rendered positively only when the claim preserves exclusivity (for
+    example ``may ... only when approved``).  Merely repeating ``unless`` is
+    insufficient: ``must ... unless`` can reverse the source polarity.
+    """
+
+    return bool(
+        re.search(
+            r"(?:\b(?:may|can|could|allowed|permitted)\b[^.\n]{0,120}"
+            r"\bonly\b|\bonly\b[^.\n]{0,120}"
+            r"\b(?:may|can|could|allowed|permitted)\b|"
+            r"(?:สามารถ|ทำได้|อนุญาต)[^.\n]{0,120}เท่านั้น|"
+            r"เท่านั้น[^.\n]{0,120}(?:สามารถ|ทำได้|อนุญาต))",
+            text or "",
+            re.IGNORECASE,
+        )
+    )
+
+
+def _latin_token_forms(token: str) -> set[str]:
+    """Return bounded inflection forms without open-ended spell correction."""
+
+    normalized = token.casefold()
+    forms = {normalized, normalized.replace("-", "").replace("_", "")}
+    if len(normalized) > 5 and normalized.endswith("ing"):
+        stem = normalized[:-3]
+        forms.add(stem)
+        if len(stem) >= 2 and stem[-1] == stem[-2]:
+            forms.add(stem[:-1])
+    if len(normalized) > 4 and normalized.endswith("ies"):
+        forms.add(normalized[:-3] + "y")
+    if len(normalized) > 4 and normalized.endswith("es"):
+        forms.add(normalized[:-2])
+        forms.add(normalized[:-1])
+    if len(normalized) > 3 and normalized.endswith("s"):
+        forms.add(normalized[:-1])
+    for group in _SEMANTIC_EQUIVALENT_TOKEN_GROUPS:
+        if forms.intersection(group):
+            forms.update(group)
+    return forms
+
+
+def _semantic_latin_tokens(text: str) -> set[str]:
+    text = normalize_known_ocr_artifacts(text)
+    tokens = {
+        token.casefold()
+        for token in _SYNTHESIS_LATIN_TOKEN_RE.findall(text)
+    }
+    return {
+        form
+        for token in tokens
+        if token not in _SEMANTIC_LATIN_STOPWORDS
+        for form in _latin_token_forms(token)
+    }
+
+
+def _semantic_latin_claim_supported(
+    claim_text: str,
+    source_text: str,
+    *,
+    query_text: str = "",
+) -> bool:
+    evidence_forms = _semantic_latin_tokens(source_text)
+    query_forms = _semantic_latin_tokens(query_text)
+    claim_tokens = {
+        token.casefold()
+        for token in _SYNTHESIS_LATIN_TOKEN_RE.findall(claim_text)
+        if token.casefold() not in _SEMANTIC_LATIN_STOPWORDS
+    }
+    return all(
+        _latin_token_forms(token).intersection(evidence_forms | query_forms)
+        for token in claim_tokens
+    )
+
+
+def _semantic_negation_signature(text: str) -> frozenset[str]:
+    return frozenset(
+        match.casefold()
+        for match in _SEMANTIC_NEGATION_RE.findall(text)
+    )
+
+
+def _semantic_modality_signature(text: str) -> frozenset[str]:
+    categories: set[str] = set()
+    for raw_match in _SEMANTIC_MODALITY_RE.findall(text):
+        match = raw_match.casefold()
+        if match in {
+            "must",
+            "shall",
+            "require",
+            "requires",
+            "required",
+            "ต้อง",
+            "จำเป็น",
+        }:
+            categories.add("required")
+        elif match in {"should", "ควร"}:
+            categories.add("recommended")
+        elif match in {"may", "might", "อาจ"}:
+            categories.add("possible_or_permitted")
+        elif match in {
+            "can",
+            "could",
+            "support",
+            "supports",
+            "สามารถ",
+            "รองรับ",
+            "ทำได้",
+        }:
+            categories.add("capability")
+        elif match == "optional":
+            categories.add("optional")
+    return frozenset(categories)
+
+
+def _prerequisite_condition_preserved(
+    claim_text: str,
+    source_unit: str,
+    answer_context_text: str,
+) -> bool:
+    """Recognize an owned prerequisite split across adjacent answer claims."""
+
+    if not answer_context_text.strip():
+        return False
+    source_has_postcondition = bool(
+        re.search(r"(?:\bafter\b|หลัง)", source_unit, re.IGNORECASE)
+    )
+    context_has_prerequisite = bool(
+        re.search(
+            r"(?:\b(?:must|required)\b[^\n.!?]*(?:\bbefore\b)|"
+            r"ต้อง[^\n.!?]*(?:จึง|ก่อน))",
+            answer_context_text,
+            re.IGNORECASE,
+        )
+    )
+    if not source_has_postcondition or not context_has_prerequisite:
+        return False
+    source_numbers = _numeric_tokens(source_unit)
+    return bool(source_numbers) and source_numbers.issubset(
+        _numeric_tokens(answer_context_text)
+    ) and _numeric_tokens(claim_text).issubset(source_numbers)
+
+
+def _source_condition_preserved_in_answer_context(
+    claim_text: str,
+    source_unit: str,
+    answer_context_text: str,
+) -> bool:
+    """Prove that a source qualifier was stated in an adjacent answer claim.
+
+    A model may split one source rule into a base statement and a following
+    exception.  The qualifier may therefore be absent from the first claim,
+    but it is safe to credit that claim only when the same qualifier and a
+    source-owned subject are explicitly present elsewhere in the cited answer.
+    This is deliberately lexical and bounded; it is not a semantic judge.
+    """
+
+    if not answer_context_text.strip():
+        return False
+    source_conditions = {
+        item.casefold() for item in _SEMANTIC_CONDITION_RE.findall(source_unit)
+    }
+    if not source_conditions:
+        return False
+    source_key = _synthesis_content_key(source_unit)
+    if not source_key:
+        return False
+    for answer_line in answer_context_text.splitlines():
+        line_key = _synthesis_content_key(answer_line)
+        if not line_key:
+            continue
+        line_conditions = {
+            item.casefold() for item in _SEMANTIC_CONDITION_RE.findall(answer_line)
+        }
+        if not source_conditions.intersection(line_conditions):
+            continue
+        shared = _character_ngrams(source_key).intersection(
+            _character_ngrams(line_key)
+        )
+        if len(shared) >= 3:
+            return True
+    return False
+
+
+def _identifier_composed_supporting_spans(
+    claim_text: str,
+    source_text: str,
+    *,
+    query_text: str,
+    answer_context_text: str,
+) -> tuple[str, ...]:
+    """Join an identifier-owned heading with one bounded factual source unit.
+
+    OCR/PDF extraction commonly places a record or course identifier in a
+    heading unit and its description in a separate unit.  Requiring the high-
+    risk identifier to occur in every supporting unit rejects that legitimate
+    source-owned composition.  The join remains safe because both units come
+    from the same cited physical source, the identifier is present in one
+    unit, and the combined bounded text must pass the normal invariants.
+    """
+
+    identifiers = extract_normalized_identifiers(claim_text)
+    if not identifiers:
+        return ()
+    sections = split_identifier_sections(source_text) or [source_text]
+    record_starts = [
+        match.start()
+        for match in re.finditer(
+            r"(?im)^\s*(?:record\s+id\s*:|\[record\s+unit\b|case\b[^\n]*\brecord\b)",
+            source_text,
+        )
+    ]
+    if len(record_starts) >= 2:
+        sections = [
+            source_text[start : record_starts[index + 1] if index + 1 < len(record_starts) else None]
+            for index, start in enumerate(record_starts)
+        ]
+    for section in sections:
+        if not identifiers.issubset(extract_normalized_identifiers(section)):
+            continue
+        units = tuple(
+            dict.fromkeys(
+                unit.strip()
+                for unit in _source_support_windows(section)
+                if unit and unit.strip()
+            )
+        )
+        identifier_units = sorted(
+            (
+                unit
+                for unit in units
+                if identifiers.issubset(extract_normalized_identifiers(unit))
+            ),
+            key=len,
+        )
+        if not identifier_units:
+            continue
+        factual_units = sorted(
+            (
+                (
+                    synthesized_claim_support_score(claim_text, [unit]),
+                    unit,
+                )
+                for unit in units
+                if unit not in identifier_units
+            ),
+            reverse=True,
+        )
+        for identifier_unit in identifier_units[:3]:
+            for score, factual_unit in factual_units[:12]:
+                if score < 0.35:
+                    break
+                combined = "\n".join((identifier_unit, factual_unit))
+                if _semantic_unit_supports_claim(
+                    claim_text,
+                    combined,
+                    query_text=query_text,
+                    answer_context_text=answer_context_text,
+                ):
+                    return tuple(dict.fromkeys((identifier_unit, factual_unit)))
+    return ()
+
+
+def _semantic_unit_supports_claim(
+    claim_text: str,
+    source_unit: str,
+    *,
+    minimum_score: float = 0.60,
+    query_text: str = "",
+    answer_context_text: str = "",
+) -> bool:
+    """Allow bounded semantic wording while preserving high-risk literals."""
+
+    if not source_unit.strip():
+        return False
+    if not _numeric_tokens(claim_text).issubset(_numeric_tokens(source_unit)):
+        return False
+    if not extract_normalized_identifiers(claim_text).issubset(
+        extract_normalized_identifiers(source_unit)
+    ):
+        return False
+    claim_conditions = _semantic_condition_signature(claim_text)
+    source_conditions = _semantic_condition_signature(source_unit)
+    prerequisite_preserved = _prerequisite_condition_preserved(
+        claim_text,
+        source_unit,
+        answer_context_text,
+    )
+    context_condition_preserved = _source_condition_preserved_in_answer_context(
+        claim_text,
+        source_unit,
+        answer_context_text,
+    )
+    condition_preserved = prerequisite_preserved or context_condition_preserved
+    exception_projection = bool(
+        "exception" in claim_conditions
+        and "exception" in source_conditions
+        and len(
+            _character_ngrams(_synthesis_content_key(claim_text)).intersection(
+                _character_ngrams(_synthesis_content_key(source_unit))
+            )
+        )
+        >= 3
+    )
+    claim_negation = _semantic_negation_signature(claim_text)
+    source_negation = _semantic_negation_signature(source_unit)
+    if claim_negation != source_negation:
+        safe_positive_exception_projection = bool(
+            exception_projection
+            and source_negation
+            and not claim_negation
+            and _exclusive_exception_permission_projection(claim_text)
+        )
+        if not safe_positive_exception_projection:
+            return False
+    if claim_conditions != source_conditions and not condition_preserved:
+        return False
+    if not _semantic_modality_preserved(claim_text, source_unit) and not (
+        prerequisite_preserved
+        or (
+            condition_preserved
+            and "exception" in source_conditions.union(claim_conditions)
+        )
+    ):
+        return False
+    augmented_evidence = source_unit
+    if query_text:
+        augmented_evidence = f"{source_unit}\n{query_text}"
+    if (
+        _thai_synthesis_novelty_ratio(claim_text, augmented_evidence) > 0.35
+        and not exception_projection
+    ):
+        return False
+    if not _semantic_latin_claim_supported(
+        claim_text,
+        source_unit,
+        query_text=query_text,
+    ):
+        return False
+    source_score = synthesized_claim_support_score(claim_text, [source_unit])
+    if source_score >= minimum_score:
+        return True
+    if not query_text:
+        return False
+    if re.search(
+        r"(?:หรือไม่|ไหม|\b(?:or|whether)\b|"
+        r"^(?:is|are|was|were|can|could|does|do)\b)",
+        query_text.strip(),
+        re.IGNORECASE,
+    ):
+        # A suggested yes/no value must never become evidence merely because
+        # it appeared in the question.
+        return False
+    combined_score = synthesized_claim_support_score(
+        claim_text,
+        [source_unit, query_text],
+    )
+    if combined_score < minimum_score:
+        return False
+
+    # Query text may supply harmless framing, but the answer payload must add
+    # something source-owned that was not already asserted by the user.
+    claim_numbers = _numeric_tokens(claim_text)
+    query_numbers = _numeric_tokens(query_text)
+    if claim_numbers - query_numbers:
+        return True
+    claim_identifiers = extract_normalized_identifiers(claim_text)
+    query_identifiers = extract_normalized_identifiers(query_text)
+    if claim_identifiers - query_identifiers:
+        return True
+    claim_latin = _semantic_latin_tokens(claim_text)
+    query_latin = _semantic_latin_tokens(query_text)
+    source_latin = _semantic_latin_tokens(source_unit)
+    if (claim_latin - query_latin).intersection(source_latin):
+        return True
+    claim_grams = _character_ngrams(_synthesis_content_key(claim_text))
+    query_grams = _character_ngrams(_synthesis_content_key(query_text))
+    source_grams = _character_ngrams(_synthesis_content_key(source_unit))
+    return len((claim_grams - query_grams).intersection(source_grams)) >= 3
+
+
+_VERSIONED_SOURCE_SUBJECT_RE = re.compile(
+    r"(?:\b(?:policy|revision|version|release|edition|standard)\b|"
+    r"(?:record|case)\s+(?:id|number))",
+    re.IGNORECASE,
+)
+
+
+def _explicit_citation_has_competing_version(
+    claim_text: str,
+    source_text: str,
+) -> bool:
+    """Reject citation reownership across an explicitly cited version.
+
+    Reownership may repair a lone stale citation when no cited source can
+    plausibly own the claim.  It must not silently turn a citation to a
+    competing policy/revision/record version into a citation to another
+    source, because that masks source ownership and polarity mistakes.
+    """
+
+    claim_numbers = _numeric_tokens(claim_text)
+    if not claim_numbers:
+        return False
+    claim_latin = _semantic_latin_tokens(claim_text)
+    if not claim_latin:
+        return False
+    for raw_line in str(source_text or "").splitlines():
+        line = raw_line.strip()
+        if not line or not _VERSIONED_SOURCE_SUBJECT_RE.search(line):
+            continue
+        line_numbers = _numeric_tokens(line)
+        if not line_numbers or line_numbers.intersection(claim_numbers):
+            continue
+        line_latin = _semantic_latin_tokens(line)
+        if claim_latin.intersection(line_latin):
+            return True
+    return False
+
+
+def _anchored_semantic_unit_supports_claim(
+    claim_text: str,
+    source_unit: str,
+    *,
+    query_text: str,
+) -> bool:
+    """Prove a bounded bilingual claim without treating score as proof.
+
+    Some source-owned scalar values are rendered in English while the user
+    question and answer are Thai (for example ``North total quota: 127``).
+    The ordinary semantic scorer quite deliberately rejects that language
+    gap. This fallback is narrower than lowering that scorer: it requires a
+    source-added number or identifier, a shared query/entity anchor, and
+    exact preservation of the high-risk semantic invariants.
+    """
+
+    if not query_text.strip() or not source_unit.strip():
+        return False
+    claim_numbers = _numeric_tokens(claim_text)
+    if not claim_numbers or not claim_numbers.issubset(_numeric_tokens(source_unit)):
+        return False
+    claim_identifiers = extract_normalized_identifiers(claim_text)
+    if not claim_identifiers.issubset(
+        extract_normalized_identifiers(source_unit)
+    ):
+        return False
+    if (
+        _semantic_negation_signature(claim_text)
+        != _semantic_negation_signature(source_unit)
+    ):
+        return False
+    claim_conditions = _semantic_condition_signature(claim_text)
+    source_conditions = _semantic_condition_signature(source_unit)
+    if claim_conditions != source_conditions:
+        return False
+    if not _semantic_modality_preserved(claim_text, source_unit):
+        return False
+
+    claim_latin = _semantic_latin_tokens(claim_text)
+    source_latin = _semantic_latin_tokens(source_unit)
+    query_latin = _semantic_latin_tokens(query_text)
+    if not claim_latin or not source_latin or not query_latin:
+        return False
+    shared_anchor = {
+        token
+        for token in claim_latin.intersection(source_latin)
+        if any(
+            _latin_token_forms(token).intersection(_latin_token_forms(query_token))
+            for query_token in query_latin
+        )
+    }
+    if not shared_anchor:
+        return False
+    source_added_literals = bool(
+        (claim_numbers - _numeric_tokens(query_text))
+        or (
+            claim_identifiers
+            - extract_normalized_identifiers(query_text)
+        )
+    )
+    claim_added_latin = claim_latin - query_latin
+    source_literal_anchor = claim_added_latin.intersection(source_latin)
+    query_conditions = _semantic_condition_signature(query_text)
+    condition_anchor = bool(
+        claim_conditions
+        and claim_conditions.intersection(source_conditions)
+        and claim_conditions.intersection(query_conditions)
+    )
+    if not source_added_literals and not source_literal_anchor and not condition_anchor:
+        return False
+    return True
+
+
+def _semantic_unit_supports_claim_with_anchors(
+    claim_text: str,
+    source_unit: str,
+    *,
+    minimum_score: float = 0.60,
+    query_text: str = "",
+    answer_context_text: str = "",
+) -> bool:
+    return bool(
+        _semantic_unit_supports_claim(
+            claim_text,
+            source_unit,
+            minimum_score=minimum_score,
+            query_text=query_text,
+            answer_context_text=answer_context_text,
+        )
+        or (
+            query_text
+            and _anchored_semantic_unit_supports_claim(
+                claim_text,
+                source_unit,
+                query_text=query_text,
+            )
+        )
+    )
+
+
+def _source_unit_supports_semantic_claim(
+    claim_text: str,
+    source_text: str,
+    *,
+    minimum_score: float = 0.60,
+    query_text: str = "",
+) -> bool:
+    units = _validation_source_units(source_text)
+    ranked = sorted(
+        (
+            synthesized_claim_support_score(claim_text, [unit]),
+            unit,
+        )
+        for unit in units
+        if unit.strip()
+    )
+    for score, unit in reversed(ranked):
+        if score < (0.35 if query_text else minimum_score):
+            break
+        if _semantic_unit_supports_claim_with_anchors(
+            claim_text,
+            unit,
+            minimum_score=minimum_score,
+            query_text=query_text,
+        ):
+            return True
+    return False
+
+
+_COMPOSITION_CLAUSE_SPLIT_RE = re.compile(
+    r"(?:\s*[;；]\s*|\s+(?:and|whereas|while|และ|ขณะที่|ส่วน)\s+)",
+    re.IGNORECASE,
+)
+
+
+def _source_support_windows(source_text: str) -> tuple[str, ...]:
+    """Build bounded source-owned units without joining unrelated rows."""
+
+    units = list(_validation_source_units(source_text))
+    paragraph_blocks = [
+        item.strip()
+        for item in re.split(r"\n\s*\n", source_text or "")
+        if item.strip()
+    ]
+    paragraphs = [" ".join(item.split()) for item in paragraph_blocks]
+    units.extend(paragraphs)
+    for paragraph in paragraph_blocks:
+        lines = [" ".join(line.split()) for line in paragraph.splitlines() if line.strip()]
+        if not lines:
+            continue
+        units.extend(lines)
+        # Vertical field records commonly occupy a short contiguous block.
+        # Never bridge blank lines, and keep windows bounded so separate table
+        # rows or records cannot be silently assembled into one claim.
+        if len(lines) <= 8:
+            units.append("\n".join(lines))
+        for start in range(len(lines)):
+            for width in range(2, min(6, len(lines) - start) + 1):
+                units.append("\n".join(lines[start:start + width]))
+    if source_text and len(source_text) <= 2000 and "\n\n" not in source_text:
+        units.append("\n".join(line.strip() for line in source_text.splitlines() if line.strip()))
+
+    all_lines = [" ".join(line.split()) for line in source_text.splitlines() if line.strip()]
+    page_starts = [
+        index
+        for index, line in enumerate(all_lines)
+        if re.match(r"^(?:page|หน้า)\s*\d+\b", line, re.IGNORECASE)
+    ]
+    for ordinal, start in enumerate(page_starts):
+        end = page_starts[ordinal + 1] if ordinal + 1 < len(page_starts) else len(all_lines)
+        page_block = "\n".join(all_lines[start:end])
+        if page_block:
+            units.append(page_block)
+    case_record_starts = [
+        index
+        for index, line in enumerate(all_lines)
+        if re.match(r"^(?:\[record unit\b|case\b.*\brecord\b)", line, re.IGNORECASE)
+    ]
+    id_record_starts = [
+        index
+        for index, line in enumerate(all_lines)
+        if re.match(r"^record\s+id\s*:", line, re.IGNORECASE)
+    ]
+    record_starts = case_record_starts or id_record_starts
+    if record_starts:
+        for ordinal, start in enumerate(record_starts):
+            end = record_starts[ordinal + 1] if ordinal + 1 < len(record_starts) else len(all_lines)
+            units.append("\n".join(all_lines[start:end]))
+
+    # Preserve explicit two-column extraction ownership. PDF text extraction
+    # often emits two statement fragments followed by their two value tails.
+    for index in range(len(all_lines) - 3):
+        left, right, left_tail, right_tail = all_lines[index:index + 4]
+        if (
+            re.match(r"^left\s+column\s*:", left, re.IGNORECASE)
+            and re.match(r"^right\s+column\s*:", right, re.IGNORECASE)
+            and not re.match(r"^(?:left|right)\s+column\s*:", left_tail, re.IGNORECASE)
+            and not re.match(r"^(?:left|right)\s+column\s*:", right_tail, re.IGNORECASE)
+        ):
+            units.extend((f"{left}\n{left_tail}", f"{right}\n{right_tail}"))
+
+    # Bounded contiguous windows recover line-oriented table rows. Strict
+    # literal/identifier checks still apply, and the smallest complete window
+    # wins; no whole-document flattening is introduced.
+    for start in range(len(all_lines)):
+        if re.match(r"^(?:page|หน้า)\s*\d+$", all_lines[start], re.IGNORECASE):
+            continue
+        for width in range(2, min(6, len(all_lines) - start) + 1):
+            window = all_lines[start:start + width]
+            if any(
+                re.match(r"^(?:page|หน้า)\s*\d+$", line, re.IGNORECASE)
+                for line in window
+            ):
+                break
+            units.append("\n".join(window))
+    # Keep explicit exception/condition tails as source-owned units.  A
+    # generated answer may render the base prohibition and its exception as
+    # separate claims; validating the full source line would incorrectly
+    # import the base polarity into the exception claim.
+    for line in all_lines:
+        for match in re.finditer(
+            r"(?P<condition>(?:ยกเว้น|เว้นแต่|unless\b|except\b)[^.!?;\n]*)",
+            line,
+            re.IGNORECASE,
+        ):
+            condition = match.group("condition").strip()
+            if condition:
+                units.append(condition)
+    return tuple(
+        dict.fromkeys(unit for unit in units if unit and any(ch.isalnum() for ch in unit))
+    )
+
+
+def _canonical_supporting_spans(
+    claim_text: str,
+    source_indices: Sequence[int],
+    source_texts: Sequence[str],
+    *,
+    query_text: str,
+    answer_context_text: str = "",
+) -> tuple[str, ...]:
+    """Return exact source units that compositionally support a claim."""
+
+    # Broken Thai glyph spacing is a known ingestion artifact, not a valid
+    # source surface.  Do this before semantic composition so the semantic
+    # matcher cannot accidentally re-own a malformed line as supported.
+    if _MALFORMED_THAI_GLYPH_SPACING_RE.search(claim_text) or any(
+        _MALFORMED_THAI_GLYPH_SPACING_RE.search(source_texts[index - 1])
+        for index in source_indices
+        if 1 <= index <= len(source_texts)
+    ):
+        return ()
+
+    support_claim_text = _support_claim_text(claim_text)
+    clauses = tuple(
+        clause.strip(" ,.;:–—")
+        for clause in _COMPOSITION_CLAUSE_SPLIT_RE.split(support_claim_text)
+        if clause.strip(" ,.;:–—")
+    )
+    support_targets = (
+        (support_claim_text, *clauses)
+        if len(clauses) >= 2
+        else (support_claim_text,)
+    )
+    contributing_indices: set[int] = set()
+    ranked: list[tuple[float, float, int, str]] = []
+    claim_identifiers = extract_normalized_identifiers(support_claim_text)
+    composed_support: list[str] = []
+    for index in source_indices:
+        if index < 1 or index > len(source_texts):
+            continue
+        for unit in _source_support_windows(source_texts[index - 1]):
+            unit_identifiers = extract_normalized_identifiers(unit)
+            if claim_identifiers and unit_identifiers - claim_identifiers:
+                continue
+            ranked.append(
+                (
+                    synthesized_claim_support_score(support_claim_text, [unit]),
+                    direct_answer_relevance_score(
+                        support_claim_text,
+                        unit,
+                        require_all=False,
+                    ),
+                    -len(unit),
+                    unit,
+                )
+            )
+            if any(
+                _semantic_unit_supports_claim_with_anchors(
+                    target,
+                    unit,
+                    query_text=query_text,
+                    answer_context_text=answer_context_text,
+                )
+                for target in support_targets
+            ):
+                contributing_indices.add(index)
+        if claim_identifiers:
+            composed = _identifier_composed_supporting_spans(
+                support_claim_text,
+                source_texts[index - 1],
+                query_text=query_text,
+                answer_context_text=answer_context_text,
+            )
+            if composed:
+                contributing_indices.add(index)
+                composed_support.extend(composed)
+    if set(source_indices) - contributing_indices:
+        return ()
+    if composed_support:
+        return tuple(dict.fromkeys(composed_support))
+    for _, _, _, unit in sorted(ranked, reverse=True):
+        if _semantic_unit_supports_claim_with_anchors(
+            support_claim_text,
+            unit,
+            query_text=query_text,
+            answer_context_text=answer_context_text,
+        ):
+            return (unit,)
+
+    if len(clauses) < 2:
+        return ()
+    supporting: list[str] = []
+    for clause in clauses:
+        clause_units = sorted(
+            (
+                (synthesized_claim_support_score(clause, [unit]), unit)
+                for _, _, _, unit in ranked
+            ),
+            reverse=True,
+        )
+        matched = next(
+            (
+                unit
+                for _, unit in clause_units
+                if _semantic_unit_supports_claim_with_anchors(
+                    clause,
+                    unit,
+                    query_text=query_text,
+                    answer_context_text=answer_context_text,
+                )
+            ),
+            None,
+        )
+        if matched is None:
+            return ()
+        supporting.append(matched)
+    combined = "\n".join(dict.fromkeys(supporting))
+    if not _numeric_tokens(support_claim_text).issubset(_numeric_tokens(combined)):
+        return ()
+    if not extract_normalized_identifiers(support_claim_text).issubset(
+        extract_normalized_identifiers(combined)
+    ):
+        return ()
+    return tuple(dict.fromkeys(supporting))
+
+
+def validate_ordinary_semantic_grounded_claims(
+    text: str,
+    source_texts: List[str],
+    *,
+    minimum_score: float = 0.60,
+    query_text: str = "",
+) -> bool:
+    """Validate non-structural explanations without requiring verbatim text.
+
+    This contract is deliberately narrower than a general semantic judge:
+    every citation must be in range and own the claim, numbers/identifiers,
+    polarity, and explicit conditions must survive, and only bounded lexical
+    variation (including English inflection) is tolerated.
+    """
+
+    if not source_texts:
+        return False
+    saw_claim = False
+    for segment in text.splitlines():
+        candidate = segment.strip()
+        if not candidate:
+            continue
+        without_citations = CITATION_PATTERN.sub("", candidate).strip()
+        without_markup = without_citations.strip(" \t#*-•·●▪◦")
+        if not without_markup:
+            continue
+        if without_markup.endswith((":", "：")) and len(without_markup) <= 120:
+            continue
+        if not any(character.isalnum() for character in without_markup):
+            continue
+        cited = sorted(extract_citations(candidate))
+        if not cited or any(index < 1 or index > len(source_texts) for index in cited):
+            return False
+        if not _canonical_supporting_spans(
+            without_markup,
+            cited,
+            source_texts,
+            query_text=query_text,
+        ):
+            return False
+        saw_claim = True
+    return saw_claim
+
+
 def validate_extractively_grounded_claims(
     text: str,
     source_texts: List[str],
@@ -534,16 +1625,23 @@ def validate_extractively_grounded_claims(
             for index in extract_citations(candidate)
             if 1 <= index <= len(source_texts)
         )
-        if not cited_indices:
+        all_citation_indices = extract_citations(candidate)
+        if (
+            not cited_indices
+            or any(index < 1 or index > len(source_texts) for index in all_citation_indices)
+        ):
             return False
         claim = _compact_claim_text(without_markup)
         if not claim:
             continue
         saw_claim = True
         claim_numbers = _numeric_tokens(without_markup)
-        if not any(
-            claim in compact_source_units[index - 1]
-            and claim_numbers.issubset(_numeric_tokens(source_texts[index - 1]))
+        if not all(
+            any(
+                claim in compact_source_units[index - 1]
+                and claim_numbers.issubset(_numeric_tokens(source_texts[index - 1]))
+                for _unit in compact_source_units[index - 1]
+            )
             for index in cited_indices
         ):
             return False
@@ -557,6 +1655,1268 @@ def validate_extractively_grounded_claims(
         if not claim_identifiers.issubset(cited_identifiers):
             return False
     return saw_claim
+
+
+_COMPARISON_RELATION_TEXT_RE = re.compile(
+    r"(?:แตกต่าง|เหมือน|คล้าย|มากกว่า|น้อยกว่า|เท่ากัน|ขณะที่|ส่วน(?:ข้อ|ด้าน|ฝ่าย)?|"
+    r"แต่|ทั้งสอง|เมื่อเปรียบเทียบ|ความสัมพันธ์|ความต่าง|"
+    r"whereas|while|both|differ|difference|similar|compared|in contrast)",
+    re.IGNORECASE,
+)
+_COMPARISON_FUNCTION_WORDS = frozenset(
+    {
+        "การ",
+        "ความ",
+        "ของ",
+        "ที่",
+        "และ",
+        "หรือ",
+        "กับ",
+        "ใน",
+        "สำหรับ",
+        "เป็น",
+        "แบบ",
+        "นี้",
+        "นั้น",
+        "จาก",
+        "ต่อ",
+        "ตาม",
+        "ได้",
+        "ให้",
+        "the",
+        "a",
+        "an",
+        "of",
+        "and",
+        "or",
+        "with",
+        "for",
+        "to",
+        "in",
+    }
+)
+_COMPARISON_UNSAFE_SOURCE_PREFIX_TERMS = (
+    "ไม่",
+    "ห้าม",
+    "ไม่มี",
+    "มิได้",
+    "มิใช่",
+    "ยกเว้น",
+    "เว้นแต่",
+    "หาก",
+    "ถ้า",
+    "เมื่อ",
+    "ก่อน",
+    "หลัง",
+    "ภายใน",
+    "อย่างน้อย",
+    "เกิน",
+    "not",
+    "never",
+    "without",
+    "prohibited",
+    "forbidden",
+    "unless",
+    "except",
+    "if",
+    "when",
+    "before",
+    "after",
+    "within",
+    "at least",
+    "only",
+)
+
+
+def _comparison_trace_payload(comparison_trace: Any) -> dict[str, Any] | None:
+    """Coerce the retrieval-owned comparison proof into a stable mapping."""
+
+    if comparison_trace is None:
+        return None
+    if isinstance(comparison_trace, dict):
+        return dict(comparison_trace)
+    to_dict = getattr(comparison_trace, "to_dict", None)
+    if callable(to_dict):
+        payload = to_dict()
+        return dict(payload) if isinstance(payload, dict) else None
+    return None
+
+
+def _comparison_metadata_value(item: Any, name: str) -> Any:
+    if isinstance(item, dict):
+        return item.get(name)
+    return getattr(item, name, None)
+
+
+def _comparison_source_parent_map(
+    source_metadata: Sequence[Any] | None,
+    source_count: int,
+) -> tuple[dict[int, str], dict[str, int]]:
+    """Map physical final-context source numbers to parent IDs."""
+
+    by_source: dict[int, str] = {}
+    by_parent: dict[str, int] = {}
+    if source_metadata is None:
+        return by_source, by_parent
+    for source_index, item in enumerate(source_metadata[:source_count], start=1):
+        parent_id = _comparison_metadata_value(item, "id")
+        if parent_id is None:
+            parent_id = _comparison_metadata_value(item, "parent_id")
+        if parent_id is None:
+            continue
+        parent_key = str(parent_id)
+        by_source[source_index] = parent_key
+        by_parent.setdefault(parent_key, source_index)
+    return by_source, by_parent
+
+
+def _comparison_word_tokens(text: str) -> tuple[str, ...]:
+    normalized = unicodedata.normalize(
+        "NFC",
+        normalize_known_ocr_artifacts(text or ""),
+    ).casefold()
+    try:
+        from pythainlp.tokenize import word_tokenize
+
+        raw_tokens = word_tokenize(
+            normalized,
+            engine="newmm",
+            keep_whitespace=False,
+        )
+    except Exception:
+        raw_tokens = re.findall(r"[0-9a-z\u0e00-\u0e7f]+", normalized)
+    return tuple(
+        token
+        for token in raw_tokens
+        if re.fullmatch(r"[0-9a-z\u0e00-\u0e7f]+", token)
+    )
+
+
+def _comparison_source_mentions_operand(source_text: str, operand: str) -> bool:
+    """Prove local source-span ownership without fuzzy similarity."""
+
+    source_key = _compact_claim_text(source_text)
+    operand_key = _compact_claim_text(operand)
+    if not source_key or not operand_key or len(operand_key) < 3:
+        return False
+    if operand_key in source_key:
+        return True
+
+    operand_identifiers = extract_normalized_identifiers(operand)
+    if operand_identifiers and operand_identifiers.issubset(
+        extract_normalized_identifiers(source_text)
+    ):
+        return True
+
+    operand_tokens = tuple(
+        token
+        for token in _comparison_word_tokens(operand)
+        if token not in _COMPARISON_FUNCTION_WORDS
+    )
+    source_tokens = _comparison_word_tokens(source_text)
+    if not operand_tokens or not source_tokens:
+        return False
+    cursor = 0
+    positions: list[int] = []
+    for token in operand_tokens:
+        try:
+            position = source_tokens.index(token, cursor)
+        except ValueError:
+            return False
+        positions.append(position)
+        cursor = position + 1
+    return positions[-1] - positions[0] <= max(12, len(operand_tokens) * 6)
+
+
+def _comparison_compact_with_spans(
+    text: str,
+) -> tuple[str, str, list[tuple[int, int]]]:
+    normalized = unicodedata.normalize(
+        "NFC",
+        normalize_known_ocr_artifacts(text or ""),
+    ).casefold()
+    compact_chars: list[str] = []
+    spans: list[tuple[int, int]] = []
+    for index, character in enumerate(normalized):
+        if character.isdigit() or character.isascii() and character.isalpha() or (
+            "\u0e00" <= character <= "\u0e7f"
+        ):
+            compact_chars.append(character)
+            spans.append((index, index + 1))
+    return normalized, "".join(compact_chars), spans
+
+
+def _comparison_operand_occurrences(
+    claim_text: str,
+    operands: Sequence[str],
+) -> tuple[list[dict[str, Any]], str | None]:
+    normalized, compact, spans = _comparison_compact_with_spans(claim_text)
+    occurrences: list[dict[str, Any]] = []
+    for position, operand in enumerate(operands):
+        operand_key = _compact_claim_text(operand)
+        if len(operand_key) < 3:
+            return [], "operand_label_too_ambiguous"
+        starts = [
+            match.start()
+            for match in re.finditer(re.escape(operand_key), compact)
+        ]
+        if len(starts) > 1:
+            return [], "operand_label_repeated_or_ambiguous"
+        if not starts:
+            continue
+        start = starts[0]
+        end = start + len(operand_key)
+        if end > len(spans):
+            return [], "operand_label_span_unavailable"
+        occurrences.append(
+            {
+                "position": position,
+                "start": spans[start][0],
+                "end": spans[end - 1][1],
+                "label": normalized[spans[start][0] : spans[end - 1][1]],
+            }
+        )
+    occurrences.sort(key=lambda item: (item["start"], -item["end"]))
+    for previous, current in zip(occurrences, occurrences[1:]):
+        if current["start"] < previous["end"]:
+            return [], "operand_labels_overlap"
+    return occurrences, None
+
+
+def _comparison_owned_units(
+    source_text: str,
+    operand: str,
+) -> list[str]:
+    """Return the smallest source-owned units that name one operand."""
+
+    units: list[str] = []
+    seen: set[str] = set()
+    operand_identifiers = extract_normalized_identifiers(operand)
+
+    def append_unit(raw_unit: object) -> None:
+        unit = " ".join(str(raw_unit).split()).strip()
+        unit_key = _compact_claim_text(unit)
+        if not unit_key or unit_key in seen or len(unit) > 420:
+            return
+        seen.add(unit_key)
+        units.append(unit)
+
+    # Field lines inside an identifier-owned record need not repeat the ID.
+    # Bind them to the nearest bounded record section before matching a
+    # predicate; never join values across the next distinct identifier.
+    if operand_identifiers:
+        raw_lines = (source_text or "").splitlines()
+        record_starts = [
+            index
+            for index, line in enumerate(raw_lines)
+            if operand_identifiers.issubset(extract_normalized_identifiers(line))
+        ]
+        for start in record_starts:
+            end = min(len(raw_lines), start + 16)
+            for index in range(start + 1, end):
+                line_identifiers = extract_normalized_identifiers(raw_lines[index])
+                if line_identifiers and not operand_identifiers.intersection(
+                    line_identifiers
+                ):
+                    end = index
+                    break
+            record_text = "\n".join(raw_lines[start:end])
+            for raw_unit in _validation_source_units(record_text):
+                append_unit(raw_unit)
+            # Short field/value rows can be complete record evidence even when
+            # they are below the global prose-summary minimum length. They are
+            # safe here because the bounded record section is identifier-owned
+            # and matching still requires the full source line.
+            for raw_line in raw_lines[start:end]:
+                append_unit(raw_line)
+
+        # Preserve identifier-heading sections produced by OCR/layout
+        # normalization as a second, bounded record representation.
+        for section in split_identifier_sections(source_text):
+            if not operand_identifiers.issubset(
+                extract_normalized_identifiers(section)
+            ):
+                continue
+            for raw_unit in _validation_source_units(section):
+                append_unit(raw_unit)
+            for raw_line in section.splitlines():
+                append_unit(raw_line)
+
+    for raw_unit in _validation_source_units(source_text):
+        unit = " ".join(str(raw_unit).split()).strip()
+        unit_key = _compact_claim_text(unit)
+        if not unit_key or unit_key in seen:
+            continue
+        if not _comparison_source_mentions_operand(unit, operand):
+            continue
+        append_unit(unit)
+    # PDF column extraction can place the predicate tail on the following
+    # physical line.  The bounded support windows preserve that tail without
+    # joining unrelated rows, so comparison validation can retain source
+    # ownership through the same shaping boundary as ordinary claims.
+    for raw_unit in _source_support_windows(source_text):
+        unit = " ".join(str(raw_unit).split()).strip()
+        unit_key = _compact_claim_text(unit)
+        if not unit_key or unit_key in seen:
+            continue
+        if not _comparison_source_mentions_operand(unit, operand):
+            continue
+        append_unit(unit)
+    minimal: list[str] = []
+    keys = [(unit, _compact_claim_text(unit)) for unit in units]
+    for unit, unit_key in keys:
+        if any(
+            other_key != unit_key
+            and len(other_key) < len(unit_key)
+            and other_key in unit_key
+            for _other, other_key in keys
+        ):
+            continue
+        minimal.append(unit)
+    return sorted(minimal or units, key=lambda unit: (len(unit), unit))
+
+
+def _comparison_unsafe_prefix(prefix_key: str) -> bool:
+    return any(
+        _compact_claim_text(term) in prefix_key
+        for term in _COMPARISON_UNSAFE_SOURCE_PREFIX_TERMS
+    )
+
+
+def _comparison_source_tokens_match_segment(
+    source_unit: str,
+    segment: str,
+    operand: str,
+) -> tuple[bool, str | None]:
+    """Allow only source tokens that the query label already owns to differ."""
+
+    source_tokens = _comparison_word_tokens(source_unit)
+    neutral_predicate_tokens = {
+        "คือ",
+        "เป็น",
+        "ได้แก่",
+        "เท่ากับ",
+        "is",
+        "are",
+        "was",
+        "were",
+        "equals",
+    }
+    segment_tokens = tuple(
+        token
+        for token in _comparison_word_tokens(segment)
+        if token not in neutral_predicate_tokens
+    )
+    operand_tokens = {
+        token
+        for token in _comparison_word_tokens(operand)
+        if token not in _COMPARISON_FUNCTION_WORDS
+    }
+    if not source_tokens or not segment_tokens:
+        return False, "claim_not_exactly_grounded"
+    cursor = 0
+    matched_positions: list[int] = []
+    for token in segment_tokens:
+        try:
+            position = source_tokens.index(token, cursor)
+        except ValueError:
+            return False, "claim_not_exactly_grounded"
+        matched_positions.append(position)
+        cursor = position + 1
+
+    prefix_tokens = source_tokens[: matched_positions[0]]
+    if _comparison_unsafe_prefix(_compact_claim_text(" ".join(prefix_tokens))):
+        return False, "claim_polarity_or_condition_omitted"
+    for gap_start, gap_end in zip(
+        matched_positions,
+        matched_positions[1:],
+    ):
+        omitted = source_tokens[gap_start + 1 : gap_end]
+        if any(
+            token not in operand_tokens
+            and token not in neutral_predicate_tokens
+            for token in omitted
+        ):
+            if _comparison_unsafe_prefix(_compact_claim_text(" ".join(omitted))):
+                return False, "claim_polarity_or_condition_omitted"
+            return False, "claim_condition_or_qualifier_omitted"
+    if matched_positions[-1] != len(source_tokens) - 1:
+        return False, "claim_condition_or_qualifier_omitted"
+    return True, None
+
+
+def _comparison_segment_support(
+    segment: str,
+    operand: str,
+    source_index: int,
+    source_text: str,
+) -> tuple[str | None, str | None]:
+    """Match a complete operand predicate, allowing only a source prefix."""
+
+    segment_key = _compact_claim_text(segment)
+    if len(segment_key) < 4:
+        return None, "claim_predicate_empty_or_too_short"
+    partial_match = False
+    numeric_mismatch = False
+    segment_numeric_tokens = _numeric_tokens(segment)
+    for unit in _comparison_owned_units(source_text, operand):
+        unit_key = _compact_claim_text(unit)
+        if not segment_numeric_tokens.issubset(_numeric_tokens(unit)):
+            numeric_mismatch = True
+            continue
+        match_start = unit_key.find(segment_key)
+        if match_start >= 0 and unit_key.endswith(segment_key):
+            token_match, token_failure = _comparison_source_tokens_match_segment(
+                unit,
+                segment,
+                operand,
+            )
+            if not token_match:
+                return None, token_failure or "claim_not_exactly_grounded"
+        elif match_start >= 0:
+            partial_match = True
+            continue
+        else:
+            token_match, token_failure = _comparison_source_tokens_match_segment(
+                unit,
+                segment,
+                operand,
+            )
+            if not token_match:
+                if token_failure in {
+                    "claim_polarity_or_condition_omitted",
+                    "claim_condition_or_qualifier_omitted",
+                }:
+                    return None, token_failure
+                continue
+        if not extract_normalized_identifiers(segment).issubset(
+            extract_normalized_identifiers(unit)
+        ):
+            return None, "claim_identifier_mismatch"
+        return unit, None
+
+    # A single generated comparison line may synthesize two independently
+    # source-owned properties (for example target + channel).  When PDF
+    # shaping keeps those properties in separate bounded units, require every
+    # clause to match an operand-owned unit before composing the evidence.  A
+    # partial clause match is never enough.
+    clauses = tuple(
+        clause.strip(" ,.;:–—")
+        for clause in _COMPOSITION_CLAUSE_SPLIT_RE.split(segment)
+        if clause.strip(" ,.;:–—")
+    )
+    if len(clauses) >= 2:
+        owned_units = _comparison_owned_units(source_text, operand)
+        composed_units: list[str] = []
+        composition_failures: list[str] = []
+        for clause in clauses:
+            clause_numbers = _numeric_tokens(clause)
+            clause_match: str | None = None
+            for unit in owned_units:
+                if not clause_numbers.issubset(_numeric_tokens(unit)):
+                    continue
+                token_match, token_failure = _comparison_source_tokens_match_segment(
+                    unit,
+                    clause,
+                    operand,
+                )
+                if token_match and extract_normalized_identifiers(clause).issubset(
+                    extract_normalized_identifiers(unit)
+                ):
+                    clause_match = unit
+                    break
+                if token_failure is not None:
+                    composition_failures.append(token_failure)
+            if clause_match is None:
+                composed_units = []
+                break
+            composed_units.append(clause_match)
+        if len(composed_units) == len(clauses):
+            return "\n".join(dict.fromkeys(composed_units)), None
+        if "claim_polarity_or_condition_omitted" in composition_failures:
+            return None, "claim_polarity_or_condition_omitted"
+        if "claim_condition_or_qualifier_omitted" in composition_failures:
+            return None, "claim_condition_or_qualifier_omitted"
+    if partial_match:
+        return None, "claim_condition_or_qualifier_omitted"
+    if numeric_mismatch:
+        return None, "claim_numeric_value_mismatch"
+    return None, "claim_not_exactly_grounded"
+
+
+def _comparison_result(
+    *,
+    accepted: bool,
+    trace: dict[str, Any] | None,
+    operands: Sequence[str] = (),
+    operand_source_ids: Sequence[Sequence[int]] = (),
+    operand_parent_ids: Sequence[Sequence[str]] = (),
+    operand_coverage: Sequence[bool] = (),
+    claim_decisions: Sequence[dict[str, Any]] = (),
+    relation_claims: Sequence[dict[str, Any]] = (),
+    first_failure: str | None = None,
+    failure_detail: str | None = None,
+    citation_valid: bool = True,
+    invalid_source_ids: Sequence[int] = (),
+) -> dict[str, Any]:
+    coverage = [bool(item) for item in operand_coverage]
+    return {
+        "accepted": accepted,
+        "status": "accepted" if accepted else "rejected",
+        "relation": (trace or {}).get("relation"),
+        "operands": list(operands),
+        "operand_source_ids": [list(item) for item in operand_source_ids],
+        "operand_parent_ids": [list(item) for item in operand_parent_ids],
+        "operand_coverage": coverage,
+        "all_required_operands_covered": bool(coverage) and all(coverage),
+        "claim_decisions": [dict(item) for item in claim_decisions],
+        "relation_claims": [dict(item) for item in relation_claims],
+        "citation_validation": {
+            "valid": citation_valid,
+            "physical_source_ids": sorted(
+                {
+                    source_id
+                    for source_ids in operand_source_ids
+                    for source_id in source_ids
+                }
+            ),
+            "invalid_source_ids": list(invalid_source_ids),
+        },
+        "first_failure": first_failure,
+        "failure_detail": failure_detail,
+    }
+
+
+def validate_comparison_grounded_claims(
+    text: str,
+    source_texts: Sequence[str],
+    *,
+    comparison_trace: Any,
+    source_metadata: Sequence[Any] | None = None,
+) -> dict[str, Any]:
+    """Validate compositional comparison claims against operand-owned spans.
+
+    A comparison line may add a query-owned operand label to a source-owned
+    predicate. That is safe only when the retrieval plan proves the label's
+    operand, the cited physical source belongs to that operand, and the
+    complete predicate (including numbers, polarity, and conditions) is
+    present in the smallest source-owned span. Ordinary fact answers continue
+    to use :func:`validate_extractively_grounded_claims` unchanged.
+    """
+
+    trace = _comparison_trace_payload(comparison_trace)
+    if not source_texts or trace is None:
+        return _comparison_result(
+            accepted=False,
+            trace=trace,
+            first_failure="comparison_evidence_missing",
+        )
+
+    operands = [str(item).strip() for item in trace.get("operands") or ()]
+    operand_ids = [
+        [str(item) for item in ids]
+        for ids in trace.get("operand_evidence_ids") or ()
+    ]
+    if len(operands) < 2 or len(operands) != len(operand_ids):
+        return _comparison_result(
+            accepted=False,
+            trace=trace,
+            operands=operands,
+            first_failure="comparison_operand_plan_invalid",
+        )
+
+    source_by_number, number_by_parent = _comparison_source_parent_map(
+        source_metadata,
+        len(source_texts),
+    )
+    allowed_source_ids: list[list[int]] = []
+    allowed_parent_ids: list[list[str]] = []
+    for parent_ids in operand_ids:
+        source_ids = sorted(
+            {
+                number_by_parent[parent_id]
+                for parent_id in parent_ids
+                if parent_id in number_by_parent
+            }
+        )
+        allowed_source_ids.append(source_ids)
+        allowed_parent_ids.append(
+            [source_by_number[source_id] for source_id in source_ids]
+        )
+    if any(not ids for ids in allowed_source_ids):
+        return _comparison_result(
+            accepted=False,
+            trace=trace,
+            operands=operands,
+            operand_source_ids=allowed_source_ids,
+            operand_parent_ids=allowed_parent_ids,
+            operand_coverage=[False for _ in operands],
+            first_failure="operand_evidence_not_in_final_context",
+        )
+
+    coverage = [False for _ in operands]
+    claim_decisions: list[dict[str, Any]] = []
+    relation_claims: list[dict[str, Any]] = []
+    saw_claim = False
+    active_heading_position: int | None = None
+    for line_index, raw_line in enumerate(text.splitlines()):
+        candidate = raw_line.strip()
+        if not candidate:
+            continue
+        citation_free = CITATION_PATTERN.sub("", candidate).strip()
+        content = re.sub(
+            r"^(?:#{1,6}\s+|[-*•·●▪◦]\s+)",
+            "",
+            citation_free,
+        ).strip()
+        if not content:
+            continue
+        if not extract_citations(candidate) and re.fullmatch(
+            r"(?:\*\*|__)[^*_]+(?:\*\*|__)",
+            content,
+        ):
+            # Markdown section labels are structural context, not comparison
+            # claims. They must not terminate per-claim validation before the
+            # cited operand facts that follow them are examined.
+            continue
+        content = re.sub(r"^(?:\*\*|__)(.+?)(?:\*\*|__)$", r"\1", content).strip()
+        heading_match = (
+            _SCOPED_CLAIM_HEADING_RE.fullmatch(content)
+            if not extract_citations(candidate)
+            else None
+        )
+        if heading_match is not None:
+            heading_key = _compact_claim_text(heading_match.group("subject"))
+            heading_positions = [
+                position
+                for position, operand in enumerate(operands)
+                if heading_key and _compact_claim_text(operand) == heading_key
+            ]
+            if len(heading_positions) == 1:
+                # The exact query-owned operand label scopes the cited facts
+                # that follow it. It is structural context, not an uncited
+                # substantive claim.
+                active_heading_position = heading_positions[0]
+                continue
+        if content.endswith((":", "：")) and len(content) <= 120:
+            continue
+        saw_claim = True
+        cited_ids = sorted(extract_citations(candidate))
+        invalid_ids = [
+            source_id
+            for source_id in cited_ids
+            if source_id < 1 or source_id > len(source_texts)
+        ]
+        if not cited_ids:
+            claim_decisions.append(
+                {
+                    "claim": content,
+                    "line_index": line_index,
+                    "grounding_decision": "rejected",
+                    "reason": "citation_missing",
+                    "cited_source_ids": [],
+                    "parent_ids": [],
+                }
+            )
+            return _comparison_result(
+                accepted=False,
+                trace=trace,
+                operands=operands,
+                operand_source_ids=allowed_source_ids,
+                operand_parent_ids=allowed_parent_ids,
+                operand_coverage=coverage,
+                claim_decisions=claim_decisions,
+                relation_claims=relation_claims,
+                first_failure="citation_missing",
+                citation_valid=False,
+            )
+        if invalid_ids:
+            claim_decisions.append(
+                {
+                    "claim": content,
+                    "line_index": line_index,
+                    "grounding_decision": "rejected",
+                    "reason": "citation_invalid",
+                    "cited_source_ids": cited_ids,
+                    "invalid_source_ids": invalid_ids,
+                    "parent_ids": [],
+                }
+            )
+            return _comparison_result(
+                accepted=False,
+                trace=trace,
+                operands=operands,
+                operand_source_ids=allowed_source_ids,
+                operand_parent_ids=allowed_parent_ids,
+                operand_coverage=coverage,
+                claim_decisions=claim_decisions,
+                relation_claims=relation_claims,
+                first_failure="citation_invalid",
+                citation_valid=False,
+                invalid_source_ids=invalid_ids,
+            )
+
+        occurrences, occurrence_error = _comparison_operand_occurrences(
+            content,
+            operands,
+        )
+        if occurrence_error is not None:
+            claim_decisions.append(
+                {
+                    "claim": content,
+                    "line_index": line_index,
+                    "grounding_decision": "rejected",
+                    "reason": occurrence_error,
+                    "cited_source_ids": cited_ids,
+                    "parent_ids": [
+                        source_by_number[source_id]
+                        for source_id in cited_ids
+                        if source_id in source_by_number
+                    ],
+                }
+            )
+            return _comparison_result(
+                accepted=False,
+                trace=trace,
+                operands=operands,
+                operand_source_ids=allowed_source_ids,
+                operand_parent_ids=allowed_parent_ids,
+                operand_coverage=coverage,
+                claim_decisions=claim_decisions,
+                relation_claims=relation_claims,
+                first_failure="claim_operand_ownership_ambiguous",
+                failure_detail=occurrence_error,
+            )
+
+        if not occurrences:
+            if _COMPARISON_RELATION_TEXT_RE.search(content) and (
+                validate_extractively_grounded_claims(
+                    candidate,
+                    list(source_texts),
+                )
+            ):
+                relation_claim = {
+                    "claim": content,
+                    "line_index": line_index,
+                    "relation_ownership": "source_explicit",
+                    "cited_source_ids": cited_ids,
+                    "parent_ids": [
+                        source_by_number[source_id] for source_id in cited_ids
+                    ],
+                    "grounding_decision": "accepted",
+                    "reason": "explicit_relation_source_owned",
+                }
+                relation_claims.append(relation_claim)
+                claim_decisions.append(dict(relation_claim))
+                continue
+
+            if active_heading_position is not None and set(cited_ids).issubset(
+                set(allowed_source_ids[active_heading_position])
+            ):
+                heading_supports: dict[int, str] = {}
+                for source_id in cited_ids:
+                    unit, _failure = _comparison_segment_support(
+                        content,
+                        operands[active_heading_position],
+                        source_id,
+                        source_texts[source_id - 1],
+                    )
+                    if unit is not None:
+                        heading_supports[source_id] = unit
+                if len(heading_supports) == len(cited_ids):
+                    coverage[active_heading_position] = True
+                    claim_decisions.append(
+                        {
+                            "claim": content,
+                            "line_index": line_index,
+                            "operand_positions": [active_heading_position],
+                            "relation_ownership": None,
+                            "cited_source_ids": cited_ids,
+                            "parent_ids": [
+                                source_by_number[source_id]
+                                for source_id in cited_ids
+                            ],
+                            "supporting_spans": list(
+                                heading_supports.values()
+                            ),
+                            "grounding_decision": "accepted",
+                            "reason": "scoped_heading_operand_ownership",
+                        }
+                    )
+                    continue
+
+            # A source-verbatim line may omit the query label. It is safe only
+            # when the final-context evidence pool identifies exactly one
+            # operand and every cited physical source supports that operand's
+            # local span. A shared parent that could support both operands
+            # remains ambiguous and therefore fails closed.
+            unique_owner_supports: list[tuple[int, dict[int, str]]] = []
+            for position, allowed_ids in enumerate(allowed_source_ids):
+                if not set(cited_ids).issubset(set(allowed_ids)):
+                    continue
+                supports: dict[int, str] = {}
+                for source_id in cited_ids:
+                    unit, _failure = _comparison_segment_support(
+                        content,
+                        operands[position],
+                        source_id,
+                        source_texts[source_id - 1],
+                    )
+                    if unit is not None:
+                        supports[source_id] = unit
+                if len(supports) == len(cited_ids):
+                    unique_owner_supports.append((position, supports))
+            if len(unique_owner_supports) == 1:
+                position, supports = unique_owner_supports[0]
+                coverage[position] = True
+                claim_decisions.append(
+                    {
+                        "claim": content,
+                        "line_index": line_index,
+                        "operand_positions": [position],
+                        "relation_ownership": None,
+                        "cited_source_ids": cited_ids,
+                        "parent_ids": [
+                            source_by_number[source_id] for source_id in cited_ids
+                        ],
+                        "supporting_spans": list(supports.values()),
+                        "grounding_decision": "accepted",
+                        "reason": "unique_operand_evidence_ownership",
+                    }
+                )
+                continue
+
+            claim_decisions.append(
+                {
+                    "claim": content,
+                    "line_index": line_index,
+                    "grounding_decision": "rejected",
+                    "reason": "operand_ownership_unproven",
+                    "cited_source_ids": cited_ids,
+                    "parent_ids": [
+                        source_by_number[source_id] for source_id in cited_ids
+                    ],
+                }
+            )
+            return _comparison_result(
+                accepted=False,
+                trace=trace,
+                operands=operands,
+                operand_source_ids=allowed_source_ids,
+                operand_parent_ids=allowed_parent_ids,
+                operand_coverage=coverage,
+                claim_decisions=claim_decisions,
+                relation_claims=relation_claims,
+                first_failure=(
+                    "relation_not_independently_grounded"
+                    if _COMPARISON_RELATION_TEXT_RE.search(content)
+                    else "claim_operand_ownership_unproven"
+                ),
+            )
+
+        owner_positions = [int(item["position"]) for item in occurrences]
+        union_allowed = {
+            source_id
+            for position in owner_positions
+            for source_id in allowed_source_ids[position]
+        }
+        wrong_ownership_ids = sorted(set(cited_ids) - union_allowed)
+        if wrong_ownership_ids:
+            claim_decisions.append(
+                {
+                    "claim": content,
+                    "line_index": line_index,
+                    "operand_positions": owner_positions,
+                    "grounding_decision": "rejected",
+                    "reason": "citation_wrong_operand_ownership",
+                    "cited_source_ids": cited_ids,
+                    "invalid_source_ids": wrong_ownership_ids,
+                    "parent_ids": [
+                        source_by_number[source_id] for source_id in cited_ids
+                    ],
+                }
+            )
+            return _comparison_result(
+                accepted=False,
+                trace=trace,
+                operands=operands,
+                operand_source_ids=allowed_source_ids,
+                operand_parent_ids=allowed_parent_ids,
+                operand_coverage=coverage,
+                claim_decisions=claim_decisions,
+                relation_claims=relation_claims,
+                first_failure="citation_wrong_operand_ownership",
+                citation_valid=False,
+                invalid_source_ids=wrong_ownership_ids,
+            )
+
+        normalized_content, _compact_content, _content_spans = (
+            _comparison_compact_with_spans(content)
+        )
+        segment_support: dict[int, dict[str, Any]] = {}
+        for occurrence_index, occurrence in enumerate(occurrences):
+            position = int(occurrence["position"])
+            next_start = (
+                occurrences[occurrence_index + 1]["start"]
+                if occurrence_index + 1 < len(occurrences)
+                else len(normalized_content)
+            )
+            segment = normalized_content[int(occurrence["end"]) : next_start].strip(
+                " \t:：-–—|;；,，"
+            )
+            owner_citations = [
+                source_id
+                for source_id in cited_ids
+                if source_id in allowed_source_ids[position]
+            ]
+            supports: dict[int, str] = {}
+            support_failures: list[str] = []
+            for source_id in owner_citations:
+                unit, failure = _comparison_segment_support(
+                    segment,
+                    operands[position],
+                    source_id,
+                    source_texts[source_id - 1],
+                )
+                if unit is not None:
+                    supports[source_id] = unit
+                elif failure is not None:
+                    support_failures.append(failure)
+            segment_support[position] = {
+                "segment": segment,
+                "owner_citations": owner_citations,
+                "supports": supports,
+                "support_failures": support_failures,
+            }
+
+        supported_citations = {
+            source_id
+            for item in segment_support.values()
+            for source_id in item["supports"]
+        }
+        if supported_citations != set(cited_ids):
+            reasons = [
+                failure
+                for item in segment_support.values()
+                for failure in item["support_failures"]
+            ]
+            reason = (
+                "claim_condition_or_qualifier_omitted"
+                if "claim_condition_or_qualifier_omitted" in reasons
+                else "claim_polarity_or_condition_omitted"
+                if "claim_polarity_or_condition_omitted" in reasons
+                else "claim_not_exactly_grounded"
+            )
+            claim_decisions.append(
+                {
+                    "claim": content,
+                    "line_index": line_index,
+                    "operand_positions": owner_positions,
+                    "grounding_decision": "rejected",
+                    "reason": reason,
+                    "cited_source_ids": cited_ids,
+                    "parent_ids": [
+                        source_by_number[source_id] for source_id in cited_ids
+                    ],
+                    "segments": [
+                        {
+                            "operand_position": position,
+                            "segment": item["segment"],
+                            "supporting_spans": list(item["supports"].values()),
+                        }
+                        for position, item in segment_support.items()
+                    ],
+                }
+            )
+            return _comparison_result(
+                accepted=False,
+                trace=trace,
+                operands=operands,
+                operand_source_ids=allowed_source_ids,
+                operand_parent_ids=allowed_parent_ids,
+                operand_coverage=coverage,
+                claim_decisions=claim_decisions,
+                relation_claims=relation_claims,
+                first_failure=reason,
+                failure_detail=(reasons[0] if reasons else None),
+            )
+
+        for position, item in segment_support.items():
+            coverage[position] = True
+        claim_decisions.append(
+            {
+                "claim": content,
+                "line_index": line_index,
+                "operand_positions": owner_positions,
+                "relation_ownership": (
+                    "source_explicit"
+                    if _COMPARISON_RELATION_TEXT_RE.search(content)
+                    else None
+                ),
+                "cited_source_ids": cited_ids,
+                "parent_ids": [
+                    source_by_number[source_id] for source_id in cited_ids
+                ],
+                "supporting_spans": [
+                    span
+                    for item in segment_support.values()
+                    for span in item["supports"].values()
+                ],
+                "segments": [
+                    {
+                        "operand_position": position,
+                        "segment": item["segment"],
+                        "supporting_spans": list(item["supports"].values()),
+                    }
+                    for position, item in segment_support.items()
+                ],
+                "grounding_decision": "accepted",
+                "reason": "operand_label_and_predicate_source_owned",
+            }
+        )
+
+    if not saw_claim:
+        return _comparison_result(
+            accepted=False,
+            trace=trace,
+            operands=operands,
+            operand_source_ids=allowed_source_ids,
+            operand_parent_ids=allowed_parent_ids,
+            operand_coverage=coverage,
+            claim_decisions=claim_decisions,
+            relation_claims=relation_claims,
+            first_failure="no_comparison_claims",
+        )
+    if not all(coverage):
+        return _comparison_result(
+            accepted=False,
+            trace=trace,
+            operands=operands,
+            operand_source_ids=allowed_source_ids,
+            operand_parent_ids=allowed_parent_ids,
+            operand_coverage=coverage,
+            claim_decisions=claim_decisions,
+            relation_claims=relation_claims,
+            first_failure="operand_coverage_incomplete",
+        )
+    return _comparison_result(
+        accepted=True,
+        trace=trace,
+        operands=operands,
+        operand_source_ids=allowed_source_ids,
+        operand_parent_ids=allowed_parent_ids,
+        operand_coverage=coverage,
+        claim_decisions=claim_decisions,
+        relation_claims=relation_claims,
+    )
+
+
+def _comparison_prepare_evidence_owned_recovery(
+    text: str,
+    source_texts: Sequence[str],
+    *,
+    comparison_trace: Any,
+    source_metadata: Sequence[Any] | None = None,
+) -> dict[str, Any] | None:
+    """Prepare a narrowly gated recovery for logical same-source citations.
+
+    This is deliberately not citation repair. The model's citation remains
+    invalid in the primary validation result. Recovery is considered only when
+    a citation is exactly the 1-based logical operand number that became
+    out-of-range after physical source deduplication, every claim has one
+    unambiguous operand label, and the source-owned renderer can be validated
+    against the physical final-context IDs. Arbitrary stale, wrong-owner, or
+    unsupported citations return ``None`` and therefore fail closed.
+    """
+
+    trace = _comparison_trace_payload(comparison_trace)
+    if trace is None or not source_texts:
+        return None
+    operands = [str(item).strip() for item in trace.get("operands") or ()]
+    operand_ids = [
+        [str(item) for item in ids]
+        for ids in trace.get("operand_evidence_ids") or ()
+    ]
+    if len(operands) < 2 or len(operands) != len(operand_ids):
+        return None
+    source_by_number, number_by_parent = _comparison_source_parent_map(
+        source_metadata,
+        len(source_texts),
+    )
+    allowed_source_ids: list[list[int]] = []
+    for parent_ids in operand_ids:
+        source_ids = sorted(
+            {
+                number_by_parent[parent_id]
+                for parent_id in parent_ids
+                if parent_id in number_by_parent
+            }
+        )
+        if not source_ids:
+            return None
+        allowed_source_ids.append(source_ids)
+
+    canonical_lines: list[str] = []
+    covered_positions: set[int] = set()
+    invalid_attempts: list[dict[str, Any]] = []
+    recovery_needed = False
+    for line_index, raw_line in enumerate(text.splitlines()):
+        candidate = raw_line.strip()
+        if not candidate:
+            continue
+        citation_free = CITATION_PATTERN.sub("", candidate).strip()
+        content = re.sub(
+            r"^(?:#{1,6}\s+|[-*•·●▪◦]\s+)",
+            "",
+            citation_free,
+        ).strip()
+        if not content:
+            continue
+        if content.endswith((":", "：")) and len(content) <= 120:
+            return None
+
+        cited_ids = sorted(extract_citations(candidate))
+        if not cited_ids:
+            return None
+        occurrences, occurrence_error = _comparison_operand_occurrences(
+            content,
+            operands,
+        )
+        if occurrence_error is not None or len(occurrences) != 1:
+            return None
+        position = int(occurrences[0]["position"])
+        if position in covered_positions:
+            return None
+        covered_positions.add(position)
+        if position >= len(allowed_source_ids):
+            return None
+
+        invalid_ids = [
+            source_id
+            for source_id in cited_ids
+            if source_id < 1 or source_id > len(source_texts)
+        ]
+        owner_ids = set(allowed_source_ids[position])
+        if invalid_ids:
+            expected_logical_id = position + 1
+            if (
+                cited_ids != [expected_logical_id]
+                or expected_logical_id <= len(source_texts)
+            ):
+                return None
+            recovery_needed = True
+            invalid_attempts.append(
+                {
+                    "line_index": line_index,
+                    "claim": content,
+                    "operand_position": position,
+                    "raw_citation_ids": cited_ids,
+                    "invalid_source_ids": invalid_ids,
+                    "reason": "logical_operand_citation_out_of_range_after_physical_dedup",
+                }
+            )
+        elif not set(cited_ids).issubset(owner_ids):
+            return None
+
+        normalized_content, _compact_content, _content_spans = (
+            _comparison_compact_with_spans(content)
+        )
+        segment = normalized_content[int(occurrences[0]["end"]) :].strip(
+            " \t:：-–—|;；,，"
+        )
+        supporting_ids: list[int] = []
+        for source_id in allowed_source_ids[position]:
+            unit, _failure = _comparison_segment_support(
+                segment,
+                operands[position],
+                source_id,
+                source_texts[source_id - 1],
+            )
+            if unit is not None:
+                supporting_ids.append(source_id)
+        if not supporting_ids:
+            return None
+        if not invalid_ids and not set(cited_ids).issubset(set(supporting_ids)):
+            return None
+
+        canonical_prefix = CITATION_PATTERN.sub("", candidate).rstrip()
+        canonical_lines.append(
+            f"{canonical_prefix} "
+            + " ".join(f"[{source_id}]" for source_id in supporting_ids)
+        )
+
+    if not recovery_needed or covered_positions != set(range(len(operands))):
+        return None
+    if not source_by_number:
+        return None
+    return {
+        "canonical_text": "\n".join(canonical_lines),
+        "raw_citation_attempts": invalid_attempts,
+        "canonical_operand_source_ids": [
+            sorted(
+                {
+                    source_id
+                    for attempt in invalid_attempts
+                    if attempt["operand_position"] == position
+                    for source_id in allowed_source_ids[position]
+                }
+            )
+            for position in range(len(operands))
+        ],
+    }
+
+
+def build_comparison_fallback_answer(
+    query_text: str,
+    source_texts: Sequence[str],
+    *,
+    comparison_trace: Any,
+    source_metadata: Sequence[Any] | None = None,
+) -> str | None:
+    """Render one complete source-owned unit per comparison operand."""
+
+    del query_text  # The trace is the authoritative operand/evidence plan.
+    trace = _comparison_trace_payload(comparison_trace)
+    if trace is None or not source_texts:
+        return None
+    operands = [str(item).strip() for item in trace.get("operands") or ()]
+    operand_ids = [
+        [str(item) for item in ids]
+        for ids in trace.get("operand_evidence_ids") or ()
+    ]
+    if len(operands) < 2 or len(operands) != len(operand_ids):
+        return None
+    source_by_number, number_by_parent = _comparison_source_parent_map(
+        source_metadata,
+        len(source_texts),
+    )
+    lines: list[str] = []
+    for operand, parent_ids in zip(operands, operand_ids):
+        source_ids = sorted(
+            {
+                number_by_parent[parent_id]
+                for parent_id in parent_ids
+                if parent_id in number_by_parent
+            }
+        )
+        candidates: list[tuple[int, int, str]] = []
+        for source_id in source_ids:
+            for unit in _comparison_owned_units(
+                source_texts[source_id - 1],
+                operand,
+            ):
+                if not (12 <= len(unit) <= 320):
+                    continue
+                candidates.append((len(unit), source_id, unit))
+        if not candidates:
+            return None
+        _length, source_id, unit = min(candidates, key=lambda item: (item[0], item[1], item[2]))
+        if source_id not in source_by_number:
+            return None
+        lines.append(
+            f"- {operand}: {normalize_known_ocr_artifacts(unit)} [{source_id}]"
+        )
+    return "\n".join(lines)
 
 
 def validate_entity_list_grounded_claims(
@@ -623,6 +2983,7 @@ def _validation_source_units(text: str) -> list[str]:
         if line and (
             _STRUCTURAL_SOURCE_LINE_RE.match(line)
             or _EXPLICIT_TITLE_SOURCE_LINE_RE.match(raw_line)
+            or _DATA_BEARING_SOURCE_LINE_RE.match(line)
         ):
             units.append(line)
     # Topic extraction performs only deterministic heading normalization,
@@ -788,6 +3149,7 @@ def extract_summary_source_units(
         if _compact_claim_text(topic)
     }
     raw_candidates: list[str] = []
+    previous_block: tuple[str, bool] | None = None
     for block in re.split(r"\n\s*\n", text or ""):
         lines = [
             " ".join(raw_line.split())
@@ -796,14 +3158,27 @@ def extract_summary_source_units(
         ]
         if not lines:
             continue
-        raw_candidates.extend(lines)
         joined = " ".join(lines)
         line_keys = {_compact_claim_text(line) for line in lines}
+        # A layout-preserving parser may put a grammatical continuation in a
+        # separate paragraph.  The continuation is not safe as a standalone
+        # fallback bullet, but the adjacent source span is safe to consider as
+        # one verbatim unit.  This keeps the source-owned words intact and
+        # avoids inventing a bridge when the continuation is not present.
+        if (
+            previous_block is not None
+            and _SUMMARY_CONNECTOR_START_RE.match(joined)
+            and not previous_block[1]
+        ):
+            raw_candidates.append(f"{previous_block[0]} {joined}")
+        raw_candidates.extend(lines)
         # Do not fuse a standalone chapter heading into the following prose;
         # that recreates the heading-list behavior inside a longer bullet.
-        if not (line_keys & overview_keys):
+        is_overview_block = bool(line_keys & overview_keys)
+        if not is_overview_block:
             raw_candidates.append(joined)
             raw_candidates.extend(_SUMMARY_SENTENCE_BOUNDARY_RE.split(joined))
+        previous_block = (joined, is_overview_block)
 
     units: list[str] = []
     seen: set[str] = set()
@@ -1163,6 +3538,131 @@ def _trigrams(text: str) -> set[str]:
     return {compact[index:index + 3] for index in range(len(compact) - 2)}
 
 
+_FALLBACK_ARTICLE_PREFIX_RE = re.compile(
+    r"^\s*(?:ข้อ|section|article)\s*[0-9๐-๙ivxlcdm]+[.:]?\s*",
+    re.IGNORECASE,
+)
+
+
+def _fallback_unit_key(text: str) -> str:
+    """Collapse duplicate article/body renderings in one source."""
+
+    return _compact_claim_text(_FALLBACK_ARTICLE_PREFIX_RE.sub("", text or ""))
+
+
+_ENTITY_OVERVIEW_STATUS_RE = re.compile(
+    r"(?:สถานะ|status|approved|pending|rejected|active|inactive|owner|ผู้รับผิดชอบ)",
+    re.IGNORECASE,
+)
+_ENTITY_OVERVIEW_PROPERTY_RE = re.compile(
+    r"(?:window|delivery|target|effective|period|date|limit|support|"
+    r"กำหนด|ระยะเวลา|วันที่|วงเงิน|ผู้ประสานงาน|เจ้าของ)",
+    re.IGNORECASE,
+)
+
+
+def build_entity_overview_fallback_answer(
+    query_text: str,
+    source_texts: Sequence[str],
+    *,
+    max_lines: int = 3,
+) -> str | None:
+    """Select subject-owned evidence for an overview after raw refusal.
+
+    The selector requires a subject-bearing unit in the same source before it
+    can include follow-on status/property units. It never joins values across
+    sources or authors a sentence between selected units.
+    """
+
+    classification = classify_query(query_text)
+    subject = (classification.answer_subject or "").strip()
+    if not subject or not source_texts or max_lines <= 0:
+        return None
+    subject_clause = re.split(
+        r",|\band\s+(?:what|who)\b|และ\s*(?:อะไร|ใคร)",
+        subject,
+        maxsplit=1,
+        flags=re.IGNORECASE,
+    )[0].strip(" 	,;:")
+    subject_keys = [
+        _compact_claim_text(subject_clause),
+        _compact_claim_text(subject),
+    ]
+    proper_match = re.search(
+        r"\b[A-Z][A-Za-z0-9-]*(?:\s+[A-Z][A-Za-z0-9-]*){0,4}\b",
+        subject_clause,
+    )
+    if proper_match is not None:
+        subject_keys.insert(0, _compact_claim_text(proper_match.group(0)))
+    subject_keys = [key for key in dict.fromkeys(subject_keys) if key]
+    if not subject_keys:
+        return None
+
+    ranked: list[tuple[float, int, int, str]] = []
+    for source_index, source in enumerate(source_texts, start=1):
+        units = extract_entity_source_units(source, max_chars=420)
+        if not units:
+            continue
+        unit_scores: list[tuple[int, str, float]] = []
+        for unit_index, unit in enumerate(units):
+            unit_key = _compact_claim_text(unit)
+            if not unit_key:
+                continue
+            subject_overlap = max(
+                (
+                    1.0
+                    if key in unit_key
+                    else len(_character_ngrams(key) & _character_ngrams(unit_key))
+                    / max(1, len(_character_ngrams(key)))
+                )
+                for key in subject_keys
+            )
+            unit_scores.append((unit_index, unit, subject_overlap))
+        if not unit_scores or max(score for _, _, score in unit_scores) < 0.45:
+            continue
+        for unit_index, unit, subject_overlap in unit_scores:
+            if not _is_safe_fallback_unit(unit, max_chars=420):
+                continue
+            category_bonus = (
+                0.18
+                if _ENTITY_OVERVIEW_STATUS_RE.search(unit)
+                else 0.14
+                if _ENTITY_OVERVIEW_PROPERTY_RE.search(unit)
+                else 0.0
+            )
+            ranked.append(
+                (
+                    subject_overlap + category_bonus,
+                    source_index,
+                    unit_index,
+                    unit,
+                )
+            )
+    if not ranked:
+        return None
+    ranked.sort(key=lambda item: (-item[0], item[1], item[2], len(item[3])))
+    selected: list[tuple[int, str]] = []
+    seen: set[str] = set()
+    for _score, source_index, _unit_index, unit in ranked:
+        key = _fallback_unit_key(unit)
+        if not key or key in seen:
+            continue
+        selected.append((source_index, normalize_known_ocr_artifacts(unit)))
+        seen.add(key)
+        if len(selected) >= max_lines:
+            break
+    if not selected:
+        return None
+    heading = (
+        "ข้อมูลที่พบ:"
+        if re.search(r"[\u0e00-\u0e7f]", query_text)
+        else "Relevant evidence:"
+    )
+    return "\n".join(
+        [heading, *(f"- {unit} [{source_index}]" for source_index, unit in selected)]
+    )
+
+
 def build_extractive_fallback_answer(
     query_text: str,
     source_texts: List[str],
@@ -1171,6 +3671,8 @@ def build_extractive_fallback_answer(
     max_lines_per_source: int = 1,
     max_chars_per_line: int = 280,
     answer_spec: AnswerSpecification | None = None,
+    evidence_slot_plan: EvidenceSlotPlan | None = None,
+    source_metadata: Sequence[Any] | None = None,
 ) -> str | None:
     """Select concise, source-verbatim units when generation is rejected."""
 
@@ -1184,6 +3686,35 @@ def build_extractive_fallback_answer(
     # record result or fail closed.
     if is_record_answer_spec(resolved_spec):
         return None
+    if (
+        evidence_slot_plan is not None
+        and evidence_slot_plan.has_exclusion_constraint
+        and _ANSWERABILITY_EXCLUSION_QUERY_RE.search(query_text)
+    ):
+        return None
+    slot_owned_repair = _build_slot_owned_repair_answer(
+        source_texts,
+        source_metadata=source_metadata,
+        slot_plan=evidence_slot_plan,
+        max_lines=min(max_lines, 6),
+        max_chars_per_line=max_chars_per_line,
+    )
+    if slot_owned_repair is not None:
+        return slot_owned_repair
+    if evidence_slot_plan is not None and evidence_slot_plan.required_slots:
+        # An active obligation plan closes the arbitrary-prose recovery lane.
+        # The only exception is a dedicated structural renderer whose selected
+        # scope is independently backed by real slot bindings.
+        bound_slot_ids = _source_owned_slot_ids(
+            tuple(range(1, len(source_texts) + 1)),
+            source_metadata,
+        )
+        typed_structural_scope = (
+            intent is QueryIntent.DOCUMENT_OUTLINE
+            and set(evidence_slot_plan.required_slot_ids).issubset(bound_slot_ids)
+        )
+        if not typed_structural_scope:
+            return None
     if intent is QueryIntent.DOCUMENT_OUTLINE:
         return build_structural_summary_fallback_answer(
             query_text,
@@ -1192,6 +3723,10 @@ def build_extractive_fallback_answer(
     if intent is QueryIntent.DOCUMENT_SUMMARY:
         # Summary text is selected through the dedicated evidence-ID path.
         # Returning arbitrary paragraphs here would recreate the raw dump.
+        return None
+    if resolved_spec.operation.casefold() == "summarize":
+        # A summary cannot be repaired by selecting a newly ranked sentence.
+        # Supported model claims must pass the semantic claim path instead.
         return None
     if (
         intent in {QueryIntent.SECTION_LOOKUP, QueryIntent.COMPARISON}
@@ -1212,10 +3747,24 @@ def build_extractive_fallback_answer(
         and resolved_spec.operation.casefold() == "extract"
         and not is_record_answer_spec(resolved_spec)
     )
+    ordinary_semantic_mode = (
+        intent is QueryIntent.FACT_QA
+        and resolved_spec.operation.casefold() in {"explain", "analyze"}
+        and not is_record_answer_spec(resolved_spec)
+    )
+    query_focus_count = max(1, len(extract_query_focus_phrases(query_text)))
     if direct_fact_mode:
-        # A scalar fallback is one direct answer, not a diverse retrieval dump.
-        max_lines = 1
-        max_lines_per_source = 1
+        # A scalar fallback is concise, but a compound question may require
+        # more than one requested operand. Keep the recovery bounded to one
+        # source-owned unit; a complete compound answer must come from one
+        # unit or remain fail-closed rather than becoming a raw multi-line dump.
+        max_lines = min(max_lines, 1)
+        max_lines_per_source = min(max_lines_per_source, 1)
+    elif ordinary_semantic_mode:
+        # An ordinary semantic question needs one concise source-owned answer;
+        # returning a document-wide heading list would change its contract.
+        max_lines = min(max_lines, 1)
+        max_lines_per_source = min(max_lines_per_source, 1)
     candidates: list[tuple[float, int, int, str]] = []
     for source_index, source in enumerate(source_texts, start=1):
         source_units = [
@@ -1230,14 +3779,35 @@ def build_extractive_fallback_answer(
         ]
         seen_source_units: set[str] = set()
         for unit_index, unit in enumerate(source_units):
-            unit_key = _compact_claim_text(unit)
+            unit_key = _fallback_unit_key(unit)
             if not unit_key or unit_key in seen_source_units:
                 continue
             seen_source_units.add(unit_key)
             if not _is_safe_fallback_unit(unit, max_chars=max_chars_per_line):
                 continue
-            direct_relevance = direct_answer_relevance_score(query_text, unit)
+            direct_relevance = direct_answer_relevance_score(
+                query_text,
+                unit,
+                # Fallback is a promotion path after model rejection. Every
+                # bounded scalar focus must therefore be present in the same
+                # source-owned unit; incidental overlap is not sufficient.
+                require_all=True,
+            )
             if direct_fact_mode and direct_relevance < 0.60:
+                continue
+            if (
+                evidence_slot_plan is not None
+                and len(evidence_slot_plan.required_slots) > 1
+                and any(
+                    direct_answer_relevance_score(
+                        slot.request_text,
+                        unit,
+                        require_all=True,
+                    )
+                    < 0.60
+                    for slot in evidence_slot_plan.required_slots
+                )
+            ):
                 continue
             unit_grams = _trigrams(unit)
             overlap = len(query_grams & unit_grams)
@@ -1248,17 +3818,22 @@ def build_extractive_fallback_answer(
             )
             if identifier_match:
                 score += 10.0
-            if direct_fact_mode:
-                score = direct_relevance
             minimum_overlap = min(3, len(query_grams))
-            if direct_fact_mode or identifier_match or (
+            if direct_fact_mode or ordinary_semantic_mode:
+                if direct_relevance < 0.60:
+                    continue
+                score = direct_relevance
+            elif identifier_match or (
                 overlap >= minimum_overlap and score >= 0.18
             ):
+                candidates.append((score, source_index, unit_index, unit))
+                continue
+            if direct_fact_mode or ordinary_semantic_mode:
                 candidates.append((score, source_index, unit_index, unit))
     if not candidates:
         return None
 
-    candidates.sort(key=lambda item: (-item[0], item[1], item[2]))
+    candidates.sort(key=lambda item: (-item[0], len(item[3]), item[1], item[2]))
     # A positive Thai trigram overlap can come from a single common word such
     # as ``วัน`` or ``ระบบ``. Keep only candidates reasonably close to the
     # strongest source-owned unit so the fallback does not manufacture a
@@ -1278,7 +3853,7 @@ def build_extractive_fallback_answer(
     diversity_passes = (False,) if direct_fact_mode else (True, False)
     for diverse_only in diversity_passes:
         for _, source_index, unit_index, unit in candidates:
-            unit_key = _compact_claim_text(unit)
+            unit_key = _fallback_unit_key(unit)
             if not unit_key or unit_key in seen_units:
                 continue
             if diverse_only and source_index in seen_sources:
@@ -1304,11 +3879,642 @@ def build_extractive_fallback_answer(
     )
 
 
+def _build_slot_owned_repair_answer(
+    source_texts: Sequence[str],
+    *,
+    source_metadata: Sequence[Any] | None,
+    slot_plan: EvidenceSlotPlan | None,
+    max_lines: int,
+    max_chars_per_line: int,
+) -> str | None:
+    """Render one bounded exact source unit for every acquired required slot.
+
+    This is a repair path, not a second retrieval pass. A candidate source
+    must already carry the slot ID assigned during acquisition. Ambiguous
+    equal-scoring units with different numeric values fail closed.
+    """
+
+    if (
+        slot_plan is None
+        or slot_plan.overflowed
+        or not slot_plan.required_slots
+        or len(slot_plan.required_slots) > max_lines
+        or source_metadata is None
+        or len(source_metadata) != len(source_texts)
+        or slot_plan.operation.casefold() not in {"extract", "compare"}
+    ):
+        return None
+
+    selected_by_slot: list[tuple[Any, int, SlotEvidenceBinding]] = []
+    for slot in slot_plan.required_slots:
+        candidates: list[tuple[int, SlotEvidenceBinding]] = []
+        seen_units: set[str] = set()
+        for source_index, metadata in enumerate(source_metadata, start=1):
+            raw_bindings = _comparison_metadata_value(
+                metadata,
+                "slot_evidence_bindings",
+            ) or ()
+            for raw_binding in raw_bindings:
+                binding = _coerce_slot_binding(raw_binding)
+                if (
+                    binding is None
+                    or binding.slot_id != slot.slot_id
+                    or binding.binding_kind == "parent_chunk_compatibility"
+                    or (
+                        binding.source_index is not None
+                        and binding.source_index != source_index
+                    )
+                    or not binding.effective_surface
+                    or not _binding_surface_is_captured(
+                        binding,
+                        source_texts[source_index - 1],
+                    )
+                    or not _binding_satisfies_slot_invariants(
+                        slot,
+                        binding,
+                        source_context_text=_source_metadata_text(metadata),
+                    )
+                    or binding.source_unit_id in seen_units
+                ):
+                    continue
+                if len(binding.effective_surface) > max_chars_per_line:
+                    continue
+                seen_units.add(binding.source_unit_id)
+                candidates.append((source_index, binding))
+        candidates.sort(
+            key=lambda item: (
+                item[0],
+                item[1].start_offset is None,
+                item[1].start_offset
+                if item[1].start_offset is not None
+                else 10**9,
+                item[1].source_unit_id,
+            )
+        )
+        expected_count = _canonical_binding_expected_count(slot, slot_plan)
+        if expected_count is not None:
+            if len(candidates) < expected_count:
+                return None
+            candidates = candidates[:expected_count]
+        elif len(candidates) != 1:
+            return None
+        selected_by_slot.extend(
+            (slot, source_index, binding)
+            for source_index, binding in candidates
+        )
+
+    rendered: list[str] = []
+    seen_rendered: set[tuple[int, str]] = set()
+    active_subject: str | None = None
+    for slot, source_index, binding in selected_by_slot:
+        if slot_plan.operation.casefold() == "compare":
+            subject = " ".join(str(slot.subject or "").split()).strip()
+            if not subject:
+                return None
+            if subject != active_subject:
+                rendered.append(f"Topic: {subject}")
+                active_subject = subject
+        unit = normalize_known_ocr_artifacts(binding.effective_surface).strip()
+        key = (source_index, binding.source_unit_id)
+        if key in seen_rendered:
+            continue
+        seen_rendered.add(key)
+        rendered.append(f"- {unit} [{source_index}]")
+    return "\n".join(rendered) if seen_rendered else None
+
+
+@dataclass(frozen=True, slots=True)
+class _ScopeClaimPart:
+    line_index: int
+    part_index: int
+    text: str
+    raw_line: str
+    citations: tuple[int, ...]
+
+
+def _scope_line_parts(
+    raw_line: str,
+    *,
+    line_index: int,
+) -> tuple[str, tuple[_ScopeClaimPart, ...]]:
+    citation_free = CITATION_PATTERN.sub("", raw_line)
+    marker_match = re.match(
+        r"^(?P<marker>\s*(?:(?:#{1,6})\s+|[-*•·●▪◦]\s+))",
+        citation_free,
+    )
+    marker = marker_match.group("marker") if marker_match else ""
+    content = citation_free[len(marker):].strip()
+    if (
+        not content
+        or not any(character.isalnum() for character in content)
+        or (content.endswith((":", "：")) and len(content) <= 120)
+    ):
+        return marker, ()
+    parts = [
+        item.strip()
+        for item in _QUERY_SCOPE_SENTENCE_SPLIT_RE.split(content)
+        if item.strip()
+    ]
+    citations = tuple(extract_citations(raw_line))
+    return marker, tuple(
+        _ScopeClaimPart(
+            line_index=line_index,
+            part_index=part_index,
+            text=part,
+            raw_line=raw_line,
+            citations=citations,
+        )
+        for part_index, part in enumerate(parts)
+    )
+
+
+def _scope_claim_has_source_match(
+    claim: str,
+    citations: Sequence[int],
+    source_texts: Sequence[str],
+) -> bool:
+    return bool(_scope_matching_source_units(claim, citations, source_texts))
+
+
+def _scope_source_unit_is_document_chrome(
+    unit: str,
+    source_text: str,
+) -> bool:
+    normalized = " ".join(unit.split())
+    if _QUERY_SCOPE_PAGE_MARKER_RE.fullmatch(normalized):
+        return True
+    compact_unit = _compact_claim_text(normalized)
+    return bool(
+        compact_unit
+        and not _numeric_tokens(normalized)
+        and _QUERY_SCOPE_DOCUMENT_HEADING_RE.match(normalized)
+        and _compact_claim_text(source_text).count(compact_unit) >= 2
+    )
+
+
+def _scope_matching_source_units(
+    claim: str,
+    citations: Sequence[int],
+    source_texts: Sequence[str],
+    *,
+    query_text: str = "",
+) -> tuple[str, ...]:
+    claim_key = _compact_claim_text(claim)
+    if not claim_key or not citations:
+        return ()
+    matches: list[str] = []
+    for source_index in citations:
+        if source_index < 1 or source_index > len(source_texts):
+            return ()
+        units = _validation_source_units(source_texts[source_index - 1])
+        source_matches = [
+            unit
+            for unit in units
+            if unit.strip()
+            and not _scope_source_unit_is_document_chrome(
+                unit,
+                source_texts[source_index - 1],
+            )
+            and (
+                claim_key in _compact_claim_text(unit)
+                or _compact_claim_text(unit) in claim_key
+            )
+        ]
+        if not source_matches and query_text:
+            source_matches = [
+                unit
+                for unit in units
+                if unit.strip()
+                and not _scope_source_unit_is_document_chrome(
+                    unit,
+                    source_texts[source_index - 1],
+                )
+                and _semantic_unit_supports_claim_with_anchors(
+                    claim,
+                    unit,
+                    query_text=query_text,
+                )
+            ]
+        if not source_matches:
+            return ()
+        matches.extend(source_matches)
+    # Prefer the smallest source-owned units.  A parent paragraph can contain
+    # both the requested fact and an unrelated fact; its broader match must
+    # not hide that distinction when a line-level unit is available.
+    unique_matches = list(dict.fromkeys(matches))
+    minimal_matches = [
+        unit
+        for unit in unique_matches
+        if not any(
+            _compact_claim_text(other) != _compact_claim_text(unit)
+            and _compact_claim_text(other) in _compact_claim_text(unit)
+            for other in unique_matches
+        )
+    ]
+    return tuple(minimal_matches or unique_matches)
+
+
+_ENUMERATION_QUERY_RE = re.compile(
+    r"(?:แจกแจง|รายการทั้งหมด|ทุก(?:รายการ|คน|ระเบียน)?|"
+    r"\b(?:enumerate|list|every|each|all|records)\b)",
+    re.IGNORECASE,
+)
+_RECORD_ID_LINE_RE = re.compile(
+    r"(?im)^\s*record\s+id\s*:\s*(?P<id>[A-Za-z]{1,12}[\u00ad-]?\d+)"
+)
+_STATUS_VALUE_RE = re.compile(
+    r"(?im)^\s*status\s*:\s*(?P<value>[A-Za-z][A-Za-z0-9_-]*)"
+)
+
+
+def _enumerated_source_identifiers(
+    query_text: str,
+    source_texts: Sequence[str],
+) -> frozenset[str]:
+    """Return bounded record IDs required by an explicit filtered enumeration."""
+
+    if not query_text or not _ENUMERATION_QUERY_RE.search(query_text):
+        return frozenset()
+    query_key = _compact_claim_text(query_text)
+    identifiers: set[str] = set()
+    for source in source_texts:
+        starts = list(_RECORD_ID_LINE_RE.finditer(source or ""))
+        for ordinal, start in enumerate(starts):
+            end = starts[ordinal + 1].start() if ordinal + 1 < len(starts) else len(source)
+            block = source[start.start() : end]
+            status_match = _STATUS_VALUE_RE.search(block)
+            if status_match is None:
+                continue
+            status = status_match.group("value")
+            if _compact_claim_text(status) not in query_key:
+                continue
+            identifiers.update(extract_normalized_identifiers(start.group("id")))
+    return frozenset(identifiers)
+
+
+def _query_scope_relevance_score(
+    query_text: str,
+    candidate_text: str,
+    *,
+    require_all: bool,
+) -> float:
+    """Score bounded focus variants after ordinary direct-answer scoring.
+
+    Thai compounds such as ``ข้อยกเว้น`` may be answered by the source's
+    shorter form ``ยกเว้น``.  Only a small server-owned nominal-prefix set is
+    removed, and the result still requires grounded source-unit alignment;
+    this is not an open-ended synonym or language-model judge.
+    """
+
+    baseline = direct_answer_relevance_score(
+        query_text,
+        candidate_text,
+        require_all=require_all,
+    )
+    focuses = extract_query_focus_phrases(query_text)
+    candidate_key = _compact_claim_text(candidate_text)
+    if not focuses or not candidate_key:
+        return baseline
+
+    supported_scores: list[float] = []
+    for focus in focuses:
+        variants = [focus]
+        trimmed = re.sub(r"^(?:ข้อ|เรื่อง|ความ|การ)", "", focus).strip()
+        if trimmed and trimmed != focus:
+            variants.append(trimmed)
+        variant_scores: list[float] = []
+        for variant in variants:
+            variant_key = _compact_claim_text(variant)
+            if not variant_key:
+                continue
+            if variant_key in candidate_key:
+                variant_scores.append(1.0)
+                continue
+            grams = _character_ngrams(variant)
+            if grams:
+                variant_scores.append(
+                    len(grams.intersection(_character_ngrams(candidate_text)))
+                    / max(1, len(grams))
+                )
+        best_variant_score = max(variant_scores, default=0.0)
+        if best_variant_score >= 0.55:
+            supported_scores.append(best_variant_score)
+
+    if not supported_scores or (require_all and len(supported_scores) != len(focuses)):
+        return baseline
+    query_grams = _character_ngrams(query_text)
+    lexical_score = len(query_grams.intersection(_character_ngrams(candidate_text))) / max(
+        1,
+        len(query_grams),
+    )
+    bounded_variant_score = min(
+        1.0,
+        0.80 * (sum(supported_scores) / len(supported_scores))
+        + 0.20 * lexical_score,
+    )
+    return max(baseline, bounded_variant_score)
+
+
+def _scope_rebuild_line(
+    marker: str,
+    retained_parts: Sequence[str],
+    raw_line: str,
+) -> str:
+    content = " ".join(item.strip() for item in retained_parts if item.strip())
+    citation_suffix = " ".join(
+        f"[{match.group(1)}]" for match in CITATION_PATTERN.finditer(raw_line)
+    )
+    rebuilt = f"{marker}{content}".rstrip()
+    if citation_suffix:
+        rebuilt = f"{rebuilt} {citation_suffix}"
+    return rebuilt
+
+
+def _query_scope_guard_applies(
+    *,
+    intent: QueryIntent | None,
+    answer_contract: AnswerContract,
+    answer_spec: AnswerSpecification | None,
+    structural_selection: bool,
+) -> bool:
+    if structural_selection or intent not in {QueryIntent.FACT_QA, QueryIntent.FOLLOW_UP}:
+        return False
+    if answer_contract is not AnswerContract.DIRECT:
+        return False
+    if answer_spec is None or is_record_answer_spec(answer_spec):
+        return False
+    return answer_spec.operation.casefold() in {
+        "extract",
+        "show",
+        "list",
+        "direct_structure",
+    }
+
+
+def validate_query_scope_claims(
+    text: str,
+    source_texts: Sequence[str],
+    *,
+    query_text: str,
+    intent: QueryIntent | None,
+    answer_contract: AnswerContract,
+    answer_spec: AnswerSpecification | None,
+    structural_selection: bool = False,
+    grounded: bool | None = None,
+    citation_valid: bool | None = None,
+) -> QueryScopeValidation:
+    """Validate strict scalar claims against the requested answer focus.
+
+    Grounding is necessary but not sufficient here: each independently
+    removable claim must also directly address the canonical query focus and
+    remain source-owned.  Only complete sentence/line units are pruned; an
+    ambiguous or dependent unit fails closed so qualifiers are not silently
+    detached from the answer.
+    """
+
+    if not _query_scope_guard_applies(
+        intent=intent,
+        answer_contract=answer_contract,
+        answer_spec=answer_spec,
+        structural_selection=structural_selection,
+    ):
+        return QueryScopeValidation(
+            QueryScopeStatus.NOT_APPLICABLE,
+            text,
+            reason="contract_or_operation_not_strict_scalar",
+        )
+
+    focus_phrases = extract_query_focus_phrases(query_text)
+    if not focus_phrases:
+        return QueryScopeValidation(
+            QueryScopeStatus.NOT_APPLICABLE,
+            text,
+            reason="requested_focus_unavailable",
+        )
+
+    grounded = (
+        validate_extractively_grounded_claims(text, list(source_texts))
+        if grounded is None
+        else grounded
+    )
+    citation_valid = (
+        validate_citation_coverage(text, len(source_texts))
+        if citation_valid is None
+        else citation_valid
+    )
+    if not citation_valid:
+        return QueryScopeValidation(
+            QueryScopeStatus.REJECTED,
+            None,
+            reason="citation_scope_unknown",
+            focus_phrases=focus_phrases,
+        )
+    if not grounded:
+        return QueryScopeValidation(
+            QueryScopeStatus.REJECTED,
+            None,
+            reason="claim_grounding_unknown",
+            focus_phrases=focus_phrases,
+        )
+
+    lines = text.splitlines()
+    parsed_lines: dict[int, tuple[str, tuple[_ScopeClaimPart, ...]]] = {}
+    parts: list[_ScopeClaimPart] = []
+    for line_index, raw_line in enumerate(lines):
+        parsed = _scope_line_parts(raw_line, line_index=line_index)
+        parsed_lines[line_index] = parsed
+        parts.extend(parsed[1])
+    if not parts:
+        return QueryScopeValidation(
+            QueryScopeStatus.REJECTED,
+            None,
+            reason="no_claim_units",
+            focus_phrases=focus_phrases,
+        )
+
+    labels: dict[tuple[int, int], str] = {}
+    decisions: list[dict[str, object]] = []
+    for part in parts:
+        relevance = _query_scope_relevance_score(
+            query_text,
+            part.text,
+            require_all=False,
+        )
+        matching_units = _scope_matching_source_units(
+            part.text,
+            part.citations,
+            source_texts,
+            query_text=query_text,
+        )
+        evidence_owned = bool(matching_units)
+        matching_unit_scores = [
+            _query_scope_relevance_score(
+                query_text,
+                unit,
+                require_all=False,
+            )
+            for unit in matching_units
+        ]
+        mixed_scope_evidence = bool(
+            matching_unit_scores
+            and max(matching_unit_scores) >= _QUERY_SCOPE_RELEVANCE_THRESHOLD
+            and min(matching_unit_scores) <= _QUERY_SCOPE_UNCERTAIN_FLOOR
+        )
+        if not evidence_owned:
+            label = "ambiguous"
+            reason = "claim_source_alignment_unknown"
+        elif mixed_scope_evidence:
+            label = "ambiguous"
+            reason = "claim_spans_mixed_scope_evidence"
+        elif relevance >= _QUERY_SCOPE_RELEVANCE_THRESHOLD:
+            label = "in_scope"
+            reason = "requested_focus_supported"
+        elif relevance <= _QUERY_SCOPE_UNCERTAIN_FLOOR:
+            label = "out_of_scope"
+            reason = "grounded_claim_does_not_address_requested_focus"
+        else:
+            label = "ambiguous"
+            reason = "bounded_relevance_is_uncertain"
+        labels[(part.line_index, part.part_index)] = label
+        decisions.append(
+            {
+                "line_index": part.line_index,
+                "part_index": part.part_index,
+                "claim": part.text,
+                "status": label,
+                "reason": reason,
+                "relevance_score": round(relevance, 6),
+                "evidence_owned": evidence_owned,
+                "evidence_unit_scores": [
+                    round(score, 6) for score in matching_unit_scores
+                ],
+            }
+        )
+
+    retained_parts = [
+        part for part in parts if labels[(part.line_index, part.part_index)] == "in_scope"
+    ]
+    removed_parts = [
+        part for part in parts if labels[(part.line_index, part.part_index)] == "out_of_scope"
+    ]
+    ambiguous_parts = [
+        part for part in parts if labels[(part.line_index, part.part_index)] == "ambiguous"
+    ]
+    retained_claims = tuple(part.text for part in retained_parts)
+    removed_claims = tuple(part.text for part in removed_parts)
+    if ambiguous_parts:
+        return QueryScopeValidation(
+            QueryScopeStatus.REJECTED,
+            None,
+            reason="ambiguous_claim_scope",
+            focus_phrases=focus_phrases,
+            retained_claims=retained_claims,
+            removed_claims=removed_claims,
+            claim_decisions=tuple(decisions),
+        )
+    if not removed_parts:
+        return QueryScopeValidation(
+            QueryScopeStatus.IN_SCOPE,
+            text,
+            reason="all_grounded_claims_address_requested_focus",
+            focus_phrases=focus_phrases,
+            retained_claims=retained_claims,
+            claim_decisions=tuple(decisions),
+        )
+    if not retained_parts:
+        return QueryScopeValidation(
+            QueryScopeStatus.REJECTED,
+            None,
+            reason="all_claims_out_of_scope",
+            focus_phrases=focus_phrases,
+            removed_claims=removed_claims,
+            claim_decisions=tuple(decisions),
+        )
+
+    part_positions = {id(part): position for position, part in enumerate(parts)}
+    for part in removed_parts:
+        position = part_positions[id(part)]
+        previous = parts[position - 1] if position > 0 else None
+        following = parts[position + 1] if position + 1 < len(parts) else None
+        if (
+            _QUERY_SCOPE_DEPENDENT_START_RE.search(part.text)
+            or (
+                previous is not None
+                and labels[(previous.line_index, previous.part_index)] == "in_scope"
+                and _QUERY_SCOPE_DEPENDENT_END_RE.search(previous.text)
+            )
+            or (
+                following is not None
+                and labels[(following.line_index, following.part_index)] == "in_scope"
+                and _QUERY_SCOPE_DEPENDENT_START_RE.search(following.text)
+            )
+        ):
+            return QueryScopeValidation(
+                QueryScopeStatus.REJECTED,
+                None,
+                reason="pruning_would_break_claim_dependency",
+                focus_phrases=focus_phrases,
+                retained_claims=retained_claims,
+                removed_claims=removed_claims,
+                claim_decisions=tuple(decisions),
+            )
+
+    rebuilt_lines: list[str] = []
+    for line_index, raw_line in enumerate(lines):
+        marker, line_parts = parsed_lines[line_index]
+        if not line_parts:
+            rebuilt_lines.append(raw_line)
+            continue
+        kept_line_parts = [
+            part.text
+            for part in line_parts
+            if labels[(part.line_index, part.part_index)] == "in_scope"
+        ]
+        if not kept_line_parts:
+            continue
+        if len(kept_line_parts) == len(line_parts):
+            rebuilt_lines.append(raw_line)
+        else:
+            rebuilt_lines.append(
+                _scope_rebuild_line(marker, kept_line_parts, raw_line)
+            )
+    candidate = "\n".join(rebuilt_lines).strip()
+    if (
+        not candidate
+        or not validate_citation_coverage(candidate, len(source_texts))
+        or not validate_extractively_grounded_claims(candidate, list(source_texts))
+        or _query_scope_relevance_score(
+            query_text,
+            candidate,
+            require_all=True,
+        ) < _QUERY_SCOPE_RELEVANCE_THRESHOLD
+    ):
+        return QueryScopeValidation(
+            QueryScopeStatus.REJECTED,
+            None,
+            reason="pruned_answer_does_not_cover_requested_focus",
+            focus_phrases=focus_phrases,
+            retained_claims=retained_claims,
+            removed_claims=removed_claims,
+            claim_decisions=tuple(decisions),
+        )
+    return QueryScopeValidation(
+        QueryScopeStatus.PRUNED,
+        candidate,
+        reason="clearly_out_of_scope_grounded_claims_removed",
+        focus_phrases=focus_phrases,
+        retained_claims=retained_claims,
+        removed_claims=removed_claims,
+        claim_decisions=tuple(decisions),
+    )
+
+
 def _quality_source_texts(
     answer: str,
     source_texts: Sequence[str],
     *,
     whole_scope: bool,
+    source_metadata: Sequence[Any] | None = None,
 ) -> list[str]:
     if whole_scope:
         return list(source_texts)
@@ -1317,7 +4523,32 @@ def _quality_source_texts(
         for index in extract_citations(answer)
         if 1 <= index <= len(source_texts)
     )
-    selected = [source_texts[index - 1] for index in cited]
+    selected: list[str] = []
+    for index in cited:
+        source = source_texts[index - 1]
+        metadata = (
+            source_metadata[index - 1]
+            if source_metadata is not None and index <= len(source_metadata)
+            else None
+        )
+        matched_children = (
+            metadata.get("matched_children")
+            if isinstance(metadata, dict)
+            else getattr(metadata, "matched_children", None)
+        )
+        child_texts = [
+            str(
+                child.get("text")
+                if isinstance(child, dict)
+                else getattr(child, "text", "")
+            ).strip()
+            for child in (matched_children or ())
+        ]
+        child_texts = [text for text in child_texts if text]
+        # Retrieved child chunks are the narrowest server-owned evidence scope
+        # available at finalization. If provenance is absent, retain the parent
+        # fallback rather than guessing or selecting an arbitrary clean span.
+        selected.extend(child_texts or [source])
     return selected or list(source_texts)
 
 
@@ -1385,6 +4616,3555 @@ def _coerce_answer_contract(
     return AnswerContract.DIRECT
 
 
+_ANSWERABILITY_EXCLUSION_QUERY_RE = re.compile(
+    r"(?:หรือไม่|ไหม|\b(?:whether|can|could|is|are|does|do)\b)",
+    re.IGNORECASE,
+)
+_ANSWERABILITY_LIMIT_RESPONSE_RE = re.compile(
+    r"(?:ไม่(?:สามารถ)?(?:ตัดสิน|ระบุ|ยืนยัน|ทราบ)|"
+    r"ต้อง(?:ใช้|ทราบ|มี)|ข้อมูลไม่เพียงพอ|"
+    r"\b(?:cannot|can't|unable|insufficient|need(?:s|ed)?|"
+    r"require(?:s|d)?|must)\b)",
+    re.IGNORECASE,
+)
+
+
+def _preserves_excluded_basis_contract(
+    text: str,
+    query_text: str,
+    slot_plan: EvidenceSlotPlan | None,
+) -> bool:
+    """Prevent a conclusion when the user excludes its decision basis."""
+
+    if (
+        slot_plan is None
+        or not slot_plan.has_exclusion_constraint
+        or not _ANSWERABILITY_EXCLUSION_QUERY_RE.search(query_text)
+        or slot_plan.operation == "compare"
+    ):
+        return True
+    # A safe answer may state that the omitted basis is required or that the
+    # conclusion cannot be established. It may not silently infer a positive
+    # or negative result from the excluded condition.
+    return bool(_ANSWERABILITY_LIMIT_RESPONSE_RE.search(text))
+
+
+_NON_DIMENSION_SLOT_PROPERTIES = {
+    "analyze",
+    "comparison",
+    "explain",
+    "extract",
+    "operand_description",
+    "summarize",
+}
+# A small, domain-neutral surface map is needed when a claim uses the
+# ordinary noun for a quantitative property rather than repeating the exact
+# wording from the question.  This does not establish support by itself:
+# source ownership, validated spans, and the slot invariants are still
+# required by the caller.
+_SLOT_PROPERTY_SURFACE_SYNONYMS = {
+    "weight": frozenset({"weight", "mass", "lift"}),
+}
+_RECORD_IDENTITY_SLOT_PROPERTIES = {
+    "name",
+    "item",
+    "product",
+    "course",
+    "project",
+    "event",
+    "company",
+}
+_EXPLICIT_PARTIAL_NOTICE_RE = re.compile(
+    r"^(?:สถานะ|status)\s*:\s*partial\b",
+    re.IGNORECASE,
+)
+_SCOPED_CLAIM_HEADING_RE = re.compile(
+    r"^(?:หัวข้อ|topic|subject)\s*[:：]\s*(?P<subject>.+?)\s*$",
+    re.IGNORECASE,
+)
+_COMPOUND_RECORD_FIELD_SEPARATOR_RE = re.compile(r"\s(?:—|–|\|)\s")
+
+
+def _source_owned_slot_ids(
+    source_indices: Sequence[int],
+    source_metadata: Sequence[Any] | None,
+) -> set[str]:
+    owned: set[str] = set()
+    if source_metadata is None:
+        return owned
+    for index in source_indices:
+        if index < 1 or index > len(source_metadata):
+            continue
+        metadata = source_metadata[index - 1]
+        raw_bindings = _comparison_metadata_value(
+            metadata,
+            "slot_evidence_bindings",
+        ) or ()
+        binding_values = (
+            raw_bindings
+            if isinstance(raw_bindings, (list, tuple, set, frozenset))
+            else ()
+        )
+        binding_ids = {
+            binding.slot_id
+            for raw_binding in binding_values
+            for binding in (
+                (_coerce_slot_binding(raw_binding),)
+                if _coerce_slot_binding(raw_binding) is not None
+                else ()
+            )
+            if binding.slot_id
+        }
+        if binding_ids:
+            owned.update(binding_ids)
+    return owned
+
+
+def _binding_slot_ids_for_claim(
+    source_indices: Sequence[int],
+    source_metadata: Sequence[Any] | None,
+    claim_text: str,
+    supporting_spans: Sequence[str],
+) -> set[str]:
+    matched: set[str] = set()
+    claim_key = _compact_claim_text(claim_text)
+    span_keys = {
+        _compact_claim_text(span)
+        for span in supporting_spans
+        if _compact_claim_text(span)
+    }
+    if source_metadata is None:
+        return matched
+    for index in source_indices:
+        if index < 1 or index > len(source_metadata):
+            continue
+        metadata = source_metadata[index - 1]
+        raw_bindings = _comparison_metadata_value(
+            metadata,
+            "slot_evidence_bindings",
+        ) or ()
+        for raw_binding in raw_bindings:
+            binding = _coerce_slot_binding(raw_binding)
+            if binding is None or not binding.slot_id:
+                continue
+            surface_key = _compact_claim_text(binding.effective_surface)
+            if not surface_key:
+                continue
+            if (
+                surface_key in claim_key
+                or claim_key in surface_key
+                or any(
+                    surface_key in span_key or span_key in surface_key
+                    for span_key in span_keys
+                )
+            ):
+                matched.add(binding.slot_id)
+    return matched
+
+
+def _slot_claim_matches(
+    slot: Any,
+    claim_text: str,
+    *,
+    candidate_count: int,
+    subject_ownership_proven: bool = False,
+) -> bool:
+    """Map one already-validated claim to only the requirements it states."""
+
+    claim_key = _compact_claim_text(claim_text)
+    subject_key = _compact_claim_text(slot.subject or "")
+    if subject_key and subject_key in claim_key:
+        subject_matches = True
+    else:
+        subject_matches = not subject_key or subject_ownership_proven
+
+    property_name = str(slot.property or "").strip()
+    property_key = _compact_claim_text(property_name.replace("_", " "))
+    if property_name.casefold() in {
+        "count",
+        "date",
+        "duration",
+        "number",
+        "quantity",
+        "time",
+    } and source_surface_matches_value_types(slot, claim_text):
+        # Typed scalar obligations are expressed by their value surface, not
+        # necessarily by repeating the planner's internal property label
+        # (for example, "18 months" need not contain the word "duration").
+        # This maps only a claim whose support was established elsewhere; it
+        # does not create evidence ownership from datatype similarity.
+        return subject_matches
+    if property_name.casefold() in _NON_DIMENSION_SLOT_PROPERTIES:
+        if subject_key and subject_key in claim_key:
+            return True
+        if subject_ownership_proven:
+            return True
+        return False
+    if property_name.casefold() == "answer":
+        return bool(subject_matches and subject_key and subject_key in claim_key)
+    if not property_key:
+        return bool(subject_matches and subject_key and subject_key in claim_key)
+    if property_key in claim_key:
+        return subject_matches or not subject_key
+    property_tokens = _semantic_latin_tokens(property_name.replace("_", " "))
+    claim_tokens = _semantic_latin_tokens(claim_text)
+    # A generic component of a compound property is not enough to assign a
+    # claim.  ``archival period`` must not satisfy ``retention period`` just
+    # because both contain ``period``; the property-specific anchor must also
+    # survive.  This keeps separable supported over-answer claims unassigned
+    # so the canonical monotonic-pruning path can remove them safely.
+    generic_property_tokens = {
+        "period",
+        "time",
+        "date",
+        "number",
+        "count",
+        "value",
+    }
+    meaningful_property_tokens = property_tokens - generic_property_tokens
+    property_match_tokens = property_tokens
+    if meaningful_property_tokens and not meaningful_property_tokens.intersection(
+        claim_tokens
+    ):
+        synonym_tokens = _SLOT_PROPERTY_SURFACE_SYNONYMS.get(
+            property_name.casefold(),
+            frozenset(),
+        )
+        if not synonym_tokens.intersection(claim_tokens):
+            # Continue to the request-surface check below.  Non-Latin field
+            # labels (for example a Thai record label) are not represented by
+            # the Latin token extractor, but an explicit request label is
+            # still a valid claim-local property anchor.
+            pass
+        else:
+            return subject_matches or subject_ownership_proven
+        # Do not let a generic component (such as ``period``) re-assign the
+        # claim after the compound property's meaningful anchor was absent.
+        property_match_tokens = set()
+    if property_match_tokens and property_match_tokens.intersection(claim_tokens):
+        return subject_matches or not subject_key
+    request_text = str(slot.request_text or "")
+    if request_text != property_name and len(request_text) <= 120:
+        request_key = _compact_claim_text(request_text)
+        if request_key and request_key in claim_key:
+            return subject_matches or not subject_key
+    return False
+
+
+def _legacy_claim_mentions_slot_request(slot: Any, claim_text: str) -> bool:
+    """Conservative compatibility mapping for metadata-free old traces.
+
+    This is deliberately lexical and claim-local. It is not used by live
+    source-owned metadata paths and cannot establish evidence ownership; it
+    only keeps old traces from losing their previously validated scalar slot.
+    """
+
+    claim_key = _compact_claim_text(claim_text)
+    subject_key = _compact_claim_text(getattr(slot, "subject", None) or "")
+    if subject_key and subject_key in claim_key:
+        return True
+    request_text = str(getattr(slot, "request_text", "") or "")
+    # Question grammar is not answer requiredness.  In particular, treating
+    # ``what`` as a required content token made an exact scalar answer such as
+    # ``Revenue is 10 billion`` fail the metadata-free compatibility lane.
+    # Keep this matcher claim-local and bounded; it never establishes live
+    # ownership or replaces an authoritative binding.
+    request_text = re.sub(
+        r"\b(?:what|which|who|when|where|why|how)\b|"
+        r"อะไร|ใคร|ไหน|เมื่อไร|เมื่อไหร่|อย่างไร|ทำไม|กี่|เท่าไร|เท่าไหร่|ใด",
+        " ",
+        request_text,
+        flags=re.IGNORECASE,
+    )
+    request_tokens = {
+        token.casefold()
+        for token in _SYNTHESIS_LATIN_TOKEN_RE.findall(request_text)
+        if token.casefold() not in _SEMANTIC_LATIN_STOPWORDS
+    }
+    claim_forms = _semantic_latin_tokens(claim_text)
+    matched_tokens = sum(
+        1
+        for token in request_tokens
+        if _latin_token_forms(token).intersection(claim_forms)
+    )
+    required_matches = 1 if len(request_tokens) <= 1 else 2
+    if matched_tokens >= required_matches:
+        return True
+
+    # Thai answer text is not whitespace-tokenized.  Use a bounded overlap of
+    # meaningful source/query characters only as a claim-to-slot mapper after
+    # the existing exact/semantic validator has proved the claim.  This is not
+    # a relevance score and cannot establish support on its own.
+    request_thai = "".join(re.findall(r"[\u0e00-\u0e7f]", request_text))
+    claim_thai = "".join(re.findall(r"[\u0e00-\u0e7f]", claim_text))
+    if request_thai and claim_thai:
+        ngram_size = 4
+        request_ngrams = {
+            request_thai[index:index + ngram_size]
+            for index in range(len(request_thai) - ngram_size + 1)
+        }
+        claim_ngrams = {
+            claim_thai[index:index + ngram_size]
+            for index in range(len(claim_thai) - ngram_size + 1)
+        }
+        if len(request_ngrams.intersection(claim_ngrams)) >= 2:
+            return True
+    return False
+
+
+def _legacy_claim_request_overlap(slot: Any, claim_text: str) -> float:
+    """Return bounded claim/request overlap for legacy slot disambiguation.
+
+    This score is only used after an existing semantic/exact validator has
+    proved the claim and only to choose between multiple legacy obligations.
+    It is not a support, retrieval, or requiredness decision.
+    """
+
+    request_text = re.sub(
+        r"\b(?:what|which|who|when|where|why|how)\b|"
+        r"อะไร|ใคร|ไหน|เมื่อไร|เมื่อไหร่|อย่างไร|ทำไม|กี่|เท่าไร|เท่าไหร่|ใด",
+        " ",
+        str(getattr(slot, "request_text", "") or ""),
+        flags=re.IGNORECASE,
+    )
+    request_key = _compact_claim_text(request_text)
+    claim_key = _compact_claim_text(claim_text)
+    if not request_key or not claim_key:
+        return 0.0
+    return SequenceMatcher(
+        None,
+        request_key,
+        claim_key,
+        autojunk=False,
+    ).ratio()
+
+
+def _metadata_int(item: Any, *names: str) -> int | None:
+    for name in names:
+        value = _comparison_metadata_value(item, name)
+        try:
+            if value is not None:
+                return int(value)
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def _claim_evidence_edges(
+    source_indices: Sequence[int],
+    source_texts: Sequence[str],
+    source_metadata: Sequence[Any] | None,
+    supporting_spans: Sequence[str],
+    *,
+    support_reason: str,
+) -> tuple[EvidenceEdge, ...]:
+    edges: list[EvidenceEdge] = []
+    for index in source_indices:
+        if index < 1 or index > len(source_texts):
+            continue
+        source = source_texts[index - 1]
+        source_key = _compact_claim_text(source)
+        owned_spans = tuple(
+            span
+            for span in supporting_spans
+            if _compact_claim_text(span)
+            and (
+                _compact_claim_text(span) in source_key
+                or all(
+                    _compact_claim_text(part) in source_key
+                    for part in span.splitlines()
+                    if _compact_claim_text(part)
+                )
+            )
+        )
+        if not owned_spans:
+            continue
+        metadata = (
+            source_metadata[index - 1]
+            if source_metadata is not None and index <= len(source_metadata)
+            else None
+        )
+        raw_bindings = _comparison_metadata_value(
+            metadata,
+            "slot_evidence_bindings",
+        ) or ()
+        bindings = tuple(
+            binding
+            for raw_binding in raw_bindings
+            for binding in (
+                (_coerce_slot_binding(raw_binding),)
+                if _coerce_slot_binding(raw_binding) is not None
+                else ()
+            )
+            if binding.source_index is None or binding.source_index == index
+        )
+        if bindings:
+            matched_bindings = tuple(
+                binding
+                for binding in bindings
+                if _compact_claim_text(binding.effective_surface)
+                and (
+                    _compact_claim_text(binding.effective_surface) in source_key
+                    and (
+                        _compact_claim_text(binding.effective_surface) in
+                        _compact_claim_text(" ".join(owned_spans))
+                        or _compact_claim_text(" ".join(owned_spans)) in
+                        _compact_claim_text(binding.effective_surface)
+                    )
+                )
+            )
+            if not matched_bindings and len(bindings) == 1:
+                matched_bindings = bindings
+            for binding in matched_bindings:
+                edges.append(
+                    edge_from_slot_binding(
+                        binding,
+                        source_index=index,
+                        support_reason=support_reason,
+                    )
+                )
+            continue
+        evidence_id = (
+            _comparison_metadata_value(metadata, "id")
+            or _comparison_metadata_value(metadata, "parent_id")
+            or f"source:{index}"
+        )
+        for span_ordinal, span in enumerate(owned_spans, start=1):
+            edges.append(
+                EvidenceEdge(
+                    evidence_id=str(evidence_id),
+                    source_index=index,
+                    source_text=span,
+                    document_id=(
+                        str(value)
+                        if (value := _comparison_metadata_value(metadata, "document_id"))
+                        is not None
+                        else None
+                    ),
+                    parent_id=(
+                        str(value)
+                        if (value := _comparison_metadata_value(metadata, "parent_id"))
+                        is not None
+                        else None
+                    ),
+                    source_unit_id=(
+                        str(value)
+                        if (value := _comparison_metadata_value(metadata, "source_unit_id"))
+                        is not None
+                        else f"source:{index}:unit:{span_ordinal}"
+                    ),
+                    page_start=_metadata_int(metadata, "page_start", "page_number", "page"),
+                    page_end=_metadata_int(metadata, "page_end", "page_number", "page"),
+                    row_id=(
+                        str(value)
+                        if (value := _comparison_metadata_value(metadata, "row_id"))
+                        is not None
+                        else None
+                    ),
+                    record_id=(
+                        str(value)
+                        if (value := _comparison_metadata_value(metadata, "record_id"))
+                        is not None
+                        else None
+                    ),
+                    entity_key=(
+                        str(value)
+                        if (value := _comparison_metadata_value(metadata, "entity_key"))
+                        is not None
+                        else None
+                    ),
+                    support_reason=support_reason,
+                )
+            )
+    return tuple(edges)
+
+
+def _citation_owned_answer_context(
+    text: str,
+    source_indices: Sequence[int],
+) -> str:
+    owned = set(source_indices)
+    return "\n".join(
+        CITATION_PATTERN.sub("", line).strip(" \t#*-•·●▪◦")
+        for line in text.splitlines()
+        if owned.intersection(extract_citations(line))
+        and CITATION_PATTERN.sub("", line).strip(" \t#*-•·●▪◦")
+    )
+
+
+def _coerce_canonical_draft(
+    draft: CanonicalAnswerDraft | Mapping[str, Any] | None,
+) -> CanonicalAnswerDraft | None:
+    if draft is None:
+        return None
+    if isinstance(draft, CanonicalAnswerDraft):
+        return draft
+    if isinstance(draft, Mapping):
+        return CanonicalAnswerDraft.from_dict(draft)
+    return None
+
+
+def _canonical_draft_edge_valid(
+    edge: EvidenceEdge,
+    source_texts: Sequence[str],
+    source_metadata: Sequence[Any] | None,
+) -> bool:
+    if not edge.source_text or not 1 <= edge.source_index <= len(source_texts):
+        return False
+    source_key = _compact_claim_text(
+        normalize_known_ocr_artifacts(source_texts[edge.source_index - 1])
+    )
+    normalized_edge_source = edge.normalized_source_text or edge.source_text
+    derived_edge_source = _compact_claim_text(
+        normalize_known_ocr_artifacts(edge.source_text)
+    )
+    normalized_edge_key = _compact_claim_text(
+        normalize_known_ocr_artifacts(normalized_edge_source)
+    )
+    if not normalized_edge_key or normalized_edge_key != derived_edge_source:
+        return False
+    quote_key = _compact_claim_text(
+        normalize_known_ocr_artifacts(normalized_edge_source)
+    )
+    if not quote_key or quote_key not in source_key:
+        return False
+    if edge.record_id and _compact_claim_text(str(edge.record_id)) not in source_key:
+        return False
+    # ``row_id`` is a server-owned structural identity.  Table/form parsers
+    # often derive it from source order (for example ``parent:row:2``), so it
+    # is not expected to occur as literal text in the captured document.  The
+    # authoritative binding check below validates that identity against the
+    # captured binding; requiring lexical presence here incorrectly rejects
+    # otherwise valid source-owned table claims.
+    if source_metadata is None or edge.source_index > len(source_metadata):
+        return edge.evidence_id.startswith("source:")
+    metadata = source_metadata[edge.source_index - 1]
+    metadata_ids = {
+        str(value)
+        for value in (
+            _comparison_metadata_value(metadata, "id"),
+            _comparison_metadata_value(metadata, "parent_id"),
+        )
+        if value is not None and str(value).strip()
+    }
+    if (
+        metadata_ids
+        and edge.evidence_id not in metadata_ids
+        and not edge.evidence_id.startswith("source:")
+    ):
+        return False
+    edge_document = str(edge.document_id).strip() if edge.document_id else ""
+    metadata_document = _comparison_metadata_value(metadata, "document_id")
+    if (
+        edge_document
+        and metadata_document is not None
+        and edge_document != str(metadata_document)
+    ):
+        return False
+    for edge_value_name in ("row_id", "record_id", "entity_key"):
+        edge_value = _comparison_metadata_value(edge, edge_value_name)
+        metadata_value = _comparison_metadata_value(metadata, edge_value_name)
+        if (
+            edge_value is not None
+            and metadata_value is not None
+            and str(edge_value) != str(metadata_value)
+        ):
+            return False
+    metadata_source_unit = _comparison_metadata_value(metadata, "source_unit_id")
+    if (
+        metadata_source_unit is not None
+        and edge.source_unit_id is not None
+        and str(metadata_source_unit) != str(edge.source_unit_id)
+    ):
+        return False
+    return True
+
+
+_AUTHORITATIVE_DRAFT_MODES = frozenset(
+    {
+        "obligation_owned_source_unit",
+        "structured_validation",
+        "server_validated_ordinary_semantic",
+        "server_validated_structural_synthesis",
+        "entity_catalog_selection",
+        "summary_catalog_selection",
+        "structural_catalog_selection",
+    }
+)
+_BINDING_REQUIRED_DRAFT_MODES = frozenset(
+    {
+        "obligation_owned_source_unit",
+        "entity_catalog_selection",
+        "summary_catalog_selection",
+        "structural_catalog_selection",
+    }
+)
+_TYPED_EDGE_SUPPORT_REASONS = frozenset(
+    {
+        "structured_field_validation",
+        "validated_record_unit",
+        "server_validated_structural_synthesis",
+    }
+)
+
+
+def _canonical_authoritative_bindings(
+    slot_plan: EvidenceSlotPlan,
+    source_metadata: Sequence[Any] | None,
+    *,
+    source_index: int,
+    slot_id: str,
+) -> tuple[SlotEvidenceBinding, ...]:
+    values: list[SlotEvidenceBinding] = []
+    for metadata in (source_metadata or ()):
+        raw_bindings = _comparison_metadata_value(
+            metadata,
+            "slot_evidence_bindings",
+        ) or ()
+        for raw_binding in raw_bindings:
+            binding = _coerce_slot_binding(raw_binding)
+            if (
+                binding is not None
+                and binding.slot_id == slot_id
+                and binding.binding_kind != "parent_chunk_compatibility"
+                and (
+                    binding.source_index is None
+                    or binding.source_index == source_index
+                )
+            ):
+                values.append(binding)
+    for binding in slot_plan.slot_evidence_bindings:
+        if (
+            binding.slot_id == slot_id
+            and binding.binding_kind != "parent_chunk_compatibility"
+            and (
+                binding.source_index is None
+                or binding.source_index == source_index
+            )
+        ):
+            values.append(binding)
+    return tuple(values)
+
+
+def _canonical_edge_matches_binding(
+    edge: EvidenceEdge,
+    binding: SlotEvidenceBinding,
+    *,
+    source_index: int,
+    source_texts: Sequence[str],
+) -> bool:
+    if (
+        binding.source_index is not None
+        and binding.source_index != source_index
+    ):
+        return False
+    for name in (
+        "evidence_id",
+        "source_unit_id",
+        "document_id",
+        "parent_id",
+        "row_id",
+        "record_id",
+        "entity_key",
+        "structural_scope_surface",
+    ):
+        if getattr(edge, name, None) != getattr(binding, name, None):
+            return False
+    if not _binding_surface_is_captured(
+        binding,
+        source_texts[source_index - 1],
+    ):
+        return False
+    edge_key = _compact_claim_text(
+        normalize_known_ocr_artifacts(edge.source_text)
+    )
+    binding_keys = {
+        _compact_claim_text(normalize_known_ocr_artifacts(value))
+        for value in (
+            binding.raw_surface,
+            binding.normalized_surface,
+            binding.display_surface,
+            binding.effective_surface,
+        )
+        if value
+    }
+    return bool(edge_key and edge_key in binding_keys)
+
+
+def _canonical_typed_edge_proves_slot(
+    slot: Any,
+    edge: EvidenceEdge,
+    source_texts: Sequence[str],
+    source_metadata: Sequence[Any] | None = None,
+) -> bool:
+    if (
+        edge.support_reason not in _TYPED_EDGE_SUPPORT_REASONS
+        or not edge.source_unit_id
+        or not _canonical_draft_edge_valid(
+            edge,
+            source_texts,
+            source_metadata,
+        )
+    ):
+        return False
+    source_key = _compact_claim_text(edge.source_text)
+    property_name = str(getattr(slot, "property", "") or "").replace("_", " ")
+    property_tokens = tuple(
+        token
+        for token in re.findall(r"[A-Za-z][A-Za-z0-9_-]{2,}", property_name)
+        if token.casefold() not in {"answer", "extract"}
+    )
+    if property_tokens and not all(
+        any(
+            _compact_claim_text(form) in source_key
+            for form in _latin_token_forms(token)
+        )
+        for token in property_tokens
+    ):
+        return False
+    for invariant in tuple(getattr(slot, "invariants", ()) or ()):
+        if not getattr(invariant, "required", True):
+            continue
+        kind = str(getattr(invariant, "kind", "") or "").casefold()
+        if kind == "value_type":
+            # ``number``/``count``/``quantity`` are semantic surface-shape
+            # markers, not literal words that must appear in the source.
+            # Reuse the same numeric/unit/time validator as authoritative
+            # bindings instead of treating the marker as source text.
+            if not source_surface_matches_value_types(
+                slot,
+                edge.source_text,
+                edge.structural_scope_surface or "",
+            ):
+                return False
+            continue
+        if kind == "duration_unit":
+            unit_surfaces = tuple(
+                value
+                for value in (expected, *aliases)
+                if value
+            )
+            if not any(
+                re.search(
+                    rf"(?:[0-9๐-๙]+(?:[.,][0-9๐-๙]+)?\s*{re.escape(unit)}|"
+                    rf"{re.escape(unit)}\s*[0-9๐-๙]+(?:[.,][0-9๐-๙]+)?)",
+                    semantic_scope_text,
+                    re.IGNORECASE,
+                )
+                for unit in unit_surfaces
+            ):
+                return False
+            continue
+        value = str(getattr(invariant, "value", "") or "")
+        if not value or value.casefold().startswith("requested_"):
+            continue
+        expected_key = _compact_claim_text(value)
+        identity_key = _compact_claim_text(
+            " ".join(
+                str(item)
+                for item in (
+                    edge.entity_key,
+                    edge.record_id,
+                    edge.row_id,
+                    edge.source_text,
+                )
+                if item
+            )
+        )
+        if expected_key and expected_key not in identity_key:
+            aliases = tuple(getattr(invariant, "aliases", ()) or ())
+            if not any(
+                _compact_claim_text(alias) in identity_key
+                for alias in aliases
+                if alias
+            ):
+                return False
+    return True
+
+
+def _canonical_draft_claim_authority(
+    draft: CanonicalAnswerDraft,
+    claim: CanonicalClaimDraft,
+    edges: Sequence[EvidenceEdge],
+    *,
+    slot_plan: EvidenceSlotPlan,
+    source_metadata: Sequence[Any] | None,
+    source_texts: Sequence[str],
+    query_text: str,
+) -> bool:
+    mode = draft.provenance_mode.casefold().strip()
+    if mode not in _AUTHORITATIVE_DRAFT_MODES:
+        return False
+    if set(draft.required_slot_ids) != set(slot_plan.required_slot_ids):
+        return False
+    if mode in _BINDING_REQUIRED_DRAFT_MODES:
+        return all(
+            any(
+                _canonical_edge_matches_binding(
+                    edge,
+                    binding,
+                    source_index=edge.source_index,
+                    source_texts=source_texts,
+                )
+                for edge in edges
+                for binding in _canonical_authoritative_bindings(
+                    slot_plan,
+                    source_metadata,
+                    source_index=edge.source_index,
+                    slot_id=slot_id,
+                )
+            )
+            for slot_id in claim.slot_ids
+        )
+    if mode == "structured_validation":
+        slots_by_id = {
+            slot.slot_id: slot for slot in slot_plan.required_slots
+        }
+        return all(
+            any(
+                _canonical_edge_matches_binding(
+                    edge,
+                    binding,
+                    source_index=edge.source_index,
+                    source_texts=source_texts,
+                )
+                for edge in edges
+                for binding in _canonical_authoritative_bindings(
+                    slot_plan,
+                    source_metadata,
+                    source_index=edge.source_index,
+                    slot_id=slot_id,
+                )
+            )
+            or any(
+                _canonical_typed_edge_proves_slot(
+                    slots_by_id[slot_id],
+                    edge,
+                    source_texts,
+                    source_metadata,
+                )
+                for edge in edges
+                if slot_id in slots_by_id
+            )
+            for slot_id in claim.slot_ids
+        )
+    if mode == "server_validated_ordinary_semantic":
+        return bool(
+            _canonical_supporting_spans(
+                claim.text,
+                tuple(sorted({edge.source_index for edge in edges})),
+                source_texts,
+                query_text=query_text,
+                answer_context_text=draft.rendered_answer,
+            )
+        )
+    # A synthesized multi-slot claim may carry one edge per obligation.  Each
+    # slot must have at least one typed edge that proves it; requiring every
+    # edge to prove every slot would reject valid comparison/multi-fragment
+    # materialization by applying a Cartesian rather than per-slot check.
+    slots_by_id = {slot.slot_id: slot for slot in slot_plan.required_slots}
+    return all(
+        slot_id in slots_by_id
+        and any(
+            _canonical_typed_edge_proves_slot(
+                slots_by_id[slot_id],
+                edge,
+                source_texts,
+                source_metadata,
+            )
+            for edge in edges
+        )
+        for slot_id in claim.slot_ids
+    )
+
+
+def _canonical_validation_callbacks(
+    *,
+    canonical_query_text: str,
+    intent: QueryIntent | None,
+    contract: AnswerContract,
+    resolved_spec: AnswerSpecification | None,
+    slot_plan: EvidenceSlotPlan | None,
+    source_texts: Sequence[str],
+    source_metadata: Sequence[Any] | None,
+) -> tuple[Callable[[str], bool], Callable[[str], bool]]:
+    """Build the validators shared by draft production and finalization.
+
+    Canonical drafts may be produced before the finalizer sees the answer,
+    but they must not use a weaker definition of response bounds or query
+    coverage.  Keeping these callbacks in one place prevents a draft from
+    silently dropping an AnswerSpec qualifier while still appearing slot
+    complete.
+    """
+
+    canonical_scope_sources = resolved_structural_scope_sources(
+        source_texts,
+        source_metadata,
+    )
+    structural_selection = bool(
+        resolved_spec is not None
+        and resolved_spec.operation.casefold()
+        in _STRUCTURAL_OPERATION_RESPONSE_LIMITS
+        and (
+            bool(canonical_scope_sources)
+            or (
+                intent in {QueryIntent.SECTION_LOOKUP, QueryIntent.COMPARISON}
+                and bool(extract_query_locators(canonical_query_text))
+            )
+        )
+    )
+    ordinary_scalar_semantic_mode = bool(
+        resolved_spec is not None
+        and resolved_spec.operation.casefold() == "extract"
+        and contract is AnswerContract.DIRECT
+        and intent in {QueryIntent.FACT_QA, QueryIntent.FOLLOW_UP}
+        and not is_record_answer_spec(resolved_spec)
+    )
+    semantic_operation_mode = bool(
+        resolved_spec is not None
+        and resolved_spec.operation.casefold()
+        in {"summarize", "explain", "analyze"}
+        and intent
+        not in {
+            QueryIntent.DOCUMENT_SUMMARY,
+            QueryIntent.DOCUMENT_OUTLINE,
+        }
+        and not structural_selection
+    )
+
+    def canonical_response_validator(candidate_text: str) -> bool:
+        return bool(
+            (
+                intent is None
+                or _validate_intent_response_bounds(
+                    candidate_text,
+                    intent,
+                    contract,
+                    resolved_spec,
+                    canonical_structural_scope=bool(canonical_scope_sources),
+                )
+            )
+            and _preserves_excluded_basis_contract(
+                candidate_text,
+                canonical_query_text,
+                slot_plan,
+            )
+        )
+
+    def canonical_query_coverage_validator(candidate_text: str) -> bool:
+        """Check retained supported prose, never individual claim requiredness."""
+
+        if not candidate_text.strip() or not (
+            ordinary_scalar_semantic_mode or semantic_operation_mode
+        ):
+            return bool(candidate_text.strip())
+        focus_phrases = extract_query_focus_phrases(canonical_query_text)
+        candidate_key = _compact_claim_text(candidate_text)
+        enumerated_ids = _enumerated_source_identifiers(
+            canonical_query_text,
+            source_texts,
+        )
+        if enumerated_ids:
+            candidate_ids = extract_normalized_identifiers(candidate_text)
+            if not enumerated_ids.issubset(candidate_ids) and not (
+                _EXPLICIT_PARTIAL_NOTICE_RE.search(candidate_text)
+            ):
+                # An explicit filtered enumeration is complete only when every
+                # source-owned matching record survives.
+                return False
+        candidate_latin = _semantic_latin_tokens(candidate_text)
+        for focus in focus_phrases:
+            focus_key = _compact_claim_text(focus)
+            if focus_key and focus_key in candidate_key:
+                continue
+            latin_tokens = tuple(
+                token.casefold()
+                for token in _SYNTHESIS_LATIN_TOKEN_RE.findall(focus)
+                if token.casefold() not in _SEMANTIC_LATIN_STOPWORDS
+            )
+            latin_hits = sum(
+                bool(_latin_token_forms(token).intersection(candidate_latin))
+                for token in latin_tokens
+            )
+            if latin_tokens and latin_hits / len(latin_tokens) >= 0.5:
+                continue
+            focus_conditions = {
+                item.casefold() for item in _SEMANTIC_CONDITION_RE.findall(focus)
+            }
+            candidate_conditions = {
+                item.casefold()
+                for item in _SEMANTIC_CONDITION_RE.findall(candidate_text)
+            }
+            if focus_conditions.intersection(candidate_conditions):
+                continue
+            # Relevance remains a retained-answer coverage backstop only; it
+            # never decides whether an individual claim is removable.
+            if (
+                direct_answer_relevance_score(
+                    canonical_query_text,
+                    candidate_text,
+                    require_all=True,
+                )
+                < _QUERY_SCOPE_RELEVANCE_THRESHOLD
+            ):
+                return False
+        return bool(focus_phrases)
+
+    return canonical_response_validator, canonical_query_coverage_validator
+
+
+def _claim_evidence_answer_from_canonical_draft(
+    draft: CanonicalAnswerDraft,
+    text: str,
+    source_texts: Sequence[str],
+    *,
+    query_text: str,
+    slot_plan: EvidenceSlotPlan | None,
+    source_metadata: Sequence[Any] | None,
+    response_bounds_validator: Callable[[str], bool] | None,
+    query_coverage_validator: Callable[[str], bool] | None,
+) -> ClaimEvidenceAnswer | None:
+    """Rebuild canonical state from server-owned draft evidence.
+
+    The draft is never accepted as-is.  Every edge is rechecked against the
+    captured source context and all completeness/coverage fields are rebuilt
+    from the resulting claims.
+    """
+
+    rendered = draft.rendered_answer.strip() or text.strip()
+    if not rendered or not draft.claims or not source_texts:
+        return None
+    required_slot_ids = tuple(
+        slot_plan.required_slot_ids
+        if slot_plan is not None
+        else draft.required_slot_ids
+    )
+    if (
+        slot_plan is not None
+        and set(draft.required_slot_ids) != set(required_slot_ids)
+    ):
+        return None
+    allowed_slot_ids = set(required_slot_ids)
+    claims: list[ClaimEvidence] = []
+    for draft_claim in draft.claims:
+        claim_text = normalize_display_surface(draft_claim.text).strip()
+        slot_ids = tuple(
+            slot_id
+            for slot_id in draft_claim.slot_ids
+            if slot_id and slot_id != "unassigned"
+        )
+        if not claim_text or not slot_ids:
+            return None
+        if allowed_slot_ids and any(slot_id not in allowed_slot_ids for slot_id in slot_ids):
+            return None
+        edges = tuple(
+            edge
+            for edge in draft_claim.evidence_edges
+            if _canonical_draft_edge_valid(edge, source_texts, source_metadata)
+        )
+        if len(edges) != len(draft_claim.evidence_edges) or not edges:
+            return None
+        if slot_plan is None or not _canonical_draft_claim_authority(
+            draft,
+            draft_claim,
+            edges,
+            slot_plan=slot_plan,
+            source_metadata=source_metadata,
+            source_texts=source_texts,
+            query_text=query_text,
+        ):
+            return None
+        if (
+            draft.provenance_mode == "server_validated_ordinary_semantic"
+            and not _canonical_supporting_spans(
+                claim_text,
+                tuple(sorted({edge.source_index for edge in edges})),
+                source_texts,
+                query_text=query_text,
+                answer_context_text=rendered,
+            )
+        ):
+            return None
+        claims.append(
+            ClaimEvidence(
+                claim_id=hashlib.sha256(
+                    json.dumps(
+                        {
+                            "text": _compact_claim_text(claim_text),
+                            "slots": slot_ids,
+                            "sources": [edge.source_index for edge in edges],
+                        },
+                        ensure_ascii=False,
+                        sort_keys=True,
+                    ).encode("utf-8")
+                ).hexdigest()[:16],
+                slot_id=slot_ids[0],
+                slot_ids=slot_ids,
+                text=claim_text,
+                evidence_ids=(),
+                source_indices=(),
+                support_state=ClaimSupportState.SUPPORTED,
+                source_surface_values=(
+                    draft_claim.source_surface_values
+                    or tuple(edge.source_text for edge in edges)
+                ),
+                evidence_edges=edges,
+                numeric_literals=tuple(
+                    sorted(_numeric_tokens(_support_claim_text(claim_text)))
+                ),
+                identifiers=tuple(sorted(extract_normalized_identifiers(claim_text))),
+                polarity=(
+                    "negative"
+                    if _semantic_negation_signature(claim_text)
+                    else "positive"
+                ),
+                conditions=tuple(
+                    item.casefold()
+                    for item in _SEMANTIC_CONDITION_RE.findall(claim_text)
+                ),
+                modality=(
+                    ",".join(sorted(_semantic_modality_signature(claim_text)))
+                    or None
+                ),
+                independently_separable=draft_claim.independently_separable,
+                result_identity=draft_claim.result_identity,
+            )
+        )
+    answer = ClaimEvidenceAnswer(
+        # The draft's visible text is diagnostic input only.  The canonical
+        # renderer below must own citation placement and retained claim text.
+        raw_answer="",
+        claims=tuple(claims),
+        required_slot_ids=required_slot_ids,
+        expected_result_count=(
+            slot_plan.expected_result_count
+            if slot_plan is not None
+            and slot_plan.expected_result_count is not None
+            else draft.expected_result_count
+        ),
+        operation=(slot_plan.operation if slot_plan is not None else draft.operation),
+        completeness_policy=(
+            slot_plan.completeness_policy
+            if slot_plan is not None
+            else draft.completeness_policy
+        ),
+        citations_valid=False,
+        scope_covered=False,
+        response_bounds_satisfied=True,
+    )
+    canonical_render = answer.render()
+    if canonical_render is None:
+        return None
+    citations_valid = validate_citation_coverage(
+        canonical_render,
+        len(source_texts),
+    )
+    response_bounds_satisfied = bool(
+        response_bounds_validator(canonical_render)
+        if response_bounds_validator is not None
+        else True
+    )
+    expected_count_satisfied = bool(
+        answer.expected_result_count is None
+        or ClaimEvidenceAnswer._supported_result_count(answer.claims)
+        >= answer.expected_result_count
+    )
+    scope_covered = not answer.missing_slot_ids and expected_count_satisfied
+    if (
+        scope_covered
+        and draft.pruning_applied
+        and query_coverage_validator is not None
+    ):
+        scope_covered = bool(query_coverage_validator(canonical_render))
+    # A typed draft carries server-assigned required-slot identity. Once its
+    # evidence edges and ordinary semantic support have been revalidated,
+    # AnswerSpec coverage is the rebuilt slot/cardinality state. The shared
+    # retained-answer coverage callback is only a post-rebuild completeness
+    # check; it never re-decides support for an individual claim.
+    return replace(
+        answer,
+        raw_answer=canonical_render,
+        citations_valid=citations_valid,
+        response_bounds_satisfied=response_bounds_satisfied,
+        scope_covered=scope_covered,
+    )
+
+
+def _claim_evidence_answer(
+    text: str,
+    source_texts: Sequence[str],
+    *,
+    query_text: str,
+    slot_plan: EvidenceSlotPlan | None,
+    source_metadata: Sequence[Any] | None,
+    semantic: bool,
+    claims_prevalidated: bool = False,
+    comparison_validation: dict[str, Any] | None = None,
+    record_validation: Sequence[RenderedRecordProof] = (),
+    response_bounds_satisfied: bool = True,
+    response_bounds_validator: Callable[[str], bool] | None = None,
+    query_coverage_validator: Callable[[str], bool] | None = None,
+    broad_scope_operation: bool = False,
+    scope_pruning_enabled: bool = False,
+    canonical_draft: CanonicalAnswerDraft | Mapping[str, Any] | None = None,
+    allow_pruning: bool = True,
+) -> ClaimEvidenceAnswer | None:
+    """Materialize validated prose as source-owned claim objects."""
+
+    if slot_plan is None or not slot_plan.slots or not source_texts:
+        return None
+    authoritative_draft = _coerce_canonical_draft(canonical_draft)
+    if authoritative_draft is not None:
+        return _claim_evidence_answer_from_canonical_draft(
+            authoritative_draft,
+            text,
+            source_texts,
+            query_text=query_text,
+            slot_plan=slot_plan,
+            source_metadata=source_metadata,
+            response_bounds_validator=response_bounds_validator,
+            query_coverage_validator=query_coverage_validator,
+        )
+    claims: list[ClaimEvidence] = []
+    raw_lines_by_claim: dict[str, str] = {}
+    citation_reowned = False
+    active_heading_slot_ids: tuple[str, ...] = ()
+    comparison_decisions = {
+        int(item.get("line_index")): item
+        for item in (comparison_validation or {}).get("claim_decisions", ())
+        if isinstance(item, dict)
+        and isinstance(item.get("line_index"), int)
+    }
+    comparison_decisions_by_claim = {
+        _compact_claim_text(str(item.get("claim") or "")): item
+        for item in (comparison_validation or {}).get("claim_decisions", ())
+        if isinstance(item, dict) and str(item.get("claim") or "").strip()
+    }
+    record_proofs = {
+        _compact_claim_text(proof.claim_text): proof
+        for proof in record_validation
+        if proof.claim_text.strip()
+    }
+    segmented_lines: list[str] = []
+    for raw_line in text.splitlines():
+        stripped_line = raw_line.strip()
+        cited = tuple(sorted(extract_citations(stripped_line)))
+        without_citations = CITATION_PATTERN.sub("", stripped_line).strip()
+        without_markup = without_citations.strip(" \t#*-•·●▪◦")
+        sentence_parts = tuple(
+            part.strip()
+            for part in _QUERY_SCOPE_SENTENCE_SPLIT_RE.split(without_markup)
+            if part.strip()
+        )
+        if cited and len(sentence_parts) > 1:
+            citations = " ".join(f"[{index}]" for index in cited)
+            segmented_lines.extend(
+                f"- {part} {citations}" for part in sentence_parts
+            )
+        else:
+            segmented_lines.append(raw_line)
+    for line_index, raw_line in enumerate(segmented_lines):
+        candidate = raw_line.strip()
+        if not candidate:
+            continue
+        claim_text = CITATION_PATTERN.sub("", candidate).strip(" \t#*-•·●▪◦")
+        if not claim_text or not any(character.isalnum() for character in claim_text):
+            continue
+        heading_match = (
+            _SCOPED_CLAIM_HEADING_RE.fullmatch(claim_text)
+            if not extract_citations(candidate)
+            else None
+        )
+        if heading_match is not None:
+            heading_key = _compact_claim_text(heading_match.group("subject"))
+            active_heading_slot_ids = tuple(
+                slot.slot_id
+                for slot in slot_plan.slots
+                if heading_key
+                and _compact_claim_text(slot.subject or "") == heading_key
+            )
+            if active_heading_slot_ids:
+                # A renderer may introduce a cited comparison fact with an
+                # uncited structural label. The label is context, not a claim;
+                # its exact typed subject owns subsequent claims until another
+                # scoped label is encountered.
+                continue
+        if claim_text.endswith((":", "：")) and len(claim_text) <= 120:
+            continue
+        if _EXPLICIT_PARTIAL_NOTICE_RE.search(claim_text):
+            continue
+        source_indices = tuple(sorted(extract_citations(candidate)))
+        cited_source_indices = source_indices
+        comparison_decision = comparison_decisions.get(line_index)
+        if comparison_decision is None:
+            comparison_decision = comparison_decisions_by_claim.get(
+                _compact_claim_text(claim_text)
+            )
+        record_proof = record_proofs.get(_compact_claim_text(claim_text))
+        supporting_spans: tuple[str, ...] = ()
+        support_reason = "unsupported"
+        if not source_indices:
+            support_state = ClaimSupportState.UNSUPPORTED
+        else:
+            citations_in_range = all(
+                1 <= index <= len(source_texts) for index in source_indices
+            )
+            decision_spans = tuple(
+                str(span).strip()
+                for span in (
+                    comparison_decision.get("supporting_spans", ())
+                    if comparison_decision is not None
+                    else ()
+                )
+                if str(span).strip()
+            )
+            if (
+                citations_in_range
+                and
+                comparison_decision is not None
+                and comparison_decision.get("grounding_decision") == "accepted"
+                and decision_spans
+            ):
+                supporting_spans = decision_spans
+                support_reason = "comparison_operand_ownership"
+            elif (
+                comparison_decision is not None
+                and comparison_decision.get("grounding_decision") == "rejected"
+            ):
+                # The specialized comparison validator has explicitly
+                # rejected this line. Do not let a generic title/substring
+                # match later re-approve it as canonical evidence.
+                supporting_spans = ()
+                support_reason = "comparison_validation_rejected"
+            elif (
+                citations_in_range
+                and record_proof is not None
+                and source_indices == (record_proof.source_index,)
+            ):
+                # Structured validation already proved every rendered field
+                # against one cited source. Preserve that proof as canonical
+                # source-owned spans instead of trying to match translated
+                # field labels back to the source prose.
+                supporting_spans = record_proof.supporting_values
+                support_reason = "structured_record_field_ownership"
+            elif citations_in_range and semantic:
+                supporting_spans = _canonical_supporting_spans(
+                    claim_text,
+                    source_indices,
+                    source_texts,
+                    query_text=query_text,
+                    answer_context_text=_citation_owned_answer_context(
+                        text,
+                        source_indices,
+                    ),
+                )
+                support_reason = "compositional_semantic_support"
+            elif citations_in_range:
+                exact_spans: list[str] = []
+                for index in source_indices:
+                    source = source_texts[index - 1]
+                    exact_spans.extend(
+                        unit
+                        for unit in _source_support_windows(source)
+                        if _compact_claim_text(unit) == _compact_claim_text(claim_text)
+                    )
+                supporting_spans = tuple(dict.fromkeys(exact_spans))
+                support_reason = "exact_source_unit"
+            if not supporting_spans:
+                reowned_candidates: list[tuple[int, tuple[str, ...]]] = []
+                for candidate_index in range(1, len(source_texts) + 1):
+                    candidate_spans = (
+                        _canonical_supporting_spans(
+                            claim_text,
+                            (candidate_index,),
+                            source_texts,
+                            query_text=query_text,
+                            answer_context_text=text,
+                        )
+                        if semantic
+                        else tuple(
+                            unit
+                            for unit in _source_support_windows(
+                                source_texts[candidate_index - 1]
+                            )
+                            if _compact_claim_text(unit)
+                            == _compact_claim_text(claim_text)
+                        )
+                    )
+                    if candidate_spans:
+                        reowned_candidates.append((candidate_index, candidate_spans))
+                citation_conflict = any(
+                    _explicit_citation_has_competing_version(
+                        claim_text,
+                        source_texts[index - 1],
+                    )
+                    for index in source_indices
+                    if 1 <= index <= len(source_texts)
+                )
+                if len(reowned_candidates) == 1 and not citation_conflict:
+                    source_indices = (reowned_candidates[0][0],)
+                    supporting_spans = reowned_candidates[0][1]
+                    support_reason = "canonical_citation_reownership"
+            if (
+                not supporting_spans
+                and claims_prevalidated
+                and comparison_validation is None
+            ):
+                supporting_spans = tuple(
+                    dict.fromkeys(
+                        unit
+                        for index in source_indices
+                        for unit in _scope_matching_source_units(
+                            claim_text,
+                            (index,),
+                            source_texts,
+                            query_text=query_text if semantic else "",
+                        )
+                    )
+                )
+                support_reason = "specialized_source_ownership"
+            support_state = (
+                ClaimSupportState.SUPPORTED
+                if supporting_spans
+                else ClaimSupportState.UNSUPPORTED
+            )
+
+        owned_slot_ids = _source_owned_slot_ids(
+            source_indices,
+            source_metadata,
+        )
+        # Retrieval slot ownership is useful evidence, but it is not allowed
+        # to hide a more precise claim/subject/property match when one parent
+        # supplies multiple requested values.
+        candidate_slots = list(slot_plan.slots)
+        if active_heading_slot_ids:
+            heading_owned = [
+                slot
+                for slot in candidate_slots
+                if slot.slot_id in active_heading_slot_ids
+            ]
+            if heading_owned:
+                candidate_slots = heading_owned
+        ownership_text_key = _compact_claim_text(
+            "\n".join((claim_text, *supporting_spans))
+        )
+        subject_slots = [
+            slot
+            for slot in candidate_slots
+            if slot.subject
+            and _compact_claim_text(slot.subject) in ownership_text_key
+        ]
+        if subject_slots:
+            candidate_slots = subject_slots
+        candidate_subject_keys = {
+            subject_key
+            for slot in candidate_slots
+            if slot.subject
+            and (subject_key := _compact_claim_text(slot.subject))
+        }
+        candidate_identity_keys = {
+            identity_key
+            for slot in candidate_slots
+            for identity_key in (
+                _compact_claim_text(getattr(slot, "entity_key", "") or ""),
+                *(
+                    _compact_claim_text(getattr(invariant, "value", "") or "")
+                    for invariant in getattr(slot, "invariants", ())
+                    if str(getattr(invariant, "kind", "") or "").casefold()
+                    in {"entity", "identifier", "record_id", "row_id"}
+                ),
+            )
+            if identity_key
+        }
+        cited_source_key = _compact_claim_text(
+            " ".join(
+                source_texts[index - 1]
+                for index in source_indices
+                if 1 <= index <= len(source_texts)
+            )
+        )
+        subject_ownership_proven = bool(
+            len(candidate_subject_keys) == 1
+            and (
+                bool(owned_slot_ids)
+                or any(
+                    identity_key in cited_source_key
+                    for identity_key in candidate_identity_keys
+                )
+            )
+        )
+        matching_slots = [
+            slot
+            for slot in candidate_slots
+            if _slot_claim_matches(
+                slot,
+                claim_text,
+                candidate_count=len(candidate_slots),
+                subject_ownership_proven=subject_ownership_proven,
+            )
+        ]
+        authoritative_claim_slot_ids = _binding_slot_ids_for_claim(
+            source_indices,
+            source_metadata,
+            claim_text,
+            supporting_spans,
+        )
+        authoritative_binding_present = any(
+            _comparison_metadata_value(
+                source_metadata[index - 1],
+                "slot_evidence_bindings",
+            )
+            for index in source_indices
+            if source_metadata is not None
+            and 1 <= index <= len(source_metadata)
+        )
+        legacy_structural_proof = bool(
+            source_metadata is not None
+            and not authoritative_binding_present
+            and broad_scope_operation
+            and any(
+                bool(_comparison_metadata_value(item, "structurally_required"))
+                for item in source_metadata
+            )
+        ) or bool(
+            not source_metadata
+            and not authoritative_binding_present
+            and broad_scope_operation
+            and claims_prevalidated
+        )
+        legacy_exact_semantic_proof = bool(
+            not source_metadata
+            and not authoritative_binding_present
+            and semantic
+            and supporting_spans
+        )
+        if authoritative_binding_present:
+            matching_slots = [
+                slot
+                for slot in matching_slots
+                if slot.slot_id in authoritative_claim_slot_ids
+            ]
+            for slot in candidate_slots:
+                if slot.slot_id not in authoritative_claim_slot_ids:
+                    continue
+                if (
+                    str(getattr(slot, "property", "") or "").casefold()
+                    in {"answer", "extract", "summary"}
+                    or str(getattr(slot, "obligation_kind", "") or "").casefold()
+                    in {"summary_collection", "summary_facet"}
+                ) and slot not in matching_slots:
+                    matching_slots.append(slot)
+        if record_proof is not None:
+            proof_field_keys = {key.casefold() for key in record_proof.field_keys}
+            proof_slots = [
+                slot
+                for slot in candidate_slots
+                if str(slot.property or "").casefold() in proof_field_keys
+            ]
+            if proof_slots:
+                matching_slots = proof_slots
+        if (
+            not matching_slots
+            and comparison_decision is not None
+            and comparison_decision.get("grounding_decision") == "accepted"
+            and comparison_decision.get("operand_positions")
+            and comparison_validation is not None
+        ):
+            operands = tuple(
+                str(item).strip()
+                for item in comparison_validation.get("operands", ())
+            )
+            comparison_slot_candidates: list[EvidenceSlot] = []
+            unambiguous = True
+            for raw_position in comparison_decision.get("operand_positions", ()):
+                try:
+                    position = int(raw_position)
+                except (TypeError, ValueError):
+                    unambiguous = False
+                    break
+                operand = operands[position] if 0 <= position < len(operands) else ""
+                candidates = [
+                    slot
+                    for slot in slot_plan.required_slots
+                    if operand
+                    and slot.subject
+                    and _compact_claim_text(slot.subject)
+                    == _compact_claim_text(operand)
+                ]
+                if len(candidates) != 1:
+                    unambiguous = False
+                    break
+                comparison_slot_candidates.extend(candidates)
+            if unambiguous and comparison_slot_candidates:
+                matching_slots = list(
+                    dict.fromkeys(comparison_slot_candidates)
+                )
+        if (
+            not matching_slots
+            and claims_prevalidated
+            and slot_plan.decomposition_reason == "record_fields"
+        ):
+            required_ids = set(slot_plan.required_slot_ids)
+            required_candidates = [
+                slot for slot in candidate_slots if slot.slot_id in required_ids
+            ]
+            # A specialized record validator has already proved the rendered
+            # row against its cited source. Its unlabeled leading value owns a
+            # single typed identity slot; missing non-identity fields remain
+            # missing and still require an explicit partial-status notice.
+            identity_candidates = [
+                slot
+                for slot in required_candidates
+                if slot.property.casefold() in _RECORD_IDENTITY_SLOT_PROPERTIES
+            ]
+            if (
+                len(required_candidates) > 1
+                and owned_slot_ids
+                and all(
+                    slot.slot_id in owned_slot_ids
+                    for slot in required_candidates
+                )
+                and _COMPOUND_RECORD_FIELD_SEPARATOR_RE.search(claim_text)
+            ):
+                # A typed record validator has already accepted the complete
+                # rendered row, and the cited source owns every requested
+                # field. Credit the compound projection to those field slots;
+                # otherwise an unlabeled value such as a role is falsely
+                # reported missing after validation has proved it present.
+                matching_slots = required_candidates
+            elif len(identity_candidates) == 1:
+                matching_slots = identity_candidates
+            elif len(required_candidates) == 1:
+                matching_slots = required_candidates
+        if (
+            not matching_slots
+            and not authoritative_binding_present
+            and (not source_metadata or legacy_structural_proof)
+            and support_state is ClaimSupportState.SUPPORTED
+        ):
+            legacy_request_slots = [
+                slot
+                for slot in candidate_slots
+                if _legacy_claim_mentions_slot_request(slot, claim_text)
+            ]
+            if len(legacy_request_slots) == 1:
+                # A claim-local request anchor disambiguates a coordinated
+                # metadata-free plan without treating a sole candidate slot
+                # as ownership authority.
+                matching_slots = legacy_request_slots
+            elif len(legacy_request_slots) > 1:
+                ranked_legacy_slots = sorted(
+                    (
+                        _legacy_claim_request_overlap(slot, claim_text),
+                        index,
+                        slot,
+                    )
+                    for index, slot in enumerate(legacy_request_slots)
+                )
+                ranked_legacy_slots.reverse()
+                if (
+                    ranked_legacy_slots[0][0] >= 0.20
+                    and (
+                        len(ranked_legacy_slots) == 1
+                        or ranked_legacy_slots[0][0] - ranked_legacy_slots[1][0]
+                        >= 0.08
+                    )
+                ):
+                    matching_slots = [ranked_legacy_slots[0][2]]
+            elif len(candidate_slots) == 1 and (
+                legacy_structural_proof
+                or (
+                    legacy_exact_semantic_proof
+                    and slot_plan.operation.casefold()
+                    in {"explain", "summarize", "analyze"}
+                )
+            ):
+                # Compatibility for old exact/structural traces only.  The
+                # specialized validator has already proved this claim; this
+                # branch only restores the sole legacy obligation identity.
+                matching_slots = [candidate_slots[0]]
+        if authoritative_binding_present:
+            matching_slots = [
+                slot
+                for slot in matching_slots
+                if slot.slot_id in authoritative_claim_slot_ids
+            ]
+        evidence_edges = _claim_evidence_edges(
+            source_indices,
+            source_texts,
+            source_metadata,
+            supporting_spans,
+            support_reason=support_reason,
+        )
+        if record_proof is not None and record_proof.identity and evidence_edges:
+            evidence_edges = tuple(
+                replace(edge, record_id=record_proof.identity)
+                for edge in evidence_edges
+            )
+        if support_state is ClaimSupportState.SUPPORTED and not evidence_edges:
+            support_state = ClaimSupportState.UNCERTAIN
+        source_surface_values = tuple(
+            dict.fromkeys(
+                str(value).strip()
+                for value in (
+                    comparison_decision.get("supporting_spans", ())
+                    if comparison_decision is not None
+                    and comparison_decision.get("supporting_spans")
+                    else (
+                        unit
+                        for index in source_indices
+                        for unit in _scope_matching_source_units(
+                            claim_text,
+                            (index,),
+                            source_texts,
+                            query_text=query_text if semantic else "",
+                        )
+                    )
+                )
+                if str(value).strip()
+            )
+        )
+        slot_ids = tuple(slot.slot_id for slot in matching_slots) or ("unassigned",)
+        claim_id = hashlib.sha256(
+            json.dumps(
+                {
+                    "slot_ids": slot_ids,
+                    "text": _compact_claim_text(claim_text),
+                    "sources": source_indices,
+                },
+                ensure_ascii=False,
+                sort_keys=True,
+            ).encode("utf-8")
+        ).hexdigest()[:16]
+        canonical_claim_id = f"claim-{claim_id}"
+        claims.append(
+            ClaimEvidence(
+                claim_id=canonical_claim_id,
+                slot_id=slot_ids[0],
+                slot_ids=slot_ids,
+                text=normalize_known_ocr_artifacts(claim_text),
+                evidence_ids=(),
+                source_indices=(),
+                support_state=support_state,
+                source_surface_values=source_surface_values,
+                evidence_edges=evidence_edges,
+                numeric_literals=tuple(
+                    sorted(_numeric_tokens(_support_claim_text(claim_text)))
+                ),
+                identifiers=tuple(sorted(extract_normalized_identifiers(claim_text))),
+                polarity=(
+                    "negative" if _semantic_negation_signature(claim_text) else "positive"
+                ),
+                conditions=tuple(
+                    item.casefold()
+                    for item in _SEMANTIC_CONDITION_RE.findall(claim_text)
+                ),
+                modality=(
+                    ",".join(sorted(_semantic_modality_signature(claim_text)))
+                    or None
+                ),
+                independently_separable=not bool(
+                    _QUERY_SCOPE_DEPENDENT_START_RE.match(claim_text)
+                    or _QUERY_SCOPE_DEPENDENT_END_RE.search(claim_text)
+                ),
+                result_identity=(record_proof.identity if record_proof is not None else None),
+            )
+        )
+        if source_indices != cited_source_indices and source_indices:
+            citation_reowned = True
+            citation_text = " ".join(f"[{index}]" for index in source_indices)
+            citation_free = re.sub(
+                r"\s*,?\s*\[\d+\]",
+                "",
+                raw_line,
+            ).rstrip()
+            terminal = re.search(r"([.!?。！？])$", citation_free)
+            if terminal is not None:
+                citation_free = citation_free[:-1].rstrip()
+                raw_lines_by_claim[canonical_claim_id] = (
+                    f"{citation_free} {citation_text}{terminal.group(1)}"
+                )
+            else:
+                raw_lines_by_claim[canonical_claim_id] = (
+                    f"{citation_free} {citation_text}"
+                )
+        else:
+            raw_lines_by_claim[canonical_claim_id] = raw_line
+
+    # Old exact traces may contain a single supported sentence that answers
+    # more than one coordinated clause, but no authoritative binding with
+    # which to carry that multi-slot identity.  Recover only the missing slot
+    # when the same already-validated supported claim is the unique
+    # claim-local match; unsupported or ambiguous claims remain unassigned.
+    if (
+        semantic
+        and not source_metadata
+        and len(slot_plan.required_slots) > 1
+        and not any(
+            _comparison_metadata_value(item, "slot_evidence_bindings")
+            for item in (source_metadata or ())
+        )
+    ):
+        supported_slot_ids = {
+            slot_id
+            for claim in claims
+            if claim.support_state is ClaimSupportState.SUPPORTED
+            for slot_id in claim.slot_ids
+            if slot_id != "unassigned"
+        }
+        missing_slots = [
+            slot
+            for slot in slot_plan.required_slots
+            if slot.slot_id not in supported_slot_ids
+        ]
+        assignments: dict[str, set[str]] = {}
+        for slot in missing_slots:
+            candidates = [
+                claim
+                for claim in claims
+                if claim.support_state is ClaimSupportState.SUPPORTED
+                and claim.evidence_edges
+                and _legacy_claim_mentions_slot_request(slot, claim.text)
+            ]
+            if len(candidates) == 1:
+                assignments.setdefault(candidates[0].claim_id, set()).add(
+                    slot.slot_id
+                )
+        if assignments:
+            claims = [
+                replace(
+                    claim,
+                    slot_id=(
+                        next(iter(assignments.get(claim.claim_id, ())), claim.slot_id)
+                        if claim.slot_id == "unassigned"
+                        else claim.slot_id
+                    ),
+                    slot_ids=tuple(
+                        dict.fromkeys(
+                            slot_id
+                            for slot_id in (
+                                *claim.slot_ids,
+                                *sorted(assignments.get(claim.claim_id, ())),
+                            )
+                            if slot_id != "unassigned"
+                        )
+                    )
+                    or ("unassigned",),
+                )
+                for claim in claims
+            ]
+
+    def rebuild_claim_answer(
+        retained_claims: Sequence[ClaimEvidence],
+        *,
+        enforce_query_coverage: bool,
+    ) -> ClaimEvidenceAnswer:
+        """Rebuild every derived field from the retained canonical claims."""
+
+        retained = tuple(retained_claims)
+        retained_answer = (
+            text.strip()
+            if len(retained) == len(claims) and not citation_reowned
+            else "\n".join(
+                raw_lines_by_claim[claim.claim_id]
+                for claim in retained
+                if claim.claim_id in raw_lines_by_claim
+            ).strip()
+        )
+        answer = retained_answer or text
+        supported_claims = tuple(
+            claim
+            for claim in retained
+            if claim.support_state is ClaimSupportState.SUPPORTED
+        )
+        supported_answer = "\n".join(
+            raw_lines_by_claim[claim.claim_id]
+            for claim in supported_claims
+            if claim.claim_id in raw_lines_by_claim
+        ).strip()
+        supported_slot_ids = {
+            slot_id
+            for claim in supported_claims
+            for slot_id in claim.slot_ids
+            if slot_id != "unassigned"
+        }
+        required_slots_satisfied = all(
+            slot_id in supported_slot_ids
+            for slot_id in slot_plan.required_slot_ids
+        )
+        expected_count_satisfied = bool(
+            slot_plan.expected_result_count is None
+            or ClaimEvidenceAnswer._supported_result_count(retained)
+            >= slot_plan.expected_result_count
+        )
+        explicit_partial = bool(
+            slot_plan.completeness_policy == "explicit_partial_allowed"
+            and supported_slot_ids
+            and _EXPLICIT_PARTIAL_NOTICE_RE.search(answer)
+        )
+        scope_covered = bool(
+            (required_slots_satisfied and expected_count_satisfied)
+            or explicit_partial
+        )
+        retained_source_indices = {
+            source_index
+            for claim in retained
+            for edge in claim.evidence_edges
+            if (source_index := edge.source_index) is not None
+        }
+        cited_incomplete_source = any(
+            1 <= source_index <= len(source_texts)
+            and _INCOMPLETE_EVIDENCE_MARKER_RE.search(source_texts[source_index - 1])
+            for source_index in retained_source_indices
+        )
+        if cited_incomplete_source and not explicit_partial:
+            # A visible placeholder is evidence that the cited source is not
+            # complete. Do not turn a supported subset into a complete answer
+            # unless the answer explicitly discloses partial scope.
+            scope_covered = False
+        if enforce_query_coverage and scope_covered and query_coverage_validator is not None:
+            # This is a retained-answer coverage check. It never decides
+            # whether an individual claim is required/removable.
+            scope_covered = bool(query_coverage_validator(supported_answer))
+        response_bounds = bool(
+            response_bounds_validator(answer)
+            if response_bounds_validator is not None
+            else response_bounds_satisfied
+        )
+        return ClaimEvidenceAnswer(
+            raw_answer=answer,
+            claims=retained,
+            required_slot_ids=slot_plan.required_slot_ids,
+            expected_result_count=slot_plan.expected_result_count,
+            operation=slot_plan.operation,
+            completeness_policy=slot_plan.completeness_policy,
+            citations_valid=validate_citation_coverage(answer, len(source_texts)),
+            scope_covered=scope_covered,
+            response_bounds_satisfied=response_bounds,
+        )
+
+    # First materialize the unpruned canonical state. A required slot is
+    # satisfied only by a supported claim; unsupported prose never satisfies
+    # cardinality or AnswerSpec coverage.
+    canonical_claim_answer = rebuild_claim_answer(
+        claims,
+        enforce_query_coverage=False,
+    )
+    retained_claim_answer = canonical_claim_answer
+    # Pruning is a monotonic cleanup of an otherwise valid generated answer;
+    # it must not become an answer-length repair path.  If the raw answer
+    # already violates server-owned response bounds, fail closed before
+    # considering removal of any claim.
+    if (
+        allow_pruning
+        and not canonical_claim_answer.missing_slot_ids
+        and canonical_claim_answer.response_bounds_satisfied
+    ):
+        supported_slot_set = set(canonical_claim_answer.satisfied_slot_ids)
+        required_slot_set = set(slot_plan.required_slot_ids)
+        required_supported_claims = tuple(
+            claim
+            for claim in claims
+            if (
+                claim.support_state is ClaimSupportState.SUPPORTED
+                and set(claim.slot_ids).intersection(required_slot_set)
+            )
+        )
+
+        def shares_required_evidence_context(claim: ClaimEvidence) -> bool:
+            claim_sources = {
+                edge.source_index
+                for edge in claim.evidence_edges
+                if edge.source_index is not None
+            }
+            claim_key = _synthesis_content_key(claim.text)
+            if not claim_sources or not claim_key:
+                return False
+            claim_grams = _character_ngrams(claim_key)
+            return any(
+                claim_sources.intersection(
+                    {
+                        edge.source_index
+                        for edge in required_claim.evidence_edges
+                        if edge.source_index is not None
+                    }
+                )
+                and len(
+                    claim_grams.intersection(
+                        _character_ngrams(_synthesis_content_key(required_claim.text))
+                    )
+                )
+                >= 3
+                for required_claim in required_supported_claims
+            )
+
+        scope_prunable_claim_ids = {
+            claim.claim_id
+            for claim in claims
+            if (
+                scope_pruning_enabled
+                and claim.independently_separable
+                and claim.support_state is ClaimSupportState.SUPPORTED
+                and "unassigned" in claim.slot_ids
+                and str(query_text or "").strip()
+                and not shares_required_evidence_context(claim)
+            )
+        }
+        removable_claim_ids = {
+            claim.claim_id
+            for claim in claims
+            if (
+                claim.claim_id in scope_prunable_claim_ids
+                or (
+                    claim.independently_separable
+                    and claim.support_state is not ClaimSupportState.SUPPORTED
+                    and (
+                        "unassigned" in claim.slot_ids
+                        or (
+                            set(claim.slot_ids).intersection(required_slot_set)
+                            <= supported_slot_set
+                        )
+                    )
+                )
+            )
+        }
+        if removable_claim_ids:
+            candidate_claim_answer = rebuild_claim_answer(
+                tuple(
+                    claim
+                    for claim in claims
+                    if claim.claim_id not in removable_claim_ids
+                ),
+                enforce_query_coverage=True,
+            )
+            # The candidate must be a complete source-owned answer on its own.
+            # If any guard fails, retain the original state and fail closed.
+            if (
+                candidate_claim_answer.accepted
+                and candidate_claim_answer.render() is not None
+            ):
+                retained_claim_answer = candidate_claim_answer
+
+    return retained_claim_answer
+
+
+def _coerce_slot_binding(value: Any) -> SlotEvidenceBinding | None:
+    if isinstance(value, SlotEvidenceBinding):
+        return value
+    if isinstance(value, Mapping):
+        try:
+            return SlotEvidenceBinding.from_dict(value)
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def _source_slot_bindings(
+    source_metadata: Sequence[Any] | None,
+    slot_plan: EvidenceSlotPlan,
+) -> tuple[tuple[int, SlotEvidenceBinding], ...]:
+    bindings: list[tuple[int, SlotEvidenceBinding]] = []
+    required_ids = set(slot_plan.required_slot_ids)
+    for source_index, metadata in enumerate(source_metadata or (), start=1):
+        raw_bindings = _comparison_metadata_value(
+            metadata,
+            "slot_evidence_bindings",
+        ) or ()
+        for raw_binding in raw_bindings:
+            binding = _coerce_slot_binding(raw_binding)
+            if binding is None or binding.slot_id not in required_ids:
+                continue
+            if (
+                binding.source_index is not None
+                and binding.source_index != source_index
+            ):
+                continue
+            bindings.append((source_index, binding))
+    for binding in slot_plan.slot_evidence_bindings:
+        if not binding.slot_id or binding.slot_id not in required_ids:
+            continue
+        if binding.source_index is not None and binding.source_index >= 1:
+            bindings.append((binding.source_index, binding))
+    return tuple(dict.fromkeys(bindings))
+
+
+def _source_metadata_text(metadata: Any) -> str:
+    """Return captured parent text for semantic scope checks only."""
+
+    value = _comparison_metadata_value(metadata, "text")
+    if value is None:
+        value = _comparison_metadata_value(metadata, "content")
+    return str(value or "")
+
+
+def _canonical_binding_expected_count(slot: Any, slot_plan: EvidenceSlotPlan) -> int | None:
+    """Return exact collection cardinality only for collection obligations."""
+
+    obligation_kind = str(getattr(slot, "obligation_kind", "") or "").casefold()
+    if obligation_kind not in {"bounded_summary", "summary_collection"}:
+        return None
+    declared = str(getattr(slot, "expected_cardinality", "") or "")
+    match = re.fullmatch(r"exact:(\d+)", declared.casefold())
+    if match is not None:
+        return int(match.group(1))
+    if len(slot_plan.required_slots) == 1 and slot_plan.expected_result_count is not None:
+        return int(slot_plan.expected_result_count)
+    return None
+
+
+def _binding_surface_is_captured(
+    binding: SlotEvidenceBinding,
+    source_text: str,
+) -> bool:
+    surface = binding.effective_surface
+    if not surface:
+        return False
+    source_key = _compact_claim_text(normalize_known_ocr_artifacts(source_text))
+    surface_key = _compact_claim_text(normalize_known_ocr_artifacts(surface))
+    return bool(surface_key and surface_key in source_key)
+
+
+def _canonical_temporal_condition_proven(expected: str, source: str) -> bool:
+    """Validate a record-date predicate against one bounded source unit."""
+
+    expected_text = " ".join(str(expected or "").split())
+    source_text = normalize_known_ocr_artifacts(
+        " ".join(str(source or "").split())
+    )
+    year_match = re.search(r"\b(?:19|20)\d{2}\b", expected_text)
+    if year_match is None:
+        return False
+    year = year_match.group(0)
+    if year not in _compact_claim_text(source_text):
+        return False
+    has_creation_predicate = bool(
+        re.search(
+            r"\b(?:record|records|item|items|entry|entries)\b[^.\n]{0,100}"
+            r"\b(?:created|updated|issued|effective|valid)\b|"
+            r"\b(?:created|updated|issued|effective|valid)\b[^.\n]{0,100}"
+            r"\b(?:record|records|item|items|entry|entries)\b",
+            source_text,
+            re.IGNORECASE,
+        )
+    )
+    if not has_creation_predicate:
+        return False
+    if re.search(
+        rf"(?:\b(?:before|prior\s+to|until)\b|ก่อน|ก่อนถึง|ก่อนปี)"
+        rf"[^.\n]{{0,40}}(?<!\d){re.escape(year)}|"
+        rf"(?<!\d){re.escape(year)}[^.\n]{{0,40}}"
+        rf"(?:\b(?:before|prior\s+to|until)\b|ก่อน|ก่อนถึง|ก่อนปี)",
+        source_text,
+        re.IGNORECASE,
+    ):
+        return False
+    return bool(
+        re.search(
+            rf"(?:\b(?:on\s+or\s+after|after|in|during|from)\b[^.\n]{{0,24}}"
+            rf"(?<!\d){re.escape(year)}|"
+            rf"(?<!\d){re.escape(year)}[^.\n]{{0,24}}"
+            rf"\b(?:policy|revision|records?|items?|entries?)\b)",
+            source_text,
+            re.IGNORECASE,
+        )
+    )
+
+
+def _canonical_operand_identity_proven(requested: str, source: str) -> bool:
+    """Prove one open-comparison operand inside one exact source unit."""
+
+    return operand_identity_proven(requested, source)
+
+
+def _binding_satisfies_slot_invariants(
+    slot: Any,
+    binding: SlotEvidenceBinding,
+    *,
+    source_context_text: str | None = None,
+) -> bool:
+    """Check ownership invariants against binding metadata and its surface.
+
+    A source surface can be identical in two rows.  Entity/identifier
+    invariants therefore need the binding's row/record/entity identity too;
+    matching the text alone is not enough to establish the requested slot.
+    Semantic invariant placeholders are retained for downstream claim
+    analysis, while concrete values are enforced here.
+    """
+
+    # Keep row/record identity separate from the enclosing collection scope.
+    # The latter may prove a qualifier such as ``staff`` or a document
+    # condition, but it must never be allowed to satisfy an entity/identifier
+    # invariant for a different row in that same collection.
+    row_identity_values = tuple(
+        value
+        for value in (
+            binding.entity_key,
+            binding.record_id,
+            binding.raw_surface,
+            binding.normalized_surface,
+            binding.display_surface,
+        )
+        if value is not None and str(value).strip()
+    )
+    row_identity_text = " ".join(str(value) for value in row_identity_values)
+    row_identity_key = _compact_claim_text(row_identity_text)
+    identity_text = " ".join(
+        str(value)
+        for value in (*row_identity_values, binding.structural_scope_surface)
+        if value is not None and str(value).strip()
+    )
+    # Collection-level context may prove a qualifier or policy condition that
+    # is intentionally omitted from a row/value span.  It is semantic scope
+    # only: entity, record, row, and identifier invariants below continue to
+    # use the source-unit binding and its bounded structural scope.
+    semantic_scope_text = " ".join(
+        value
+        for value in (identity_text, str(source_context_text or "").strip())
+        if value
+    )
+    identity_key = _compact_claim_text(identity_text)
+    locator_surface = " ".join(
+        value
+        for value in (
+            binding.structural_scope_surface,
+            binding.raw_surface,
+            binding.normalized_surface,
+            binding.display_surface,
+        )
+        if value
+    )
+    locator_mentions = extract_heading_locators(locator_surface)
+    for locator in tuple(getattr(slot, "locator_constraints", ()) or ()):
+        if not any(
+            (
+                (
+                    not locator.kind
+                    or mention.kind == locator.kind
+                    or (
+                        locator.kind == "section"
+                        and mention.kind == "ordinal"
+                        and bool(locator.ordinal)
+                        and mention.ordinal == locator.ordinal
+                        and bool(
+                            re.search(
+                                r"\b(?:section|chapter|part)\b|หมวด|บท|ส่วน",
+                                mention.raw_text,
+                                re.IGNORECASE,
+                            )
+                        )
+                    )
+                )
+                and (not locator.ordinal or mention.ordinal == locator.ordinal)
+            )
+            and (
+                not locator.name
+                or _compact_claim_text(locator.name)
+                in _compact_claim_text(mention.raw_text)
+            )
+            for mention in locator_mentions
+        ):
+            return False
+    # Canonical fallback must re-check hard query-owned scope instead of
+    # trusting a datatype-compatible binding. This is intentionally limited
+    # to explicit identifiers/named operands; broad semantic relevance is not
+    # an ownership signal.
+    local_scope_key = _compact_claim_text(locator_surface)
+    for constraint in tuple(getattr(slot, "source_constraints", ()) or ()):
+        kind = str(getattr(constraint, "kind", "") or "").casefold()
+        if kind != "scope.topic":
+            continue
+        expected = str(getattr(constraint, "value", "") or "").strip()
+        hard_terms = {
+            _compact_claim_text(term)
+            for term in (
+                *extract_normalized_identifiers(expected),
+                *re.findall(r"\b[A-Z][A-Za-z0-9._-]{1,}\b", expected),
+            )
+            if _compact_claim_text(term)
+        }
+        if hard_terms and not all(term in local_scope_key for term in hard_terms):
+            return False
+    invariants = tuple(getattr(slot, "invariants", ()) or ())
+    if not invariants:
+        return True
+    identity_ids = {
+        _compact_claim_text(identifier)
+        for identifier in extract_normalized_identifiers(row_identity_text)
+        if _compact_claim_text(identifier)
+    }
+    # A source-unit child can legitimately carry a form/policy identifier in
+    # its bounded structural context rather than in the value surface itself.
+    # The context is still source-owned because it is attached to the exact
+    # child span; it is not the unbounded parent.  Keep this relaxation scoped
+    # to explicit identifier invariants and do not use it for row/entity
+    # identity, which must remain in binding metadata.
+    scoped_identity_ids = {
+        _compact_claim_text(identifier)
+        for identifier in extract_normalized_identifiers(
+            binding.structural_scope_surface or ""
+        )
+        if _compact_claim_text(identifier)
+    }
+    for invariant in invariants:
+        if not getattr(invariant, "required", True):
+            continue
+        kind = str(getattr(invariant, "kind", "") or "").casefold()
+        expected = str(getattr(invariant, "value", "") or "").strip()
+        expected_key = _compact_claim_text(expected)
+        if not expected_key:
+            continue
+        aliases = tuple(getattr(invariant, "aliases", ()) or ())
+        expected_keys = {
+            key
+            for key in (
+                expected_key,
+                *(_compact_claim_text(alias) for alias in aliases),
+            )
+            if key
+        }
+        if kind == "value_type":
+            if not source_surface_matches_value_types(
+                slot,
+                binding.effective_surface,
+                binding.structural_scope_surface or "",
+            ):
+                return False
+            continue
+        if kind == "identifier":
+            if not (
+                expected_keys.intersection(identity_ids)
+                or expected_keys.intersection(scoped_identity_ids)
+                or any(key in row_identity_key for key in expected_keys)
+            ):
+                return False
+            continue
+        if kind in {"entity", "record_id", "row_id"}:
+            subject = str(
+                getattr(slot, "subject", "")
+                or getattr(slot, "entity_key", "")
+                or ""
+            ).strip()
+            descriptive_subject = bool(
+                str(getattr(slot, "obligation_kind", "") or "").casefold()
+                == "coordinated_clause"
+                and subject
+                and not extract_normalized_identifiers(subject)
+                and not re.search(r"\b[A-Z][A-Za-z0-9_-]*\b", subject)
+            )
+            if descriptive_subject and kind == "entity":
+                # A lower-case descriptive phrase such as ``daily travel``
+                # qualifies a requested property; it is not a named row
+                # identity.  The binding's property/value proof and source
+                # edge remain mandatory, so this does not turn relevance into
+                # ownership or weaken named-record checks.
+                continue
+            if (
+                kind == "entity"
+                and str(getattr(slot, "obligation_kind", "") or "").casefold()
+                == "comparison_operand_description"
+                and _canonical_operand_identity_proven(expected, row_identity_text)
+            ):
+                continue
+            if not (
+                any(key in row_identity_key for key in expected_keys)
+                or expected_keys.intersection(identity_ids)
+            ):
+                return False
+            continue
+        if kind == "condition" and _canonical_temporal_condition_proven(
+            expected,
+            semantic_scope_text,
+        ):
+            continue
+        if kind == "exclusion":
+            # An exclusion is an output-scope obligation (for example,
+            # ``without customer data``), not a phrase that must be printed
+            # in the source row.  Structured field selection and the
+            # canonical renderer enforce the exclusion; the source may also
+            # explicitly document that an excluded category is out of scope.
+            continue
+        # ``requested_*`` values are typed markers rather than source text.
+        if expected.casefold().startswith("requested_") or expected_key.startswith(
+            "requested"
+        ):
+            continue
+        semantic_key = _compact_claim_text(semantic_scope_text)
+        if not any(key in semantic_key for key in expected_keys):
+            return False
+    return True
+
+
+_ROW_BINDING_KINDS = frozenset(
+    {
+        "validated_record_field",
+        "validated_table_cell",
+        "validated_delimited_table_cell",
+        "validated_vertical_table_cell",
+        "validated_multicolumn_inline",
+    }
+)
+
+
+def _canonical_binding_is_row_owned(slot: Any, binding: SlotEvidenceBinding) -> bool:
+    obligation_kind = str(
+        getattr(slot, "obligation_kind", "") or ""
+    ).casefold()
+    binding_kind = str(getattr(binding, "binding_kind", "") or "").casefold()
+    return bool(
+        (binding.row_id or binding.record_id)
+        and (
+            obligation_kind
+            in {
+                "record_field",
+                "comparison_operand_property",
+                "comparison_operand_description",
+                "column_relation",
+            }
+            or binding_kind in _ROW_BINDING_KINDS
+        )
+    )
+
+
+def _canonical_vertical_row_surface(
+    lines: Sequence[str],
+    row_items: Sequence[tuple[int, EvidenceSlot, SlotEvidenceBinding]],
+) -> str | None:
+    """Project one selected row from a vertical table scope.
+
+    Vertical OCR/table extraction stores headers and row values as separate
+    lines.  The binding already carries the selected record and field value;
+    this helper only reprojects that captured bounded surface and never
+    invents a value or row identity.
+    """
+
+    if not lines or not any(
+        binding.binding_kind == "validated_vertical_table_cell"
+        for _source_index, _slot, binding in row_items
+    ):
+        return None
+    identity_values = tuple(
+        dict.fromkeys(
+            _compact_claim_text(str(binding.record_id or binding.entity_key or ""))
+            for _source_index, _slot, binding in row_items
+            if binding.record_id or binding.entity_key
+        )
+    )
+    value_keys = tuple(
+        _compact_claim_text(binding.effective_surface)
+        for _source_index, _slot, binding in row_items
+        if binding.effective_surface.strip()
+    )
+    if not identity_values or not value_keys:
+        return None
+
+    def simple_header(value: str) -> bool:
+        return bool(
+            value
+            and len(value) <= 64
+            and not re.search(r"\d|[:=|]", value)
+            and not re.search(
+                r"\b(?:page|table|matrix|record|notes?)\b|หน้า|ตาราง|หมายเหตุ",
+                value,
+                re.IGNORECASE,
+            )
+            and not extract_heading_locators(value)
+        )
+
+    def property_matches(slot: Any, header: str) -> bool:
+        property_name = str(getattr(slot, "property", "") or "").casefold()
+        aliases = {
+            "queue": ("queue", "คิว"),
+            "target": ("target", "targets", "เป้าหมาย"),
+            "status": ("status", "state", "สถานะ"),
+            "quota": ("quota", "โควตา", "โควต้า"),
+            "region": ("region", "ภูมิภาค"),
+            "name": ("name", "ชื่อ"),
+        }.get(property_name, (property_name.replace("_", " "),))
+        header_key = _compact_claim_text(header)
+        return any(
+            _compact_claim_text(alias) == header_key
+            or _compact_claim_text(alias) in header_key
+            or header_key in _compact_claim_text(alias)
+            for alias in aliases
+            if alias
+        )
+
+    # The header is a short prefix; the first numeric/unit line is a robust
+    # boundary for the common vertical OCR layout and avoids treating the
+    # first row as additional headers.
+    first_value_index = next(
+        (
+            index
+            for index, line in enumerate(lines)
+            if not simple_header(line)
+            or re.search(
+                r"\d|%|\b(?:minutes?|hours?|days?|weeks?|months?|years?)\b|"
+                r"นาที|ชั่วโมง|วัน|สัปดาห์|เดือน",
+                line,
+                re.IGNORECASE,
+            )
+        ),
+        None,
+    )
+    max_header_count = min(
+        len(lines) - 2,
+        first_value_index if first_value_index is not None else 6,
+        8,
+    )
+    for header_count in range(1, max_header_count + 1):
+        headers = tuple(lines[:header_count])
+        if not all(simple_header(header) for header in headers):
+            continue
+        property_indices = {
+            index
+            for index, header in enumerate(headers)
+            if any(
+                property_matches(slot, header)
+                for _source_index, slot, _binding in row_items
+            )
+        }
+        if not property_indices:
+            continue
+        body = tuple(lines[header_count:])
+        for width in range(max(2, len(headers)), min(8, len(body)) + 1):
+            if len(body) < width or len(body) % width:
+                continue
+            for row_start in range(0, len(body), width):
+                row = body[row_start : row_start + width]
+                row_keys = {_compact_claim_text(value) for value in row}
+                if not any(identity in row_keys for identity in identity_values):
+                    continue
+                if not all(
+                    any(
+                        _compact_claim_text(value) in row_keys
+                        for value in (binding.effective_surface,)
+                    )
+                    for _source_index, _slot, binding in row_items
+                ):
+                    continue
+                return " ; ".join((*row,))
+    return None
+
+
+def _canonical_vertical_source_row_surface(
+    binding: SlotEvidenceBinding,
+) -> str | None:
+    """Expose a logical row surface for a validated vertical layout unit.
+
+    OCR/table extraction can store one row as separate label, value, and
+    owner lines. The binding already identifies the selected source unit;
+    this helper only reprojects those captured lines for evidence display. It
+    never adds a value that is absent from the bounded structural scope.
+    """
+
+    if str(getattr(binding, "binding_kind", "") or "").casefold() not in {
+        "validated_vertical_table_cell",
+        "validated_source_unit_layout",
+    }:
+        return None
+    scope = str(binding.structural_scope_surface or "").strip()
+    if not scope:
+        return None
+    lines = [
+        normalize_display_surface(" ".join(line.split()).strip())
+        for line in scope.splitlines()
+        if line.strip()
+    ]
+    if len(lines) < 2:
+        return None
+    value_key = _compact_claim_text(binding.effective_surface)
+    identity_key = _compact_claim_text(
+        str(binding.record_id or binding.entity_key or "")
+    )
+
+    def is_structural(line: str) -> bool:
+        return bool(
+            re.match(r"^(?:page|หน้า)\s*\d+\b", line, re.IGNORECASE)
+            or re.search(
+                r"\b(?:table|matrix|register|records?|notes?)\b|ตาราง|ทะเบียน|หมายเหตุ",
+                line,
+                re.IGNORECASE,
+            )
+            or extract_heading_locators(line)
+        )
+
+    def has_value_shape(line: str) -> bool:
+        return bool(
+            re.search(
+                r"\d|%|#|\b(?:minutes?|hours?|days?|weeks?|months?|years?|"
+                r"utc|email|chat)\b|นาที|ชั่วโมง|วัน|สัปดาห์|เดือน|อีเมล|แชต",
+                line,
+                re.IGNORECASE,
+            )
+        )
+
+    # Named vertical rows have an identity value and a repeated header width.
+    # The first value-shaped line marks the end of the header block; the
+    # number of simple headers immediately before it is the row width.
+    if identity_key:
+        identity_index = next(
+            (
+                index
+                for index, line in enumerate(lines)
+                if _compact_claim_text(line) == identity_key
+            ),
+            None,
+        )
+        first_value_index = next(
+            (index for index, line in enumerate(lines) if has_value_shape(line)),
+            None,
+        )
+        if identity_index is not None and first_value_index is not None:
+            header_lines = [
+                line
+                for line in lines[:first_value_index]
+                if not is_structural(line)
+            ]
+            width = len(header_lines)
+            if width >= 2:
+                row = lines[identity_index : identity_index + width]
+                row_key = _compact_claim_text(" ".join(row))
+                if value_key and value_key in row_key and not any(
+                    is_structural(line) for line in row
+                ):
+                    return " | ".join(row)
+
+    # A non-record vertical layout often exposes Label: value as a validated
+    # synthetic unit while the bounded scope contains the physical row fields
+    # separately. Reconstruct only that local row.
+    if ":" not in binding.effective_surface:
+        return None
+    label, value = str(binding.effective_surface).split(":", 1)
+    label_key = _compact_claim_text(label)
+    value_key = _compact_claim_text(value)
+    if not label_key or not value_key:
+        return None
+    label_index = next(
+        (
+            index
+            for index, line in enumerate(lines)
+            if _compact_claim_text(line) == label_key
+        ),
+        None,
+    )
+    if label_index is None:
+        return None
+    value_index = next(
+        (
+            index
+            for index in range(label_index + 1, len(lines))
+            if value_key and value_key in _compact_claim_text(lines[index])
+        ),
+        None,
+    )
+    if value_index is None:
+        return None
+
+    def next_row_label(index: int) -> bool:
+        if is_structural(lines[index]) or has_value_shape(lines[index]):
+            return False
+        for lookahead in range(index + 1, min(len(lines), index + 3)):
+            if has_value_shape(lines[lookahead]):
+                return True
+        return False
+
+    stop = len(lines)
+    for index in range(value_index + 1, len(lines)):
+        if is_structural(lines[index]) or next_row_label(index):
+            stop = index
+            break
+    row = [line for line in lines[label_index:stop] if not is_structural(line)]
+    if len(row) >= 2 and value_key in _compact_claim_text(" ".join(row)):
+        return " | ".join(row)
+    return None
+
+
+def canonical_source_unit_surfaces(
+    binding: SlotEvidenceBinding,
+) -> tuple[str, ...]:
+    """Return captured and, when safe, logical display surfaces for a binding."""
+
+    values: list[str] = []
+    for value in (
+        normalize_display_surface(binding.effective_surface),
+        _canonical_vertical_source_row_surface(binding),
+    ):
+        normalized = " ".join(str(value or "").split()).strip()
+        if normalized and normalized not in values:
+            values.append(normalized)
+    return tuple(values)
+
+
+def _canonical_claim_item_surface(
+    slot: EvidenceSlot,
+    binding: SlotEvidenceBinding,
+) -> str:
+    """Render one source-owned value without dropping a requested-language label.
+
+    Source ownership remains the binding and its evidence edge. The extra
+    localized label is only a display aid for scalar locator values; the
+    source operand is retained in parentheses so the canonical claim cannot
+    lose the authoritative surface while satisfying a cross-language answer
+    contract.
+    """
+
+    surface = normalize_display_surface(binding.effective_surface).strip()
+    property_name = str(getattr(slot, "property", "") or "").casefold()
+    slot_language_surface = " ".join(
+        str(value or "")
+        for value in (
+            getattr(slot, "request_text", ""),
+            getattr(slot, "render_label", ""),
+        )
+    )
+    if property_name == "page" and re.search(
+        r"[\u0e00-\u0e7f]", slot_language_surface
+    ):
+        match = re.fullmatch(
+            r"(?:page|หน้า)\s*([0-9๐-๙]+)",
+            surface,
+            re.IGNORECASE,
+        )
+        if match and not re.search(r"[\u0e00-\u0e7f]", surface):
+            return f"หน้า {match.group(1)} ({surface})"
+    return surface
+
+
+def _canonical_claim_source_surface(
+    items: Sequence[tuple[int, EvidenceSlot, SlotEvidenceBinding]],
+) -> str:
+    """Render a row/section claim from its bounded source-owned surface.
+
+    Field bindings intentionally keep ``raw_surface`` at the value span.
+    A record/comparison answer also needs the row identity and neighboring
+    requested fields, however.  The structural scope attached by acquisition
+    is the authoritative bounded row/section surface; it is never taken from
+    the unbounded parent chunk or from model prose.
+    """
+
+    row_items = [
+        item
+        for item in items
+        if _canonical_binding_is_row_owned(item[1], item[2])
+    ]
+    if not row_items:
+        return " ".join(
+            dict.fromkeys(
+                _canonical_claim_item_surface(slot, binding)
+                for _source_index, slot, binding in items
+                if _canonical_claim_item_surface(slot, binding)
+            )
+        )
+
+    scopes = [
+        str(binding.structural_scope_surface or "").strip()
+        for _source_index, _slot, binding in row_items
+        if str(binding.structural_scope_surface or "").strip()
+    ]
+    if scopes:
+        scope = max(scopes, key=len)
+        lines = [
+            normalize_display_surface(" ".join(line.split()).strip())
+            for line in scope.splitlines()
+        ]
+        lines = [line for line in lines if line]
+        vertical_row = _canonical_vertical_row_surface(lines, row_items)
+        if vertical_row:
+            return vertical_row
+        # Markdown tables have a distinct row line. Prefer it over the
+        # header, while preserving a vertical-layout block when no single row
+        # surface exists.
+        non_separator = [
+            line
+            for line in lines
+            if "|" in line and not re.fullmatch(r"\s*\|?\s*:?-{1,}:?\s*(?:\|\s*:?-{1,}:?\s*)+\|?\s*", line)
+        ]
+        if non_separator:
+            row_identities = tuple(
+                dict.fromkeys(
+                    " ".join(str(binding.record_id or binding.entity_key or "").split())
+                    for _source_index, _slot, binding in row_items
+                    if binding.record_id or binding.entity_key
+                )
+            )
+            if row_identities:
+                matching = [
+                    line
+                    for line in non_separator
+                    if any(
+                        _compact_claim_text(identity) in _compact_claim_text(line)
+                        for identity in row_identities
+                    )
+                ]
+                if matching:
+                    return max(matching, key=len)
+            return max(non_separator, key=len)
+        return " ; ".join(dict.fromkeys(lines))
+
+    return normalize_display_surface(" ".join(
+        dict.fromkeys(
+            binding.effective_surface.strip()
+            for _source_index, _slot, binding in row_items
+            if binding.effective_surface.strip()
+        )
+    ))
+
+
+def _render_canonical_claim_draft(
+    draft: CanonicalAnswerDraft,
+) -> str | None:
+    if not draft.claims:
+        return None
+    lines: list[str] = []
+    for claim in draft.claims:
+        text = " ".join(claim.text.split()).strip()
+        indices = tuple(sorted({edge.source_index for edge in claim.evidence_edges}))
+        if not text or not indices:
+            return None
+        lines.append(f"- {text} " + " ".join(f"[{index}]" for index in indices))
+    return "\n".join(lines)
+
+
+def _bounded_extractive_segments(
+    text: str,
+    *,
+    max_chars: int,
+) -> tuple[str, ...]:
+    """Split a source-owned surface only at captured textual boundaries."""
+
+    atoms: list[str] = []
+    seen_lines: set[str] = set()
+    for raw_line in str(text or "").splitlines():
+        line = normalize_display_surface(" ".join(raw_line.split())).strip()
+        if not line:
+            continue
+        line_key = _compact_claim_text(line)
+        # Structural extraction often repeats the exact section heading
+        # before every source paragraph.  One retained occurrence preserves
+        # identity; repeats add no fact and can make an otherwise bounded
+        # fallback fail its response contract.
+        if line_key in seen_lines and extract_heading_locators(line):
+            continue
+        seen_lines.add(line_key)
+        pieces = re.split(r"(?<=[.!?。！？])\s+", line)
+        atoms.extend(piece.strip() for piece in pieces if piece.strip())
+
+    segments: list[str] = []
+    current = ""
+    for atom in atoms:
+        if len(atom) > max_chars:
+            # Prefer explicit clause separators.  If the captured source has
+            # no safe boundary, retain the complete atom so bounds validation
+            # can fail closed rather than cutting a factual clause in half.
+            clauses = [
+                value.strip()
+                for value in re.split(r"(?<=[;；])\s+|\s+(?=[-•]\s+)", atom)
+                if value.strip()
+            ]
+        else:
+            clauses = [atom]
+        for clause in clauses:
+            candidate = f"{current} {clause}".strip() if current else clause
+            if current and len(candidate) > max_chars:
+                segments.append(current)
+                current = clause
+            else:
+                current = candidate
+    if current:
+        segments.append(current)
+    return tuple(dict.fromkeys(segment for segment in segments if segment))
+
+
+def _minimal_source_owned_fallback_claims(
+    claims: Sequence[CanonicalClaimDraft],
+    *,
+    query_text: str,
+    slot_plan: EvidenceSlotPlan,
+    slots_by_id: Mapping[str, EvidenceSlot],
+) -> tuple[CanonicalClaimDraft, ...]:
+    """Bound generic source fallback without changing source facts."""
+
+    operation = str(slot_plan.operation or "").casefold()
+    if operation not in {"summarize", "explain", "analyze"}:
+        return tuple(claims)
+    if len(slot_plan.required_slots) != 1:
+        return tuple(claims)
+    slot = slot_plan.required_slots[0]
+    obligation_kind = str(getattr(slot, "obligation_kind", "") or "").casefold()
+    if obligation_kind in {
+        "bounded_summary",
+        "summary_facet",
+        "record_field",
+    } or _canonical_binding_expected_count(slot, slot_plan) is not None:
+        return tuple(claims)
+    if (
+        obligation_kind == "summary_collection"
+        and str(getattr(slot_plan, "decomposition_reason", "") or "").casefold()
+        != "simple_scalar"
+    ):
+        return tuple(claims)
+
+    structural = obligation_kind == "structural_locator"
+    max_chars = 760 if structural else 260
+    segmented: list[tuple[int, CanonicalClaimDraft]] = []
+    order = 0
+    for claim in claims:
+        for segment in _bounded_extractive_segments(
+            claim.text,
+            max_chars=max_chars,
+        ):
+            compact = _compact_claim_text(segment)
+            if not compact:
+                continue
+            # A document title/page marker is provenance context, not a
+            # substantive answer unit.  It may remain inside a longer source
+            # segment but cannot be selected alone as the fallback answer.
+            if (
+                len(compact) < 24
+                or re.fullmatch(
+                    r"(?:page|หน้า)\s*[0-9๐-๙]+|"
+                    r"(?:course\s+syllabus|document|เอกสาร)(?:\s*\|.*)?",
+                    segment,
+                    re.IGNORECASE,
+                )
+            ):
+                continue
+            segmented.append(
+                (
+                    order,
+                    replace(
+                        claim,
+                        text=segment,
+                        source_surface_values=(segment,),
+                    ),
+                )
+            )
+            order += 1
+    if not segmented:
+        return tuple(claims)
+    if structural:
+        return tuple(claim for _order, claim in segmented)
+
+    ranked = sorted(
+        segmented,
+        key=lambda item: (
+            -direct_answer_relevance_score(
+                query_text,
+                item[1].text,
+                require_all=False,
+            ),
+            item[0],
+            len(item[1].text),
+        ),
+    )
+    # A generic explanation has one obligation but may require several
+    # independently source-owned facets.  Three bounded segments match the
+    # existing direct-answer response contract and avoid dumping whole pages.
+    selected = sorted(ranked[:3], key=lambda item: item[0])
+    return tuple(claim for _order, claim in selected)
+
+
+def build_slot_owned_canonical_draft(
+    *,
+    query_text: str,
+    source_texts: Sequence[str],
+    slot_plan: EvidenceSlotPlan | None,
+    source_metadata: Sequence[Any] | None = None,
+    answer_spec: AnswerSpecification | None = None,
+) -> CanonicalAnswerDraft | None:
+    """Render only from authoritative obligation-owned source units.
+
+    Missing bindings return None. The function does not search arbitrary
+    parent prose and never creates provenance identifiers.
+    """
+
+    if (
+        slot_plan is None
+        or slot_plan.overflowed
+        or not slot_plan.required_slots
+        or not source_texts
+    ):
+        return None
+    captured = _source_slot_bindings(source_metadata, slot_plan)
+    if not captured:
+        return None
+    slots_by_id = {
+        slot.slot_id: slot for slot in slot_plan.required_slots
+    }
+    by_slot: dict[str, list[tuple[int, SlotEvidenceBinding]]] = {}
+    for source_index, binding in captured:
+        slot = slots_by_id.get(binding.slot_id)
+        if (
+            slot is None
+            or source_index < 1
+            or source_index > len(source_texts)
+            or binding.binding_kind == "parent_chunk_compatibility"
+            or not binding.source_unit_id
+            or not binding.evidence_id
+            or not _binding_surface_is_captured(
+                binding,
+                source_texts[source_index - 1],
+            )
+            or not _binding_satisfies_slot_invariants(
+                slot,
+                binding,
+                source_context_text=_source_metadata_text(
+                    source_metadata[source_index - 1]
+                )
+                if source_metadata is not None
+                and source_index <= len(source_metadata)
+                else None,
+            )
+        ):
+            continue
+        by_slot.setdefault(binding.slot_id, []).append((source_index, binding))
+    if any(slot.slot_id not in by_slot for slot in slot_plan.required_slots):
+        return None
+
+    selected_by_slot: dict[str, tuple[tuple[int, SlotEvidenceBinding], ...]] = {}
+    for slot in slot_plan.required_slots:
+        ordered: list[tuple[int, SlotEvidenceBinding]] = []
+        seen_source_units: set[str] = set()
+        for source_index, binding in sorted(
+            by_slot[slot.slot_id],
+            key=lambda item: (
+                item[0],
+                item[1].start_offset is None,
+                item[1].start_offset
+                if item[1].start_offset is not None
+                else 10**9,
+                item[1].source_unit_id,
+            ),
+        ):
+            if binding.source_unit_id in seen_source_units:
+                continue
+            seen_source_units.add(binding.source_unit_id)
+            ordered.append((source_index, binding))
+        expected_count = _canonical_binding_expected_count(slot, slot_plan)
+        if expected_count is not None:
+            if len(ordered) < expected_count:
+                return None
+            ordered = ordered[:expected_count]
+        selected_by_slot[slot.slot_id] = tuple(ordered)
+
+    record_slots = tuple(
+        slot
+        for slot in slot_plan.required_slots
+        if str(getattr(slot, "obligation_kind", "") or "").casefold()
+        == "record_field"
+    )
+    record_subject_keys = {
+        _compact_claim_text(
+            str(getattr(slot, "subject", "") or getattr(slot, "entity_key", "") or "")
+        )
+        for slot in record_slots
+        if getattr(slot, "subject", None) or getattr(slot, "entity_key", None)
+    }
+    if len(record_slots) > 1 and len(record_subject_keys) <= 1:
+        identity_sets = []
+        for slot in record_slots:
+            identity_sets.append(
+                {
+                    binding.row_id
+                    or binding.record_id
+                    or binding.entity_key
+                    or binding.source_unit_id
+                    for _source_index, binding in selected_by_slot[slot.slot_id]
+                }
+            )
+        if any(identity_set != identity_sets[0] for identity_set in identity_sets[1:]):
+            # A complete record projection cannot be assembled by pairing
+            # fields from different authoritative rows/records.
+            return None
+
+    # Group one validated source unit across the slots it proves.  The old
+    # implementation marked a unit as seen after its first slot and silently
+    # dropped the remaining slot identity.
+    grouped: dict[
+        tuple[Any, ...],
+        list[tuple[int, EvidenceSlot, SlotEvidenceBinding]],
+    ] = {}
+    slot_order = {
+        slot.slot_id: ordinal for ordinal, slot in enumerate(slot_plan.required_slots)
+    }
+    for slot in slot_plan.required_slots:
+        for source_index, binding in selected_by_slot[slot.slot_id]:
+            row_owned = _canonical_binding_is_row_owned(slot, binding)
+            group_key = (
+                "row"
+                if row_owned
+                else "source_unit",
+                source_index,
+                binding.evidence_id,
+                (
+                    binding.row_id,
+                    binding.record_id,
+                    binding.entity_key,
+                )
+                if row_owned
+                else binding.source_unit_id,
+            )
+            grouped.setdefault(group_key, []).append((source_index, slot, binding))
+
+    claims: list[CanonicalClaimDraft] = []
+    for items in grouped.values():
+        items.sort(key=lambda item: slot_order[item[1].slot_id])
+        primary_binding = items[0][2]
+        edges = tuple(
+            edge_from_slot_binding(
+                binding,
+                source_index=item_source_index,
+                support_reason="obligation_owned_source_unit",
+            )
+            for item_source_index, _slot, binding in items
+        )
+        slot_ids = tuple(dict.fromkeys(item[1].slot_id for item in items))
+        source_surfaces = tuple(
+            dict.fromkeys(
+                value
+                for _item_source_index, _slot, binding in items
+                for value in (
+                    binding.raw_surface,
+                    binding.normalized_surface,
+                    binding.display_surface,
+                )
+                if value
+            )
+        )
+        claims.append(
+            CanonicalClaimDraft(
+                text=_canonical_claim_source_surface(items),
+                slot_ids=slot_ids,
+                evidence_edges=edges,
+                source_surface_values=source_surfaces,
+                result_identity=(
+                    primary_binding.record_id
+                    or primary_binding.row_id
+                    or primary_binding.entity_key
+                    or primary_binding.source_unit_id
+                ),
+            )
+        )
+    if not claims:
+        return None
+
+    # A non-collection obligation may be proven by several validated spans
+    # from the same source-owned parent/record (for example, an identifier
+    # line followed by its description line). Keep one complete canonical
+    # claim while retaining every edge. Bounded/exact-N collections stay one
+    # claim per distinct source unit; an unbounded explanation collection may
+    # merge fragments from one source-owned unit because no cardinality would
+    # be hidden by that presentation merge.
+    merged_claims: list[CanonicalClaimDraft] = []
+    merge_index: dict[tuple[Any, ...], int] = {}
+    collection_kinds = {"bounded_summary", "summary_collection"}
+    for claim in claims:
+        claim_slots = tuple(claim.slot_ids)
+        merge_slot = (
+            slots_by_id.get(claim_slots[0])
+            if len(claim_slots) == 1
+            else None
+        )
+        merge_slot_kind = (
+            str(getattr(merge_slot, "obligation_kind", "") or "").casefold()
+            if merge_slot is not None
+            else ""
+        )
+        merge_slot_count = (
+            _canonical_binding_expected_count(merge_slot, slot_plan)
+            if merge_slot is not None
+            else None
+        )
+        mergeable = bool(
+            merge_slot is not None
+            and (
+                merge_slot_kind not in collection_kinds
+                or (
+                    merge_slot_kind == "summary_collection"
+                    and merge_slot_count is None
+                )
+            )
+            and merge_slot_count is None
+            and claim.evidence_edges
+        )
+        if not mergeable:
+            merged_claims.append(claim)
+            continue
+        primary_edge = claim.evidence_edges[0]
+        merge_key = (
+            claim_slots,
+            primary_edge.source_index,
+            primary_edge.evidence_id,
+            primary_edge.row_id,
+            primary_edge.record_id,
+            primary_edge.entity_key,
+        )
+        existing_index = merge_index.get(merge_key)
+        if existing_index is None:
+            merge_index[merge_key] = len(merged_claims)
+            merged_claims.append(claim)
+            continue
+        existing = merged_claims[existing_index]
+        merged_edges = tuple(
+            dict.fromkeys((*existing.evidence_edges, *claim.evidence_edges))
+        )
+        merged_surfaces = tuple(
+            dict.fromkeys(
+                (*existing.source_surface_values, *claim.source_surface_values)
+            )
+        )
+        merged_claims[existing_index] = replace(
+            existing,
+            text=" ".join(
+                part
+                for part in (existing.text.strip(), claim.text.strip())
+                if part
+            ),
+            evidence_edges=merged_edges,
+            source_surface_values=merged_surfaces,
+            independently_separable=(
+                existing.independently_separable
+                and claim.independently_separable
+            ),
+        )
+    claims = list(
+        _minimal_source_owned_fallback_claims(
+            merged_claims,
+            query_text=query_text,
+            slot_plan=slot_plan,
+            slots_by_id=slots_by_id,
+        )
+    )
+    draft = CanonicalAnswerDraft(
+        claims=tuple(claims),
+        required_slot_ids=slot_plan.required_slot_ids,
+        operation=slot_plan.operation,
+        completeness_policy=slot_plan.completeness_policy,
+        expected_result_count=slot_plan.expected_result_count,
+        provenance_mode="obligation_owned_source_unit",
+    )
+    rendered = _render_canonical_claim_draft(draft)
+    return replace(draft, rendered_answer=rendered) if rendered else None
+
+
+def build_server_validated_canonical_draft(
+    text: str,
+    source_texts: Sequence[str],
+    *,
+    query_text: str,
+    slot_plan: EvidenceSlotPlan | None,
+    source_metadata: Sequence[Any] | None = None,
+    query_intent: QueryIntent | str | None = None,
+    answer_contract: AnswerContract | str | None = None,
+    answer_spec: AnswerSpecification | None = None,
+    provenance_mode: str = "server_validated_ordinary_semantic",
+    allow_source_owned_fallback: bool = True,
+) -> CanonicalAnswerDraft | None:
+    """Build a typed draft from a safely pruned, server-validated answer.
+
+    The model supplies wording and citations, never ownership identifiers.
+    Existing server-side semantic validation assigns source-owned spans, slots,
+    and evidence edges.  An unsupported claim may be omitted from the draft
+    only through the same monotonic claim rebuild used by finalization; an
+    unsupported required or semantically entangled claim therefore still
+    produces no draft.
+    """
+
+    candidate = str(text or "").strip()
+    if not candidate or not source_texts or slot_plan is None or not slot_plan.slots:
+        return None
+    def source_owned_fallback() -> CanonicalAnswerDraft | None:
+        if not allow_source_owned_fallback:
+            return None
+        return build_slot_owned_canonical_draft(
+            query_text=query_text,
+            source_texts=source_texts,
+            slot_plan=slot_plan,
+            source_metadata=source_metadata,
+            answer_spec=answer_spec,
+        )
+    intent = _coerce_finalization_intent(query_text, query_intent)
+    contract = _coerce_answer_contract(query_text, answer_contract)
+    resolved_spec = answer_spec
+    if resolved_spec is None:
+        if contract is AnswerContract.ENTITY_LIST:
+            resolved_spec = legacy_record_spec()
+        elif query_text:
+            resolved_spec = build_answer_spec(
+                query_text,
+                classify_query(query_text),
+            )
+    response_bounds_validator, query_coverage_validator = (
+        _canonical_validation_callbacks(
+            canonical_query_text=query_text,
+            intent=intent,
+            contract=contract,
+            resolved_spec=resolved_spec,
+            slot_plan=slot_plan,
+            source_texts=source_texts,
+            source_metadata=source_metadata,
+        )
+    )
+    prevalidated = validate_ordinary_semantic_grounded_claims(
+        candidate,
+        source_texts,
+        query_text=query_text,
+    )
+    scope_pruning_enabled = bool(
+        resolved_spec is not None
+        and resolved_spec.operation.casefold() == "extract"
+        and contract is AnswerContract.DIRECT
+        and intent in {QueryIntent.FACT_QA, QueryIntent.FOLLOW_UP}
+        and not is_record_answer_spec(resolved_spec)
+    )
+
+    def materialize(allow_pruning: bool) -> ClaimEvidenceAnswer | None:
+        return _claim_evidence_answer(
+            candidate,
+            source_texts,
+            query_text=query_text,
+            slot_plan=slot_plan,
+            source_metadata=source_metadata,
+            semantic=True,
+            claims_prevalidated=prevalidated,
+            response_bounds_satisfied=response_bounds_validator(candidate),
+            response_bounds_validator=response_bounds_validator,
+            query_coverage_validator=query_coverage_validator,
+            scope_pruning_enabled=scope_pruning_enabled,
+            allow_pruning=allow_pruning,
+        )
+
+    unpruned_claim_answer = materialize(False)
+    claim_answer = materialize(True)
+    pruning_applied = bool(
+        unpruned_claim_answer is not None
+        and claim_answer is not None
+        and tuple(claim.claim_id for claim in unpruned_claim_answer.claims)
+        != tuple(claim.claim_id for claim in claim_answer.claims)
+    )
+    if (
+        claim_answer is None
+        or not claim_answer.accepted
+        or not claim_answer.claims
+        or any(
+            claim.support_state is not ClaimSupportState.SUPPORTED
+            or not claim.evidence_edges
+            or not claim.slot_ids
+            or "unassigned" in claim.slot_ids
+            for claim in claim_answer.claims
+        )
+    ):
+        return source_owned_fallback()
+    operation = str(
+        getattr(resolved_spec, "operation", "")
+        or getattr(slot_plan, "operation", "")
+        or ""
+    ).casefold()
+    if operation not in {"summarize", "explain", "analyze"}:
+        # Extract/comparison/record answers must preserve an authoritative
+        # source surface for each obligation. This is especially important
+        # across languages and for structural ordinals: a translated value
+        # may be semantically plausible while dropping the exact operand,
+        # identifier, unit, condition, or heading that the slot owns.
+        # Summary/explanation prose remains semantically validated because
+        # requiring whole source sentences there would recreate oversized
+        # deterministic answers.
+        claims_by_slot = {
+            slot_id: tuple(
+                claim
+                for claim in claim_answer.claims
+                if slot_id in claim.slot_ids
+            )
+            for slot_id in slot_plan.required_slot_ids
+        }
+        for slot_id in slot_plan.required_slot_ids:
+            bindings = tuple(
+                binding
+                for source_index in range(1, len(source_texts) + 1)
+                for binding in _canonical_authoritative_bindings(
+                    slot_plan,
+                    source_metadata,
+                    source_index=source_index,
+                    slot_id=slot_id,
+                )
+            )
+            if not bindings:
+                continue
+            candidate_claims = claims_by_slot.get(slot_id, ())
+            preserves_surface = any(
+                segment_key
+                and segment_key in _compact_claim_text(claim.text)
+                for binding in bindings
+                for segment in (
+                    _bounded_extractive_segments(
+                        binding.effective_surface,
+                        max_chars=800,
+                    )
+                    or (binding.effective_surface,)
+                )
+                if (segment_key := _compact_claim_text(segment))
+                for claim in candidate_claims
+            )
+            if not preserves_surface:
+                return source_owned_fallback()
+    # The rebuilt claim graph owns support and citation authority, but a
+    # bounded model answer that required neither pruning nor semantic repair
+    # keeps its harmless presentation (headings, bullets, and punctuation).
+    # ``raw_answer`` already contains canonical citation reownership when it
+    # was necessary, so preserving it does not restore model-owned edges.
+    rendered = claim_answer.raw_answer.strip()
+    if rendered is None:
+        return source_owned_fallback()
+    if not response_bounds_validator(rendered):
+        return source_owned_fallback()
+    if pruning_applied and not query_coverage_validator(rendered):
+        return source_owned_fallback()
+    return CanonicalAnswerDraft(
+        claims=tuple(
+            CanonicalClaimDraft(
+                text=claim.text,
+                slot_ids=claim.slot_ids,
+                evidence_edges=claim.evidence_edges,
+                source_surface_values=claim.source_surface_values,
+                result_identity=claim.result_identity,
+                independently_separable=claim.independently_separable,
+            )
+            for claim in claim_answer.claims
+        ),
+        required_slot_ids=slot_plan.required_slot_ids,
+        operation=slot_plan.operation,
+        completeness_policy=slot_plan.completeness_policy,
+        expected_result_count=slot_plan.expected_result_count,
+        rendered_answer=rendered,
+        provenance_mode=provenance_mode,
+        pruning_applied=pruning_applied,
+    )
+
+
+def _acceptance_from_claim_state(
+    claim_answer: ClaimEvidenceAnswer,
+    source_texts: Sequence[str],
+) -> AnswerAcceptance:
+    """Project delivery status from the canonical claim/evidence state."""
+
+    retained_units: dict[tuple[object, ...], str] = {}
+    for claim in claim_answer.claims:
+        if claim.support_state is not ClaimSupportState.SUPPORTED:
+            continue
+        for edge in claim.evidence_edges:
+            surface = (
+                (edge.structural_scope_surface or "").strip()
+                or (edge.source_text or "").strip()
+                or (edge.normalized_source_text or "").strip()
+            )
+            if not surface:
+                continue
+            unit_key = (
+                edge.source_index,
+                edge.source_unit_id or edge.evidence_id,
+                edge.row_id,
+                edge.record_id,
+            )
+            retained_units.setdefault(unit_key, surface)
+    retained_edge_texts = tuple(retained_units.values())
+    quality = assess_source_quality(retained_edge_texts or source_texts)
+    grounded = claim_answer.supported
+    citation_valid = claim_answer.citations_valid
+    scope_covered = claim_answer.scope_covered
+    coherent = claim_answer.response_bounds_satisfied and bool(
+        claim_answer.raw_answer.strip()
+    )
+    query_satisfied = scope_covered and not claim_answer.missing_slot_ids
+    if (
+        claim_answer.completeness_policy == "explicit_partial_allowed"
+        and claim_answer.satisfied_slot_ids
+        and scope_covered
+    ):
+        query_satisfied = True
+
+    failure_reason: str | None = None
+    if not citation_valid:
+        failure_reason = "citation_invalid"
+    elif not grounded:
+        failure_reason = "answer_not_grounded"
+    elif not scope_covered or not query_satisfied:
+        failure_reason = "query_not_satisfied"
+    elif not coherent:
+        failure_reason = "answer_contract_bounds_exceeded"
+    elif quality.quality is SourceQuality.UNUSABLE:
+        failure_reason = "source_quality_unusable"
+
+    if failure_reason is not None:
+        status = AnswerAcceptanceStatus.FAIL
+    elif quality.quality is SourceQuality.DEGRADED:
+        status = AnswerAcceptanceStatus.DEGRADED
+        failure_reason = "source_quality_degraded"
+    else:
+        status = AnswerAcceptanceStatus.PASS
+    return AnswerAcceptance(
+        grounded=grounded,
+        citation_valid=citation_valid,
+        query_satisfied=query_satisfied,
+        scope_covered=scope_covered,
+        answer_coherent=coherent,
+        source_quality=quality.quality,
+        status=status,
+        failure_reason=failure_reason,
+        source_quality_score=quality.score,
+        source_quality_reasons=quality.reasons,
+    )
+
+
+def _scope_projection_from_claim_state(
+    original_answer: str,
+    claim_answer: ClaimEvidenceAnswer,
+) -> QueryScopeValidation:
+    retained = tuple(claim.text for claim in claim_answer.claims)
+    substantive_answer_unchanged = _compact_claim_text(
+        CITATION_PATTERN.sub("", original_answer)
+    ) == _compact_claim_text(CITATION_PATTERN.sub("", claim_answer.raw_answer))
+    original_claims = tuple(
+        visible
+        for line in original_answer.splitlines()
+        if (
+            visible := CITATION_PATTERN.sub("", line).strip(
+                " \t#*-•·●▪◦"
+            )
+        )
+        and not (
+            visible.endswith((":", "："))
+            and len(visible) <= 120
+        )
+        and _SCOPED_CLAIM_HEADING_RE.fullmatch(visible) is None
+    )
+    retained_keys = {_compact_claim_text(item) for item in retained}
+    removed = (
+        ()
+        if substantive_answer_unchanged
+        else tuple(
+            item
+            for item in original_claims
+            if _compact_claim_text(item) not in retained_keys
+        )
+    )
+    if not claim_answer.scope_covered:
+        status = QueryScopeStatus.REJECTED
+        reason = "required_evidence_slot_missing"
+    elif removed:
+        status = QueryScopeStatus.PRUNED
+        reason = "removed_independently_separable_out_of_scope_claims"
+    else:
+        status = QueryScopeStatus.IN_SCOPE
+        reason = None
+    return QueryScopeValidation(
+        status=status,
+        answer=claim_answer.raw_answer if claim_answer.scope_covered else None,
+        reason=reason,
+        retained_claims=retained,
+        removed_claims=removed,
+    )
+
+
 def finalize_grounded_answer_detailed(
     text: str,
     source_texts: List[str],
@@ -1394,6 +8174,9 @@ def finalize_grounded_answer_detailed(
     query_intent: QueryIntent | str | None = None,
     answer_contract: AnswerContract | str | None = None,
     answer_spec: AnswerSpecification | None = None,
+    evidence_slot_plan: EvidenceSlotPlan | None = None,
+    comparison_trace: Any = None,
+    canonical_draft: CanonicalAnswerDraft | Mapping[str, Any] | None = None,
 ) -> GroundedAnswerFinalization:
     """Finalize an answer and report which safe production path won.
 
@@ -1405,12 +8188,103 @@ def finalize_grounded_answer_detailed(
 
     intent = _coerce_finalization_intent(query_text, query_intent)
     contract = _coerce_answer_contract(query_text, answer_contract)
+    canonical_query_text = query_text or CITATION_PATTERN.sub("", text).strip()
     resolved_spec = answer_spec
     if resolved_spec is None:
         if contract is AnswerContract.ENTITY_LIST:
             resolved_spec = legacy_record_spec()
-        elif query_text is not None:
-            resolved_spec = build_answer_spec(query_text, classify_query(query_text))
+        elif canonical_query_text:
+            resolved_spec = build_answer_spec(
+                canonical_query_text,
+                classify_query(canonical_query_text),
+            )
+    resolved_slot_plan = evidence_slot_plan
+    if (
+        resolved_slot_plan is None
+        and canonical_query_text
+        and resolved_spec is not None
+    ):
+        slot_classification = classify_query(canonical_query_text)
+        resolved_slot_plan = build_evidence_slot_plan(
+            canonical_query_text,
+            slot_classification,
+            resolved_spec,
+            build_locator_plan(canonical_query_text),
+        )
+    # An externally supplied source-owned draft is the safe fallback, not an
+    # instruction to replace valid model prose.  First attempt to materialize
+    # the bounded model answer against the same authoritative bindings.  The
+    # builder labels only a genuinely accepted model draft with this mode;
+    # when validation fails it returns the ordinary source-owned fallback and
+    # the supplied draft remains authoritative below.
+    supplied_draft = _coerce_canonical_draft(canonical_draft)
+    supplied_draft_authoritative = bool(
+        supplied_draft is not None
+        and resolved_slot_plan is not None
+        and _claim_evidence_answer_from_canonical_draft(
+            supplied_draft,
+            text,
+            source_texts,
+            query_text=canonical_query_text,
+            slot_plan=resolved_slot_plan,
+            source_metadata=source_metadata,
+            response_bounds_validator=None,
+            query_coverage_validator=None,
+        )
+        is not None
+    )
+    supplied_matches_visible_answer = bool(
+        supplied_draft is not None
+        and _compact_claim_text(supplied_draft.rendered_answer)
+        == _compact_claim_text(text)
+    )
+    if (
+        supplied_draft_authoritative
+        and not supplied_matches_visible_answer
+        and resolved_slot_plan is not None
+    ):
+        model_precedence_mode = "server_validated_ordinary_semantic"
+        model_draft = build_server_validated_canonical_draft(
+            text,
+            query_text=canonical_query_text,
+            source_texts=source_texts,
+            slot_plan=resolved_slot_plan,
+            source_metadata=source_metadata,
+            query_intent=intent,
+            answer_contract=contract,
+            answer_spec=resolved_spec,
+            provenance_mode=model_precedence_mode,
+            allow_source_owned_fallback=False,
+        )
+        if (
+            model_draft is not None
+            and model_draft.provenance_mode == model_precedence_mode
+        ):
+            canonical_draft = model_draft
+    if (
+        canonical_draft is None
+        and resolved_slot_plan is not None
+        and query_text is not None
+    ):
+        canonical_draft = build_server_validated_canonical_draft(
+            text,
+            query_text=canonical_query_text,
+            source_texts=source_texts,
+            slot_plan=resolved_slot_plan,
+            source_metadata=source_metadata,
+            query_intent=intent,
+            answer_contract=contract,
+            answer_spec=resolved_spec,
+        )
+    comparison_mode = bool(
+        comparison_trace is not None
+        and resolved_spec is not None
+        and resolved_spec.operation.casefold() == "compare"
+        and intent is QueryIntent.COMPARISON
+    )
+    comparison_validation: dict[str, Any] | None = None
+    scope_validation: QueryScopeValidation | None = None
+    claim_answer_trace: ClaimEvidenceAnswer | None = None
     canonical_scope_sources = resolved_structural_scope_sources(
         source_texts,
         source_metadata,
@@ -1445,6 +8319,7 @@ def finalize_grounded_answer_detailed(
                     section_answer,
                     source_texts,
                     whole_scope=False,
+                    source_metadata=source_metadata,
                 ),
                 grounded=literal_grounded,
                 citation_valid=literal_citations,
@@ -1470,7 +8345,7 @@ def finalize_grounded_answer_detailed(
             )
     if source_texts:
         cleaned = clean_invalid_citations(text, len(source_texts))
-        citation_coverage = validate_citation_coverage(cleaned, len(source_texts))
+        canonical_input_text = text
         structural_selection = (
             resolved_spec is not None
             and resolved_spec.operation.casefold()
@@ -1478,9 +8353,12 @@ def finalize_grounded_answer_detailed(
             and (
                 bool(canonical_scope_sources)
                 or (
-                    intent in {QueryIntent.SECTION_LOOKUP, QueryIntent.COMPARISON}
-                    and query_text is not None
-                    and bool(extract_query_locators(query_text))
+                    intent is QueryIntent.SECTION_LOOKUP
+                    or (
+                        intent is QueryIntent.COMPARISON
+                        and query_text is not None
+                        and bool(extract_query_locators(query_text))
+                    )
                 )
             )
         )
@@ -1489,184 +8367,320 @@ def finalize_grounded_answer_detailed(
             if structural_selection and resolved_spec is not None
             else ""
         )
-        claims_are_grounded = (
-            validate_summary_grounded_claims(cleaned, source_texts)
-            if intent is QueryIntent.DOCUMENT_SUMMARY
-            else validate_structural_synthesis_grounded_claims(
-                cleaned,
-                source_texts,
-                query_text=query_text,
-                source_metadata=source_metadata,
-            )
-            if structural_operation in {"summarize", "compare", "analyze"}
-            else validate_structural_summary_grounded_claims(
-                cleaned,
-                source_texts,
-                query_text=query_text,
-                source_metadata=source_metadata,
-            )
-            if structural_selection
-            else validate_rendered_records(
-                cleaned,
-                source_texts,
-                resolved_spec,
-            )
-            if is_record_answer_spec(resolved_spec)
-            else validate_extractively_grounded_claims(cleaned, source_texts)
+        ordinary_scalar_semantic_mode = bool(
+            resolved_spec is not None
+            and resolved_spec.operation.casefold() == "extract"
+            and contract is AnswerContract.DIRECT
+            and intent in {QueryIntent.FACT_QA, QueryIntent.FOLLOW_UP}
+            and not is_record_answer_spec(resolved_spec)
         )
-        response_bounds = (
-            intent is None
-            or _validate_intent_response_bounds(
-                cleaned,
-                intent,
-                contract,
-                resolved_spec,
-                canonical_structural_scope=bool(canonical_scope_sources),
-            )
+        semantic_operation_mode = bool(
+            resolved_spec is not None
+            and resolved_spec.operation.casefold()
+            in {"summarize", "explain", "analyze"}
+            and intent not in {
+                QueryIntent.DOCUMENT_SUMMARY,
+                QueryIntent.DOCUMENT_OUTLINE,
+            }
+            and not structural_selection
         )
-        scope_covered = (
-            _structural_scope_is_covered(
-                cleaned,
-                canonical_scope_sources,
-                operation=structural_operation,
-            )
-            if structural_selection
-            else True
+        section_lookup_semantic_mode = bool(
+            intent is QueryIntent.SECTION_LOOKUP
+            and resolved_spec is not None
+            and not is_record_answer_spec(resolved_spec)
         )
-        acceptance = assess_answer_acceptance(
-            query_text=query_text or "",
-            answer=cleaned,
-            source_texts=_quality_source_texts(
-                cleaned,
-                source_texts,
-                whole_scope=structural_selection,
-            ),
-            grounded=claims_are_grounded,
-            citation_valid=citation_coverage,
-            scope_covered=scope_covered,
+        (
+            canonical_response_validator,
+            canonical_query_coverage_validator,
+        ) = _canonical_validation_callbacks(
+            canonical_query_text=canonical_query_text,
             intent=intent,
-            answer_spec=resolved_spec,
-            response_bounds_satisfied=response_bounds,
+            contract=contract,
+            resolved_spec=resolved_spec,
+            slot_plan=resolved_slot_plan,
+            source_texts=source_texts,
+            source_metadata=source_metadata,
         )
-        if acceptance.status is AnswerAcceptanceStatus.PASS:
-            strategy = (
-                GroundedAnswerStrategy.DETERMINISTIC_OUTLINE
-                if intent is QueryIntent.DOCUMENT_OUTLINE
-                else GroundedAnswerStrategy.DETERMINISTIC_SUMMARY
-                if intent is QueryIntent.DOCUMENT_SUMMARY
-                else GroundedAnswerStrategy.EVIDENCE_ENTITY_OVERVIEW
-                if contract is AnswerContract.ENTITY_OVERVIEW
-                else GroundedAnswerStrategy.EVIDENCE_ENTITY_LIST
-                if contract is AnswerContract.ENTITY_LIST
-                else GroundedAnswerStrategy.VALIDATED_MODEL
+        canonical_response_bounds = canonical_response_validator(cleaned)
+        canonical_prevalidated = False
+        record_validation: tuple[RenderedRecordProof, ...] = ()
+        if comparison_mode:
+            comparison_validation = validate_comparison_grounded_claims(
+                text,
+                source_texts,
+                comparison_trace=comparison_trace,
+                source_metadata=source_metadata,
             )
-            return GroundedAnswerFinalization(
+            if comparison_validation.get("first_failure") == "citation_invalid":
+                recovery = _comparison_prepare_evidence_owned_recovery(
+                    text,
+                    source_texts,
+                    comparison_trace=comparison_trace,
+                    source_metadata=source_metadata,
+                )
+                if recovery is not None:
+                    recovered_text = str(recovery.get("canonical_text") or "")
+                    recovered_validation = (
+                        validate_comparison_grounded_claims(
+                            recovered_text,
+                            source_texts,
+                            comparison_trace=comparison_trace,
+                            source_metadata=source_metadata,
+                        )
+                        if recovered_text
+                        else None
+                    )
+                    if recovered_validation and recovered_validation.get("accepted"):
+                        recovered_validation["citation_recovery"] = {
+                            "mode": "evidence_owned_logical_operand_reownership",
+                            "raw_citation_attempts": recovery.get(
+                                "raw_citation_attempts", []
+                            ),
+                            "canonical_operand_source_ids": recovery.get(
+                                "canonical_operand_source_ids", []
+                            ),
+                        }
+                        comparison_validation = recovered_validation
+                        canonical_input_text = recovered_text
+                        cleaned = clean_invalid_citations(
+                            canonical_input_text,
+                            len(source_texts),
+                        )
+                        canonical_response_bounds = canonical_response_validator(
+                            cleaned
+                        )
+            # Preserve accepted per-claim proof even when a later generated
+            # line is rejected.  The rejected line remains unsupported and
+            # can only be removed by the canonical monotonic-pruning rules.
+            canonical_prevalidated = bool(
+                comparison_validation.get("accepted")
+                or comparison_validation.get("claim_decisions")
+            )
+        elif intent is QueryIntent.DOCUMENT_SUMMARY:
+            canonical_prevalidated = validate_summary_grounded_claims(
                 cleaned,
-                strategy,
-                acceptance=acceptance,
+                source_texts,
+            ) or validate_extractively_grounded_claims(
+                cleaned,
+                source_texts,
             )
-        if acceptance.status is AnswerAcceptanceStatus.DEGRADED:
+        elif intent is QueryIntent.DOCUMENT_OUTLINE:
+            canonical_prevalidated = validate_structural_summary_grounded_claims(
+                cleaned,
+                source_texts,
+                query_text=query_text,
+                source_metadata=source_metadata,
+            ) or validate_extractively_grounded_claims(
+                cleaned,
+                source_texts,
+            )
+        elif structural_operation in {"summarize", "compare", "analyze"}:
+            canonical_prevalidated = validate_structural_synthesis_grounded_claims(
+                cleaned,
+                source_texts,
+                query_text=query_text,
+                source_metadata=source_metadata,
+            )
+        elif structural_selection:
+            canonical_prevalidated = validate_structural_summary_grounded_claims(
+                cleaned,
+                source_texts,
+                query_text=query_text,
+                source_metadata=source_metadata,
+            )
+        elif ordinary_scalar_semantic_mode:
+            # Ordinary semantic validation is line-oriented.  A single
+            # unsupported over-answer must not erase proof for an otherwise
+            # source-owned required claim.
+            canonical_prevalidated = any(
+                validate_ordinary_semantic_grounded_claims(
+                    line,
+                    source_texts,
+                    query_text=canonical_query_text,
+                )
+                for line in cleaned.splitlines()
+                if line.strip()
+            )
+        elif semantic_operation_mode:
+            canonical_prevalidated = any(
+                validate_ordinary_semantic_grounded_claims(
+                    line,
+                    source_texts,
+                    query_text=canonical_query_text,
+                )
+                for line in cleaned.splitlines()
+                if line.strip()
+            )
+        elif is_record_answer_spec(resolved_spec):
+            record_validation = validate_rendered_record_details(
+                cleaned,
+                source_texts,
+                resolved_spec,
+            )
+            canonical_prevalidated = bool(record_validation)
+        canonical_claim_answer = _claim_evidence_answer(
+            canonical_input_text,
+            source_texts,
+            query_text=canonical_query_text,
+            slot_plan=resolved_slot_plan,
+            source_metadata=source_metadata,
+            semantic=bool(
+                semantic_operation_mode
+                or ordinary_scalar_semantic_mode
+                or section_lookup_semantic_mode
+                or comparison_mode
+                or structural_selection
+                or intent is QueryIntent.DOCUMENT_SUMMARY
+            ),
+            claims_prevalidated=canonical_prevalidated,
+            comparison_validation=comparison_validation,
+            record_validation=record_validation,
+            response_bounds_satisfied=canonical_response_bounds,
+            response_bounds_validator=canonical_response_validator,
+            query_coverage_validator=canonical_query_coverage_validator,
+            scope_pruning_enabled=ordinary_scalar_semantic_mode,
+            broad_scope_operation=bool(
+                structural_selection
+                or intent in {
+                    QueryIntent.DOCUMENT_OUTLINE,
+                    QueryIntent.DOCUMENT_SUMMARY,
+                    QueryIntent.SECTION_LOOKUP,
+                }
+            ),
+            canonical_draft=canonical_draft,
+        )
+        if canonical_claim_answer is not None:
+            claim_answer_trace = canonical_claim_answer
+            scope_validation = _scope_projection_from_claim_state(
+                canonical_input_text,
+                canonical_claim_answer,
+            )
+            acceptance = _acceptance_from_claim_state(
+                canonical_claim_answer,
+                _quality_source_texts(
+                    canonical_claim_answer.raw_answer,
+                    source_texts,
+                    whole_scope=structural_selection,
+                    source_metadata=source_metadata,
+                ),
+            )
+            canonical_render = canonical_claim_answer.render()
+            degraded_canonical_render_allowed = (
+                not structural_selection
+                and intent
+                not in {QueryIntent.DOCUMENT_SUMMARY, QueryIntent.DOCUMENT_OUTLINE}
+            )
+            if (
+                canonical_render is not None
+                and (
+                    acceptance.status is AnswerAcceptanceStatus.PASS
+                    or (
+                        acceptance.status is AnswerAcceptanceStatus.DEGRADED
+                        and degraded_canonical_render_allowed
+                    )
+                )
+            ):
+                # When no claim was removed, retain harmless model formatting
+                # (headings, partial notices, and non-bullet legacy answers)
+                # from the rebuilt canonical raw answer.  Once pruning or
+                # citation reownership changes the claim set, render solely
+                # from canonical claims so removed prose cannot reappear.
+                materialized_draft = _coerce_canonical_draft(canonical_draft)
+                if scope_validation is None or scope_validation.removed_claims:
+                    canonical_output = canonical_render
+                elif supplied_matches_visible_answer:
+                    # The supplied draft was revalidated and describes this
+                    # exact visible answer. Keep presentation while the
+                    # rebuilt claim graph remains the acceptance authority.
+                    canonical_output = text.strip()
+                elif (
+                    materialized_draft is not None
+                    and materialized_draft.provenance_mode
+                    == "server_validated_ordinary_semantic"
+                ):
+                    authoritative_bindings_present = any(
+                        _comparison_metadata_value(
+                            item,
+                            "slot_evidence_bindings",
+                        )
+                        for item in (source_metadata or ())
+                    )
+                    canonical_output = (
+                        canonical_render
+                        if authoritative_bindings_present
+                        else materialized_draft.rendered_answer.strip()
+                    )
+                elif materialized_draft is not None:
+                    canonical_output = canonical_render
+                else:
+                    canonical_output = canonical_claim_answer.raw_answer
+                strategy = (
+                    GroundedAnswerStrategy.DETERMINISTIC_OUTLINE
+                    if intent is QueryIntent.DOCUMENT_OUTLINE
+                    else GroundedAnswerStrategy.DETERMINISTIC_SUMMARY
+                    if intent is QueryIntent.DOCUMENT_SUMMARY
+                    else GroundedAnswerStrategy.EVIDENCE_ENTITY_OVERVIEW
+                    if contract is AnswerContract.ENTITY_OVERVIEW
+                    else GroundedAnswerStrategy.EVIDENCE_ENTITY_LIST
+                    if contract is AnswerContract.ENTITY_LIST
+                    else GroundedAnswerStrategy.VALIDATED_MODEL
+                )
+                if acceptance.status is AnswerAcceptanceStatus.DEGRADED:
+                    strategy = GroundedAnswerStrategy.SOURCE_QUALITY_DEGRADED
+                return GroundedAnswerFinalization(
+                    canonical_output,
+                    strategy,
+                    acceptance=acceptance,
+                    scope_validation=scope_validation,
+                    comparison_validation=comparison_validation,
+                    claim_answer=canonical_claim_answer,
+                    repair_trace=RepairTrace(),
+                    canonical_draft=_coerce_canonical_draft(canonical_draft),
+                )
             return GroundedAnswerFinalization(
                 None,
-                GroundedAnswerStrategy.SOURCE_QUALITY_DEGRADED,
-                acceptance.failure_reason,
+                GroundedAnswerStrategy.SOURCE_QUALITY_DEGRADED
+                if acceptance.status is AnswerAcceptanceStatus.DEGRADED
+                else GroundedAnswerStrategy.INSUFFICIENT_EVIDENCE
+                if acceptance.failure_reason == "query_not_satisfied"
+                else GroundedAnswerStrategy.NO_EVIDENCE,
+                "claim_not_exactly_grounded"
+                if acceptance.failure_reason == "answer_not_grounded"
+                else "missing_or_invalid_citation"
+                if acceptance.failure_reason == "citation_invalid"
+                else acceptance.failure_reason,
                 acceptance,
+                scope_validation,
+                comparison_validation,
+                canonical_claim_answer,
+                RepairTrace(),
+                _coerce_canonical_draft(canonical_draft),
             )
-        rejection_reason = (
-            "missing_or_invalid_citation"
-            if acceptance.failure_reason == "citation_invalid"
-            else "claim_not_exactly_grounded"
-            if acceptance.failure_reason == "answer_not_grounded"
-            else "answer_contract_bounds_exceeded"
-            if not response_bounds
-            else acceptance.failure_reason
-            or "answer_quality_rejected"
-        )
+        rejection_reason = "canonical_support_state_unavailable"
+        acceptance = failed_answer_acceptance(rejection_reason)
     else:
         rejection_reason = "no_source_evidence"
         acceptance = failed_answer_acceptance(rejection_reason)
-    if query_text is None:
-        return GroundedAnswerFinalization(
-            None,
-            GroundedAnswerStrategy.NO_EVIDENCE,
-            rejection_reason,
-            acceptance,
-        )
-    if contract is AnswerContract.ENTITY_OVERVIEW or is_record_answer_spec(resolved_spec):
-        return GroundedAnswerFinalization(
-            None,
-            GroundedAnswerStrategy.NO_EVIDENCE,
-            rejection_reason,
-            acceptance,
-        )
-    fallback = build_extractive_fallback_answer(
-        query_text,
-        source_texts,
-        answer_spec=resolved_spec,
-    )
-    if fallback:
-        fallback_grounded = validate_extractively_grounded_claims(
-            fallback,
-            source_texts,
-        )
-        fallback_citations = validate_citation_coverage(
-            fallback,
-            len(source_texts),
-        )
-        fallback_acceptance = assess_answer_acceptance(
-            query_text=query_text,
-            answer=fallback,
-            source_texts=_quality_source_texts(
-                fallback,
-                source_texts,
-                whole_scope=False,
-            ),
-            grounded=fallback_grounded,
-            citation_valid=fallback_citations,
-            scope_covered=True,
-            intent=intent,
-            answer_spec=resolved_spec,
-            literal=is_literal_answer_spec(resolved_spec),
-        )
-        if fallback_acceptance.status is AnswerAcceptanceStatus.PASS:
-            return GroundedAnswerFinalization(
-                fallback,
-                GroundedAnswerStrategy.EXTRACTIVE_FALLBACK,
-                rejection_reason,
-                fallback_acceptance,
-            )
-        if fallback_acceptance.status is AnswerAcceptanceStatus.DEGRADED:
-            return GroundedAnswerFinalization(
-                fallback if is_literal_answer_spec(resolved_spec) else None,
-                GroundedAnswerStrategy.SOURCE_QUALITY_DEGRADED,
-                fallback_acceptance.failure_reason,
-                fallback_acceptance,
-            )
-        acceptance = fallback_acceptance
-        rejection_reason = fallback_acceptance.failure_reason or rejection_reason
-    ordinary_fact_failure = bool(
-        source_texts
-        and intent is QueryIntent.FACT_QA
-        and contract is AnswerContract.DIRECT
-        and not is_record_answer_spec(resolved_spec)
-    )
+
+    # Final disposition is a pure failure projection. No validator, fallback,
+    # or repair may generate a replacement after the canonical pass.
     return GroundedAnswerFinalization(
         None,
-        GroundedAnswerStrategy.INSUFFICIENT_EVIDENCE
-        if ordinary_fact_failure
-        or rejection_reason in {"query_not_satisfied", "answer_incoherent"}
-        or (acceptance is not None and acceptance.failure_reason == "query_not_satisfied")
-        else GroundedAnswerStrategy.NO_EVIDENCE,
+        GroundedAnswerStrategy.NO_EVIDENCE,
         rejection_reason,
         acceptance,
+        scope_validation=scope_validation,
+        comparison_validation=comparison_validation,
+        claim_answer=claim_answer_trace,
+        repair_trace=RepairTrace(),
     )
-
 
 def finalize_grounded_answer(
     text: str,
     source_texts: List[str],
     *,
     query_text: str | None = None,
+    comparison_trace: Any = None,
 ) -> str | None:
     """Return a safe, citation-cleaned answer or ``None`` to refuse it.
 
@@ -1679,6 +8693,7 @@ def finalize_grounded_answer(
         text,
         source_texts,
         query_text=query_text,
+        comparison_trace=comparison_trace,
     ).answer
 
 

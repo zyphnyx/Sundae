@@ -34,6 +34,7 @@ from app.services.chunk_quality import (
 )
 from app.services.docling_parser import (
     DOCLING_FAILURE_EXTRACTED_TEXT_TOO_LARGE,
+    DOCLING_FAILURE_MISSING_CANONICAL_PAGE,
     DOCLING_FAILURE_NO_INDEXABLE_TEXT,
     DOCLING_FAILURE_TIMEOUT,
     DoclingParseError,
@@ -175,6 +176,11 @@ def _parse_failure(exc: Exception) -> DocumentIngestionFailure:
         return DocumentIngestionFailure(
             "EXTRACTED_TEXT_TOO_LARGE",
             "Extracted document text exceeds the configured safety limit.",
+        )
+    if failure_kind == DOCLING_FAILURE_MISSING_CANONICAL_PAGE:
+        return DocumentIngestionFailure(
+            "MISSING_CANONICAL_PAGE",
+            "Extracted page content is missing from the canonical document. Retry the document.",
         )
     return DocumentIngestionFailure(
         "DOCUMENT_PARSE_FAILED",

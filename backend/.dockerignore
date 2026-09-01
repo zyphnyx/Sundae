@@ -1,8 +1,31 @@
+# Local Python environments and bytecode
 venv/
+.venv/
 __pycache__/
-*.pyc
+**/__pycache__/
+*.py[cod]
+
+# Test and evaluation artifacts are not part of the runtime image.
 .pytest_cache/
+.pytest*/
+**/.pytest*/
+tests/
+test_*.py
+.deepeval/
+evaluation/
+artifacts/
+tmp/
+backend/
+
+# Local agent/probe files and runtime caches
+.tmp_*
+*.tmp
+models/
+
+# Secrets and source-control metadata
 .env
+.env.*
+!.env.example
 .git/
 test_results/
 docker_out.txt

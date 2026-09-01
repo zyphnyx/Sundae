@@ -14,7 +14,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.lock .
-RUN pip install --no-cache-dir --require-hashes --prefix=/install -r requirements.lock
+RUN pip install --no-cache-dir --require-hashes --prefix=/install \
+    --extra-index-url https://download.pytorch.org/whl/cpu \
+    -r requirements.lock
 
 # ── Runtime stage ────────────────────────────────────────────────
 FROM python:3.13.11-slim-bookworm

@@ -35,11 +35,10 @@ _THAI_IDENTIFIER_RE = re.compile(
 )
 
 _LATIN_IDENTIFIER_ALIAS_RE = re.compile(
-    rf"(?<![A-Za-z0-9])(?P<prefix>[A-Z]{{2,10}})"
-    rf"[{_HORIZONTAL_SPACE[1:-1]}.\-_/\u2013\u2014]*"
+    rf"(?<![A-Za-z0-9])(?P<prefix>[A-Za-z]{{2,10}})"
+    rf"(?P<separator>[ \t\u00A0.\-_/\u2013\u2014]*)"
     rf"(?P<digits>{_SPACED_DIGIT_SEQUENCE})"
-    rf"(?![A-Za-z0-9])",
-    re.IGNORECASE,
+    rf"(?![A-Za-z0-9])"
 )
 
 _CANONICAL_THAI_RE = re.compile(
@@ -56,11 +55,18 @@ _LOWERCASE_IDENTIFIER_STOPWORDS = {
 }
 
 # Entry headings may be plain lines, Markdown headings/bullets, or table rows.
-_ENTRY_LINE_RE = re.compile(
-    r"(?m)^[ \t]*(?:(?:[#>*-]+|\|)\s*)*"
+# Structural recognition is intentionally line-oriented.  The previous
+# whole-text pattern used a repeated ``[#>*-]+`` group inside another repeated
+# group; a malformed marker-only line could force the backtracking engine to
+# explore an exponential number of partitions before it proved that no code
+# followed.  Marker consumption is now deterministic and the code grammar is
+# matched only against one bounded line.
+_ENTRY_CODE_RE = re.compile(
     r"(?P<code>(?:[A-Z]{2,10}\d{2,8}|[\u0E00-\u0E7F]{1,10}\.\d{2,8}))"
     r"(?=\s|\||$)"
 )
+MAX_IDENTIFIER_STRUCTURAL_LINE_LENGTH = 4096
+_ENTRY_MARKER_CHARS = frozenset("#>*-|")
 
 # PDF text layers sometimes insert horizontal whitespace between glyphs that
 # cannot form separate Thai words: a preposed vowel must be followed by its
@@ -114,13 +120,19 @@ def normalize_known_ocr_artifacts(text: str) -> str:
     """Repair bounded OCR artifacts with unambiguous local evidence.
 
     Mixed Thai/Latin tokens are compared only with Sundae's small technical
-    vocabulary and require at most two edits. A separate Thai repair is
-    limited to the grammatical phrase observed when OCR drops both mai-ek
-    marks from ``ที่ระบุวันที่``. This is not open-ended spell correction.
+    vocabulary and require at most two edits. Separate Thai repairs are
+    limited to observed OCR omissions in structural phrases. This is not
+    open-ended spell correction.
     """
 
     if not text:
         return text
+
+    # Soft hyphens are layout hints, not lexical characters.  PDF text layers
+    # may insert them inside identifiers (for example ``POL\u00adARCH\u00ad2026``),
+    # so remove them before the bounded OCR/token checks below.  Ordinary
+    # hyphens remain untouched and continue to carry identifier meaning.
+    normalized = text.replace("\u00ad", "")
 
     def replace_mixed_token(match: re.Match[str]) -> str:
         token = match.group(0)
@@ -140,11 +152,31 @@ def normalize_known_ocr_artifacts(text: str) -> str:
     normalized = re.sub(
         r"ch[\u0E00-\u0E7F]{2}k_id",
         "chunk_id",
-        text,
+        normalized,
         flags=re.IGNORECASE,
     )
     normalized = _MIXED_SCRIPT_TOKEN_RE.sub(replace_mixed_token, normalized)
-    return normalized.replace("ทีระบุวันที", "ที่ระบุวันที่")
+    return (
+        normalized
+        .replace("ทีระบุวันที", "ที่ระบุวันที่")
+        .replace("เงือนไข", "เงื่อนไข")
+    )
+
+
+def normalize_display_surface(text: str) -> str:
+    """Return a conservative user-visible surface for source-backed text.
+
+    Matching normalization removes soft hyphens, but rendering must preserve
+    a soft hyphen inside an identifier or date as a visible token boundary.
+    Keeping this helper separate prevents raw, matching, and display surfaces
+    from being conflated.
+    """
+
+    value = str(text or "")
+    value = re.sub(r"(?<=\w)\u00ad(?=\w)", "-", value)
+    value = value.replace("\u00ad", "")
+    value = value.replace("\u2011", "-")
+    return normalize_known_ocr_artifacts(value)
 
 
 def _compact_digits(value: str) -> str:
@@ -203,11 +235,28 @@ def extract_normalized_identifiers(text: str) -> set[str]:
     a parsed passage containing ``GE 01 4`` produce the same identifier set.
     """
 
-    normalized = normalize_identifier_spacing(text or "")
+    normalized = normalize_identifier_spacing(
+        normalize_known_ocr_artifacts(text or "")
+    )
     identifiers: set[str] = set()
     for match in _LATIN_IDENTIFIER_ALIAS_RE.finditer(normalized):
-        prefix = match.group("prefix").upper()
+        surface_prefix = match.group("prefix")
+        separator = match.group("separator")
+        prefix = surface_prefix.upper()
         if prefix in _LOWERCASE_IDENTIFIER_STOPWORDS:
+            continue
+        # Lowercase prose followed by a number is not an identifier. Preserve
+        # compact short code aliases (``ge014``) and explicitly punctuated
+        # aliases (``Ge-014``), while lowercase prose followed by a number
+        # remains ordinary language. Uppercase code prefixes
+        # retain the existing OCR-spacing tolerance.
+        punctuation_signal = bool(re.search(r"[.\-_/\u2013\u2014]", separator))
+        compact_short_alias = len(surface_prefix) <= 3 and not separator
+        if not (
+            surface_prefix.isupper()
+            or punctuation_signal
+            or compact_short_alias
+        ):
             continue
         identifiers.add(f"{prefix}{_compact_digits(match.group('digits'))}")
 
@@ -241,6 +290,40 @@ def identifier_keys_share_record(left: str | None, right: str | None) -> bool:
     )
 
 
+def _entry_marker_end(line: str) -> int:
+    """Return the end of a deterministic heading/table marker prefix."""
+
+    index = 0
+    line_length = len(line)
+    while index < line_length:
+        if line[index] in " \t":
+            index += 1
+            continue
+        if line[index] == "|":
+            index += 1
+        elif line[index] in _ENTRY_MARKER_CHARS:
+            while index < line_length and line[index] in "#>*-":
+                index += 1
+        else:
+            break
+        while index < line_length and line[index] in " \t":
+            index += 1
+    return index
+
+
+def _iter_identifier_entries(text: str):
+    """Yield ``(line_start, code)`` for safely recognized identifier lines."""
+
+    offset = 0
+    for line in text.split("\n"):
+        if len(line) <= MAX_IDENTIFIER_STRUCTURAL_LINE_LENGTH:
+            code_start = _entry_marker_end(line)
+            match = _ENTRY_CODE_RE.match(line, code_start)
+            if match is not None:
+                yield offset, match.group("code")
+        offset += len(line) + 1
+
+
 def split_identifier_sections(text: str) -> list[str]:
     """Split a parser segment when a new identifier-led record begins.
 
@@ -253,7 +336,7 @@ def split_identifier_sections(text: str) -> list[str]:
     if not normalized:
         return []
 
-    matches = list(_ENTRY_LINE_RE.finditer(normalized))
+    matches = list(_iter_identifier_entries(normalized))
     if len(matches) < 2:
         return [normalized]
 
@@ -262,9 +345,8 @@ def split_identifier_sections(text: str) -> list[str]:
     previous_suffix: str | None = None
     previous_position: int | None = None
 
-    for match_index, match in enumerate(matches):
-        position = match.start()
-        code = match.group("code").upper()
+    for match_index, (position, raw_code) in enumerate(matches):
+        code = raw_code.upper()
         suffix = _numeric_suffix(code)
 
         # A Thai/English pair for one course should remain one section.  Limit
@@ -306,7 +388,7 @@ def leading_identifier_key(text: str) -> str | None:
     """Return the full normalized code of a segment's leading record, if any."""
 
     normalized = normalize_identifier_spacing(text or "")
-    match = _ENTRY_LINE_RE.search(normalized)
-    if match is None or match.start() > 200:
+    match = next(iter(_iter_identifier_entries(normalized)), None)
+    if match is None or match[0] > 200:
         return None
-    return match.group("code").upper()
+    return match[1].upper()

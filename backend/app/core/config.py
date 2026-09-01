@@ -4,10 +4,15 @@ SUNDAE Backend — Application Settings
 All configuration is loaded from environment variables via pydantic-settings.
 """
 
+from pathlib import Path
 from typing import Literal
 
 from pydantic_settings import BaseSettings
 from pydantic import Field, model_validator
+
+
+BACKEND_DIR = Path(__file__).resolve().parents[2]
+ENV_FILE = BACKEND_DIR / ".env"
 
 
 class Settings(BaseSettings):
@@ -68,7 +73,7 @@ class Settings(BaseSettings):
         description="Ollama HTTP API base URL",
     )
     llm_model: str = Field(
-        default="qwen3.5:9b-q4_K_M",
+        default="qwen3.5:9b",
         description="Ollama model tag for generation",
     )
 
@@ -474,7 +479,11 @@ class Settings(BaseSettings):
     )
 
     model_config = {
-        "env_file": ("../.env", ".env"),
+        # Resolve the application dotenv file from this module rather than
+        # from the process CWD.  Qualification and production traces can be
+        # launched from the repository root, backend/, or a task runner
+        # directory without silently dropping Supabase credentials.
+        "env_file": (str(ENV_FILE),),
         "env_file_encoding": "utf-8",
         "extra": "ignore",
     }

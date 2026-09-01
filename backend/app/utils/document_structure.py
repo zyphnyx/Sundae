@@ -9,10 +9,13 @@ from __future__ import annotations
 
 import hashlib
 import re
+import unicodedata
 from dataclasses import asdict, dataclass, replace
 from enum import Enum
 from time import perf_counter
 from typing import Any, Iterable, Sequence
+
+from app.utils.text_normalization import normalize_known_ocr_artifacts
 
 
 class LocatorSpecificity(str, Enum):
@@ -336,11 +339,46 @@ _LEADING_HEADING_DECORATION_RE = re.compile(
 )
 _MARKER_PREFIX_STRIP = " \t:;,.-–—|#*•·●▪◦()[]"
 _MARKDOWN_HEADING_RE = re.compile(r"^\s*#{1,6}\s+(?P<title>\S.*)$")
-_STRUCTURAL_LEVELS = {"chapter": 1, "section": 2, "article": 3, "named": None}
+_ORDINAL_LEADING_HEADING_RE = re.compile(
+    r"^\s*(?P<ordinal>[0-9๐-๙]{1,4})[.)]\s+(?P<title>\S.{1,180})$"
+)
+_STRUCTURAL_LEVELS = {
+    "chapter": 1,
+    "section": 2,
+    "article": 3,
+    "named": None,
+    "ordinal": None,
+}
 
 
 def _normalise_ordinal(value: str) -> str:
     return value.translate(_THAI_DIGIT_TRANSLATION).upper()
+
+
+def _leading_ordinal_heading(line: str) -> LocatorMention | None:
+    """Recognize a bounded non-structural numbered/list heading.
+
+    Native/PDF layouts often contain agenda items or numbered lists such as
+    ``1. Heading``.  The line-oriented and length-bounded rule keeps ordinary
+    prose references out of the inventory, but the result intentionally does
+    not receive an explicit structural marker kind.  Explicit section markers
+    must remain authoritative when the same ordinal appears in both forms.
+    """
+
+    match = _ORDINAL_LEADING_HEADING_RE.fullmatch(line or "")
+    if match is None:
+        return None
+    title = " ".join(match.group("title").split()).strip()
+    if len(title) < 3 or not any(character.isalpha() for character in title):
+        return None
+    ordinal = _normalise_ordinal(match.group("ordinal"))
+    return LocatorMention(
+        raw_text=match.group(0).strip(),
+        span=(0, len(line)),
+        kind="ordinal",
+        ordinal=ordinal,
+        specificity=LocatorSpecificity.EXACT,
+    )
 
 
 def extract_explicit_locator_mentions(text: str) -> tuple[LocatorMention, ...]:
@@ -446,6 +484,12 @@ def _marker_first_lines(text: str) -> list[tuple[LocatorMention, str]]:
         line = _LEADING_HEADING_DECORATION_RE.sub("", line, count=1)
         if not line:
             continue
+        leading_ordinal = _leading_ordinal_heading(line)
+        if leading_ordinal is not None:
+            key = (leading_ordinal.kind or "", leading_ordinal.ordinal or "")
+            if key not in seen:
+                accepted.append((leading_ordinal, line))
+                seen.add(key)
         for mention in extract_explicit_locator_mentions(line):
             index = line.casefold().find(mention.raw_text.casefold())
             if index < 0 or line[:index].strip(_MARKER_PREFIX_STRIP):
@@ -476,6 +520,11 @@ def canonical_structural_heading(raw_line: str) -> str | None:
     compact = " ".join(line.split()).strip(" \t|#*•·●▪◦")
     if not compact:
         return None
+    leading_ordinal = _leading_ordinal_heading(compact)
+    if leading_ordinal is not None:
+        title = _title_after_marker(compact, leading_ordinal)
+        marker = f"{leading_ordinal.ordinal}."
+        return f"{marker} {title}" if title else marker
     for mention in extract_explicit_locator_mentions(compact):
         marker_index = compact.casefold().find(mention.raw_text.casefold())
         if marker_index < 0 or compact[:marker_index].strip(_MARKER_PREFIX_STRIP):
@@ -507,6 +556,14 @@ def canonical_structural_heading(raw_line: str) -> str | None:
 
 
 def _title_after_marker(line: str, mention: LocatorMention) -> str | None:
+    leading_ordinal = _leading_ordinal_heading(line)
+    if (
+        leading_ordinal is not None
+        and mention.kind == leading_ordinal.kind
+        and mention.ordinal == leading_ordinal.ordinal
+    ):
+        match = _ORDINAL_LEADING_HEADING_RE.fullmatch(line)
+        return match.group("title").strip() if match is not None else None
     index = line.casefold().find(mention.raw_text.casefold())
     if index < 0:
         return None
@@ -582,10 +639,14 @@ def extract_structural_anchors(
 
 
 def normalized_heading_key(value: str | None) -> str:
+    normalized = unicodedata.normalize(
+        "NFKC",
+        normalize_known_ocr_artifacts(value or ""),
+    ).translate(_THAI_DIGIT_TRANSLATION)
     return re.sub(
         r"[^0-9a-z\u0e00-\u0e7f]+",
         "",
-        (value or "").casefold(),
+        normalized.casefold(),
     )
 
 
@@ -672,7 +733,11 @@ def _line_anchor_occurrences(
         )
         compact_line = " ".join(undecorated.split())
         if compact_line:
-            for mention in extract_explicit_locator_mentions(undecorated):
+            line_mentions = list(extract_explicit_locator_mentions(undecorated))
+            leading_ordinal = _leading_ordinal_heading(compact_line)
+            if leading_ordinal is not None:
+                line_mentions.insert(0, leading_ordinal)
+            for mention in line_mentions:
                 marker_index = undecorated.casefold().find(
                     mention.raw_text.casefold()
                 )

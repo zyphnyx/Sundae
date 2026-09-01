@@ -101,6 +101,16 @@ async def get_document_ingestion_estimates(
     for row in rows:
         try:
             document_id = str(row["document_id"])
+            healthy_worker_count = int(row["healthy_worker_count"])
+            eta_basis = row.get("eta_basis")
+            if settings.document_ingestion_runtime == "embedded":
+                # The compatibility consumer lives inside FastAPI and does not
+                # publish an ``ingestion_workers`` registry row.  Treat the
+                # running embedded runtime as effective capacity so the API
+                # does not contradict a fresh per-document lease heartbeat.
+                healthy_worker_count = max(healthy_worker_count, 1)
+                if eta_basis == "no_healthy_worker":
+                    eta_basis = "embedded_runtime"
             estimates[document_id] = DocumentIngestionEstimate(
                 document_id=document_id,
                 queue_position=(
@@ -115,11 +125,11 @@ async def get_document_ingestion_estimates(
                     if row.get("eta_seconds") is not None
                     else None
                 ),
-                healthy_worker_count=int(row["healthy_worker_count"]),
+                healthy_worker_count=healthy_worker_count,
                 available_capacity=int(row["available_capacity"]),
                 retryable=bool(row["retryable"]),
                 eta_sample_count=int(row["eta_sample_count"]),
-                eta_basis=row.get("eta_basis"),
+                eta_basis=eta_basis,
             )
         except (KeyError, TypeError, ValueError) as exc:
             raise IngestionObservabilityProtocolError(
@@ -151,9 +161,21 @@ async def get_ingestion_overview(
     row = rows[0]
     try:
         global_depth = int(row["global_queue_depth"])
+        active_count = int(row["active_count"])
+        healthy_worker_count = int(row["healthy_worker_count"])
+        total_concurrency = int(row["total_concurrency"])
+        active_jobs = int(row["active_jobs"])
+        available_capacity = int(row["available_capacity"])
+        no_healthy_worker = bool(row["no_healthy_worker"])
+        if settings.document_ingestion_runtime == "embedded":
+            healthy_worker_count = max(healthy_worker_count, 1)
+            total_concurrency = max(total_concurrency, 1)
+            active_jobs = max(active_jobs, 1 if active_count > 0 else 0)
+            available_capacity = max(total_concurrency - active_jobs, 0)
+            no_healthy_worker = False
         return IngestionOverview(
             queued_count=int(row["queued_count"]),
-            active_count=int(row["active_count"]),
+            active_count=active_count,
             error_count=int(row["error_count"]),
             retryable_error_count=int(row["retryable_error_count"]),
             stalled_count=int(row["stalled_count"]),
@@ -164,11 +186,11 @@ async def get_ingestion_overview(
             ),
             global_queue_depth=global_depth,
             organization_queue_depth=int(row["organization_queue_depth"]),
-            healthy_worker_count=int(row["healthy_worker_count"]),
+            healthy_worker_count=healthy_worker_count,
             stale_worker_count=int(row["stale_worker_count"]),
-            total_concurrency=int(row["total_concurrency"]),
-            active_jobs=int(row["active_jobs"]),
-            available_capacity=int(row["available_capacity"]),
+            total_concurrency=total_concurrency,
+            active_jobs=active_jobs,
+            available_capacity=available_capacity,
             successful_sample_count=int(row["successful_sample_count"]),
             p50_processing_seconds=(
                 int(row["p50_processing_seconds"])
@@ -181,7 +203,7 @@ async def get_ingestion_overview(
                 else None
             ),
             throughput_last_hour=int(row["throughput_last_hour"]),
-            no_healthy_worker=bool(row["no_healthy_worker"]),
+            no_healthy_worker=no_healthy_worker,
             global_soft_limit=settings.ingestion_global_queue_soft_limit,
             global_hard_limit=settings.ingestion_global_queue_hard_limit,
             organization_hard_limit=settings.ingestion_org_queue_hard_limit,

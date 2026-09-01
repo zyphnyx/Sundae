@@ -10,6 +10,7 @@ from typing import Awaitable, Callable
 from supabase import AsyncClient
 
 from app.core.config import get_settings
+from app.services.evidence_slots import merge_slot_bindings
 from app.services.rag_pipeline import RerankedResult
 from app.services.vector_search import (
     ActiveParentPage,
@@ -133,6 +134,13 @@ def _merge_parent_metadata(
     group_ids = _ordered_unique(
         list(existing.structural_group_ids) + list(incoming.structural_group_ids)
     )
+    evidence_slot_ids = _ordered_unique(
+        list(existing.evidence_slot_ids) + list(incoming.evidence_slot_ids)
+    )
+    slot_evidence_bindings = merge_slot_bindings(
+        existing.slot_evidence_bindings,
+        incoming.slot_evidence_bindings,
+    )
 
     # Keep semantic scores/children when present while retaining verified
     # structural identity and requirement metadata.
@@ -168,6 +176,8 @@ def _merge_parent_metadata(
             if structural.source_end_offset is not None
             else base.source_end_offset
         ),
+        evidence_slot_ids=evidence_slot_ids,
+        slot_evidence_bindings=slot_evidence_bindings,
     )
 
 
@@ -732,6 +742,10 @@ def merge_structural_evidence(
             structural_reason_code=navigation.reason_code.value,
             structural_generation_strategy=navigation.generation_strategy,
             structural_window_count=navigation.window_count,
+            comparison_trace=semantic.comparison_trace,
+            slot_acquisition_trace=semantic.slot_acquisition_trace,
+            structural_recovery_status=semantic.structural_recovery_status,
+            structural_recovery_reason=semantic.structural_recovery_reason,
             context_budget_status=(
                 "structural_too_broad"
                 if navigation.status is StructuralNavigationStatus.CONTEXT_TOO_BROAD
@@ -790,6 +804,10 @@ def merge_structural_evidence(
         structural_reason_code=navigation.reason_code.value,
         structural_generation_strategy=navigation.generation_strategy,
         structural_window_count=navigation.window_count,
+        comparison_trace=semantic.comparison_trace,
+        slot_acquisition_trace=semantic.slot_acquisition_trace,
+        structural_recovery_status=semantic.structural_recovery_status,
+        structural_recovery_reason=semantic.structural_recovery_reason,
         context_budget_status=(
             "structural_multi_pass"
             if navigation.generation_strategy == "multi_pass"

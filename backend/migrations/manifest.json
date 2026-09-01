@@ -69,17 +69,17 @@
         "bot_ids",
         "status",
         "active_ingestion_run_id",
-        "ingestion_attempt",
-        "lease_owner",
-        "lease_expires_at",
+        "ingestion_attempt_count",
+        "ingestion_claim_owner",
+        "ingestion_lease_expires_at",
         "processing_stage",
         "progress_percent",
-        "extraction_method"
+        "extraction_profile"
       ],
       "document_parent_chunks": ["ingestion_run_id", "page_start", "page_end"],
       "document_child_chunks": ["ingestion_run_id", "page_start", "page_end"],
-      "ingestion_workers": ["worker_id", "status", "heartbeat_at"],
-      "document_ingestion_attempts": ["document_id", "attempt", "outcome"]
+      "ingestion_workers": ["worker_id", "status", "last_seen_at"],
+      "document_ingestion_attempts": ["document_id", "attempt_number", "outcome"]
     },
     "functions": [
       "admit_document_ingestion",

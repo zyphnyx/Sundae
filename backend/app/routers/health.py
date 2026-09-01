@@ -74,7 +74,9 @@ async def _readiness_checks() -> dict[str, bool]:
                 models = response.json().get("models", [])
                 ollama_model_ready = any(
                     item.get("name") == locked_model
-                    and item.get("digest") == locked_digest
+                    # Ollama's API returns the bare hex digest while the
+                    # lockfile stores the canonical sha256: form.
+                    and f"sha256:{item.get('digest', '')}" == locked_digest
                     for item in models
                 )
     except Exception as exc:

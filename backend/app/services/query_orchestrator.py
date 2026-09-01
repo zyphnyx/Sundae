@@ -21,6 +21,7 @@ from app.core.config import get_settings
 from app.core.database import get_supabase
 from app.services.ai_models import get_embedding_service
 from app.services.answer_spec import AnswerSpecification, build_answer_spec
+from app.services.evidence_slots import EvidenceSlotPlan, build_evidence_slot_plan
 from app.services.locator_navigation import (
     StructuralNavigationResult,
     StructuralNavigationStatus,
@@ -33,8 +34,15 @@ from app.services.query_transformer import (
     fallback_transformed_query,
     transform_query,
 )
-from app.services.locator_resolver import resolve_locator_plan
-from app.services.rag_pipeline import RerankedResult, retrieve_and_rerank
+from app.services.locator_resolver import (
+    resolve_locator_plan,
+    resolve_locator_plan_with_kind_relaxation_against_parents,
+)
+from app.services.rag_pipeline import (
+    RerankedResult,
+    annotate_result_with_slot_plan,
+    retrieve_and_rerank,
+)
 from app.services.retrieval_rollout import (
     RetrievalRolloutMode,
     RetrievalRolloutTrace,
@@ -42,12 +50,17 @@ from app.services.retrieval_rollout import (
 )
 from app.utils.query_intent import (
     AnswerContract,
+    ComparisonPlan,
     QueryClassification,
     QueryIntent,
     QueryLocator,
     classify_query,
 )
-from app.utils.document_structure import LocatorPlan, build_locator_plan
+from app.utils.document_structure import (
+    LocatorPlan,
+    LocatorResolutionStatus,
+    build_locator_plan,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -71,6 +84,7 @@ class QueryPlan:
     unresolved_follow_up: bool = False
     answer_spec: AnswerSpecification | None = None
     locator_plan: LocatorPlan = field(default_factory=LocatorPlan)
+    evidence_slot_plan: EvidenceSlotPlan = field(default_factory=EvidenceSlotPlan)
 
     @property
     def intent(self) -> QueryIntent:
@@ -81,8 +95,12 @@ class QueryPlan:
         return self.effective_classification.intent
 
     @property
-    def comparison_terms(self) -> tuple[str, str] | None:
+    def comparison_terms(self) -> tuple[str, ...] | None:
         return self.effective_classification.comparison_terms
+
+    @property
+    def comparison_plan(self) -> ComparisonPlan | None:
+        return self.effective_classification.comparison_plan
 
     @property
     def answer_contract(self) -> AnswerContract:
@@ -112,6 +130,8 @@ class QueryPlan:
         }
         if self.answer_spec is not None and self.answer_spec.is_records:
             metadata["answer_spec"] = self.answer_spec.to_dict()
+        if self.evidence_slot_plan.slots:
+            metadata["evidence_slot_plan"] = self.evidence_slot_plan.to_dict()
         return metadata
 
 
@@ -178,6 +198,30 @@ async def _emit_status(
 
 def _contains_thai(text: str) -> bool:
     return any("\u0e00" <= character <= "\u0e7f" for character in text)
+
+
+def _query_without_locator_mentions(text: str, locator_plan: LocatorPlan) -> str:
+    """Relax locator kind markers while preserving their identity payload.
+
+    A failed ``section 4`` lookup should search semantically for ``4`` and the
+    remaining user subject, not embed the already disproven ``section`` kind
+    and not discard the ordinal altogether.  Named headings similarly retain
+    the user-provided name.  The later resolver still requires one canonical
+    active-run candidate, so this changes acquisition recall without weakening
+    structural acceptance.
+    """
+
+    output = text
+    for mention in sorted(
+        locator_plan.mentions,
+        key=lambda item: item.span[0],
+        reverse=True,
+    ):
+        start, end = mention.span
+        if 0 <= start < end <= len(output):
+            identity = mention.ordinal or mention.name or ""
+            output = f"{output[:start]} {identity} {output[end:]}"
+    return " ".join(output.split()) or text
 
 
 def _roman_to_int(value: str) -> int | None:
@@ -306,6 +350,13 @@ def build_query_plan(
         )
 
     answer_spec = build_answer_spec(standalone_query, effective)
+    locator_plan = build_locator_plan(standalone_query)
+    evidence_slot_plan = build_evidence_slot_plan(
+        standalone_query,
+        effective,
+        answer_spec,
+        locator_plan,
+    )
     return QueryPlan(
         original_query=user_query,
         standalone_query=standalone_query,
@@ -315,7 +366,8 @@ def build_query_plan(
         history_used=history_used,
         unresolved_follow_up=unresolved_follow_up,
         answer_spec=answer_spec,
-        locator_plan=build_locator_plan(standalone_query),
+        locator_plan=locator_plan,
+        evidence_slot_plan=evidence_slot_plan,
     )
 
 
@@ -530,6 +582,7 @@ async def plan_and_retrieve(
         reason="locator_not_applicable",
         context_budget_chars=configured_budget,
     )
+    structural_recovery_pending = False
     if locator_plan.mentions and rollout_decision.candidate_evaluated:
         resolver_impl = locator_resolver_fn or resolve_locator_plan
         locator_started_at = perf_counter()
@@ -592,69 +645,89 @@ async def plan_and_retrieve(
             and not rollout_decision.shadow_enabled
         ):
             status = structural_navigation.status
-            if status is StructuralNavigationStatus.AMBIGUOUS:
-                plan = replace(
-                    plan,
-                    effective_classification=replace(
-                        plan.effective_classification,
-                        answer_contract=AnswerContract.CLARIFY,
-                        reason=(
-                            f"{plan.effective_classification.reason}:"
-                            "locator_ambiguous"
-                        ),
-                    ),
+            if (
+                status is StructuralNavigationStatus.NOT_FOUND
+                and locator_plan.status is LocatorResolutionStatus.NOT_FOUND
+            ):
+                # The evidence gate below uses the question with only the
+                # parsed locator span removed. This preserves the user's
+                # subject/property terms while avoiding the exact-kind gate
+                # that has already proven unavailable.
+                structural_recovery_pending = True
+                logger.info(
+                    "Locator kind was not found; attempting one bounded "
+                    "semantic-candidate recovery (org=%s, bot=%s)",
+                    organization_id,
+                    bot_id,
                 )
-            decision = f"locator_{status.value}"
-            transformed = fallback_transformed_query(plan.standalone_query, decision)
-            rag_result = RerankedResult(
-                parent_chunks=[],
-                surviving_texts=[],
-                decision=decision,
-                retrieval_count=0,
-                evidence_count=0,
-                structural_navigation_status=status.value,
-                structural_reason_code=structural_navigation.reason_code.value,
-                structural_generation_strategy=(
-                    structural_navigation.generation_strategy
-                ),
-                structural_window_count=structural_navigation.window_count,
-                context_budget_status=(
-                    "structural_too_broad"
-                    if status is StructuralNavigationStatus.CONTEXT_TOO_BROAD
-                    else "not_assembled"
-                ),
-                context_budget_chars=configured_budget,
-            )
-            logger.info(
-                "Locator navigation stopped retrieval status=%s reason=%s "
-                "org=%s bot=%s",
-                status.value,
-                structural_navigation.reason,
-                organization_id,
-                bot_id,
-            )
-            return PlannedRetrieval(
-                plan=plan,
-                transformed_query=transformed,
-                query_embedding=[],
-                rag_result=rag_result,
-                timings=current_timings(),
-                locator_plan=locator_plan,
-                structural_navigation=structural_navigation,
-                rollout_trace=rollout_trace,
-            )
+            else:
+                if status is StructuralNavigationStatus.AMBIGUOUS:
+                    plan = replace(
+                        plan,
+                        effective_classification=replace(
+                            plan.effective_classification,
+                            answer_contract=AnswerContract.CLARIFY,
+                            reason=(
+                                f"{plan.effective_classification.reason}:"
+                                "locator_ambiguous"
+                            ),
+                        ),
+                    )
+                decision = f"locator_{status.value}"
+                transformed = fallback_transformed_query(plan.standalone_query, decision)
+                rag_result = RerankedResult(
+                    parent_chunks=[],
+                    surviving_texts=[],
+                    decision=decision,
+                    retrieval_count=0,
+                    evidence_count=0,
+                    structural_navigation_status=status.value,
+                    structural_reason_code=structural_navigation.reason_code.value,
+                    structural_generation_strategy=(
+                        structural_navigation.generation_strategy
+                    ),
+                    structural_window_count=structural_navigation.window_count,
+                    context_budget_status=(
+                        "structural_too_broad"
+                        if status is StructuralNavigationStatus.CONTEXT_TOO_BROAD
+                        else "not_assembled"
+                    ),
+                    context_budget_chars=configured_budget,
+                )
+                logger.info(
+                    "Locator navigation stopped retrieval status=%s reason=%s "
+                    "org=%s bot=%s",
+                    status.value,
+                    structural_navigation.reason,
+                    organization_id,
+                    bot_id,
+                )
+                return PlannedRetrieval(
+                    plan=plan,
+                    transformed_query=transformed,
+                    query_embedding=[],
+                    rag_result=rag_result,
+                    timings=current_timings(),
+                    locator_plan=locator_plan,
+                    structural_navigation=structural_navigation,
+                    rollout_trace=rollout_trace,
+                )
 
     skip_primary_embedding = plan.effective_intent in {
         QueryIntent.DOCUMENT_OUTLINE,
         QueryIntent.DOCUMENT_SUMMARY,
-    } or (
-        plan.effective_intent is QueryIntent.COMPARISON
-        and bool(plan.comparison_terms)
+        QueryIntent.COMPARISON,
+    } or plan.evidence_slot_plan.requires_slot_acquisition
+
+    retrieval_input_query = (
+        _query_without_locator_mentions(plan.standalone_query, locator_plan)
+        if structural_recovery_pending
+        else plan.standalone_query
     )
 
     if skip_primary_embedding:
         transformed = fallback_transformed_query(
-            plan.standalone_query,
+            retrieval_input_query,
             f"intent_{plan.effective_intent.value.lower()}",
         )
         query_embedding: list[float] = []
@@ -662,7 +735,7 @@ async def plan_and_retrieve(
         await _emit_status(status_callback, "rewriting")
         transform_started_at = perf_counter()
         try:
-            transformed = await transform_impl(plan.standalone_query)
+            transformed = await transform_impl(retrieval_input_query)
         except Exception as exc:
             logger.warning(
                 "Query transform failed; using deterministic fallback "
@@ -671,7 +744,7 @@ async def plan_and_retrieve(
                 exc,
             )
             transformed = fallback_transformed_query(
-                plan.standalone_query,
+                retrieval_input_query,
                 "orchestrator_fallback",
             )
         transform_seconds = perf_counter() - transform_started_at
@@ -692,11 +765,117 @@ async def plan_and_retrieve(
         retrieval_top_k=retrieval_top_k,
         rerank_top_k=rerank_top_k,
         lexical_query_text=transformed.lexical_query,
-        evidence_query_text=plan.standalone_query,
+        evidence_query_text=(
+            retrieval_input_query
+            if structural_recovery_pending
+            else plan.standalone_query
+        ),
         query_intent=plan.effective_intent,
         comparison_terms=plan.comparison_terms or (),
+        comparison_plan=plan.comparison_plan,
+        evidence_slot_plan=plan.evidence_slot_plan,
     )
     retrieval_seconds = perf_counter() - retrieval_started_at
+    rag_result = annotate_result_with_slot_plan(
+        rag_result,
+        plan.evidence_slot_plan,
+    )
+
+    if structural_recovery_pending:
+        recovered_plan = resolve_locator_plan_with_kind_relaxation_against_parents(
+            locator_plan,
+            rag_result.parent_chunks,
+        )
+        recovery_started_at = perf_counter()
+        try:
+            recovered_navigation = await navigation_impl(
+                recovered_plan,
+                organization_id=organization_id,
+                bot_id=bot_id,
+                context_budget_chars=configured_budget,
+                supabase=supabase,
+            )
+        except Exception as exc:
+            recovered_navigation = StructuralNavigationResult(
+                status=StructuralNavigationStatus.ERROR,
+                reason="structural_recovery_navigation_error",
+                context_budget_chars=configured_budget,
+            )
+            logger.warning(
+                "Structural recovery navigation failed closed "
+                "(org=%s, bot=%s): %s",
+                organization_id,
+                bot_id,
+                exc,
+            )
+        structural_navigation_seconds += perf_counter() - recovery_started_at
+        if recovered_navigation.status is StructuralNavigationStatus.SUFFICIENT:
+            locator_plan = replace(recovered_plan, shadow_mode=False)
+            plan = replace(plan, locator_plan=locator_plan)
+            structural_navigation = recovered_navigation
+            rag_result = replace(
+                rag_result,
+                structural_recovery_status="recovered",
+                structural_recovery_reason="unique_semantic_candidate_kind_relaxed",
+            )
+            logger.info(
+                "Structural locator recovered from one semantic candidate "
+                "(org=%s, bot=%s)",
+                organization_id,
+                bot_id,
+            )
+        else:
+            structural_navigation = recovered_navigation
+            locator_plan = replace(recovered_plan, shadow_mode=False)
+            plan = replace(plan, locator_plan=locator_plan)
+            status = recovered_navigation.status
+            if status is StructuralNavigationStatus.AMBIGUOUS:
+                plan = replace(
+                    plan,
+                    effective_classification=replace(
+                        plan.effective_classification,
+                        answer_contract=AnswerContract.CLARIFY,
+                        reason=(
+                            f"{plan.effective_classification.reason}:"
+                            "locator_recovery_ambiguous"
+                        ),
+                    ),
+                )
+            decision = f"locator_{status.value}"
+            failed_recovery_result = replace(
+                rag_result,
+                parent_chunks=[],
+                surviving_texts=[],
+                decision=decision,
+                structural_navigation_status=status.value,
+                structural_reason_code=recovered_navigation.reason_code.value,
+                structural_generation_strategy=(
+                    recovered_navigation.generation_strategy
+                ),
+                structural_window_count=recovered_navigation.window_count,
+                context_budget_status="not_assembled",
+                context_budget_chars=configured_budget,
+                structural_recovery_status="failed",
+                structural_recovery_reason=recovered_navigation.reason,
+            )
+            logger.info(
+                "Structural semantic recovery failed closed status=%s "
+                "reason=%s org=%s bot=%s",
+                status.value,
+                recovered_navigation.reason,
+                organization_id,
+                bot_id,
+            )
+            return PlannedRetrieval(
+                plan=plan,
+                transformed_query=transformed,
+                query_embedding=query_embedding,
+                rag_result=failed_recovery_result,
+                timings=current_timings(),
+                locator_plan=locator_plan,
+                structural_navigation=structural_navigation,
+                rollout_trace=rollout_trace,
+            )
 
     legacy_result = apply_context_budget(
         rag_result,
@@ -716,6 +895,17 @@ async def plan_and_retrieve(
         )
     else:
         candidate_result = legacy_result
+
+    if structural_navigation.status is StructuralNavigationStatus.SUFFICIENT:
+        # Structural navigation runs after semantic acquisition and may add
+        # authoritative parents that did not exist during the first binding
+        # pass. Rebuild ownership from the merged source units; the previous
+        # trace describes a superseded evidence set and must not veto binding
+        # the newly selected structural evidence.
+        candidate_result = annotate_result_with_slot_plan(
+            replace(candidate_result, slot_acquisition_trace=None),
+            plan.evidence_slot_plan,
+        )
 
     if rollout_decision.candidate_evaluated:
         rollout_trace = rollout_trace.with_candidate(

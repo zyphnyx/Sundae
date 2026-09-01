@@ -22,17 +22,20 @@ SECURITY:
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import combinations
 import logging
 import re
-from typing import AsyncIterator, List, Optional, Sequence
+import unicodedata
+from time import perf_counter
+from typing import Any, AsyncIterator, List, Mapping, MutableMapping, Optional, Sequence
 
 import httpx
 
 from app.core.config import get_settings
 from app.services.answer_acceptance import assess_answer_coherence
 from app.services.citation_utils import (
+    build_server_validated_canonical_draft,
     extract_entity_source_units,
     extract_numbered_article_source_units,
     extract_summary_source_units,
@@ -42,12 +45,24 @@ from app.services.citation_utils import (
 from app.services.answer_spec import (
     AnswerSpecification,
     AnswerShape,
+    StructuredRecord,
+    StructuredRecordCandidate,
     build_answer_spec,
+    discover_structured_record_candidates,
     is_literal_answer_spec,
     is_record_answer_spec,
     legacy_record_spec,
     parse_and_validate_records,
+    record_matches_structured_candidate,
     render_structured_records,
+)
+from app.services.evidence_slots import (
+    CanonicalAnswerDraft,
+    CanonicalClaimDraft,
+    EvidenceEdge,
+    EvidenceSlotPlan,
+    SlotEvidenceBinding,
+    edge_from_slot_binding,
 )
 from app.services.section_answer import (
     build_paginated_section_lookup_response,
@@ -78,6 +93,15 @@ from app.utils.document_structure import LocatorPlan, LocatorResolutionStatus
 
 logger = logging.getLogger(__name__)
 
+# Structured acquisition is intentionally bounded.  These are module-level
+# policy knobs so tests and operators can inspect the limits without adding a
+# configuration migration or a domain-specific route.
+STRUCTURED_ACQUISITION_BATCH_SIZE = 3
+STRUCTURED_ACQUISITION_MAX_CANDIDATES = 24
+STRUCTURED_ACQUISITION_MAX_INITIAL_BATCHES = 8
+STRUCTURED_ACQUISITION_MAX_RETRIES = 1
+STRUCTURED_ACQUISITION_MAX_CALLS = 12
+
 # ═══════════════════════════════════════════════════════════════════
 # Grounding Rules (NEVER overridable by custom bot prompts)
 # ═══════════════════════════════════════════════════════════════════
@@ -88,8 +112,9 @@ GROUNDING_RULES = (
     "- ห้ามใช้ความรู้เดิมของ model หรือข้อมูลภายนอก\n"
     "- ถ้าข้อมูลใน Context ไม่เพียงพอ ให้ตอบว่า 'ไม่พบข้อมูลในเอกสาร'\n"
     "- ห้ามเดาหรือสรุปเกินกว่าข้อมูลที่ให้มา\n"
-    "- ใช้เฉพาะประโยคหรือหัวข้อที่สมบูรณ์จาก Context แบบคำต่อคำ "
-    "ห้าม paraphrase หรือเติมคำอธิบายใหม่\n"
+    "- อนุญาตให้เรียบเรียงใหม่อย่างซื่อสัตย์และสังเคราะห์ข้อเท็จจริงที่หลักฐานรองรับ "
+    "แต่ห้ามอนุมานข้อเท็จจริงใหม่\n"
+    "- ต้องรักษาตัวเลข ชื่อ รหัส การปฏิเสธ เงื่อนไข และระดับความบังคับให้ตรงกับ Context\n"
     "- แยกแต่ละข้อความอ้างอิงเป็นคนละบรรทัด และใส่ citation ในบรรทัดเดียวกัน\n"
     "- ทุกข้อเท็จจริงต้องอ้างอิง [1], [2], [3] ตามหมายเลขใน Context\n"
     "- ห้ามอ้างอิงแหล่งที่ไม่ได้รองรับข้อความหรือข้อเท็จจริงนั้นโดยตรง\n"
@@ -136,12 +161,12 @@ SYSTEM_PROMPT_DIRECT = (
     "- ห้ามใช้ความรู้เดิมของ model หรือข้อมูลภายนอก (ห้ามใช้ความรู้เดิม)\n"
     "- ถ้าไม่มีข้อมูลในเอกสารเพียงพอ ให้ตอบตรงๆ ว่า 'ไม่พบข้อมูลในเอกสาร'\n"
     "- ตอบภาษาไทย ยกเว้นศัพท์เทคนิค\n"
-    "- เลือกเฉพาะประโยคสมบูรณ์ที่ตอบคำถามจาก Context แบบคำต่อคำ ไม่เกิน 3 บรรทัด\n"
-    "- ห้าม paraphrase ห้ามเติมคำเชื่อม ห้ามเปลี่ยนตัวเลข ชื่อ หรือเงื่อนไข\n"
+    "- ตอบด้วยประโยคสมบูรณ์ที่อ้างอิงข้อเท็จจริงจาก Context ไม่เกิน 3 บรรทัด\n"
+    "- เรียบเรียงใหม่อย่างซื่อสัตย์ได้ แต่ห้ามเปลี่ยนตัวเลข ชื่อ รหัส การปฏิเสธ เงื่อนไข หรือระดับความบังคับ\n"
     "- ไม่ต้องขึ้นต้นด้วย 'จากเอกสาร' หรือ 'ตามเอกสาร'\n"
     "- อ้างอิงแหล่งที่มาด้วย [1], [2], [3] ตามหมายเลขของเอกสารอ้างอิงใน Context\n"
     "- ใส่หมายเลขอ้างอิงต่อท้ายประโยคหรือข้อเท็จจริงที่นำมาจากเอกสารนั้น\n"
-    "- ถ้าใช้ข้อมูลจากหลายแหล่ง ให้แยกเป็นคนละบรรทัด ห้ามรวมข้อความคนละแหล่ง\n"
+    "- สังเคราะห์ข้อมูลจากหลายแหล่งได้เมื่อทุกส่วนมี citation ของหลักฐานที่รองรับในบรรทัดเดียวกัน\n"
     "- ถ้าคำถามไม่ตรงกับเนื้อหาใน Context ให้ตอบว่า 'ไม่พบข้อมูลในเอกสาร'\n"
 ) + DIRECT_RESPONSE_FORMAT_RULES
 
@@ -302,7 +327,7 @@ SYSTEM_PROMPT_COMPARISON = (
     "คุณคือ SUNDAE ผู้ช่วย AI เปรียบเทียบข้อมูลจากเอกสารองค์กร\n"
     + GROUNDING_RULES
     + "- แยกหลักฐานของแต่ละฝ่ายเป็นคนละหัวข้อและคนละบรรทัด\n"
-    "- ใช้ข้อความแบบคำต่อคำ และสรุปว่าใครดีกว่า/มากกว่า/น้อยกว่าได้เฉพาะเมื่อ Context ระบุไว้ตรงๆ\n"
+    "- เรียบเรียงความแตกต่างอย่างซื่อสัตย์ได้ แต่สรุปว่าใครดีกว่า/มากกว่า/น้อยกว่าได้เฉพาะเมื่อหลักฐานรองรับโดยตรง\n"
     "- ถ้าหลักฐานของฝ่ายใดฝ่ายหนึ่งไม่เพียงพอ ให้ตอบว่า 'ไม่พบข้อมูลในเอกสาร'\n"
 ) + COMPARISON_RESPONSE_FORMAT_RULES
 
@@ -1470,6 +1495,11 @@ _ENTITY_FUNCTION_HINT_RE = re.compile(
     r"provides?|services?|operates?|responsib|function)",
     re.IGNORECASE,
 )
+_ENTITY_FACT_HINT_RE = re.compile(
+    r"(?:\d|คือ|เป็น|มี|ต้อง|สามารถ|ภายใน|ระยะเวลา|"
+    r"\b(?:is|are|has|have|must|within|window|period|target|code|limit|approved|pending)\b)",
+    re.IGNORECASE,
+)
 _ENTITY_BOILERPLATE_RE = re.compile(
     r"(?:ข้อบังคับนี้เรียกว่า|เมื่อจดทะเบียนจะใช้ชื่อว่า|"
     r"พระราชบัญญัติบริษัทมหาชน|การประชุมของ|regulation is called)",
@@ -1567,6 +1597,27 @@ def _focus_record_contexts(
     return ["\n\n".join(unique)]
 
 
+def _source_owned_record_contexts(
+    retrieved_contexts: Sequence[str],
+    retrieved_sources: Sequence[RetrievedParentChunk] | None,
+) -> list[str]:
+    """Keep record discovery inside the primary source document boundary."""
+
+    contexts = list(retrieved_contexts)
+    if not contexts or not retrieved_sources or len(retrieved_sources) != len(contexts):
+        return contexts
+    primary_document_id = str(getattr(retrieved_sources[0], "document_id", "") or "")
+    if not primary_document_id:
+        return contexts
+    scoped = [
+        context
+        if str(getattr(source, "document_id", "") or "") == primary_document_id
+        else ""
+        for context, source in zip(contexts, retrieved_sources)
+    ]
+    return scoped if any(item.strip() for item in scoped) else contexts
+
+
 def _focus_entity_list_contexts(
     user_query: str,
     retrieved_contexts: List[str],
@@ -1597,6 +1648,13 @@ def _entity_unit_category(unit: str) -> str | None:
         return "status"
     if _ENTITY_FUNCTION_HINT_RE.search(unit):
         return "function"
+    # Entity questions can request a concrete property that is neither an
+    # identity, status, nor function sentence (for example a delivery window
+    # or retention period).  Keep that exact source unit in a generic fact
+    # category instead of dropping it before the server-owned renderer sees
+    # it.  The unit still has to pass subject ownership and completeness.
+    if _ENTITY_FACT_HINT_RE.search(unit):
+        return "fact"
     return None
 
 
@@ -1628,6 +1686,53 @@ def _entity_unit_focus_bonus(category: str, unit: str) -> float:
     return 0.0
 
 
+def _entity_subject_candidates(user_query: str, subject: str) -> tuple[str, ...]:
+    """Return bounded ownership anchors for compound entity questions.
+
+    Query classification may store the whole coordinated request as one
+    subject (for example ``the Project Atlas delivery window, and what is its
+    Thai status``).  Requiring that entire phrase to occur in one source unit
+    rejects valid follow-on facts.  Split only at coordinated question
+    boundaries and retain proper-name anchors; this changes ownership
+    matching, not evidence acceptance.
+    """
+
+    candidates: list[str] = []
+    seen: set[str] = set()
+
+    def add(value: str) -> None:
+        cleaned = " ".join(str(value or "").split()).strip(" ,;:?.")
+        cleaned = re.sub(
+            r"^(?:the|a|an|its|their|what|which|who|where|how)\s+"
+            r"(?:(?:is|are|was|were|has|have)\s+)?",
+            "",
+            cleaned,
+            flags=re.IGNORECASE,
+        ).strip()
+        compact = _compact_relevance_text(cleaned)
+        if len(compact) < 3 or compact in seen:
+            return
+        seen.add(compact)
+        candidates.append(cleaned)
+
+    source_texts = [subject, user_query]
+    for text in source_texts:
+        add(text)
+        for part in re.split(
+            r"\s*,?\s+(?:and|และ)\s+(?=(?:what|which|who|its|their|อะไร|ใคร|สถานะ|ช่องทาง)\b)",
+            text or "",
+            flags=re.IGNORECASE,
+        ):
+            add(part)
+        for match in re.finditer(
+            r"\b[A-Z][A-Za-z0-9_-]*(?:\s+[A-Z][A-Za-z0-9_-]*)+\b",
+            text or "",
+        ):
+            add(match.group(0))
+
+    return tuple(candidates)
+
+
 def _build_entity_evidence_catalog(
     user_query: str,
     retrieved_contexts: List[str],
@@ -1639,11 +1744,11 @@ def _build_entity_evidence_catalog(
 
     classification = classify_query(user_query)
     subject = classification.answer_subject or user_query
-    subject_compact = _compact_relevance_text(subject)
-    subject_grams = {
-        subject_compact[index:index + 3]
-        for index in range(max(0, len(subject_compact) - 2))
-    }
+    subject_candidates = _entity_subject_candidates(user_query, subject)
+    subject_compacts = tuple(
+        _compact_relevance_text(candidate)
+        for candidate in subject_candidates
+    )
     catalog: dict[str, tuple[int, str]] = {}
     catalog_lines: list[str] = []
     fallback_candidates: list[tuple[float, str, str]] = []
@@ -1652,15 +1757,25 @@ def _build_entity_evidence_catalog(
         source_units: list[tuple[int, str, float]] = []
         for unit_index, unit in enumerate(extract_entity_source_units(context)):
             compact = _compact_relevance_text(unit)
-            unit_grams = {
-                compact[index:index + 3]
-                for index in range(max(0, len(compact) - 2))
-            }
-            subject_overlap = (
-                1.0
-                if subject_compact and subject_compact in compact
-                else len(subject_grams & unit_grams) / max(1, len(subject_grams))
-            )
+            subject_overlap = 0.0
+            for subject_compact in subject_compacts:
+                if not subject_compact:
+                    continue
+                if subject_compact in compact:
+                    subject_overlap = max(subject_overlap, 1.0)
+                    continue
+                subject_grams = {
+                    subject_compact[index:index + 3]
+                    for index in range(max(0, len(subject_compact) - 2))
+                }
+                unit_grams = {
+                    compact[index:index + 3]
+                    for index in range(max(0, len(compact) - 2))
+                }
+                subject_overlap = max(
+                    subject_overlap,
+                    len(subject_grams & unit_grams) / max(1, len(subject_grams)),
+                )
             source_units.append((unit_index, unit, subject_overlap))
 
         # A source may contain follow-on status/function paragraphs that omit
@@ -1690,7 +1805,7 @@ def _build_entity_evidence_catalog(
         # Preserve category coverage before filling the remaining source quota;
         # otherwise several high-overlap identity windows can crowd out the
         # status or function evidence needed by the answer contract.
-        for required_category in ("identity", "status", "function"):
+        for required_category in ("identity", "status", "function", "fact"):
             match = next(
                 (
                     item
@@ -1724,7 +1839,7 @@ def _build_entity_evidence_catalog(
             break
 
     fallback_ids: list[str] = []
-    for category in ("identity", "status", "function"):
+    for category in ("identity", "status", "function", "fact"):
         matches = [
             candidate
             for candidate in fallback_candidates
@@ -1778,7 +1893,9 @@ def _render_entity_selection(
             continue
         source_index, unit = evidence
         category = _entity_unit_category(unit)
-        if category is None or category in rendered_categories:
+        if category is None or (
+            category != "fact" and category in rendered_categories
+        ):
             continue
         compact = _compact_relevance_text(unit)
         if not compact or any(
@@ -1788,7 +1905,8 @@ def _render_entity_selection(
             continue
         rendered.append((source_index, unit))
         rendered_compact.append(compact)
-        rendered_categories.add(category)
+        if category != "fact":
+            rendered_categories.add(category)
         if len(rendered) >= 3:
             break
     if not rendered:
@@ -1920,21 +2038,108 @@ _GROUNDED_REFUSAL_RE = re.compile(
     r"(?:ขออภัย[\s,:，-]*)?"
     r"ไม่พบข้อมูล(?:ที่เกี่ยวข้อง)?ในเอกสาร"
     r"(?:ที่(?:ให้มา|เชื่อมโยง|อัปโหลด))?"
-    r"(?:\s*\[\s*\d+(?:\s*,\s*\d+)*\s*\])*"
+    r"(?:\s*(?:,|และ)?\s*\[\s*\d+(?:\s*,\s*\d+)*\s*\])*"
     r"\s*[.!。]?\s*$"
+)
+_SCOPED_REFUSAL_RE = re.compile(
+    r"^\s*"
+    r"(?:ขออภัย[\s,:，-]*)?"
+    r"ไม่พบข้อมูล(?:ที่เกี่ยวข้อง)?ในเอกสาร"
+    r"(?:เกี่ยวกับ|สำหรับ|เรื่อง|ตามคำถาม|ที่ถามถึง)\s+"
+    r"(?P<scope>[^.!?。！？]{1,180}?)"
+    r"(?:\s*(?:,|และ)?\s*\[\s*\d+(?:\s*,\s*\d+)*\s*\])*"
+    r"\s*[.!。]?\s*$",
+    re.IGNORECASE,
+)
+_SCOPED_REFUSAL_SUBSTANTIVE_RE = re.compile(
+    r"\b(?:however|but|therefore|is|are|was|were|has|have|"
+    r"shows?|states?|means?|because|therefore)\b|"
+    r"แต่|อย่างไรก็ตาม|ดังนั้น|คือ|ได้แก่|พบว่า|ระบุว่า|จำนวน|เป็นเวลา|มีผล",
+    re.IGNORECASE,
 )
 
 
-def normalize_grounded_refusal(response: str) -> str:
+_GROUNDED_REFUSAL_CITATION_RE = re.compile(
+    r"\[(?P<values>\d+(?:\s*,\s*\d+)*)\]"
+)
+
+
+def _normalize_refusal_presentation(response: str) -> str:
+    """Normalize only bounded presentation wrappers around one response."""
+
+    normalized = unicodedata.normalize("NFKC", response or "")
+    normalized = normalized.replace("\r\n", "\n").replace("\r", "\n")
+    normalized = unicodedata.normalize("NFC", normalized)
+    normalized = " ".join(normalized.split())
+    if normalized.startswith(("-", "•")):
+        normalized = normalized[1:].lstrip()
+    return normalized
+
+
+def _grounded_refusal_citation_numbers(response: str) -> tuple[int, ...]:
+    return tuple(
+        int(value)
+        for match in _GROUNDED_REFUSAL_CITATION_RE.finditer(response)
+        for value in match.group("values").split(",")
+    )
+
+
+def _scope_tail_is_query_owned(scope_tail: str, query_text: str | None) -> bool:
+    """Require a scoped refusal tail to be copied from the user query."""
+
+    if not query_text or not scope_tail:
+        return False
+    tail = _normalize_refusal_presentation(scope_tail).strip(" ,;:：")
+    query = _normalize_refusal_presentation(query_text)
+    compact = lambda value: re.sub(
+        r"[^0-9a-z\u0e00-\u0e7f]+", "", value.casefold()
+    )
+    tail_key = compact(tail)
+    query_key = compact(query)
+    if not tail_key or tail_key not in query_key:
+        return False
+    tail_identifiers = extract_normalized_identifiers(tail)
+    query_identifiers = extract_normalized_identifiers(query)
+    if not tail_identifiers.issubset(query_identifiers):
+        return False
+    numeric_pattern = re.compile(r"(?<![A-Za-z0-9])\d+(?:[./-]\d+)*(?![A-Za-z0-9])")
+    tail_numbers = set(numeric_pattern.findall(tail))
+    query_numbers = set(numeric_pattern.findall(query))
+    return tail_numbers.issubset(query_numbers)
+
+
+def normalize_grounded_refusal(
+    response: str,
+    *,
+    citation_count: int | None = None,
+    query_text: str | None = None,
+) -> str:
     """Return the canonical no-evidence reply for whole-response variants.
 
-    The matcher is deliberately anchored to the entire response. This avoids
-    stripping citations or sources from substantive answers that discuss a
-    missing item as only one part of their content.
+    Only surrounding whitespace, line endings, and one list-bullet marker are
+    presentation wrappers. The matcher remains anchored to the entire
+    normalized response, so extra claims, arbitrary prefixes, and multiple
+    bullets are rejected. When source context is available, citation numbers
+    must also be within that context's bounds.
     """
-    if _GROUNDED_REFUSAL_RE.fullmatch(response):
-        return NO_EVIDENCE_MESSAGE
-    return response
+    normalized = _normalize_refusal_presentation(response)
+    is_refusal = bool(_GROUNDED_REFUSAL_RE.fullmatch(normalized))
+    scoped_match = _SCOPED_REFUSAL_RE.fullmatch(normalized)
+    if not is_refusal and scoped_match is not None:
+        scope_tail = str(scoped_match.group("scope") or "").strip()
+        is_refusal = bool(
+            not _SCOPED_REFUSAL_SUBSTANTIVE_RE.search(scope_tail)
+            and _scope_tail_is_query_owned(scope_tail, query_text)
+        )
+    if not is_refusal:
+        return response
+    if citation_count is not None:
+        if citation_count < 0 or any(
+            citation < 1 or citation > citation_count
+            for citation in _grounded_refusal_citation_numbers(normalized)
+        ):
+            return response
+    return NO_EVIDENCE_MESSAGE
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -2014,6 +2219,38 @@ def _build_user_message(query: str, context: str, topics_mode: bool = False) -> 
             "[Context]\n(ไม่มีข้อมูลจากเอกสาร)\n\n"
             f"[Question]\n{query}"
         )
+
+
+def _append_evidence_requirements(
+    user_message: str,
+    slot_plan: EvidenceSlotPlan | None,
+) -> str:
+    """Expose only typed, user-derived coverage requirements to generation."""
+
+    if slot_plan is None or (
+        len(slot_plan.required_slots) <= 1
+        and slot_plan.expected_result_count is None
+    ):
+        return user_message
+    payload = {
+        "required": [
+            {
+                "slot_id": slot.slot_id,
+                "subject": slot.subject,
+                "property": slot.property,
+                "request_text": slot.request_text,
+            }
+            for slot in slot_plan.required_slots
+        ],
+        "expected_result_count": slot_plan.expected_result_count,
+        "completeness_policy": slot_plan.completeness_policy,
+    }
+    return (
+        user_message
+        + "\n\n[Evidence requirements]\n"
+        + json.dumps(payload, ensure_ascii=False, sort_keys=True)
+        + "\nCover every required item using only its cited context evidence."
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -2115,6 +2352,1146 @@ async def _post_ollama_json(
     except Exception as exc:
         logger.error("Structural %s generation failed: %s", purpose, exc)
         return None
+
+
+def _structured_record_payload(record: StructuredRecord) -> dict[str, Any]:
+    """Serialize one already-validated record for the final validator pass."""
+
+    def evidence_payload(evidence: Any) -> dict[str, Any] | None:
+        if evidence is None:
+            return None
+        return {"source": evidence.source, "quote": evidence.quote}
+
+    return {
+        "fields": dict(record.fields),
+        "evidence": {
+            key: evidence_payload(value)
+            for key, value in record.evidence.items()
+        },
+        "semantic_evidence": {
+            key: evidence_payload(value)
+            for key, value in record.semantic_evidence.items()
+        },
+    }
+
+
+def _raw_structured_records_for_trace(raw_response: str | None) -> list[Any]:
+    """Expose model records in the trace without treating them as trusted."""
+
+    if not raw_response:
+        return []
+    cleaned = re.sub(r"<think>[\s\S]*?</think>\s*", "", raw_response).strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned).strip()
+    try:
+        payload = json.loads(cleaned)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return []
+    if not isinstance(payload, dict):
+        return []
+    records = payload.get("records")
+    if records is None:
+        records = payload.get("items")
+    return records if isinstance(records, list) else []
+
+
+def _structured_acquisition_user_message(
+    user_query: str,
+    spec: AnswerSpecification,
+    candidates: Sequence[StructuredRecordCandidate],
+    *,
+    retry: bool,
+) -> str:
+    candidate_blocks: list[str] = []
+    for candidate in candidates:
+        candidate_blocks.append(
+            "\n".join(
+                (
+                    f"[Candidate boundary {candidate.candidate_id}; source "
+                    f"{candidate.source_index}]",
+                    candidate.evidence_text,
+                    f"[/Candidate boundary {candidate.candidate_id}]",
+                )
+            )
+        )
+    retry_note = (
+        "This is a bounded retry. Return only candidates in this batch that "
+        "can be fully supported; do not repeat an unsupported or missing record.\n"
+        if retry
+        else ""
+    )
+    return (
+        "[Question]\n"
+        + user_query
+        + "\n\n[Answer Specification]\n"
+        + spec.to_json()
+        + "\n\n[Bounded candidate acquisition]\n"
+        + retry_note
+        + "Return one independent record for each candidate boundary that fully "
+        "supports all required fields. Never combine two candidate boundaries, "
+        "never infer a missing field, and omit a candidate that is not fully "
+        "supported. Every field evidence.source must use the candidate's source "
+        "number and every evidence.quote must be copied from source text, not "
+        "from the control labels. For every returned record, include exact "
+        "semantic_evidence for every requested scope, qualifier, and relation; "
+        "the source-owned constraint line in that candidate block must not be "
+        "silently omitted just because it also appears in the record boundary. "
+        "Return JSON only in the server-owned records schema.\n\n"
+        + "\n\n".join(candidate_blocks)
+    )
+
+
+def _structured_acquisition_trace_validation(
+    validation: Any,
+) -> dict[str, Any]:
+    return {
+        "status": validation.status,
+        "errors": list(validation.errors),
+        "parsed_record_count": validation.parsed_record_count,
+        "validated_record_count": validation.validated_record_count,
+        "rejected_record_count": validation.rejected_record_count,
+        "deduplicated_record_count": validation.deduplicated_record_count,
+        "completeness": validation.completeness.to_dict(),
+        "records": [
+            _structured_record_payload(record)
+            for record in validation.records
+        ],
+    }
+
+
+def _metadata_value(metadata: Any, name: str) -> Any:
+    if isinstance(metadata, Mapping):
+        return metadata.get(name)
+    return getattr(metadata, name, None)
+
+
+def _ordinary_draft_provenance_mode(
+    retrieved_sources: Sequence[Any] | None,
+) -> str:
+    """Use binding authority only when the acquisition path actually has it."""
+
+    if any(
+        _metadata_value(source, "slot_evidence_bindings")
+        for source in (retrieved_sources or ())
+    ):
+        return "obligation_owned_source_unit"
+    return "server_validated_ordinary_semantic"
+
+
+def _server_evidence_edge(
+    source_index: int,
+    source_text: str,
+    retrieved_sources: Sequence[RetrievedParentChunk] | None,
+    *,
+    support_reason: str,
+    binding: SlotEvidenceBinding | None = None,
+) -> EvidenceEdge:
+    if binding is not None:
+        return edge_from_slot_binding(
+            binding,
+            source_index=source_index,
+            support_reason=support_reason,
+        )
+    metadata = (
+        retrieved_sources[source_index - 1]
+        if retrieved_sources is not None
+        and 1 <= source_index <= len(retrieved_sources)
+        else None
+    )
+    evidence_id = _metadata_value(metadata, "id") or f"source:{source_index}"
+    raw_source_text = str(source_text or "")
+    normalized_source_text = " ".join(raw_source_text.split())
+
+    def _optional_int(value: Any) -> int | None:
+        try:
+            return int(value) if value is not None else None
+        except (TypeError, ValueError):
+            return None
+
+    return EvidenceEdge(
+        evidence_id=str(evidence_id),
+        source_index=source_index,
+        source_text=raw_source_text,
+        normalized_source_text=normalized_source_text,
+        document_id=(
+            str(value)
+            if (value := _metadata_value(metadata, "document_id")) is not None
+            else None
+        ),
+        parent_id=(
+            str(value)
+            if (value := _metadata_value(metadata, "parent_id")) is not None
+            else None
+        ),
+        source_unit_id=(
+            str(value)
+            if (value := _metadata_value(metadata, "source_unit_id")) is not None
+            else f"source:{source_index}:unit:1"
+        ),
+        row_id=(
+            str(value)
+            if (value := _metadata_value(metadata, "row_id")) is not None
+            else None
+        ),
+        record_id=(
+            str(value)
+            if (value := _metadata_value(metadata, "record_id")) is not None
+            else None
+        ),
+        entity_key=(
+            str(value)
+            if (value := _metadata_value(metadata, "entity_key")) is not None
+            else None
+        ),
+        page_start=_optional_int(_metadata_value(metadata, "page_start")),
+        page_end=_optional_int(_metadata_value(metadata, "page_end")),
+        support_reason=support_reason,
+    )
+
+
+def _owned_slots_for_source(
+    source_index: int,
+    slot_plan: EvidenceSlotPlan | None,
+    retrieved_sources: Sequence[RetrievedParentChunk] | None,
+) -> tuple[str, ...]:
+    if slot_plan is None or not slot_plan.required_slots:
+        return ()
+    metadata = (
+        retrieved_sources[source_index - 1]
+        if retrieved_sources is not None
+        and 1 <= source_index <= len(retrieved_sources)
+        else None
+    )
+    metadata_present = (
+        retrieved_sources is not None
+        and 1 <= source_index <= len(retrieved_sources)
+    )
+    bindings = tuple(
+        binding
+        for binding in (_metadata_value(metadata, "slot_evidence_bindings") or ())
+        if isinstance(binding, SlotEvidenceBinding)
+        and (
+            binding.source_index is None
+            or binding.source_index == source_index
+        )
+    )
+    if bindings:
+        return tuple(dict.fromkeys(binding.slot_id for binding in bindings if binding.slot_id))
+    # Parent-level evidence_slot_ids are legacy diagnostics, not source-unit
+    # ownership. With retrieved metadata present, absence of a real binding is
+    # an unavailable obligation even when there is only one required slot.
+    if metadata_present:
+        return ()
+    # Metadata-free old exact traces retain one bounded compatibility lane.
+    if len(slot_plan.required_slots) == 1:
+        return (slot_plan.required_slots[0].slot_id,)
+    return ()
+
+
+_SOURCE_SLOT_ANCHOR_GROUPS: tuple[tuple[str, ...], ...] = (
+    ("status", "state", "สถานะ"),
+    ("delivery", "window", "target", "ระยะเวลา", "กำหนดเวลา"),
+    ("retention", "เก็บรักษา", "อายุการเก็บ"),
+    ("effective", "effective date", "วันที่มีผล"),
+    ("channel", "ช่องทาง"),
+    ("owner", "ผู้รับผิดชอบ", "เจ้าของ"),
+    ("quota", "โควตา"),
+    ("queue", "คิว"),
+)
+_SOURCE_SLOT_QUERY_STOPWORDS = frozenset(
+    {
+        "what",
+        "which",
+        "who",
+        "where",
+        "when",
+        "how",
+        "is",
+        "are",
+        "was",
+        "were",
+        "has",
+        "have",
+        "the",
+        "its",
+        "their",
+        "this",
+        "that",
+        "and",
+        "with",
+        "from",
+        "thai",
+        "english",
+    }
+)
+
+
+def _source_owned_slots_for_unit(
+    source_index: int,
+    source_text: str,
+    claim_text: str,
+    slot_plan: EvidenceSlotPlan | None,
+    retrieved_sources: Sequence[RetrievedParentChunk] | None,
+) -> tuple[str, ...]:
+    """Add a missing slot only when the exact owned unit proves it.
+
+    Retrieval annotations remain authoritative whenever present.  The
+    bounded fallback is only for a selected source unit whose property
+    anchors are explicit in both the slot request and the source text, and
+    only when exactly one otherwise-unowned slot matches.  It never assigns a
+    slot from query relevance alone or from the final answer wording alone.
+    """
+
+    if retrieved_sources is not None:
+        exact_bindings = _bindings_for_source_unit(
+            source_index,
+            source_text,
+            (),
+            retrieved_sources,
+        )
+        return tuple(
+            dict.fromkeys(
+                binding.slot_id for binding in exact_bindings if binding.slot_id
+            )
+        )
+    owned = set(_owned_slots_for_source(source_index, slot_plan, retrieved_sources))
+    metadata = (
+        retrieved_sources[source_index - 1]
+        if retrieved_sources is not None
+        and 1 <= source_index <= len(retrieved_sources)
+        else None
+    )
+    # Any retrieved object is an authoritative metadata boundary. An absent
+    # binding cannot be rescued by parent-wide ids, query relevance, or a
+    # property-name guess. Only metadata-free old exact traces may use the
+    # bounded compatibility inference below.
+    if retrieved_sources is not None:
+        return tuple(sorted(owned))
+    if slot_plan is None or not slot_plan.required_slots or not source_text:
+        return tuple(sorted(owned))
+    unresolved = [
+        slot
+        for slot in slot_plan.required_slots
+        if slot.slot_id not in owned
+    ]
+    if not unresolved:
+        return tuple(sorted(owned))
+
+    # Legacy single-slot traces have no binding field. Keep a bounded
+    # compatibility lane for that one unambiguous obligation only.
+    if len(slot_plan.required_slots) == 1 and owned:
+        return tuple(sorted(owned))
+    source_compact = _compact_relevance_text(source_text)
+    claim_compact = _compact_relevance_text(claim_text)
+    matching_slots: list[str] = []
+    for slot in unresolved:
+        query_text = " ".join(
+            item
+            for item in (slot.request_text, slot.retrieval_query)
+            if item
+        )
+        query_tokens = {
+            token.casefold()
+            for token in re.findall(r"[A-Za-z][A-Za-z0-9_-]{2,}", query_text)
+            if token.casefold() not in _SOURCE_SLOT_QUERY_STOPWORDS
+        }
+        matched_groups = 0
+        for aliases in _SOURCE_SLOT_ANCHOR_GROUPS:
+            compact_aliases = tuple(_compact_relevance_text(alias) for alias in aliases)
+            if not any(alias in query_tokens for alias in aliases if alias.isascii()):
+                thai_query_alias = any(
+                    _compact_relevance_text(alias) in _compact_relevance_text(query_text)
+                    for alias in aliases
+                    if not alias.isascii()
+                )
+                if not thai_query_alias:
+                    continue
+            if any(alias and alias in source_compact for alias in compact_aliases):
+                matched_groups += 1
+        if matched_groups == 1 and claim_compact:
+            matching_slots.append(slot.slot_id)
+
+    if len(matching_slots) == 1 and not retrieved_sources:
+        owned.add(matching_slots[0])
+    return tuple(sorted(owned))
+
+
+def _bindings_for_source_unit(
+    source_index: int,
+    source_text: str,
+    slot_ids: Sequence[str],
+    retrieved_sources: Sequence[RetrievedParentChunk] | None,
+) -> tuple[SlotEvidenceBinding, ...]:
+    """Return bindings owned by one exact catalog/source unit.
+
+    A source index identifies a parent context, not a claim-level provenance
+    unit.  Several independently owned rows or lines can share that index;
+    selecting the first parent binding transfers the wrong evidence edge to
+    every claim.  Catalog rendering already supplies the exact selected unit,
+    so require its normalized surface to match the binding surface.
+    """
+
+    if retrieved_sources is None or not 1 <= source_index <= len(retrieved_sources):
+        return ()
+    metadata = retrieved_sources[source_index - 1]
+    allowed_slot_ids = set(slot_ids)
+    unit_key = _compact_relevance_text(source_text)
+    if not unit_key:
+        return ()
+    return tuple(
+        binding
+        for binding in (_metadata_value(metadata, "slot_evidence_bindings") or ())
+        if isinstance(binding, SlotEvidenceBinding)
+        and binding.binding_kind != "parent_chunk_compatibility"
+        and (not allowed_slot_ids or binding.slot_id in allowed_slot_ids)
+        and (
+            binding.source_index is None
+            or binding.source_index == source_index
+        )
+        and _compact_relevance_text(binding.effective_surface) == unit_key
+    )
+
+
+def _binding_for_source_slots(
+    source_index: int,
+    slot_ids: Sequence[str],
+    retrieved_sources: Sequence[RetrievedParentChunk] | None,
+) -> SlotEvidenceBinding | None:
+    if retrieved_sources is None or not 1 <= source_index <= len(retrieved_sources):
+        return None
+    metadata = retrieved_sources[source_index - 1]
+    bindings = tuple(
+        binding
+        for binding in (_metadata_value(metadata, "slot_evidence_bindings") or ())
+        if isinstance(binding, SlotEvidenceBinding)
+        and binding.slot_id in set(slot_ids)
+        and (
+            binding.source_index is None
+            or binding.source_index == source_index
+        )
+    )
+    return bindings[0] if bindings else None
+
+
+def _binding_for_structured_record_field(
+    source_index: int,
+    slot_ids: Sequence[str],
+    *,
+    quote: str,
+    value: str,
+    record_identity: str | None,
+    record_candidate: StructuredRecordCandidate | None,
+    retrieved_sources: Sequence[RetrievedParentChunk] | None,
+) -> tuple[SlotEvidenceBinding | None, bool]:
+    """Resolve one field to its exact authoritative source-unit binding.
+
+    Structured candidate IDs bound model batching; they are not provenance
+    identities.  When authoritative bindings exist, match the validated field
+    surface and record/row scope uniquely and preserve that binding verbatim.
+    The boolean reports whether authoritative candidates existed so callers can
+    fail closed instead of silently falling back to synthetic ownership.
+    """
+
+    if retrieved_sources is None or not 1 <= source_index <= len(retrieved_sources):
+        return None, False
+    metadata = retrieved_sources[source_index - 1]
+    allowed_slot_ids = set(slot_ids)
+    bindings = tuple(
+        binding
+        for binding in (_metadata_value(metadata, "slot_evidence_bindings") or ())
+        if isinstance(binding, SlotEvidenceBinding)
+        and binding.binding_kind != "parent_chunk_compatibility"
+        and binding.slot_id in allowed_slot_ids
+        and (
+            binding.source_index is None
+            or binding.source_index == source_index
+        )
+    )
+    if not bindings:
+        return None, False
+
+    target_surface_keys = {
+        key
+        for surface in (quote, value)
+        if (key := _compact_relevance_text(str(surface or "")))
+    }
+    identity_key = _compact_relevance_text(record_identity or "")
+    candidate_row_id = str(
+        getattr(record_candidate, "row_id", "") or ""
+    ).strip()
+    candidate_scope_key = _compact_relevance_text(
+        " ".join(
+            value
+            for value in (
+                getattr(record_candidate, "raw_text", "") if record_candidate else "",
+                getattr(record_candidate, "evidence_text", "") if record_candidate else "",
+            )
+            if value
+        )
+    )
+
+    scored: list[tuple[tuple[int, int, int, int], SlotEvidenceBinding]] = []
+    for binding in bindings:
+        binding_surface_keys = {
+            key
+            for surface in (
+                binding.raw_surface,
+                binding.normalized_surface,
+                binding.display_surface,
+                binding.effective_surface,
+            )
+            if (key := _compact_relevance_text(str(surface or "")))
+        }
+        exact_surface = bool(target_surface_keys & binding_surface_keys)
+        bounded_surface = bool(
+            target_surface_keys
+            and binding_surface_keys
+            and any(
+                target in bound or bound in target
+                for target in target_surface_keys
+                for bound in binding_surface_keys
+            )
+        )
+        if not exact_surface and not bounded_surface:
+            continue
+
+        binding_record_key = _compact_relevance_text(binding.record_id or "")
+        if identity_key and binding_record_key and binding_record_key != identity_key:
+            continue
+        binding_row_id = str(binding.row_id or "").strip()
+        if candidate_row_id and binding_row_id and binding_row_id != candidate_row_id:
+            continue
+
+        binding_scope_key = _compact_relevance_text(
+            binding.structural_scope_surface or ""
+        )
+        scope_matches = bool(
+            candidate_scope_key
+            and binding_scope_key
+            and (
+                candidate_scope_key in binding_scope_key
+                or binding_scope_key in candidate_scope_key
+            )
+        )
+        scored.append(
+            (
+                (
+                    2 if exact_surface else 1,
+                    1 if identity_key and binding_record_key == identity_key else 0,
+                    1 if candidate_row_id and binding_row_id == candidate_row_id else 0,
+                    1 if scope_matches else 0,
+                ),
+                binding,
+            )
+        )
+
+    if not scored:
+        return None, True
+    strongest = max(score for score, _binding in scored)
+    winners = tuple(
+        binding
+        for score, binding in scored
+        if score == strongest
+    )
+    unique_winners = {
+        (
+            binding.slot_id,
+            binding.evidence_id,
+            binding.source_unit_id,
+            binding.row_id,
+            binding.record_id,
+        ): binding
+        for binding in winners
+    }
+    if len(unique_winners) != 1:
+        return None, True
+    return next(iter(unique_winners.values())), True
+
+
+def _rendered_claim_lines(rendered: str) -> list[tuple[str, tuple[int, ...]]]:
+    lines: list[tuple[str, tuple[int, ...]]] = []
+    for raw_line in (rendered or "").splitlines():
+        line = raw_line.strip()
+        if not line or line.casefold().startswith(("status:", "สถานะ:")):
+            continue
+        source_indices = tuple(
+            sorted(
+                {
+                    int(value)
+                    for value in re.findall(r"\[(\d+)\]", line)
+                }
+            )
+        )
+        claim_text = re.sub(r"\s*\[\d+\]", "", line).strip(" \t#*-•·●▪◦")
+        if claim_text and source_indices:
+            lines.append((claim_text, source_indices))
+    return lines
+
+
+def _build_source_selection_draft(
+    rendered: str,
+    catalog: Mapping[str, tuple[int, str]],
+    *,
+    slot_plan: EvidenceSlotPlan | None,
+    retrieved_sources: Sequence[RetrievedParentChunk] | None,
+    provenance_mode: str,
+) -> CanonicalAnswerDraft | None:
+    """Materialize server-rendered catalog selections without trusting prose."""
+
+    if not rendered or not catalog:
+        return None
+    claims: list[CanonicalClaimDraft] = []
+    for claim_text, source_indices in _rendered_claim_lines(rendered):
+        edges: list[EvidenceEdge] = []
+        slot_ids: set[str] = set()
+        for source_index in source_indices:
+            candidates = [
+                unit
+                for _evidence_id, (catalog_index, unit) in catalog.items()
+                if catalog_index == source_index
+                and " ".join(unit.split()).casefold()
+                == " ".join(claim_text.split()).casefold()
+            ]
+            if len(candidates) != 1:
+                return None
+            unit = candidates[0]
+            unit_slot_ids = _source_owned_slots_for_unit(
+                source_index,
+                unit,
+                claim_text,
+                slot_plan,
+                retrieved_sources,
+            )
+            unit_bindings = _bindings_for_source_unit(
+                source_index,
+                unit,
+                unit_slot_ids,
+                retrieved_sources,
+            )
+            if retrieved_sources is not None and not unit_bindings:
+                return None
+            slot_ids.update(unit_slot_ids)
+            edges.extend(
+                _server_evidence_edge(
+                    source_index,
+                    unit,
+                    retrieved_sources,
+                    support_reason="server_rendered_source_unit",
+                    binding=binding,
+                )
+                for binding in (unit_bindings or (None,))
+            )
+        if not edges or not slot_ids:
+            return None
+        claims.append(
+            CanonicalClaimDraft(
+                text=claim_text,
+                slot_ids=tuple(sorted(slot_ids)),
+                evidence_edges=tuple(edges),
+                source_surface_values=tuple(edge.source_text for edge in edges),
+            )
+        )
+    if not claims:
+        return None
+    return CanonicalAnswerDraft(
+        claims=tuple(claims),
+        required_slot_ids=(
+            slot_plan.required_slot_ids if slot_plan is not None else ()
+        ),
+        operation=slot_plan.operation if slot_plan is not None else "extract",
+        completeness_policy=(
+            slot_plan.completeness_policy
+            if slot_plan is not None
+            else "all_required"
+        ),
+        expected_result_count=(
+            slot_plan.expected_result_count if slot_plan is not None else None
+        ),
+        rendered_answer=rendered,
+        provenance_mode=provenance_mode,
+    )
+
+
+def _build_validated_cited_draft(
+    rendered: str,
+    source_texts: Sequence[str],
+    *,
+    slot_plan: EvidenceSlotPlan | None,
+    retrieved_sources: Sequence[RetrievedParentChunk] | None,
+    provenance_mode: str,
+) -> CanonicalAnswerDraft | None:
+    """Attach server-owned edges to claims already validated by a renderer.
+
+    Structural synthesis validates each claim against the selected source
+    units before returning.  The model supplies wording only; source indices
+    and ownership come from that renderer and the captured parent context.
+    """
+
+    if not rendered or not source_texts:
+        return None
+    claims: list[CanonicalClaimDraft] = []
+    for claim_text, source_indices in _rendered_claim_lines(rendered):
+        if any(index < 1 or index > len(source_texts) for index in source_indices):
+            return None
+        edges = tuple(
+            _server_evidence_edge(
+                index,
+                source_texts[index - 1],
+                retrieved_sources,
+                support_reason=provenance_mode,
+                binding=_binding_for_source_slots(
+                    index,
+                    _owned_slots_for_source(index, slot_plan, retrieved_sources),
+                    retrieved_sources,
+                ),
+            )
+            for index in source_indices
+        )
+        slot_ids = tuple(
+            sorted(
+                {
+                    slot_id
+                    for index in source_indices
+                    for slot_id in _owned_slots_for_source(
+                        index,
+                        slot_plan,
+                        retrieved_sources,
+                    )
+                }
+            )
+        )
+        if not edges or not slot_ids:
+            return None
+        claims.append(
+            CanonicalClaimDraft(
+                text=claim_text,
+                slot_ids=slot_ids,
+                evidence_edges=edges,
+                source_surface_values=tuple(
+                    dict.fromkeys(edge.source_text for edge in edges)
+                ),
+            )
+        )
+    if not claims:
+        return None
+    return CanonicalAnswerDraft(
+        claims=tuple(claims),
+        required_slot_ids=(slot_plan.required_slot_ids if slot_plan else ()),
+        operation=slot_plan.operation if slot_plan else "summarize",
+        completeness_policy=(
+            slot_plan.completeness_policy if slot_plan else "all_required"
+        ),
+        expected_result_count=(
+            slot_plan.expected_result_count if slot_plan else None
+        ),
+        rendered_answer=rendered,
+        provenance_mode=provenance_mode,
+    )
+
+
+def _build_structured_record_draft(
+    rendered: str,
+    validation: Any,
+    *,
+    slot_plan: EvidenceSlotPlan | None,
+    retrieved_sources: Sequence[RetrievedParentChunk] | None,
+    record_candidates: Sequence[StructuredRecordCandidate] | None = None,
+) -> CanonicalAnswerDraft | None:
+    """Convert validated record fields into source-owned canonical claims."""
+
+    if not rendered or validation is None or not validation.records:
+        return None
+    if record_candidates is not None and len(record_candidates) != len(
+        validation.records
+    ):
+        return None
+    lines = _rendered_claim_lines(rendered)
+    if len(lines) < len(validation.records):
+        return None
+    validated_expected_result_count = (
+        validation.completeness.expected_bounded_record_count
+    )
+    if validated_expected_result_count is None and slot_plan is not None:
+        validated_expected_result_count = slot_plan.expected_result_count
+    claims: list[CanonicalClaimDraft] = []
+    for record_index, record in enumerate(validation.records):
+        record_candidate = (
+            record_candidates[record_index]
+            if record_candidates is not None
+            else None
+        )
+        claim_text, cited_indices = lines[record_index]
+        identity = next(
+            (
+                str(value)
+                for key, value in record.fields.items()
+                if value not in (None, "")
+                and str(key).casefold()
+                in {"id", "item", "record", "record_id", "identifier", "name"}
+            ),
+            None,
+        )
+        edges: list[EvidenceEdge] = []
+        slot_ids: set[str] = set()
+        values: list[str] = []
+        for field_key, field_evidence in record.evidence.items():
+            value = record.fields.get(field_key)
+            if field_evidence is None or value in (None, ""):
+                continue
+            source_index = int(field_evidence.source)
+            if source_index not in cited_indices:
+                return None
+            if (
+                record_candidate is not None
+                and source_index != record_candidate.source_index
+            ):
+                return None
+            field_slot_ids = {
+                slot.slot_id
+                for slot in (slot_plan.required_slots if slot_plan is not None else ())
+                if slot.property.casefold() == str(field_key).casefold()
+            }
+            binding, authoritative_bindings_present = (
+                _binding_for_structured_record_field(
+                    source_index,
+                    tuple(field_slot_ids),
+                    quote=str(field_evidence.quote),
+                    value=str(value),
+                    record_identity=identity,
+                    record_candidate=record_candidate,
+                    retrieved_sources=retrieved_sources,
+                )
+            )
+            if authoritative_bindings_present and binding is None:
+                return None
+            if binding is None:
+                binding = _binding_for_source_slots(
+                    source_index,
+                    tuple(field_slot_ids),
+                    retrieved_sources,
+                )
+            if record_candidate is not None and not authoritative_bindings_present:
+                metadata = (
+                    retrieved_sources[source_index - 1]
+                    if retrieved_sources is not None
+                    and 1 <= source_index <= len(retrieved_sources)
+                    else None
+                )
+                evidence_id = str(_metadata_value(metadata, "id") or f"source:{source_index}")
+                binding = SlotEvidenceBinding(
+                    slot_id=next(iter(field_slot_ids), ""),
+                    evidence_id=evidence_id,
+                    source_unit_id=record_candidate.candidate_id,
+                    parent_id=str(_metadata_value(metadata, "id") or "") or None,
+                    raw_surface=str(field_evidence.quote),
+                    document_id=str(_metadata_value(metadata, "document_id") or "") or None,
+                    page_start=_metadata_value(metadata, "page_start"),
+                    page_end=_metadata_value(metadata, "page_end"),
+                    row_id=record_candidate.row_id,
+                    record_id=identity,
+                    entity_key=None,
+                    binding_kind="validated_record_unit",
+                )
+            edge = _server_evidence_edge(
+                source_index,
+                field_evidence.quote,
+                retrieved_sources,
+                support_reason="structured_field_validation",
+                binding=binding if binding is not None and binding.slot_id else None,
+            )
+            if identity:
+                edge = replace(edge, record_id=identity)
+            edges.append(edge)
+            values.append(str(field_evidence.quote))
+            slot_ids.update(field_slot_ids)
+        if not edges or not slot_ids:
+            return None
+        claims.append(
+            CanonicalClaimDraft(
+                text=claim_text,
+                slot_ids=tuple(sorted(slot_ids)),
+                evidence_edges=tuple(edges),
+                source_surface_values=tuple(dict.fromkeys(values)),
+                result_identity=identity,
+            )
+        )
+    return CanonicalAnswerDraft(
+        claims=tuple(claims),
+        required_slot_ids=(
+            slot_plan.required_slot_ids if slot_plan is not None else ()
+        ),
+        operation=slot_plan.operation if slot_plan is not None else "extract",
+        completeness_policy=(
+            slot_plan.completeness_policy
+            if slot_plan is not None
+            else "all_required"
+        ),
+        expected_result_count=validated_expected_result_count,
+        rendered_answer=rendered,
+        provenance_mode="structured_validation",
+    )
+
+
+async def _acquire_structured_records(
+    *,
+    user_query: str,
+    spec: AnswerSpecification,
+    generation_contexts: Sequence[str],
+    retrieved_contexts: Sequence[str],
+    target_model: str,
+    base_url: str,
+    timeout: float,
+    slot_plan: EvidenceSlotPlan | None = None,
+    retrieved_sources: Sequence[RetrievedParentChunk] | None = None,
+    trace: MutableMapping[str, Any] | None = None,
+) -> str | None:
+    """Acquire bounded record candidates in small, source-owned model calls.
+
+    ``None`` means the source did not provide a safe structural boundary and
+    the caller should retain the existing one-shot compatibility path.  Once
+    acquisition begins, every model result is passed through the Phase 3
+    validator and only candidate-matched records can reach the final renderer.
+    """
+
+    if not spec.is_records or spec.planner_reason == "legacy_entity_list_alias":
+        return None
+
+    started = perf_counter()
+    record_contexts = _source_owned_record_contexts(
+        retrieved_contexts,
+        retrieved_sources,
+    )
+    discovery = discover_structured_record_candidates(
+        record_contexts,
+        spec,
+    )
+    if not discovery.bounded or not discovery.candidates:
+        return None
+
+    candidate_limit = max(
+        1,
+        min(
+            int(spec.max_records),
+            STRUCTURED_ACQUISITION_MAX_CANDIDATES,
+        ),
+    )
+    selected = list(discovery.candidates[:candidate_limit])
+    batch_size = max(1, int(STRUCTURED_ACQUISITION_BATCH_SIZE))
+    max_initial_batches = max(1, int(STRUCTURED_ACQUISITION_MAX_INITIAL_BATCHES))
+    max_calls = max(1, int(STRUCTURED_ACQUISITION_MAX_CALLS))
+    initial_batches = [
+        selected[index : index + batch_size]
+        for index in range(0, len(selected), batch_size)
+    ][:max_initial_batches]
+
+    coverage_hits: dict[str, int] = {}
+    accepted_records: list[StructuredRecord] = []
+    batch_trace: list[dict[str, Any]] = []
+    batch_errors: list[str] = []
+    call_count = 0
+    retry_count = 0
+
+    async def run_batches(
+        batches: Sequence[Sequence[StructuredRecordCandidate]],
+        *,
+        retry: bool,
+    ) -> None:
+        nonlocal call_count, retry_count
+        for batch in batches:
+            if call_count >= max_calls:
+                batch_errors.append("model_call_limit_reached")
+                return
+            if not batch:
+                continue
+            payload = {
+                "model": target_model,
+                "messages": [
+                    {"role": "system", "content": _record_prompt(spec)},
+                    {
+                        "role": "user",
+                        "content": _structured_acquisition_user_message(
+                            user_query,
+                            spec,
+                            batch,
+                            retry=retry,
+                        ),
+                    },
+                ],
+                "stream": False,
+                "think": False,
+                "options": {
+                    "temperature": 0.0,
+                    "num_predict": 1024,
+                },
+                "format": "json",
+                "keep_alive": "4h",
+            }
+            call_count += 1
+            if retry:
+                retry_count += 1
+            raw = await _post_ollama_json(
+                base_url=base_url,
+                timeout=timeout,
+                payload=payload,
+                purpose=("structured_record_acquisition_retry" if retry else "structured_record_acquisition"),
+            )
+            raw_records = _raw_structured_records_for_trace(raw)
+            batch_validation = parse_and_validate_records(
+                raw or "",
+                spec,
+                record_contexts,
+            )
+            batch_entry: dict[str, Any] = {
+                "attempt": "retry" if retry else "initial",
+                "candidate_ids": [candidate.candidate_id for candidate in batch],
+                "candidate_boundaries": [candidate.to_dict() for candidate in batch],
+                "raw_records": raw_records,
+                "validation": _structured_acquisition_trace_validation(batch_validation),
+                "covered_candidate_ids": [],
+            }
+            if raw is None:
+                batch_errors.append("empty_model_output")
+            elif not raw_records:
+                batch_errors.append("empty_or_malformed_records")
+
+            # Validate each raw item independently after the batch-level pass.
+            # The independent pass preserves duplicate model items so the
+            # final Phase 3 validation can deduplicate overlaps across batches
+            # instead of silently losing that diagnostic at batch scope.
+            independently_validated: list[StructuredRecord] = []
+            for raw_record in raw_records:
+                singleton_validation = parse_and_validate_records(
+                    json.dumps({"records": [raw_record]}, ensure_ascii=False),
+                    spec,
+                    record_contexts,
+                )
+                independently_validated.extend(singleton_validation.records)
+
+            for record in independently_validated:
+                matches = [
+                    candidate
+                    for candidate in batch
+                    if record_matches_structured_candidate(record, candidate, spec)
+                ]
+                if len(matches) != 1:
+                    batch_errors.append(
+                        "ambiguous_or_unmatched_candidate_record"
+                        if len(matches) > 1
+                        else "unmatched_candidate_record"
+                    )
+                    continue
+                candidate = matches[0]
+                accepted_records.append(record)
+                coverage_hits[candidate.candidate_id] = (
+                    coverage_hits.get(candidate.candidate_id, 0) + 1
+                )
+                batch_entry["covered_candidate_ids"].append(candidate.candidate_id)
+            batch_trace.append(batch_entry)
+
+    await run_batches(initial_batches, retry=False)
+    uncovered = [candidate for candidate in selected if candidate.candidate_id not in coverage_hits]
+    for _retry_round in range(max(0, int(STRUCTURED_ACQUISITION_MAX_RETRIES))):
+        if not uncovered or call_count >= max_calls:
+            break
+        retry_batches = [
+            uncovered[index : index + batch_size]
+            for index in range(0, len(uncovered), batch_size)
+        ]
+        await run_batches(retry_batches, retry=True)
+        uncovered = [candidate for candidate in selected if candidate.candidate_id not in coverage_hits]
+
+    merged_payload = {
+        "records": [_structured_record_payload(record) for record in accepted_records]
+    }
+    merged_raw = json.dumps(merged_payload, ensure_ascii=False, sort_keys=True)
+    final_validation = parse_and_validate_records(
+        merged_raw,
+        spec,
+        record_contexts,
+    )
+    rendered = render_structured_records(final_validation, spec)
+    final_record_candidates: list[StructuredRecordCandidate] = []
+    used_candidate_ids: set[str] = set()
+    for record in final_validation.records:
+        matches = [
+            candidate
+            for candidate in selected
+            if record_matches_structured_candidate(record, candidate, spec)
+        ]
+        if len(matches) != 1 or matches[0].candidate_id in used_candidate_ids:
+            final_record_candidates = []
+            break
+        final_record_candidates.append(matches[0])
+        used_candidate_ids.add(matches[0].candidate_id)
+    candidate_ownership_complete = len(final_record_candidates) == len(
+        final_validation.records
+    )
+
+    if trace is not None:
+        trace.update(
+            {
+                "strategy": "bounded_candidate_batch_acquisition",
+                "bounded": discovery.bounded,
+                "candidate_count": discovery.expected_unique_count,
+                "raw_candidate_count": discovery.raw_candidate_count,
+                "selected_candidate_ids": [candidate.candidate_id for candidate in selected],
+                "candidate_boundaries": [candidate.to_dict() for candidate in selected],
+                "batch_count": call_count,
+                "batch_sizes": [len(item["candidate_ids"]) for item in batch_trace],
+                "model_call_count": call_count,
+                "initial_model_record_count": sum(
+                    len(item["raw_records"])
+                    for item in batch_trace
+                    if item["attempt"] == "initial"
+                ),
+                "raw_records_per_batch": [item["raw_records"] for item in batch_trace],
+                "validated_records_per_batch": [
+                    item["validation"]["validated_record_count"]
+                    for item in batch_trace
+                ],
+                "batch_results": batch_trace,
+                "retry_count": retry_count,
+                "candidate_coverage": [
+                    {
+                        **candidate.to_dict(),
+                        "status": (
+                            "covered"
+                            if candidate.candidate_id in coverage_hits
+                            else "uncovered"
+                        ),
+                        "hit_count": coverage_hits.get(candidate.candidate_id, 0),
+                    }
+                    for candidate in selected
+                ],
+                "uncovered_candidates": [candidate.candidate_id for candidate in uncovered],
+                "batch_errors": list(dict.fromkeys(batch_errors)),
+                "final_raw_model_content": merged_raw,
+                "final_validation": _structured_acquisition_trace_validation(final_validation),
+                "final_completeness_status": final_validation.completeness.to_dict(),
+                "final_record_candidate_ids": [
+                    candidate.candidate_id for candidate in final_record_candidates
+                ],
+                "candidate_ownership_complete": candidate_ownership_complete,
+                "latency_seconds": round(perf_counter() - started, 6),
+            }
+        )
+        draft = _build_structured_record_draft(
+            rendered,
+            final_validation,
+            slot_plan=slot_plan,
+            retrieved_sources=retrieved_sources,
+            record_candidates=(
+                tuple(final_record_candidates)
+                if candidate_ownership_complete
+                else ()
+            ),
+        )
+        if draft is not None:
+            trace["canonical_answer_draft"] = draft.to_dict()
+
+    if rendered is None:
+        return NO_EVIDENCE_MESSAGE
+    return rendered
 
 
 def _structural_catalog_user_message(
@@ -2552,7 +3929,9 @@ async def generate_response(
     query_intent: QueryIntent | str | None = None,
     answer_contract: AnswerContract | str | None = None,
     answer_spec: AnswerSpecification | None = None,
+    evidence_slot_plan: EvidenceSlotPlan | None = None,
     context_max_chars: int | None = None,
+    structured_acquisition_trace: MutableMapping[str, Any] | None = None,
 ) -> str:
     """Generate a grounded response using a local Ollama LLM.
 
@@ -2592,14 +3971,26 @@ async def generate_response(
         and (
             bool(canonical_scope_sources)
             or (
-                intent in {QueryIntent.SECTION_LOOKUP, QueryIntent.COMPARISON}
-                and bool(extract_query_locators(user_query))
+                intent is QueryIntent.SECTION_LOOKUP
+                or (
+                    intent is QueryIntent.COMPARISON
+                    and bool(extract_query_locators(user_query))
+                )
             )
         )
     )
     structural_synthesis_mode = (
         structural_selection_mode
         and spec.operation.casefold() in {"summarize", "compare", "analyze"}
+    )
+    # Summary requests without a bounded locator still need a typed,
+    # source-owned handoff.  Let the model select catalog IDs, then render
+    # the exact source units server-side; free-prose summaries otherwise lose
+    # slot ownership even when every requested fact is in the context.
+    source_owned_summary_mode = (
+        spec.operation.casefold() == "summarize"
+        and intent is not QueryIntent.DOCUMENT_SUMMARY
+        and not structural_selection_mode
     )
     if (
         is_literal_answer_spec(spec)
@@ -2675,11 +4066,35 @@ async def generate_response(
     target_model = model or settings.llm_model
     base_url = ollama_base_url or settings.ollama_base_url
 
+    if record_mode:
+        acquired_answer = await _acquire_structured_records(
+            user_query=user_query,
+            spec=spec,
+            generation_contexts=generation_contexts,
+            retrieved_contexts=retrieved_contexts,
+            target_model=target_model,
+            base_url=base_url,
+            timeout=timeout,
+            slot_plan=evidence_slot_plan,
+            retrieved_sources=retrieved_sources,
+            trace=structured_acquisition_trace,
+        )
+        if acquired_answer is not None:
+            logger.info(
+                "Structured acquisition completed (model=%s, candidates=%d, calls=%d)",
+                target_model,
+                (structured_acquisition_trace or {}).get("candidate_count", 0),
+                (structured_acquisition_trace or {}).get("model_call_count", 0),
+            )
+            return acquired_answer
+
     prompt = _prompt_for_intent(
         intent,
         system_prompt,
         spec,
-        structural_evidence_selector=structural_selection_mode,
+        structural_evidence_selector=(
+            structural_selection_mode or source_owned_summary_mode
+        ),
         structural_synthesis_operation=(
             spec.operation.casefold() if structural_synthesis_mode else None
         ),
@@ -2708,7 +4123,7 @@ async def generate_response(
             user_query,
             entity_catalog_text,
         )
-    elif intent is QueryIntent.DOCUMENT_SUMMARY:
+    elif intent is QueryIntent.DOCUMENT_SUMMARY or source_owned_summary_mode:
         summary_catalog_text, summary_catalog = _build_summary_evidence_catalog(
             retrieved_contexts,
         )
@@ -2813,6 +4228,18 @@ async def generate_response(
                     target_model,
                 )
                 return NO_EVIDENCE_MESSAGE
+            if structured_acquisition_trace is not None:
+                draft = _build_validated_cited_draft(
+                    generated,
+                    retrieved_contexts,
+                    slot_plan=evidence_slot_plan,
+                    retrieved_sources=retrieved_sources,
+                    provenance_mode="server_validated_structural_synthesis",
+                )
+                if draft is not None:
+                    structured_acquisition_trace["canonical_answer_draft"] = (
+                        draft.to_dict()
+                    )
             return generated
         user_message = _build_summary_user_message(
             user_query,
@@ -2835,13 +4262,17 @@ async def generate_response(
             )
     else:
         user_message = _build_user_message(user_query, context)
+    user_message = _append_evidence_requirements(
+        user_message,
+        evidence_slot_plan,
+    )
     output_budget = (
         1024
         if record_mode
         else 192
         if contract is AnswerContract.ENTITY_OVERVIEW
         else 384
-        if intent is QueryIntent.DOCUMENT_SUMMARY
+        if intent is QueryIntent.DOCUMENT_SUMMARY or source_owned_summary_mode
         else 768
         if intent is QueryIntent.COMPARISON
         else 1024
@@ -2868,6 +4299,7 @@ async def generate_response(
                 0.0
                 if intent is QueryIntent.DOCUMENT_SUMMARY
                 or spec.operation.casefold() == "summarize"
+                or source_owned_summary_mode
                 or contract is AnswerContract.ENTITY_OVERVIEW
                 or record_mode
                 else temperature
@@ -2884,6 +4316,7 @@ async def generate_response(
         )
     elif (
         intent is QueryIntent.DOCUMENT_SUMMARY
+        or source_owned_summary_mode
         or structural_selection_mode
         or contract is AnswerContract.ENTITY_OVERVIEW
         or record_mode
@@ -2949,6 +4382,20 @@ async def generate_response(
                 )
                 return NO_EVIDENCE_MESSAGE
             assistant_message = rendered_records
+            if structured_acquisition_trace is not None:
+                structured_acquisition_trace["structured_validation"] = (
+                    _structured_acquisition_trace_validation(validation)
+                )
+                draft = _build_structured_record_draft(
+                    assistant_message,
+                    validation,
+                    slot_plan=evidence_slot_plan,
+                    retrieved_sources=retrieved_sources,
+                )
+                if draft is not None:
+                    structured_acquisition_trace["canonical_answer_draft"] = (
+                        draft.to_dict()
+                    )
         elif contract is AnswerContract.ENTITY_OVERVIEW:
             rendered_entity = _render_entity_selection(
                 assistant_message,
@@ -2963,7 +4410,19 @@ async def generate_response(
                 )
                 return NO_EVIDENCE_MESSAGE
             assistant_message = rendered_entity
-        elif intent is QueryIntent.DOCUMENT_SUMMARY:
+            if structured_acquisition_trace is not None:
+                draft = _build_source_selection_draft(
+                    assistant_message,
+                    entity_catalog,
+                    slot_plan=evidence_slot_plan,
+                    retrieved_sources=retrieved_sources,
+                    provenance_mode="entity_catalog_selection",
+                )
+                if draft is not None:
+                    structured_acquisition_trace["canonical_answer_draft"] = (
+                        draft.to_dict()
+                    )
+        elif intent is QueryIntent.DOCUMENT_SUMMARY or source_owned_summary_mode:
             rendered_summary = _render_summary_selection(
                 assistant_message,
                 summary_catalog,
@@ -2976,6 +4435,18 @@ async def generate_response(
                 )
                 return NO_EVIDENCE_MESSAGE
             assistant_message = rendered_summary
+            if structured_acquisition_trace is not None:
+                draft = _build_source_selection_draft(
+                    assistant_message,
+                    summary_catalog,
+                    slot_plan=evidence_slot_plan,
+                    retrieved_sources=retrieved_sources,
+                    provenance_mode="summary_catalog_selection",
+                )
+                if draft is not None:
+                    structured_acquisition_trace["canonical_answer_draft"] = (
+                        draft.to_dict()
+                    )
         elif structural_selection_mode:
             rendered_summary = (
                 _render_structural_synthesis(
@@ -3005,8 +4476,56 @@ async def generate_response(
                 )
                 return NO_EVIDENCE_MESSAGE
             assistant_message = rendered_summary
+            if structured_acquisition_trace is not None:
+                draft = (
+                    _build_validated_cited_draft(
+                        assistant_message,
+                        retrieved_contexts,
+                        slot_plan=evidence_slot_plan,
+                        retrieved_sources=retrieved_sources,
+                        provenance_mode="structural_synthesis_validation",
+                    )
+                    if structural_synthesis_mode
+                    else _build_source_selection_draft(
+                        assistant_message,
+                        summary_catalog,
+                        slot_plan=evidence_slot_plan,
+                        retrieved_sources=retrieved_sources,
+                        provenance_mode="structural_catalog_selection",
+                    )
+                )
+                if draft is not None:
+                    structured_acquisition_trace["canonical_answer_draft"] = (
+                        draft.to_dict()
+                    )
         else:
-            assistant_message = normalize_grounded_refusal(assistant_message)
+            assistant_message = normalize_grounded_refusal(
+                assistant_message,
+                citation_count=(
+                    len(retrieved_sources)
+                    if retrieved_sources is not None
+                    else None
+                ),
+                query_text=user_query,
+            )
+            if structured_acquisition_trace is not None:
+                draft = build_server_validated_canonical_draft(
+                    assistant_message,
+                    retrieved_contexts,
+                    query_text=user_query,
+                    slot_plan=evidence_slot_plan,
+                    source_metadata=retrieved_sources,
+                    query_intent=intent,
+                    answer_contract=contract,
+                    answer_spec=spec,
+                    provenance_mode=_ordinary_draft_provenance_mode(
+                        retrieved_sources
+                    ),
+                )
+                if draft is not None:
+                    structured_acquisition_trace["canonical_answer_draft"] = (
+                        draft.to_dict()
+                    )
 
         logger.info(
             "LLM generation complete (model=%s, context_chunks=%d, response_len=%d)",
@@ -3095,7 +4614,9 @@ async def generate_response_stream(
     query_intent: QueryIntent | str | None = None,
     answer_contract: AnswerContract | str | None = None,
     answer_spec: AnswerSpecification | None = None,
+    evidence_slot_plan: EvidenceSlotPlan | None = None,
     context_max_chars: int | None = None,
+    structured_acquisition_trace: MutableMapping[str, Any] | None = None,
 ) -> AsyncIterator[str]:
     """Stream tokens from Ollama as they are generated.
 
@@ -3133,6 +4654,11 @@ async def generate_response_stream(
         structural_selection_mode
         and spec.operation.casefold() in {"summarize", "compare", "analyze"}
     )
+    source_owned_summary_mode = (
+        spec.operation.casefold() == "summarize"
+        and intent is not QueryIntent.DOCUMENT_SUMMARY
+        and not structural_selection_mode
+    )
     if (
         is_literal_answer_spec(spec)
         and canonical_scope_sources
@@ -3149,7 +4675,9 @@ async def generate_response_stream(
             query_intent=intent,
             answer_contract=contract,
             answer_spec=spec,
+            evidence_slot_plan=evidence_slot_plan,
             context_max_chars=context_max_chars,
+            structured_acquisition_trace=structured_acquisition_trace,
         )
         return
 
@@ -3169,7 +4697,9 @@ async def generate_response_stream(
             query_intent=intent,
             answer_contract=contract,
             answer_spec=spec,
+            evidence_slot_plan=evidence_slot_plan,
             context_max_chars=context_max_chars,
+            structured_acquisition_trace=structured_acquisition_trace,
         )
         return
 
@@ -3235,11 +4765,36 @@ async def generate_response_stream(
     target_model = model or settings.llm_model
     base_url = ollama_base_url or settings.ollama_base_url
 
+    if record_mode:
+        acquired_answer = await _acquire_structured_records(
+            user_query=user_query,
+            spec=spec,
+            generation_contexts=generation_contexts,
+            retrieved_contexts=retrieved_contexts,
+            target_model=target_model,
+            base_url=base_url,
+            timeout=timeout,
+            slot_plan=evidence_slot_plan,
+            retrieved_sources=retrieved_sources,
+            trace=structured_acquisition_trace,
+        )
+        if acquired_answer is not None:
+            logger.info(
+                "Structured streaming acquisition completed (model=%s, candidates=%d, calls=%d)",
+                target_model,
+                (structured_acquisition_trace or {}).get("candidate_count", 0),
+                (structured_acquisition_trace or {}).get("model_call_count", 0),
+            )
+            yield acquired_answer
+            return
+
     prompt = _prompt_for_intent(
         intent,
         system_prompt,
         spec,
-        structural_evidence_selector=structural_selection_mode,
+        structural_evidence_selector=(
+            structural_selection_mode or source_owned_summary_mode
+        ),
         structural_synthesis_operation=(
             spec.operation.casefold() if structural_synthesis_mode else None
         ),
@@ -3269,7 +4824,7 @@ async def generate_response_stream(
             user_query,
             entity_catalog_text,
         )
-    elif intent is QueryIntent.DOCUMENT_SUMMARY:
+    elif intent is QueryIntent.DOCUMENT_SUMMARY or source_owned_summary_mode:
         summary_catalog_text, summary_catalog = _build_summary_evidence_catalog(
             retrieved_contexts,
         )
@@ -3324,13 +4879,17 @@ async def generate_response_stream(
             )
     else:
         user_message = _build_user_message(user_query, context)
+    user_message = _append_evidence_requirements(
+        user_message,
+        evidence_slot_plan,
+    )
     output_budget = (
         1024
         if record_mode
         else 192
         if contract is AnswerContract.ENTITY_OVERVIEW
         else 384
-        if intent is QueryIntent.DOCUMENT_SUMMARY
+        if intent is QueryIntent.DOCUMENT_SUMMARY or source_owned_summary_mode
         else 768
         if intent is QueryIntent.COMPARISON
         else 1024
@@ -3354,6 +4913,7 @@ async def generate_response_stream(
                 0.0
                 if intent is QueryIntent.DOCUMENT_SUMMARY
                 or spec.operation.casefold() == "summarize"
+                or source_owned_summary_mode
                 or contract is AnswerContract.ENTITY_OVERVIEW
                 or record_mode
                 else temperature
@@ -3370,6 +4930,7 @@ async def generate_response_stream(
         )
     elif (
         intent is QueryIntent.DOCUMENT_SUMMARY
+        or source_owned_summary_mode
         or structural_selection_mode
         or contract is AnswerContract.ENTITY_OVERVIEW
         or record_mode
@@ -3381,6 +4942,7 @@ async def generate_response_stream(
         buf = ""
         emitted_visible_content = False
         summary_parts: list[str] = []
+        ordinary_parts: list[str] = []
         async with httpx.AsyncClient(timeout=timeout) as client:
             async with client.stream(
                 "POST",
@@ -3396,6 +4958,7 @@ async def generate_response_stream(
                         token = data.get("message", {}).get("content", "")
                         if (
                             intent is QueryIntent.DOCUMENT_SUMMARY
+                            or source_owned_summary_mode
                             or structural_selection_mode
                             or contract is AnswerContract.ENTITY_OVERVIEW
                             or record_mode
@@ -3417,12 +4980,14 @@ async def generate_response_stream(
                                 buf = ""
                                 if after.strip():
                                     emitted_visible_content = True
+                                    ordinary_parts.append(after)
                                     yield after
                             continue
 
                         if buf:
                             if buf.strip():
                                 emitted_visible_content = True
+                            ordinary_parts.append(buf)
                             yield buf
                             buf = ""
 
@@ -3438,7 +5003,22 @@ async def generate_response_stream(
                 spec,
                 retrieved_contexts,
             )
-            yield render_structured_records(validation, spec) or NO_EVIDENCE_MESSAGE
+            rendered_records = render_structured_records(validation, spec)
+            if structured_acquisition_trace is not None:
+                structured_acquisition_trace["structured_validation"] = (
+                    _structured_acquisition_trace_validation(validation)
+                )
+                draft = _build_structured_record_draft(
+                    rendered_records or "",
+                    validation,
+                    slot_plan=evidence_slot_plan,
+                    retrieved_sources=retrieved_sources,
+                )
+                if draft is not None:
+                    structured_acquisition_trace["canonical_answer_draft"] = (
+                        draft.to_dict()
+                    )
+            yield rendered_records or NO_EVIDENCE_MESSAGE
             return
 
         if contract is AnswerContract.ENTITY_OVERVIEW:
@@ -3448,10 +5028,22 @@ async def generate_response_stream(
                 fallback_ids=entity_fallback_ids,
                 user_query=user_query,
             )
+            if rendered_entity is not None and structured_acquisition_trace is not None:
+                draft = _build_source_selection_draft(
+                    rendered_entity,
+                    entity_catalog,
+                    slot_plan=evidence_slot_plan,
+                    retrieved_sources=retrieved_sources,
+                    provenance_mode="entity_catalog_selection",
+                )
+                if draft is not None:
+                    structured_acquisition_trace["canonical_answer_draft"] = (
+                        draft.to_dict()
+                    )
             yield rendered_entity or NO_EVIDENCE_MESSAGE
             return
 
-        if intent is QueryIntent.DOCUMENT_SUMMARY:
+        if intent is QueryIntent.DOCUMENT_SUMMARY or source_owned_summary_mode:
             rendered_summary = _render_summary_selection(
                 "".join(summary_parts),
                 summary_catalog,
@@ -3465,6 +5057,18 @@ async def generate_response_stream(
                 )
                 yield NO_EVIDENCE_MESSAGE
             else:
+                if structured_acquisition_trace is not None:
+                    draft = _build_source_selection_draft(
+                        rendered_summary,
+                        summary_catalog,
+                        slot_plan=evidence_slot_plan,
+                        retrieved_sources=retrieved_sources,
+                        provenance_mode="summary_catalog_selection",
+                    )
+                    if draft is not None:
+                        structured_acquisition_trace["canonical_answer_draft"] = (
+                            draft.to_dict()
+                        )
                 yield rendered_summary
             return
 
@@ -3497,8 +5101,49 @@ async def generate_response_stream(
                 )
                 yield NO_EVIDENCE_MESSAGE
             else:
+                if structured_acquisition_trace is not None:
+                    draft = (
+                        _build_validated_cited_draft(
+                            rendered_summary,
+                            retrieved_contexts,
+                            slot_plan=evidence_slot_plan,
+                            retrieved_sources=retrieved_sources,
+                            provenance_mode="structural_synthesis_validation",
+                        )
+                        if structural_synthesis_mode
+                        else _build_source_selection_draft(
+                            rendered_summary,
+                            summary_catalog,
+                            slot_plan=evidence_slot_plan,
+                            retrieved_sources=retrieved_sources,
+                            provenance_mode="structural_catalog_selection",
+                        )
+                    )
+                    if draft is not None:
+                        structured_acquisition_trace["canonical_answer_draft"] = (
+                            draft.to_dict()
+                        )
                 yield rendered_summary
             return
+
+        if emitted_visible_content and structured_acquisition_trace is not None:
+            draft = build_server_validated_canonical_draft(
+                "".join(ordinary_parts),
+                retrieved_contexts,
+                query_text=user_query,
+                slot_plan=evidence_slot_plan,
+                source_metadata=retrieved_sources,
+                query_intent=intent,
+                answer_contract=contract,
+                answer_spec=spec,
+                provenance_mode=_ordinary_draft_provenance_mode(
+                    retrieved_sources
+                ),
+            )
+            if draft is not None:
+                structured_acquisition_trace["canonical_answer_draft"] = (
+                    draft.to_dict()
+                )
 
         if not emitted_visible_content:
             logger.warning(
