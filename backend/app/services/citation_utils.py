@@ -272,6 +272,10 @@ _FALLBACK_ARTIFACT_RE = re.compile(
     r"^[_\W]+$)",
     re.IGNORECASE,
 )
+_SOURCE_BOUNDARY_MARKER_RE = re.compile(
+    r"\[/?(?:Table (?:row|column|header)|Record unit|Record|Item)\b[^\]]*\]",
+    re.IGNORECASE,
+)
 # A Thai dependent vowel cannot legitimately begin a whitespace-delimited
 # token. Broken PDF font maps commonly extract กำ / ดำ / สำ as ก า / ด า / ส า.
 _MALFORMED_THAI_GLYPH_SPACING_RE = re.compile(
@@ -7458,7 +7462,10 @@ def _bounded_extractive_segments(
             # can fail closed rather than cutting a factual clause in half.
             clauses = [
                 value.strip()
-                for value in re.split(r"(?<=[;；])\s+|\s+(?=[-•]\s+)", atom)
+                for value in re.split(
+                    r"(?<=[;；])\s+|\s+(?=[-•·●▪◦]\s*)",
+                    atom,
+                )
                 if value.strip()
             ]
         else:
@@ -7485,12 +7492,19 @@ def _minimal_source_owned_fallback_claims(
     """Bound generic source fallback without changing source facts."""
 
     operation = str(slot_plan.operation or "").casefold()
-    if operation not in {"summarize", "explain", "analyze"}:
+    if operation not in {"extract", "summarize", "explain", "analyze"}:
         return tuple(claims)
     if len(slot_plan.required_slots) != 1:
         return tuple(claims)
     slot = slot_plan.required_slots[0]
     obligation_kind = str(getattr(slot, "obligation_kind", "") or "").casefold()
+    simple_scalar_extract = bool(
+        operation == "extract"
+        and obligation_kind == "scalar"
+        and _canonical_binding_expected_count(slot, slot_plan) is None
+    )
+    if operation == "extract" and not simple_scalar_extract:
+        return tuple(claims)
     if obligation_kind in {
         "bounded_summary",
         "summary_facet",
@@ -7509,8 +7523,15 @@ def _minimal_source_owned_fallback_claims(
     segmented: list[tuple[int, CanonicalClaimDraft]] = []
     order = 0
     for claim in claims:
+        source_surface = claim.text
+        if simple_scalar_extract:
+            # Parser markers prove provenance but are not answer content. A
+            # scalar fact may use one bounded, source-owned portion of its
+            # matched row instead of failing because the complete row is
+            # longer than the direct-answer contract.
+            source_surface = _SOURCE_BOUNDARY_MARKER_RE.sub("", source_surface)
         for segment in _bounded_extractive_segments(
-            claim.text,
+            source_surface,
             max_chars=max_chars,
         ):
             compact = _compact_claim_text(segment)
@@ -7560,7 +7581,8 @@ def _minimal_source_owned_fallback_claims(
     # A generic explanation has one obligation but may require several
     # independently source-owned facets.  Three bounded segments match the
     # existing direct-answer response contract and avoid dumping whole pages.
-    selected = sorted(ranked[:3], key=lambda item: item[0])
+    selected_limit = 1 if simple_scalar_extract else 3
+    selected = sorted(ranked[:selected_limit], key=lambda item: item[0])
     return tuple(claim for _order, claim in selected)
 
 

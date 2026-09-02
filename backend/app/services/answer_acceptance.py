@@ -102,7 +102,9 @@ _ARTIFACT_LINE_RE = re.compile(
 )
 _PAGE_MARKER_RE = re.compile(r"^(?:page|หน้า)\s*\d+\s*$", re.IGNORECASE)
 _MIXED_SCRIPT_TOKEN_RE = re.compile(
-    r"(?=\S*[A-Za-z])(?=\S*[\u0e00-\u0e7f])\S+"
+    r"(?=[A-Za-z_\u0E00-\u0E7F]*[A-Za-z])"
+    r"(?=[A-Za-z_\u0E00-\u0E7F]*[\u0E00-\u0E7F])"
+    r"[A-Za-z_\u0E00-\u0E7F]+"
 )
 _MALFORMED_BYTE_RE = re.compile(r"(?:\ufffd|(?:Ã.|Â.|à¸|à¹){2,})")
 _SPACED_DIGIT_RE = re.compile(r"(?<!\d)\d\s+\d(?!\d)")
