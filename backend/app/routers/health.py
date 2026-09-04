@@ -8,7 +8,7 @@ import httpx
 import psutil
 from fastapi import APIRouter, Depends, Response, status
 
-from app.core.auth import get_current_user
+from app.core.auth import require_platform_admin
 from app.core.config import get_settings
 from app.core.database import get_supabase
 
@@ -147,8 +147,13 @@ async def health_check() -> dict:
 
 
 @router.get("/health/metrics")
-async def system_metrics(_user=Depends(get_current_user)) -> dict:
-    """Return current CPU, RAM, disk, GPU, and network usage."""
+async def system_metrics(_user=Depends(require_platform_admin)) -> dict:
+    """Return current CPU, RAM, disk, GPU, and network usage.
+
+    Host-level resource stats are platform-operational data, so this endpoint is
+    restricted to platform admin/support. Tenant organizations have no need for
+    server metrics and must not be able to read them.
+    """
 
     cpu_percent = psutil.cpu_percent(interval=0.5)
     memory = psutil.virtual_memory()

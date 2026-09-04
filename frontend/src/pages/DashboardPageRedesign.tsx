@@ -70,6 +70,13 @@ type Tone = "neutral" | "healthy" | "warning" | "danger";
 
 const MAX_POINTS = 20;
 
+/**
+ * Slug of the platform's primary organization (see backend/sql/seed_accounts.sql).
+ * The server resource overview is only rendered for platform staff viewing this
+ * org — tenant organizations have no need to see host-level stats.
+ */
+const MAIN_ORG_SLUG = "sundae";
+
 const DASHBOARD_COPY = {
     th: {
         pageDescription: "ตรวจสอบสุขภาพระบบ งานที่ต้องดูแล และทรัพยากรแบบเรียลไทม์",
@@ -634,6 +641,11 @@ export default function DashboardPageRedesign() {
         return state.orgs.find((organization) => organization.id === id);
     });
 
+    // Server resource overview: platform staff viewing the primary org only.
+    const showServerMetrics =
+        (user?.role === "admin" || user?.role === "support") &&
+        activeOrg?.slug === MAIN_ORG_SLUG;
+
     const [docCount, setDocCount] = useState<number | null>(null);
     const [botCount, setBotCount] = useState<number | null>(null);
     const [sessionTodayCount, setSessionTodayCount] = useState<number | null>(null);
@@ -935,8 +947,8 @@ export default function DashboardPageRedesign() {
                 ))}
             </section>
 
-            <div className="dashboard-main-grid">
-                <ServerMetrics copy={copy} locale={locale} />
+            <div className={`dashboard-main-grid${showServerMetrics ? "" : " dashboard-main-grid--solo"}`}>
+                {showServerMetrics && <ServerMetrics copy={copy} locale={locale} />}
 
                 <aside className="dashboard-panel dashboard-quick-actions" aria-labelledby="quick-actions-title">
                     <div className="dashboard-panel__header">
