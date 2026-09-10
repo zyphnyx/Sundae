@@ -1,6 +1,10 @@
 from __future__ import annotations
 
 import re
+from app.services.citation_utils import (
+    validate_extractively_grounded_claims, finalize_grounded_answer_detailed,
+)
+from app.services.query_orchestrator import build_query_plan
 
 from app.services.section_answer import (
     SECTION_LOOKUP_CONTRACT,
@@ -97,6 +101,77 @@ def test_article_lookup_renders_only_the_requested_article():
     )
     assert "ข้อ 2" not in answer
     assert "ข้อ 4" not in answer
+
+
+def test_literal_article_keeps_all_repeated_heading_continuations_and_short_items():
+    heading = "ข้อ 18. กรรมการพ้นจากตำแหน่งเมื่อ"
+    body = ["(1) ตาย", "(2) ลาออก"] + [
+        f"({number}) เงื่อนไขสาระสำคัญลำดับที่ {number} พร้อมรายละเอียดที่ต้องแสดงตามต้นฉบับ"
+        for number in range(3, 10)
+    ]
+    source = (
+        heading + "\n" + "\n".join(body[:6]) + "\n" + heading + "\n"
+        + "\n".join(body[6:]) + "\n" + heading + "\n"
+        + "สำหรับกรรมการผู้จัดการใหญ่ ให้พ้นจากตำแหน่งเพิ่มเติมเมื่อ\n"
+        + heading + "\n(1) สัญญาจ้างสิ้นสุดลง\n(2) ถูกเลิกสัญญาจ้าง\n"
+        + "ข้อ 19. ให้ยื่นใบลาออกต่อบริษัท"
+    )
+    answer = build_section_lookup_response("ข้อที่ 18 เขียนว่าอะไร", [source])
+    assert answer is not None
+    assert all(item in answer for item in body)
+    assert "สำหรับกรรมการผู้จัดการใหญ่" in answer
+    assert "(1) สัญญาจ้างสิ้นสุดลง" in answer
+    assert "(2) ถูกเลิกสัญญาจ้าง" in answer
+    assert answer.count(heading) == 1
+    assert "ข้อ 19" not in answer
+    assert "[1]" in answer
+    assert validate_extractively_grounded_claims(answer, [source], allow_source_lines=True)
+    plan = build_query_plan("ข้อที่ 18 เขียนว่าอะไร")
+    final = finalize_grounded_answer_detailed(
+        answer, [source], query_text=plan.standalone_query,
+        query_intent=plan.effective_intent, answer_spec=plan.answer_spec,
+    )
+    assert final.answer == answer
+    assert final.rejection_reason is None
+
+
+def test_literal_article_preserves_continuations_with_their_source_citations():
+    heading = "ข้อ 18. กรรมการพ้นจากตำแหน่งเมื่อ"
+    answer = build_section_lookup_response("แสดงข้อที่ 18", [
+        heading + "\n(1) ตาย\n(2) ลาออก",
+        heading + "\n(3) ศาลมีคำสั่งให้ออก\nข้อ 19. ให้ยื่นใบลาออกต่อบริษัท",
+    ])
+    assert answer == (
+        "- ข้อ 18. กรรมการพ้นจากตำแหน่งเมื่อ [1]\n"
+        "- (1) ตาย [1]\n- (2) ลาออก [1]\n"
+        "- (3) ศาลมีคำสั่งให้ออก [2]"
+    )
+
+
+def test_literal_article_does_not_replace_long_definitions_with_a_summary():
+    source = _long_definition_article()
+    answer = build_section_lookup_response("ข้อที่ 2 เขียนว่าอะไร", [source])
+    assert answer == f"- {source} [1]"
+
+
+def test_literal_article_fails_closed_instead_of_dropping_an_unsafe_continuation():
+    assert build_section_lookup_response("ข้อที่ 18 เขียนว่าอะไร", [
+        "ข้อ 18. กรรมการพ้นจากตำแหน่งเมื่อ\n(1) ลาออก\n"
+        "ข้อ 18. กรรมการพ้นจากตำแหน่งเมื่อ\n(2) ข้อความเสียหาย \ufffd",
+    ]) is None
+
+
+def test_literal_article_budget_cannot_silently_shorten_the_source():
+    assert build_section_lookup_response("ข้อที่ 2 เขียนว่าอะไร", [_long_definition_article()],
+        contract=SectionAnswerContract(max_response_chars=120)) is None
+
+
+def test_literal_line_grounding_still_rejects_substrings_and_wrong_sources():
+    source = "ข้อ 18. กรรมการพ้นจากตำแหน่งเมื่อ\n(1) ตาย\n(2) ลาออกโดยยื่นหนังสือต่อบริษัท"
+    assert validate_extractively_grounded_claims("- (1) ตาย [1]", [source], allow_source_lines=True)
+    assert not validate_extractively_grounded_claims("- (2) ลาออก [1]", [source], allow_source_lines=True)
+    assert not validate_extractively_grounded_claims("- (3) ตาย [1]", [source], allow_source_lines=True)
+    assert not validate_extractively_grounded_claims("- (1) ตาย [2]", [source, "ข้อ 19. ให้ยื่นใบลาออก"], allow_source_lines=True)
 
 
 def test_bare_section_marker_without_body_fails_closed():

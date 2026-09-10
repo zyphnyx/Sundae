@@ -138,6 +138,75 @@ def is_literal_answer_spec(spec: AnswerSpecification | None) -> bool:
     return spec is not None and spec.operation.casefold() in LITERAL_ANSWER_OPERATIONS
 
 
+def explicit_named_collection(query_text: str) -> tuple[int, str] | None:
+    """Recognize a bounded request for all N items in a named collection."""
+    match = re.fullmatch(
+        r"(?:list|name|enumerate|show)\s+all\s+"
+        r"(?P<count>[1-9][0-9]?|one|two|three|four|five|six|seven|eight)\s+"
+        r"(?P<label>[A-Za-z][A-Za-z -]{1,100}\s+items)\s*[?.!]?",
+        query_text.strip(), re.IGNORECASE,
+    )
+    if not match or re.search(r"\b(?:and|or|with|without|from|in|of|before|after)\b", match.group("label"), re.IGNORECASE):
+        return None
+    count = match.group("count").casefold()
+    words = {word: n for n, word in enumerate(("one", "two", "three", "four", "five", "six", "seven", "eight"), 1)}
+    return (int(count) if count.isdigit() else words[count], match.group("label").strip())
+
+
+def source_scope_ranges(query_text: str) -> tuple[tuple[int, int], ...]:
+    """Locate source-container text without consuming later answer requests.
+
+    Shared by answer planning and obligation compilation so a nested source
+    title cannot become a facet in one layer and a requested field in another.
+    """
+    ranges = []
+    markers = re.finditer(
+        r"\b(?:in|within|from|under|according\s+to|per)\b(?!\s+\d{4})|"
+        r"(?:ใน|ตาม)\s*(?:ตาราง|ทะเบียน|เอกสาร|มาตรฐาน|ประกาศ|คู่มือ|ฐานข้อมูล|นโยบาย|รายงาน|หมวด|บท|ส่วน|หัวข้อ)|"
+        r"ตามต้นฉบับ", query_text, re.IGNORECASE,
+    )
+    for marker in markers:
+        start = marker.start()
+        tail = query_text[start:]
+        if re.match(r"\b(?:in|within)\s+(?:what|which|how)\b|\b(?:in|within)\s+\d", tail, re.IGNORECASE):
+            continue
+        terminator = re.search(
+            r"\s*,\s*(?=(?:what|which|who|when|where|how)\b)|"
+            r"\s+(?:what|which|who|when|where|how)\b|"
+            r"\s+(?:and|,|;|that|which|what|who|when|where|how)\s+"
+            r"(?:what|which|who|when|where|how|report|tell|state|show|identify|specify|list|give)\b|"
+            r"\s*(?:และ\s*(?:บอก|ระบุ|แสดง|รายงาน|มี|ขอ)|คือ|เท่าไร|เท่าไหร่)",
+            tail, re.IGNORECASE,
+        )
+        end = start + terminator.start() if terminator else len(query_text)
+        if end > start:
+            ranges.append((start, end))
+    return tuple(ranges)
+
+
+def _summary_requested_fields(text: str) -> tuple[RequestedField, ...]:
+    """Preserve explicitly requested facet surfaces before evidence planning."""
+    marker = re.search(
+        r"\b(?:include|including|cover|covering)\b|รวมถึง|ประกอบด้วย|พร้อม", text, re.IGNORECASE,
+    )
+    explicit_facets = marker is not None
+    if marker is None:
+        marker = _SUMMARY_OPERATION_RE.search(text)
+    body = text[marker.end():] if marker else text
+    for start, end in reversed(source_scope_ranges(body)):
+        body = body[:start] + " " * (end - start) + body[end:]
+    body = re.sub(r"^(?:of|about|the|this|ของ|เรื่อง|เกี่ยวกับ)\s+", "", body.strip(), flags=re.IGNORECASE)
+    # 'between A and B' names a relationship, not two summary obligations.
+    if not explicit_facets and re.search(r"\bbetween\b|ระหว่าง", body, re.IGNORECASE):
+        return ()
+    body = re.sub(r",?\s*\bexactly\s+(?:\d+|one|two|three|four|five|six|seven|eight)\s+\w+\s*$", "", body, flags=re.IGNORECASE)
+    parts = tuple(p.strip(" ,;?.!:") for p in re.split(r"\s*(?:,|\band\b|และ)\s*", body, flags=re.IGNORECASE) if p.strip(" ,;?.!:"))
+    if len(parts) < 2 and not explicit_facets:
+        return ()
+    # Do not truncate: the existing slot limit must reject an overflow.
+    return tuple(RequestedField(key=part, description=part, required=True) for part in parts)
+
+
 @dataclass(frozen=True, slots=True)
 class FieldEvidence:
     source: int
@@ -428,9 +497,9 @@ _ANALYZE_OPERATION_RE = re.compile(
 )
 _LITERAL_OPERATION_RE = re.compile(
     r"(?:แสดง|คัดลอก|ยกข้อความ|อ่านข้อความ|ถอดข้อความ|"
-    r"กล่าว(?:ไว้)?ว่า(?:อย่างไร|ยังไง)(?:บ้าง)?|"
-    r"ระบุ(?:ไว้)?ว่า(?:อย่างไร|ยังไง)(?:บ้าง)?|"
-    r"เขียน(?:ไว้)?ว่า(?:อย่างไร|ยังไง)(?:บ้าง)?|"
+    r"กล่าว(?:ไว้)?ว่า(?:อะไร|อย่างไร|ยังไง)(?:บ้าง)?|"
+    r"ระบุ(?:ไว้)?ว่า(?:อะไร|อย่างไร|ยังไง)(?:บ้าง)?|"
+    r"เขียน(?:ไว้)?ว่า(?:อะไร|อย่างไร|ยังไง)(?:บ้าง)?|"
     r"\b(?:show|display|extract|quote|list|transcribe)\b)",
     re.IGNORECASE,
 )
@@ -1272,6 +1341,7 @@ def build_answer_spec(
             answer_shape=AnswerShape.SUMMARY,
             operation="summarize",
             cardinality="many",
+            requested_fields=_summary_requested_fields(normalized),
             allow_partial=False,
             confidence=0.99,
             planner_reason="high_level_summary_intent",
@@ -1312,7 +1382,9 @@ def build_answer_spec(
             answer_shape=AnswerShape.SCALAR,
             operation="extract",
             cardinality="one",
-            record_type="entity",
+            # Entity identity belongs to scope; it is not a literal source
+            # record type that every definition must contain.
+            record_type=None,
             requested_fields=(
                 RequestedField(
                     key="overview",
@@ -1324,6 +1396,16 @@ def build_answer_spec(
             allow_partial=_explicit_partial_requested(normalized),
             confidence=0.95,
             planner_reason="entity_overview_compatibility_route",
+        )
+
+    collection = explicit_named_collection(normalized)
+    if collection is not None:
+        _count, label = collection
+        return AnswerSpecification(
+            answer_shape=AnswerShape.RECORDS, operation="extract", cardinality="many",
+            requested_fields=(RequestedField("name", label, required=True),),
+            scope={"collection": label}, allow_partial=False,
+            confidence=0.95, planner_reason="explicit_named_collection",
         )
 
     if not _is_generic_record_question(normalized, classification):

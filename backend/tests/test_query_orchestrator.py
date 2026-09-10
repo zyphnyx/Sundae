@@ -15,6 +15,11 @@ from app.services.locator_navigation import (
     StructuralNavigationResult,
     StructuralNavigationStatus,
 )
+from app.services.evidence_slots import (
+    SlotAcquisitionTrace,
+    SlotEvidenceState,
+    SlotStatus,
+)
 from app.services.locator_resolver import resolve_locator_plan_against_parents
 from app.services.query_transformer import TransformedQuery
 from app.services.rag_pipeline import RerankedResult
@@ -63,6 +68,9 @@ def _resolved_navigation(
         evidence_provenance=("structural_anchor",),
         structurally_required=True,
         structural_group_ids=("group-1",),
+        structural_slice_id=f"slice:{parent.id}",
+        source_start_offset=0,
+        source_end_offset=len(parent.text),
     )
     return StructuralNavigationResult(
         status=StructuralNavigationStatus.SUFFICIENT,
@@ -99,12 +107,22 @@ def test_repeated_next_follow_ups_chain_from_the_resolved_standalone_query():
 
     assert second.standalone_query == "หมวดที่ 6 กล่าวถึงอะไร"
     assert third.standalone_query == "หมวดที่ 7 กล่าวถึงอะไร"
-    assert third.user_message_metadata == {
+    metadata = third.user_message_metadata
+    assert {
+        key: metadata[key]
+        for key in (
+            "query_intent",
+            "effective_query_intent",
+            "answer_contract",
+            "standalone_query",
+        )
+    } == {
         "query_intent": "FOLLOW_UP",
         "effective_query_intent": "SECTION_LOOKUP",
         "answer_contract": "DIRECT",
         "standalone_query": "หมวดที่ 7 กล่าวถึงอะไร",
     }
+    assert metadata["evidence_slot_plan"]["slots"]
 
 
 def test_entity_overview_contract_survives_query_planning():
@@ -363,7 +381,11 @@ async def test_ambiguous_locator_requires_clarification_before_retrieval():
 
 @pytest.mark.asyncio
 async def test_resolved_locator_merges_required_and_semantic_evidence():
-    anchor = _locator_parent("หมวดที่ 2 การออกหุ้น", parent_id="section-2")
+    anchor = _locator_parent(
+        "หมวดที่ 2 การออกหุ้น\n"
+        "บริษัทต้องได้รับอนุมัติจากคณะกรรมการก่อนออกหุ้นใหม่",
+        parent_id="section-2",
+    )
     semantic_extra = _locator_parent(
         "ข้อมูล semantic เพิ่มเติม",
         parent_id="semantic-1",
@@ -405,12 +427,88 @@ async def test_resolved_locator_merges_required_and_semantic_evidence():
 
     assert [parent.id for parent in result.rag_result.parent_chunks] == [
         "section-2",
-        "semantic-1",
     ]
-    assert "both" in result.rag_result.parent_chunks[0].evidence_provenance
+    assert all("semantic" not in text for text in result.rag_result.surviving_texts)
+    assert "structural_anchor" in result.rag_result.parent_chunks[0].evidence_provenance
+    assert "semantic" not in result.rag_result.parent_chunks[0].evidence_provenance
     assert result.rag_result.required_evidence_group_ids == ("group-1",)
     assert result.rag_result.structural_navigation_status == "sufficient"
     navigation.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_structural_evidence_is_bound_after_it_is_merged() -> None:
+    anchor = _locator_parent(
+        "2. Governance section 2\n"
+        "Control 02: evidence must be retained for 8 months.\n"
+        "This section ends before the next numbered heading.",
+        parent_id="section-2",
+    )
+
+    async def resolve(plan, **_kwargs):
+        return resolve_locator_plan_against_parents(plan, [anchor])
+
+    unavailable = RerankedResult(
+        parent_chunks=[],
+        surviving_texts=[],
+        decision="required_slot_unavailable",
+        slot_acquisition_trace=SlotAcquisitionTrace(
+            states=(
+                SlotEvidenceState(
+                    slot_id="pre-merge-placeholder",
+                    status=SlotStatus.UNAVAILABLE,
+                    decision="section_selector_not_found",
+                ),
+            ),
+            acquisition_path="required_slot_unavailable",
+        ),
+    )
+    structural = replace(
+        anchor,
+        evidence_provenance=("structural_anchor",),
+        structurally_required=True,
+        structural_group_ids=("group-1",),
+        structural_slice_id="section-2-slice",
+        source_start_offset=0,
+        source_end_offset=len(anchor.text),
+    )
+    navigation = StructuralNavigationResult(
+        status=StructuralNavigationStatus.SUFFICIENT,
+        parent_chunks=(structural,),
+        required_group_ids=("group-1",),
+        reason="all_locator_groups_sufficient",
+        context_chars=len(anchor.text),
+        context_budget_chars=10_000,
+    )
+    result = await plan_and_retrieve(
+        user_query="What is covered by section 2 of the travel handbook?",
+        organization_id="org-1",
+        bot_id="bot-1",
+        transform_fn=AsyncMock(
+            return_value=_transformed(
+                "What is covered by section 2 of the travel handbook?"
+            )
+        ),
+        embedding_service_factory=lambda: SimpleNamespace(
+            embed_query=AsyncMock(return_value=[0.1])
+        ),
+        retrieve_fn=AsyncMock(return_value=unavailable),
+        locator_resolver_fn=AsyncMock(side_effect=resolve),
+        locator_navigation_fn=AsyncMock(return_value=navigation),
+        context_budget_chars=10_000,
+    )
+
+    required_ids = set(result.plan.evidence_slot_plan.required_slot_ids)
+    bound_ids = {
+        binding.slot_id
+        for parent in result.rag_result.parent_chunks
+        for binding in parent.slot_evidence_bindings
+    }
+    assert result.rag_result.decision == "locator_structural_evidence"
+    assert required_ids
+    assert bound_ids == required_ids
+    assert result.rag_result.slot_acquisition_trace is not None
+    assert result.rag_result.slot_acquisition_trace.all_required_acquired is True
 
 
 @pytest.mark.asyncio

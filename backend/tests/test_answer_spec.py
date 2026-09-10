@@ -10,6 +10,8 @@ import pytest
 
 from app.services.answer_spec import (
     AnswerShape,
+    AnswerSpecification,
+    RequestedField,
     build_answer_spec,
     parse_and_validate_records,
     render_structured_records,
@@ -162,7 +164,9 @@ def test_complete_records_validate_across_document_modalities(source_mode):
 
 
 def test_missing_requested_field_is_partial_and_never_invented():
-    spec = _spec("ขอรายชื่อบุคคลพร้อมตำแหน่ง")
+    # The locked contract is strict by default; this legacy test explicitly
+    # exercises the opt-in partial-answer behavior.
+    spec = replace(_spec("ขอรายชื่อบุคคลพร้อมตำแหน่ง"), allow_partial=True)
     source = "ดร.สมชาย ใจดี"
 
     validation = parse_and_validate_records(
@@ -194,7 +198,7 @@ def test_missing_requested_field_is_partial_and_never_invented():
 
 
 def test_unpaired_field_is_retained_without_cross_record_guessing():
-    spec = _spec("ขอรายชื่อบุคคลพร้อมตำแหน่ง")
+    spec = replace(_spec("ขอรายชื่อบุคคลพร้อมตำแหน่ง"), allow_partial=True)
     source = "ดร.สมชาย ใจดี\nอธิการบดี"
     payload = {
         "records": [
@@ -417,7 +421,7 @@ def test_near_semantic_terms_are_qualified_partial_not_silently_broadened(
 
 def test_company_mentioned_but_approval_relation_missing_is_not_answered():
     query = "บริษัทใดเป็นผู้อนุมัติ"
-    spec = _spec(query)
+    spec = replace(_spec(query), allow_partial=True)
     source = "บริษัท Alpha ถูกกล่าวถึงในเอกสาร"
     raw = json.dumps(
         {
@@ -545,6 +549,74 @@ def test_record_context_focus_retains_scope_column_for_semantic_evidence():
     assert len(focused) == 1
     assert "มหาวิทยาลัยธรรมศาสตร์" in focused[0]
     assert "Alice" in focused[0]
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "Which staff record has quota 81 and what is its status?",
+        "แจกแจง Record ID ของบุคลากรที่มีสถานะ Active",
+    ],
+)
+def test_record_subject_descriptors_do_not_become_dynamic_fields(query: str):
+    spec = _spec(query)
+
+    assert spec.is_records
+    assert {field.key for field in spec.requested_fields} >= {"item"}
+    assert not any(field.key.startswith("field_") for field in spec.requested_fields)
+
+
+def test_policy_question_with_record_as_subject_is_not_promoted_to_records():
+    spec = _spec(
+        "For a record created in 2026, identify the effective archive policy "
+        "revision and its retention period rather than the obsolete revision."
+    )
+
+    assert not spec.is_records
+
+
+def test_single_cardinality_rejects_multiple_source_owned_records():
+    spec = AnswerSpecification(
+        answer_shape=AnswerShape.RECORD,
+        operation="extract",
+        cardinality="one",
+        requested_fields=(
+            RequestedField("name", "name", required=True),
+            RequestedField("role", "role", required=True),
+        ),
+        allow_partial=False,
+    )
+    raw = json.dumps(
+        {
+            "records": [
+                {
+                    "fields": {"name": "Ada", "role": "Analyst"},
+                    "evidence": {
+                        "name": {"source": 1, "quote": "Ada"},
+                        "role": {"source": 1, "quote": "Analyst"},
+                    },
+                },
+                {
+                    "fields": {"name": "Bea", "role": "Designer"},
+                    "evidence": {
+                        "name": {"source": 1, "quote": "Bea"},
+                        "role": {"source": 1, "quote": "Designer"},
+                    },
+                },
+            ]
+        }
+    )
+    validation = parse_and_validate_records(
+        raw,
+        spec,
+        ["Ada\nAnalyst\nBea\nDesigner"],
+    )
+
+    assert validation.status == "invalid"
+    assert validation.completeness.partial_reason == (
+        "multiple_records_for_single_cardinality"
+    )
+    assert render_structured_records(validation, spec) is None
 
 
 @pytest.mark.parametrize(

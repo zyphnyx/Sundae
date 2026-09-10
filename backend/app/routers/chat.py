@@ -44,6 +44,7 @@ from app.services.grounded_answer import (
     execute_grounded_turn,
     finalize_generated_answer,
     grounded_trace_metadata,
+    planned_generation_kwargs,
 )
 from app.services.llm_generator import (
     FALLBACK_MESSAGE,
@@ -51,7 +52,11 @@ from app.services.llm_generator import (
     generate_response_stream,
 )
 from app.services.query_transformer import transform_query
-from app.services.query_orchestrator import plan_and_retrieve
+from app.services.query_orchestrator import (
+    build_query_plan,
+    load_previous_user_query,
+    plan_and_retrieve,
+)
 from app.services.rag_pipeline import retrieve_and_rerank
 from app.utils.async_stream import iter_with_heartbeat
 
@@ -522,22 +527,11 @@ async def _ask_question_stream_legacy(
         try:
             async for token in iter_with_heartbeat(
                 generate_response_stream(
-                    user_query=planned.plan.standalone_query,
-                    retrieved_contexts=surviving_texts,
-                    retrieved_sources=planned.rag_result.parent_chunks,
-                    system_prompt=bot_system_prompt,
-                    query_intent=planned.plan.effective_intent,
-                    answer_contract=planned.plan.answer_contract,
-                    answer_spec=getattr(planned.plan, "answer_spec", None),
-                    evidence_slot_plan=getattr(
-                        planned.plan,
-                        "evidence_slot_plan",
-                        None,
-                    ),
-                    context_max_chars=(
-                        planned.rag_result.context_budget_chars or None
-                    ),
-                    structured_acquisition_trace=generation_trace,
+                    **planned_generation_kwargs(
+                        planned,
+                        system_prompt=bot_system_prompt,
+                        generation_trace=generation_trace,
+                    )
                 )
             ):
                 if token is not None:
@@ -689,6 +683,17 @@ async def ask_question_stream(
     pipeline_started_at = perf_counter()
     user_message_id = str(uuid.uuid4())
 
+    # Resolve the preceding turn before inserting this question. Freeze the
+    # plan even when history is absent so the planner cannot reload this turn.
+    previous_query = await load_previous_user_query(
+        session_id=session_id,
+        organization_id=organization_id,
+        bot_id=bot_id,
+        platform_user_id=platform_user_id,
+        supabase=get_supabase() if session_id else None,
+    )
+    query_plan = build_query_plan(user_query, previous_query=previous_query)
+
     if session_id:
         try:
             supabase_pre = get_supabase()
@@ -745,6 +750,8 @@ async def ask_question_stream(
         planning_task = asyncio.create_task(
             plan_and_retrieve(
                 user_query=user_query,
+                query_plan=query_plan,
+                load_history=False,
                 organization_id=organization_id,
                 bot_id=bot_id,
                 session_id=session_id,
@@ -877,20 +884,11 @@ async def ask_question_stream(
         try:
             async for token in iter_with_heartbeat(
                 generate_response_stream(
-                    user_query=planned.plan.standalone_query,
-                    retrieved_contexts=rag_result.surviving_texts,
-                    retrieved_sources=rag_result.parent_chunks,
-                    system_prompt=bot_system_prompt,
-                    query_intent=planned.plan.effective_intent,
-                    answer_contract=planned.plan.answer_contract,
-                    answer_spec=getattr(planned.plan, "answer_spec", None),
-                    evidence_slot_plan=getattr(
-                        planned.plan,
-                        "evidence_slot_plan",
-                        None,
-                    ),
-                    context_max_chars=(rag_result.context_budget_chars or None),
-                    structured_acquisition_trace=generation_trace,
+                    **planned_generation_kwargs(
+                        planned,
+                        system_prompt=bot_system_prompt,
+                        generation_trace=generation_trace,
+                    )
                 )
             ):
                 if token is not None:

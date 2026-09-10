@@ -83,7 +83,7 @@ def test_finalize_grounded_answer_requires_model_supplied_valid_citation():
     assert finalize_grounded_answer("No source [1]", []) is None
 
 
-def test_detailed_finalization_reports_validated_model_and_fallback_paths():
+def test_detailed_finalization_reports_validated_model_and_fail_closed_paths():
     sources = ["Revenue is 10 billion."]
 
     validated = finalize_grounded_answer_detailed(
@@ -95,14 +95,15 @@ def test_detailed_finalization_reports_validated_model_and_fallback_paths():
     assert validated.answer == "Revenue is 10 billion [1]"
     assert validated.strategy is GroundedAnswerStrategy.VALIDATED_MODEL
 
-    fallback = finalize_grounded_answer_detailed(
+    rejected = finalize_grounded_answer_detailed(
         "Revenue is 99 billion [1]",
         sources,
         query_text="What is the revenue?",
         query_intent=QueryIntent.FACT_QA,
     )
-    assert fallback.answer == "- Revenue is 10 billion. [1]"
-    assert fallback.strategy is GroundedAnswerStrategy.EXTRACTIVE_FALLBACK
+    assert rejected.answer is None
+    assert rejected.strategy is GroundedAnswerStrategy.NO_EVIDENCE
+    assert rejected.repair_trace.attempted is False
 
 
 def test_detailed_finalization_reports_deterministic_overview_paths():
@@ -413,7 +414,7 @@ def test_extractive_grounding_rejects_unsupported_facts_and_swapped_sources():
     )
 
 
-def test_rejected_generation_falls_back_to_complete_verbatim_source_units():
+def test_extractive_helper_remains_available_but_finalization_does_not_rewrite():
     sources = [
         "Heading\n\nRevenue is 10 billion.\nIt was approved in 2025.",
     ]
@@ -425,7 +426,7 @@ def test_rejected_generation_falls_back_to_complete_verbatim_source_units():
         "Revenue is 99 billion [1]",
         sources,
         query_text="What is the revenue?",
-    ) == fallback
+    ) is None
 
 
 def test_fact_fallback_drops_incidental_cross_document_overlap():
@@ -575,7 +576,7 @@ def test_fact_fallback_repairs_bounded_ocr_artifacts_and_remains_grounded():
     assert validate_extractively_grounded_claims(answer, [source])
 
 
-def test_fact_model_output_over_limit_is_replaced_by_bounded_fallback():
+def test_fact_model_output_over_limit_fails_closed_without_replacement():
     sources = [
         "Remote work is permitted on Monday.",
         "Remote work requires manager approval.",
@@ -593,9 +594,7 @@ def test_fact_model_output_over_limit_is_replaced_by_bounded_fallback():
         query_text="What are the remote work requirements?",
     )
 
-    assert answer is not None
-    assert len(answer.splitlines()) == 1
-    assert all(line.startswith("- ") for line in answer.splitlines())
+    assert answer is None
 
 
 def test_outline_without_structural_headings_never_dumps_raw_prose():
@@ -736,7 +735,8 @@ def test_malformed_thai_glyph_spacing_is_never_rendered_from_old_chunks():
         query_intent=QueryIntent.FACT_QA,
     )
     assert finalization.answer is None
-    assert finalization.strategy is GroundedAnswerStrategy.INSUFFICIENT_EVIDENCE
+    assert finalization.strategy is GroundedAnswerStrategy.NO_EVIDENCE
+    assert finalization.repair_trace.attempted is False
 
 
 def test_strip_citations():

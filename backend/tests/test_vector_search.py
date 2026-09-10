@@ -154,19 +154,30 @@ def _mock_supabase_full(child_rows: list, parent_rows: list) -> MagicMock:
     rpc_builder.execute = AsyncMock(return_value=rpc_response)
     mock_client.rpc.return_value = rpc_builder
 
-    # ── Table mock (for fetch_parent_chunks) ─────────────────────
-    table_response = MagicMock()
-    table_response.data = parent_rows
+    # ── Table mocks (parents plus exact active-run child hydration) ──
+    def table_builder(rows: list) -> MagicMock:
+        response = MagicMock()
+        response.data = rows
+        query = MagicMock()
+        query.select.return_value = query
+        query.in_.return_value = query
+        query.eq.return_value = query
+        query.order.return_value = query
+        query.execute = AsyncMock(return_value=response)
+        return query
 
-    eq_mock = MagicMock()
-    eq_mock.execute = AsyncMock(return_value=table_response)
-    in_mock = MagicMock()
-    in_mock.eq.return_value = eq_mock
-    select_mock = MagicMock()
-    select_mock.in_.return_value = in_mock
-    table_mock = MagicMock()
-    table_mock.select.return_value = select_mock
-    mock_client.table.return_value = table_mock
+    parent_table = table_builder(parent_rows)
+    source_child_rows = [
+        {
+            **row,
+            "ingestion_run_id": row.get("ingestion_run_id") or "run-active",
+        }
+        for row in child_rows
+    ]
+    child_table = table_builder(source_child_rows)
+    mock_client.table.side_effect = lambda name: (
+        child_table if name == "document_child_chunks" else parent_table
+    )
 
     return mock_client
 
@@ -197,8 +208,41 @@ class TestSearchChildChunks:
                 "query_embedding": FAKE_EMBEDDING,
                 "target_org_id": FAKE_ORG_ID,
                 "match_count": 10,
+                "target_bot_id": None,
             },
         )
+
+    @pytest.mark.asyncio
+    async def test_bot_scoped_dense_call_always_sends_bot_scope(self):
+        mock_client = _mock_supabase_rpc([])
+
+        await search_child_chunks(
+            query_embedding=FAKE_EMBEDDING,
+            organization_id=FAKE_ORG_ID,
+            bot_id="bot-001",
+            top_k=10,
+            supabase=mock_client,
+        )
+
+        rpc_name, rpc_params = mock_client.rpc.call_args.args
+        assert rpc_name == "match_child_chunks"
+        assert rpc_params["target_org_id"] == FAKE_ORG_ID
+        assert rpc_params["target_bot_id"] == "bot-001"
+
+    @pytest.mark.asyncio
+    async def test_org_wide_dense_payload_keeps_explicit_null(self):
+        mock_client = _mock_supabase_rpc([])
+
+        await search_child_chunks(
+            query_embedding=FAKE_EMBEDDING,
+            organization_id=FAKE_ORG_ID,
+            bot_id=None,
+            supabase=mock_client,
+        )
+
+        rpc_params = mock_client.rpc.call_args.args[1]
+        assert "target_bot_id" in rpc_params
+        assert rpc_params["target_bot_id"] is None
 
     @pytest.mark.asyncio
     async def test_returns_matched_children(self):

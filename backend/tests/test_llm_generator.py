@@ -28,6 +28,7 @@ from app.services.llm_generator import (
     _build_entity_evidence_catalog,
     _build_deterministic_comparison_response,
     _build_summary_evidence_catalog,
+    _build_source_selection_draft,
     _entity_unit_focus_bonus,
     _focus_entity_list_contexts,
     _prompt_for_intent,
@@ -36,9 +37,86 @@ from app.services.llm_generator import (
     _render_summary_selection,
     _render_structural_synthesis,
 )
+from app.services.evidence_slots import (
+    EvidenceSlot,
+    EvidenceSlotPlan,
+    SlotEvidenceBinding,
+    SlotRequirement,
+)
 from app.services.query_orchestrator import build_query_plan
 from app.services.vector_search import RetrievedParentChunk
 from app.utils.query_intent import AnswerContract, QueryIntent
+
+
+def test_source_selection_draft_matches_each_claim_to_its_exact_binding() -> None:
+    slots = (
+        EvidenceSlot(
+            slot_id="slot-a",
+            subject=None,
+            property="summary",
+            request_text="first facet",
+            retrieval_query="first facet",
+            requirement=SlotRequirement.REQUIRED,
+            ordinal=0,
+        ),
+        EvidenceSlot(
+            slot_id="slot-b",
+            subject=None,
+            property="summary",
+            request_text="second facet",
+            retrieval_query="second facet",
+            requirement=SlotRequirement.REQUIRED,
+            ordinal=1,
+        ),
+    )
+    plan = EvidenceSlotPlan(slots=slots, operation="summarize")
+    parent = RetrievedParentChunk(
+        id="parent-policy",
+        document_id="doc-policy",
+        text="First required rule.\nSecond required rule.",
+        slot_evidence_bindings=(
+            SlotEvidenceBinding(
+                slot_id="slot-a",
+                evidence_id="parent-policy",
+                source_unit_id="unit-a",
+                parent_id="parent-policy",
+                document_id="doc-policy",
+                raw_surface="First required rule.",
+                source_index=1,
+                binding_kind="validated_parent_span",
+            ),
+            SlotEvidenceBinding(
+                slot_id="slot-b",
+                evidence_id="parent-policy",
+                source_unit_id="unit-b",
+                parent_id="parent-policy",
+                document_id="doc-policy",
+                raw_surface="Second required rule.",
+                source_index=1,
+                binding_kind="validated_parent_span",
+            ),
+        ),
+    )
+    rendered = "- First required rule. [1]\n- Second required rule. [1]"
+    catalog = {
+        "E1": (1, "First required rule."),
+        "E2": (1, "Second required rule."),
+    }
+
+    draft = _build_source_selection_draft(
+        rendered,
+        catalog,
+        slot_plan=plan,
+        retrieved_sources=[parent],
+        provenance_mode="summary_catalog_selection",
+    )
+
+    assert draft is not None
+    assert [claim.slot_ids for claim in draft.claims] == [("slot-a",), ("slot-b",)]
+    assert [claim.evidence_edges[0].source_unit_id for claim in draft.claims] == [
+        "unit-a",
+        "unit-b",
+    ]
 
 
 async def _automatic_structural_model_post(_url, *, json):
@@ -1755,6 +1833,74 @@ async def test_explicit_summary_intent_calls_ollama_with_bounded_format():
     assert payload["options"]["temperature"] == 0.0
     assert payload["format"] == "json"
     assert "S1U1" in payload["messages"][1]["content"]
+
+
+@pytest.mark.asyncio
+async def test_fact_qa_summarize_uses_server_owned_source_units():
+    settings = MagicMock(
+        llm_model="test-model",
+        ollama_base_url="http://localhost:11434",
+    )
+    response = MagicMock()
+    response.json.return_value = {
+        "message": {
+            "content": json.dumps(
+                {"selected": ["S1U1", "S1U2", "S1U3"]},
+                ensure_ascii=False,
+            )
+        }
+    }
+    response.raise_for_status = MagicMock()
+    client = AsyncMock()
+    client.post.return_value = response
+    client.__aenter__ = AsyncMock(return_value=client)
+    client.__aexit__ = AsyncMock(return_value=False)
+    source = (
+        "The retention period for incident records is 18 months.\n\n"
+        "A severity-one incident must be acknowledged within 30 minutes.\n\n"
+        "The incident owner must publish a review within 5 business days."
+    )
+
+    with patch(
+        "app.services.llm_generator.get_settings",
+        return_value=settings,
+    ), patch(
+        "app.services.llm_generator.httpx.AsyncClient",
+        return_value=client,
+    ):
+        result = await generate_response(
+            user_query="Summarize the three main rules in the incident records section.",
+            retrieved_contexts=[source],
+            query_intent=QueryIntent.FACT_QA,
+            answer_contract=AnswerContract.DIRECT,
+        )
+
+    assert "18 months" in result
+    assert "30 minutes" in result
+    assert "5 business days" in result
+    assert "summarize" not in result.casefold()
+    payload = client.post.call_args.kwargs["json"]
+    assert payload["format"] == "json"
+    assert "Evidence ID" in payload["messages"][0]["content"]
+
+
+def test_entity_catalog_keeps_compound_property_units_after_subject_split():
+    source = (
+        "Project Atlas / โครงการ Atlas\n\n"
+        "สถานะโครงการ: Approved\n\n"
+        "The target delivery window is 14 calendar days."
+    )
+
+    catalog_text, catalog, fallback_ids = _build_entity_evidence_catalog(
+        "What is the Project Atlas delivery window, and what is its Thai status?",
+        [source],
+    )
+
+    assert catalog_text
+    assert catalog
+    assert any("14 calendar days" in unit for _, unit in catalog.values())
+    assert any("Approved" in unit for _, unit in catalog.values())
+    assert fallback_ids
 
 
 @pytest.mark.asyncio

@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Iterable, Mapping, Sequence
 
-from app.services.answer_spec import AnswerSpecification, AnswerShape
+from app.services.answer_spec import AnswerSpecification, AnswerShape, source_scope_ranges, explicit_named_collection
 from app.utils.document_structure import LocatorPlan
 from app.utils.query_intent import ComparisonPlan, QueryClassification
 from app.utils.text_normalization import (
@@ -1138,7 +1138,8 @@ _CHARACTER_COUNT_CUE_RE = re.compile(
     r"\bhow\s+many\s+characters?\b|"
     r"\bcharacter\s+(?:count|length)\b|"
     r"\b(?:minimum|maximum|upper|lower)?\s*length\b|"
-    r"กี่ตัวอักษร|จำนวนตัวอักษร|ความยาว",
+    r"กี่ตัวอักษร|จำนวนตัวอักษร|ความยาว|"
+    r"รหัสผ่าน[^?\n]*ยาว\s*(?:อย่างน้อย|อย่างมาก)?\s*(?:เท่าไร|เท่าไหร่)",
     re.IGNORECASE,
 )
 _ELAPSED_TIME_CUE_RE = re.compile(
@@ -1239,7 +1240,7 @@ def _requested_value_types(
         property_name in {"date", "effective_date"}
         or bool(
             re.search(
-                r"\b(?:what|which)\s+date\b|\bwhen\b|\bdate\b|วันที่|วันเริ่ม",
+                r"\b(?:what|which)\s+date\b|\bwhen\b(?!\s+(?:may|can|could|should|must)\b)|\bdate\b|วันที่|วันเริ่ม",
                 lowered,
                 re.IGNORECASE,
             )
@@ -2333,6 +2334,10 @@ def _source_constraints(
 ) -> tuple[SourceConstraint, ...]:
     constraints: list[SourceConstraint] = []
     for key, value in answer_spec.scope.items():
+        if key == "collection":
+            # The full explicit label is source ownership, including "items".
+            constraints.append(SourceConstraint(kind="scope.collection", request_text=value, value=value))
+            continue
         bounded_value = _clean_bounded_subject(value)
         if bounded_value and not re.search(
             r"(?:^|\s)(?:records?|forms?|entries|items?)$",
@@ -2433,6 +2438,11 @@ def _source_constraints(
             query_text,
             re.IGNORECASE,
         )
+        if explain_match is None:
+            explain_match = re.search(
+                r"^(?:ช่วย)?อธิบาย\s+(?P<topic>.+?)(?=\s+ใน(?:รายงาน|เอกสาร))",
+                query_text, re.IGNORECASE,
+            )
         explain_topic = _clean_source_scope(
             explain_match.group("topic") if explain_match else ""
         )
@@ -2533,6 +2543,9 @@ def _source_constraints(
 
 
 def _expected_count(query_text: str) -> int | None:
+    collection = explicit_named_collection(query_text)
+    if collection is not None:
+        return collection[0]
     match = _EXPLICIT_COUNT_RE.search(query_text)
     if match is None:
         return None
@@ -3262,74 +3275,16 @@ def _structural_property_owner(query_text: str, property_alias: str) -> str | No
     return owner
 
 
-def _explicit_summary_facets(query_text: str) -> tuple[tuple[str, str], ...]:
-    marker = re.search(
-        r"\b(?:include|including|cover|covering|facet|main)\b|"
-        r"สรุป|สาระสำคัญ|รวมถึง|ประกอบด้วย|พร้อม",
-        query_text,
-        re.IGNORECASE,
-    )
-    facet_text = query_text[marker.end():] if marker is not None else query_text
-    matches = _obligation_property_matches(facet_text)
-    if len(matches) < 2:
-        return ()
-    if not re.search(
-        r"\b(?:include|including|cover|covering|summari[sz]e|summary|facet|main)\b|"
-        r"สรุป|สาระสำคัญ|รวมถึง|ประกอบด้วย|พร้อม|และ",
-        query_text,
-        re.IGNORECASE,
-    ):
-        return ()
-    return matches
-
-
-def _summary_facet_requirements(query_text: str) -> tuple[tuple[str, str], ...]:
-    """Compile coordinated summary facets, including opaque user labels."""
-
-    parts = _summary_facet_parts(query_text)
-    if not parts:
-        return ()
+def _summary_facet_requirements(spec: AnswerSpecification) -> tuple[tuple[str, str], ...]:
+    """Compile the specification's facets; never rediscover them from the query."""
     requirements: list[tuple[str, str]] = []
-    for part in parts:
-        matches = _distinct_property_alias_matches(part)
-        if len(matches) == 1:
-            requirements.append(matches[0])
-            continue
-        # Unknown but explicitly coordinated facet labels remain bounded
-        # user text.  They are source-owned only if the captured unit proves
-        # the same phrase; no domain field is invented here.
-        compact_part = _compact(part)
-        if compact_part:
-            requirements.append((part, part))
-    if len(requirements) != len(parts):
-        return ()
+    for field in spec.requested_fields:
+        label = field.description
+        matches = _distinct_property_alias_matches(label)
+        # A label such as working hours is a topic, not a scalar duration.
+        exact = next((key for key, alias in matches if _compact(alias) == _compact(label)), None)
+        requirements.append((exact or field.key, label))
     return tuple(requirements)
-
-
-def _summary_facet_parts(query_text: str) -> tuple[str, ...]:
-    """Return the original user surfaces for coordinated summary facets."""
-
-    marker = re.search(
-        r"\b(?:summari[sz]e|summary|overview|recap)\b|สรุป|ย่อความ|"
-        r"ใจความสำคัญ|สาระสำคัญ",
-        query_text,
-        re.IGNORECASE,
-    )
-    body = query_text[marker.end() :] if marker is not None else query_text
-    body = re.sub(
-        r"^(?:of|about|the|this|ของ|เรื่อง|เกี่ยวกับ)\s+",
-        "",
-        body.strip(),
-        flags=re.IGNORECASE,
-    )
-    parts = tuple(
-        item.strip(" ,;?.!:")
-        for item in re.split(r"\s*(?:\band\b|และ)\s*", body, flags=re.IGNORECASE)
-        if item.strip(" ,;?.!:")
-    )
-    if len(parts) < 2 or len(parts) > MAX_SLOT_SUBQUERIES:
-        return ()
-    return parts
 
 
 _FILTER_CLAUSE_RE = re.compile(
@@ -3422,6 +3377,10 @@ def _filter_constraints(query_text: str) -> tuple[SourceConstraint, ...]:
                 )
             )
     for match in _CONDITION_CLAUSE_RE.finditer(query_text):
+        # Interrogative inversion asks for a condition/time; it does not
+        # supply a predicate value (unlike "when the cover is locked").
+        if re.match(r"when\s+(?:may|can|could|must|should|do|does|did|is|are|was|were|will|would|has|have)\b", match.group(0), re.IGNORECASE):
+            continue
         value = _clean_source_scope(match.group("condition"))
         if value:
             constraints.append(
@@ -3517,40 +3476,7 @@ def _obligation_property_matches(
     # ``the service limit matrix``.  That noun names where to search, not an
     # additional answer obligation.  Preserve the same alias when it occurs
     # before the scope marker (``what is the limit in the matrix``).
-    scope_ranges: list[tuple[int, int]] = []
-    scope_markers = re.finditer(
-        r"\b(?:in|within|from|under|according\s+to|per)\b(?!\s+\d{4})|"
-        r"ใน\s*(?:ตาราง|ทะเบียน|เอกสาร|มาตรฐาน|ประกาศ|คู่มือ|ฐานข้อมูล)",
-        query_text,
-        re.IGNORECASE,
-    )
-    for marker in scope_markers:
-        start = marker.start()
-        tail = query_text[start:]
-        # ``within what time``/``within 5 days`` is an answer-bearing
-        # temporal shape, not a source-container scope.  Treating the whole
-        # tail as scope would delete the requested ``time``/``duration``
-        # property before slot compilation.
-        if re.match(
-            r"\b(?:in|within)\s+(?:what|which|how)\b|"
-            r"\b(?:in|within)\s+\d",
-            tail,
-            re.IGNORECASE,
-        ):
-            continue
-        terminator = re.search(
-            r"\s*,\s*(?=(?:what|which|who|when|where|how)\b)|"
-            r"\s+(?:what|which|who|when|where|how)\b|"
-            r"\s+(?:and|,|;|that|which|what|who|when|where|how)\s+"
-            r"(?:what|which|who|when|where|how|report|tell|state|show|"
-            r"identify|specify|list|give)\b|"
-            r"\s*(?:และ\s*(?:บอก|ระบุ|แสดง|รายงาน|มี|ขอ)|คือ|เท่าไร|เท่าไหร่)",
-            tail,
-            re.IGNORECASE,
-        )
-        end = start + terminator.start() if terminator is not None else len(query_text)
-        if end > start:
-            scope_ranges.append((start, end))
+    scope_ranges = source_scope_ranges(query_text)
 
     if scope_ranges:
         scoped: list[tuple[str, str]] = []
@@ -3702,7 +3628,7 @@ def _explicit_record_projection_fields(
 
     has_identifier_label = bool(
         re.search(
-            r"\b(?:id|identifier|record\s+id|item\s+id)\b|รหัส",
+            r"\b(?:id|identifier|record\s+id|item\s+id)\b|รหัส(?!ผ่าน)",
             query_text,
             re.IGNORECASE,
         )
@@ -3773,9 +3699,37 @@ def build_evidence_slot_plan(
 
     normalized = _normalized(query_text)
     operation = answer_spec.operation.casefold()
+    procedure_match = re.search(
+        r"(?:ขั้นตอน(?:การ)?|\b(?:steps\s+(?:to|for)|procedure\s+for)\s+)"
+        r"(?P<topic>.+?)(?=\s*(?:ตามนโยบาย|ตามเอกสาร|\baccording\s+to\b|\bunder\b)|$)",
+        normalized, re.IGNORECASE,
+    ) if operation == "explain" else None
     constraints = _source_constraints(normalized, answer_spec)
+    if procedure_match:
+        procedure_topic = procedure_match.group("topic").strip(" .?!")
+        constraints = (*constraints, SourceConstraint(
+            kind="scope.topic", request_text=procedure_topic, value=procedure_topic))
     locators = _locator_constraints(locator_plan)
     expected_count = _expected_count(normalized)
+    # Quoting one bounded named heading requests its contents. Conjunctions
+    # inside the title are not coordinated field requests. Additional explicit
+    # requests must still take the ordinary obligation compiler below.
+    if (
+        operation == "extract"
+        and len(locators) == 1 and locators[0].name
+        and expected_count is None
+        and re.match(r"(?:คัดลอก|ยกข้อความ|quote\b|copy\b)", normalized, re.IGNORECASE)
+        and not re.search(r"\b(?:and|then)\s+(?:report|state|give|show|list|tell)\b|และ\s*(?:บอก|ระบุ|แสดง|รายงาน|ขอ)", normalized, re.IGNORECASE)
+    ):
+        slot = _new_slot(
+            subject=None, property_name="answer", request_text=normalized,
+            retrieval_query=normalized, ordinal=0, entity_key=None,
+            locators=locators, constraints=constraints,
+            obligation_kind="structural_locator", render_label="answer",
+            invariant_text=normalized,
+        )
+        return EvidenceSlotPlan(slots=(slot,), operation=operation,
+                                decomposition_reason="structural_requirement", constraints=constraints)
     slots: list[EvidenceSlot] = []
     decomposition_reason = "simple_scalar"
     subject = _bounded_query_subject(normalized, answer_spec)
@@ -3802,11 +3756,10 @@ def build_evidence_slot_plan(
     )
     if scalar_value_shape_question:
         explicit_record_projection = False
-    plural_matrix = _bounded_plural_property_matrix(normalized, answer_spec)
+    plural_matrix = (() if operation == "summarize" and not answer_spec.is_records
+                     else _bounded_plural_property_matrix(normalized, answer_spec))
     clauses = _coordinated_clauses(normalized)
-    summary_facets = _explicit_summary_facets(normalized)
-    if not summary_facets and operation == "summarize":
-        summary_facets = _summary_facet_requirements(normalized)
+    summary_facets = _summary_facet_requirements(answer_spec) if operation == "summarize" else ()
     policy_requirements = _policy_obligation_requirements(
         normalized,
         property_matches,
@@ -4096,7 +4049,7 @@ def build_evidence_slot_plan(
                         )
                     )
                 decomposition_reason = "coordinated_locator_requirements"
-            elif clauses and operation not in {"summarize", "compare"}:
+            elif clauses and operation not in {"summarize", "compare"} and not procedure_match:
                 for clause in clauses:
                     clause_properties = _distinct_property_alias_matches(clause)
                     property_name, alias = _scalar_property_match(
@@ -4161,6 +4114,7 @@ def build_evidence_slot_plan(
             elif (
                 (compound_properties := _compound_property_requirements(normalized, answer_spec))
                 and operation not in {"summarize", "compare"}
+                and not procedure_match
             ):
                 for property_name, alias in compound_properties:
                     slots.append(
@@ -4182,9 +4136,7 @@ def build_evidence_slot_plan(
                     )
                 decomposition_reason = "coordinated_requirements"
             elif summary_facets and operation == "summarize":
-                facet_parts = _summary_facet_parts(normalized)
-                if len(facet_parts) != len(summary_facets):
-                    facet_parts = tuple(alias for _property_name, alias in summary_facets)
+                facet_parts = tuple(field.description for field in answer_spec.requested_fields)
                 for facet_index, (property_name, alias) in enumerate(summary_facets):
                     facet_constraints = constraints
                     facet_topic = (
@@ -4207,12 +4159,12 @@ def build_evidence_slot_plan(
                         )
                     slots.append(
                         _new_slot(
-                            subject=subject,
+                            subject=None,
                             property_name=property_name,
                             request_text=alias,
                             retrieval_query=" ".join((normalized, alias)),
                             ordinal=len(slots),
-                            entity_key=_compact(subject or "") or None,
+                            entity_key=None,
                             locators=locators,
                             constraints=facet_constraints,
                             expected_cardinality=(
@@ -4232,8 +4184,27 @@ def build_evidence_slot_plan(
                     if expected_count is not None
                     else answer_spec.cardinality
                 )
-                scalar_property = _scalar_property_match(normalized, property_matches)
+                scalar_property = ("answer", normalized) if procedure_match else _scalar_property_match(normalized, property_matches)
                 property_name, property_alias = scalar_property
+                if operation == "summarize" and property_name == "answer" and not locators and expected_count is None:
+                    # The existing summary specification owns the operation.
+                    # A source-title subject inferred by scalar heuristics is
+                    # not an entity, and a collection still needs local topic
+                    # ownership rather than permission to bind every paragraph.
+                    subject = None
+                    topic = re.sub(
+                        r"^(?:ช่วย)?(?:สรุป|ย่อความ)\s*|"
+                        r"^(?:summari[sz]e|summary|overview|recap)\s+(?:(?:of|the)\s+)*",
+                        "", normalized, flags=re.IGNORECASE,
+                    )
+                    topic = re.split(
+                        r"\s+\b(?:in|under|from|according\s+to)\b|"
+                        r"(?:ใน|ตาม)\s*(?:นโยบาย|เอกสาร|รายงาน|คู่มือ)",
+                        topic, maxsplit=1, flags=re.IGNORECASE,
+                    )[0].strip(" .?!")
+                    if topic:
+                        constraints = tuple(dict.fromkeys((*constraints, SourceConstraint(
+                            kind="scope.topic", request_text=topic, value=topic))))
                 slots.append(
                     _new_slot(
                         subject=subject,
@@ -4252,7 +4223,7 @@ def build_evidence_slot_plan(
                             "bounded_summary"
                             if expected_count is not None
                             else "summary_collection"
-                            if operation in {"explain", "analyze"}
+                            if operation in {"explain", "analyze", "summarize"}
                             and property_name in {"answer", "extract", "summary"}
                             and not locators
                             else "structural_locator"

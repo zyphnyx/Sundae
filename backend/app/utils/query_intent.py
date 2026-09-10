@@ -943,6 +943,15 @@ def _extract_comparison_terms(text: str) -> tuple[str, ...] | None:
     return plan.terms
 
 
+_SUBJECTLESS_NOTICE_QUERY_RE = re.compile(
+    r"^(?:แล้ว\s*)?(?:ต้อง|ควร)?\s*(?:แจ้ง|ขออนุมัติ)\s*ล่วงหน้า\s*(?:อย่างน้อย)?\s*"
+    r"(?:กี่วัน|นานเท่าไร|นานเท่าไหร่)(?:\s*(?:ครับ|คะ|ค่ะ))?[?.!]*$|"
+    r"^(?:how\s+(?:much|many\s+days?)\s+(?:advance\s+)?notice\s+(?:is\s+required|do\s+i\s+need)|"
+    r"how\s+far\s+in\s+advance\s+(?:must|should)\s+i\s+(?:notify|apply))[?.!]*$",
+    re.IGNORECASE,
+)
+
+
 def _is_follow_up(text: str, previous_query: str | None) -> bool:
     if not _normalize(previous_query or ""):
         return False
@@ -950,7 +959,7 @@ def _is_follow_up(text: str, previous_query: str | None) -> bool:
     # questions, not the tightly-scoped follow-ups represented by this intent.
     if len(text) > 80:
         return False
-    return _matches_any(text, _FOLLOW_UP_PATTERNS)
+    return bool(_SUBJECTLESS_NOTICE_QUERY_RE.fullmatch(text)) or _matches_any(text, _FOLLOW_UP_PATTERNS)
 
 
 def _is_entity_list(text: str) -> bool:
@@ -1023,7 +1032,11 @@ def _requires_policy_refusal(text: str) -> bool:
 
 
 def _requires_clarification(text: str) -> bool:
-    return _matches_any(text, _CLARIFICATION_PATTERNS)
+    return (
+        bool(_SUBJECTLESS_NOTICE_QUERY_RE.fullmatch(text))
+        or _matches_any(text, _CLARIFICATION_PATTERNS)
+        or _matches_any(text, _FOLLOW_UP_PATTERNS)
+    )
 
 
 def extract_named_document_subject(text: str) -> str | None:

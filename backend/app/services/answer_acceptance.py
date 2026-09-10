@@ -609,18 +609,25 @@ def assess_answer_coherence(
         # Literal extraction preserves source wording, but fidelity does not
         # make an incomplete list introduction a complete answer.  Keep the
         # source unchanged and reject a clean PASS when the extract ends with
-        # a continuation marker such as "ดังต่อไปนี้".  Source-quality
+        # a continuation marker such as "ดังต่อไปนี้". A list introduction is
+        # complete when its numbered items actually follow. Source-quality
         # handling below can still expose a degraded literal without repair.
         return all(
             len(_compact(claim)) >= 2
             and not _MALFORMED_BYTE_RE.search(claim)
             and not _DANGLING_START_RE.match(claim)
-            and not _DANGLING_END_RE.search(claim)
-            and not _THAI_DANGLING_SUFFIX_RE.search(claim)
+            and (
+                not (_DANGLING_END_RE.search(claim) or _THAI_DANGLING_SUFFIX_RE.search(claim))
+                or (
+                    re.search(r"(?:เมื่อ|ได้แก่|ดังต่อไปนี้)\s*$", claim)
+                    and index + 1 < len(claims)
+                    and re.match(r"^\(?[0-9๐-๙]+[.)]\s*\S", claims[index + 1])
+                )
+            )
             and claim.count("(") == claim.count(")")
             and claim.count("[") == claim.count("]")
             and not claim.endswith((",", ";", ":", "-", "–", "—", "/", "(", "[", "…"))
-            for claim in claims
+            for index, claim in enumerate(claims)
         )
     if structured_record:
         # Record syntax and source ownership have already been checked by

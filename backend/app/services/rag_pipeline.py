@@ -37,6 +37,7 @@ from app.utils.text_normalization import (
 )
 from app.utils.document_structure import (
     extract_heading_locators,
+    locator_constraints_match_headings,
     starts_peer_or_higher_boundary,
 )
 from app.utils.query_intent import (
@@ -264,6 +265,11 @@ def _canonical_parent_context(
     """Use bound source units for generation while retaining parent metadata."""
 
     def binding_context(binding: SlotEvidenceBinding) -> str:
+        if binding.binding_kind == "validated_structural_slice":
+            # Navigation already proved the exact range. Selecting individual
+            # matching lines again would turn a whole-clause request into an
+            # arbitrary fragment and can reintroduce neighboring headings.
+            return binding.raw_surface
         surfaces = tuple(
             value
             for value in (
@@ -1108,42 +1114,10 @@ def _binder_locator_proof(
     text: str,
     scope_text: str = "",
 ) -> bool:
-    locators = tuple(getattr(slot, "locator_constraints", ()) or ())
-    if not locators:
-        return True
-    context = "\n".join(value for value in (scope_text, text) if value)
-    mentions = extract_heading_locators(context)
-
-    def matches(locator: Any, mention: Any) -> bool:
-        if (not locator.kind or locator.kind == mention.kind) and (
-            not locator.ordinal or locator.ordinal == mention.ordinal
-        ):
-            return not locator.name or _binder_compact(locator.name) in _binder_compact(
-                mention.raw_text
-            )
-        # Ingested native headings are sometimes represented as ``12. ...``
-        # even when the user asks for ``section 12``.  The leading ordinal is
-        # safe structural evidence only when the heading text itself names a
-        # section/chapter/part; this is not a general kind relaxation.
-        if (
-            locator.kind == "section"
-            and mention.kind == "ordinal"
-            and locator.ordinal
-            and locator.ordinal == mention.ordinal
-            and re.search(r"\b(?:section|chapter|part)\b|หมวด|บท|ส่วน", mention.raw_text, re.IGNORECASE)
-        ):
-            return not locator.name or _binder_compact(locator.name) in _binder_compact(
-                mention.raw_text
-            )
-        return False
-
-    for locator in locators:
-        if not any(
-            matches(locator, mention)
-            for mention in mentions
-        ):
-            return False
-    return True
+    return locator_constraints_match_headings(
+        tuple(getattr(slot, "locator_constraints", ()) or ()),
+        "\n".join(value for value in (scope_text, text) if value),
+    )
 
 
 def _binder_summary_content_unit(slot: Any, text: str, scope_text: str = "") -> bool:
@@ -1154,8 +1128,33 @@ def _binder_summary_content_unit(slot: Any, text: str, scope_text: str = "") -> 
         return False
     if re.match(r"^(?:page|หน้า)\s*\d+\b", candidate, re.IGNORECASE):
         return False
-    if extract_heading_locators(candidate):
-        return False
+    heading_locators = extract_heading_locators(candidate)
+    if heading_locators:
+        # Classify the body without counting the structural ordinal as a
+        # value. Keep the actual source unit and its locator/offsets intact.
+        marker = heading_locators[0].raw_text
+        body = candidate[candidate.casefold().find(marker.casefold()) + len(marker):]
+        body = body.lstrip(" .:;-–—")
+        if re.search(r"\.{2,}|…|(?:page|หน้า)\s*\d+\s*$", body, re.IGNORECASE):
+            return False
+        candidate = body
+    # Use the same substantive predicate/action check for numbered and
+    # unnumbered clauses. Thai word count cannot be inferred from spaces;
+    # a complete definition can be one unspaced sentence.
+    substantive_predicate = bool(re.search(
+        r"\b(?:is|are|was|were|must|shall|should|may|cannot|requires?|"
+        r"includes?|notify|publish|retain|retained|applies|remains)\b|"
+        r"ต้อง|ควร|ห้าม|ไม่อนุญาต|แจ้ง|ยื่น|กำหนด|เก็บ|มีผล|มีสิทธิ์|คือ|ใช้\S",
+        candidate, re.IGNORECASE,
+    ))
+    action_unit = bool(re.search(
+        r"\b(?:coordinate|develop|submit|attach|forward|approve|support)\b|"
+        r"ประสาน|พัฒนา|กรอก|แนบ|ดำเนินการ|ส่งเสริม",
+        candidate, re.IGNORECASE,
+    ))
+    if heading_locators or substantive_predicate or action_unit:
+        # An ordinal or a numeric label alone is not substantive content.
+        return substantive_predicate or action_unit
     if re.match(
         r"^(?:rule|rules|item|items|step|steps)\s+"
         r"(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten)\b",
@@ -1321,6 +1320,14 @@ def _binder_span_has_explicit_proof(
             )
             or local_context_proven
         )
+        if obligation_kind == "summary_collection":
+            # A named explanation topic must survive as a whole. A shared
+            # generic word (e.g. "Next Step") cannot transfer ownership
+            # from a different collaboration or procedure.
+            local_topic_proven = bool(
+                requested_topic_key in local_topic_key
+                or (requested_terms and len(matched_terms) == len(requested_terms))
+            )
         if summary_facet_topic:
             property_anchors = tuple(
                 _binder_compact(anchor)
@@ -1453,10 +1460,13 @@ def _binder_span_has_explicit_proof(
     structural_locator_content_proven = bool(
         obligation_kind == "structural_locator"
         and tuple(getattr(slot, "locator_constraints", ()) or ())
-        and any(
+        and (bool(
+            extract_heading_locators(str(text or "").splitlines()[0])
+            and _binder_summary_content_unit(slot, str(text or "").splitlines()[0])
+        ) or any(
             re.match(
                 r"^\s*(?:[-*•]\s*)?(?:(?:ข้อ|rule|item)\s*)?"
-                r"\d+[.)]?\s*\S+",
+                r"\(?\d+[.)]?\s*\S+",
                 line,
                 re.IGNORECASE,
             )
@@ -1471,7 +1481,7 @@ def _binder_span_has_explicit_proof(
             )
             for line in str(text or "").splitlines()[1:]
             if line.strip()
-        )
+        ))
     )
     bounded = str(getattr(slot, "obligation_kind", "") or "").casefold() in {
         "bounded_summary",
@@ -2084,6 +2094,14 @@ def _record_key_value_fields(
     return tuple(fields)
 
 
+def _source_scope_boundary(text: str) -> bool:
+    return bool(
+        extract_heading_locators(text)
+        or re.match(r"^(?:page|หน้า)\s*\d+\b", text, re.IGNORECASE)
+        or re.match(r"^(?:next\s+steps?\b|action\s+items?\b|ขั้นตอนถัดไป|มติที่ประชุม)", text, re.IGNORECASE)
+    )
+
+
 def _source_context_window(
     units: Sequence[tuple[str, int, int, str]],
     index: int,
@@ -2098,12 +2116,12 @@ def _source_context_window(
 
     start = max(0, index - 12)
     end = min(len(units), index + 13)
-    for cursor in range(index - 1, start - 1, -1):
-        if re.match(r"^(?:page|หน้า)\s*\d+\b", units[cursor][0], re.IGNORECASE):
+    for cursor in range(index, start - 1, -1):
+        if _source_scope_boundary(units[cursor][0]):
             start = cursor
             break
     for cursor in range(index + 1, end):
-        if re.match(r"^(?:page|หน้า)\s*\d+\b", units[cursor][0], re.IGNORECASE):
+        if _source_scope_boundary(units[cursor][0]):
             end = cursor
             break
     return "\n".join(raw for raw, _start, _end, _scope in units[start:end])
@@ -3118,7 +3136,13 @@ def _vertical_layout_slot_bindings(
             )
             if ":" in value_raw or "=" in value_raw or value_has_property_anchor:
                 continue
-            pair = f"{raw}: {value_raw}"
+            # A summary facet owns a source span, not a synthesized label/value
+            # display. Keep its raw text identical to the recorded offsets.
+            pair = (
+                parent.text[start:value_end]
+                if getattr(slot, "obligation_kind", "") == "summary_facet"
+                else f"{raw}: {value_raw}"
+            )
             pair_scope = "\n".join(
                 value
                 for value in (
@@ -3672,31 +3696,11 @@ def _structured_record_slot_bindings(
     return tuple(bindings)
 
 
-def _slot_binding_for_parent(
+def _structural_slice_slot_bindings(
     parent: RetrievedParentChunk,
     slot: Any,
-    *,
-    allow_parent_compatibility: bool = False,
 ) -> tuple[SlotEvidenceBinding, ...]:
-    """Attach one slot to one matched child/source unit.
-
-    This helper only uses acquisition output already present on the parent; it
-    never creates a provenance identifier from model text or expected facts.
-    """
-
-    column_relation_bindings = _column_relation_slot_bindings(parent, slot)
-    if column_relation_bindings:
-        return column_relation_bindings
-    comparison_sections = _comparison_section_slot_bindings(parent, slot)
-    if comparison_sections:
-        # The section binder is more authoritative than a generic matched
-        # child for operand comparisons.  Returning it directly prevents a
-        # heading-only child from winning the scalar-candidate tie-breaker.
-        return comparison_sections
-
-    topic_heading_bindings = _topic_owned_heading_slot_bindings(parent, slot)
-    if topic_heading_bindings:
-        return topic_heading_bindings
+    """Bind a proven full structural range before narrower semantic matches."""
 
     # Structural navigation may select an exact bounded slice directly,
     # without retaining a retrieval child object.  The slice identity and
@@ -3729,6 +3733,148 @@ def _slot_binding_for_parent(
                 scope_text=parent.text,
             ),
         )
+    return ()
+
+
+def _narrow_scalar_binding(
+    parent: RetrievedParentChunk,
+    slot: Any,
+    binding: SlotEvidenceBinding,
+) -> SlotEvidenceBinding:
+    """Separate an explicit scalar label from independent neighboring values.
+
+    This is deliberately limited to exact label ownership and numeric neighbor
+    statements. Ambiguous references and qualifications keep the whole unit.
+    The narrowed span still goes through the existing binding proof.
+    """
+    if (
+        getattr(slot, "obligation_kind", "") != "scalar"
+        or getattr(slot, "expected_cardinality", "") != "one"
+        or getattr(slot, "locator_constraints", ())
+        or binding.row_id or binding.record_id
+        or parent.structural_slice_id
+        or binding.binding_kind not in {"validated_parent_span", "matched_child", "hydrated_child"}
+        or binding.start_offset is None or binding.end_offset is None
+    ):
+        return binding
+    raw = binding.raw_surface
+    if parent.text[binding.start_offset:binding.end_offset] != raw:
+        return binding
+    pieces = []
+    cursor = 0
+    for boundary in re.finditer(r"(?<=[.!?])\s+", raw):
+        pieces.append((raw[cursor:boundary.start()], cursor, boundary.start()))
+        cursor = boundary.end()
+    pieces.append((raw[cursor:], cursor, len(raw)))
+    if len(pieces) < 2:
+        return binding
+    request = _binder_compact(" ".join((slot.request_text, slot.retrieval_query)))
+    selected = []
+    for index, (piece, _, _) in enumerate(pieces):
+        label = re.match(r"(?:The\s+)?([A-Za-z][A-Za-z -]{2,60})\s*[:=]\s*\S", piece)
+        if label and _binder_compact(label.group(1)) in request:
+            selected.append(index)
+    if len(selected) != 1:
+        return binding
+    selected_index = selected[0]
+    anchors = _binder_property_anchors(slot)
+    for index, (piece, _, _) in enumerate(pieces):
+        if index == selected_index:
+            continue
+        # No pronoun resolution, condition stripping, or guessed independence.
+        if re.search(
+            r"\b(?:if|when|unless|until|before|after|during|without|only|except|"
+            r"not|no|must|shall|may|can|cannot|however|but|this|that|these|those|"
+            r"it|they|its|their|such|otherwise|provided|also|limit|limits|"
+            r"minimum|maximum|safety|restriction|exception)\b",
+            piece, re.IGNORECASE,
+        ) or any(anchor and anchor in _binder_compact(piece) for anchor in anchors):
+            return binding
+        if not re.fullmatch(
+            r"(?:The\s+)?[A-Za-z][A-Za-z -]{2,60}\s*(?::|=|\bis\b|\bare\b)\s*"
+            r"\d+(?:\.\d+)?\s+[A-Za-z][A-Za-z -]*[.!?]?",
+            piece, re.IGNORECASE,
+        ):
+            return binding
+    narrowed, local_start, local_end = pieces[selected_index]
+    scope = binding.structural_scope_surface or ""
+    if not _binder_span_has_explicit_proof(slot, narrowed, scope_text=scope):
+        return binding
+    start = binding.start_offset + local_start
+    end = binding.start_offset + local_end
+    return _binding_for_parent_span(
+        parent, slot, narrowed, start, end,
+        source_unit_id=f"{parent.id}:span:{start}:{end}",
+        binding_kind="validated_parent_span", scope_text=scope,
+    )
+
+
+def _inline_collection_slot_bindings(parent: RetrievedParentChunk, slot: Any) -> tuple[SlotEvidenceBinding, ...]:
+    """Bind noun-list members to exact spans under one explicit collection label."""
+    labels = [c.value for c in slot.source_constraints if c.kind == "scope.collection"]
+    count = _binding_expected_count(slot)
+    if len(labels) != 1 or count is None or slot.property != "name":
+        return ()
+    lines = []
+    for match in re.finditer(r"[^\r\n]+", parent.text):
+        label, sep, body = match.group().partition(":")
+        if sep and _binder_compact(label) == _binder_compact(labels[0]):
+            lines.append((match, label, body))
+    if len(lines) != 1:
+        return ()
+    match, label, body = lines[0]
+    if re.search(r"\b(?:if|unless|except|when|without|not|only|or|including|such|must|may)\b|[();]|,\s*,|^\s*,|,\s*$", body, re.IGNORECASE):
+        return ()
+    values = []
+    body_start = match.start() + len(label) + 1
+    for item in re.finditer(r"[^,]+", body):
+        value = item.group().strip().rstrip(".").strip()
+        value = re.sub(r"^and\s+", "", value, flags=re.IGNORECASE)
+        if not re.fullmatch(r"[A-Za-z][A-Za-z -]{0,80}", value) or re.search(r"\band\b", value, re.IGNORECASE):
+            return ()
+        start = body_start + item.start() + item.group().find(value)
+        values.append((value, start, start + len(value)))
+    if len(values) != count or len({_binder_compact(v) for v, _, _ in values}) != count:
+        return ()
+    return tuple(_binding_for_parent_span(
+        parent, slot, value, start, end, source_unit_id=f"{parent.id}:span:{start}:{end}",
+        binding_kind="validated_inline_collection_item", scope_text=match.group(),
+    ) for value, start, end in values)
+
+
+def _slot_binding_for_parent(
+    parent: RetrievedParentChunk,
+    slot: Any,
+    *,
+    allow_parent_compatibility: bool = False,
+) -> tuple[SlotEvidenceBinding, ...]:
+    """Attach one slot to one matched child/source unit.
+
+    This helper only uses acquisition output already present on the parent; it
+    never creates a provenance identifier from model text or expected facts.
+    """
+
+    if any(c.kind == "scope.collection" for c in slot.source_constraints):
+        # A counted named list must prove its members, not borrow an entire
+        # paragraph through the generic record fallback after a count miss.
+        return _inline_collection_slot_bindings(parent, slot)
+
+    structural_bindings = _structural_slice_slot_bindings(parent, slot)
+    if structural_bindings:
+        return structural_bindings
+    column_relation_bindings = _column_relation_slot_bindings(parent, slot)
+    if column_relation_bindings:
+        return column_relation_bindings
+    comparison_sections = _comparison_section_slot_bindings(parent, slot)
+    if comparison_sections:
+        # The section binder is more authoritative than a generic matched
+        # child for operand comparisons. Returning it directly prevents a
+        # heading-only child from winning the scalar-candidate tie-breaker.
+        return comparison_sections
+
+    topic_heading_bindings = _topic_owned_heading_slot_bindings(parent, slot)
+    if topic_heading_bindings:
+        return topic_heading_bindings
 
     candidates: list[SlotEvidenceBinding] = []
     matched_child_priorities = {
@@ -4227,6 +4373,7 @@ def _slot_binding_for_parent(
         if explicit_property_candidates:
             candidates = explicit_property_candidates
 
+    candidates = [_narrow_scalar_binding(parent, slot, binding) for binding in candidates]
     unique: list[SlotEvidenceBinding] = []
     seen_units: set[str] = set()
     seen_spans: set[tuple[int, int]] = set()
@@ -4377,6 +4524,34 @@ def _topic_owned_heading_slot_bindings(
     deliberately excluded so another section cannot donate its heading.
     """
 
+    if getattr(slot, "obligation_kind", "") == "summary_collection":
+        topics = [str(c.value).strip() for c in getattr(slot, "source_constraints", ())
+                  if c.kind == "scope.topic" and str(c.value).strip()]
+        if not topics:
+            return ()
+        units = _parent_line_units(parent)
+        sections = []
+        for index, (heading, start, _end, _scope) in enumerate(units):
+            if not _source_scope_boundary(heading) or not all(
+                _binder_compact(topic) in _binder_compact(heading) for topic in topics
+            ):
+                continue
+            next_index = next((j for j in range(index + 1, len(units))
+                               if _source_scope_boundary(units[j][0])), len(units))
+            end = units[next_index][1] if next_index < len(units) else len(parent.text)
+            raw = parent.text[start:end].rstrip()
+            end = start + len(raw)
+            if not _binder_span_has_explicit_proof(
+                slot, raw, allow_collection_unit=True, scope_text=heading,
+                source_scope_text=_parent_collection_scope(parent), invariant_scope_text=heading,
+            ):
+                continue
+            sections.append(_binding_for_parent_span(
+                parent, slot, raw, start, end,
+                source_unit_id=f"{parent.id}:span:{start}:{end}",
+                binding_kind="validated_parent_span", scope_text=heading,
+            ))
+        return tuple(sections)
     if str(getattr(slot, "property", "") or "").casefold() not in {
         "heading",
         "section_identity",
@@ -4447,6 +4622,13 @@ def _bind_parent_slots(
 ) -> RetrievedParentChunk:
     bindings = list(parent.slot_evidence_bindings)
     for slot in slots:
+        structural_bindings = _structural_slice_slot_bindings(parent, slot)
+        if structural_bindings:
+            # A later navigation pass can expand a previously bound semantic
+            # fragment. Upgrade only this locator slot, retaining other slots.
+            bindings = [binding for binding in bindings if binding.slot_id != slot.slot_id]
+            bindings.extend(structural_bindings)
+            continue
         if any(
             binding.slot_id == slot.slot_id
             and binding.binding_kind != "parent_chunk_compatibility"
@@ -4838,6 +5020,22 @@ def annotate_result_with_slot_plan(
             for parent in candidate_parents
             if _authoritative_parent_bindings(parent)
         ]
+
+    # A named exact collection cannot choose arbitrarily between conflicting
+    # complete source lists. Identical repeats are harmless; differing member
+    # sets remove that slot's authority and use the existing missing-slot gate.
+    for slot in plan.required_slots:
+        if not any(c.kind == "scope.collection" for c in slot.source_constraints):
+            continue
+        member_sets = {
+            frozenset(_binder_compact(b.raw_surface) for b in parent.slot_evidence_bindings if b.slot_id == slot.slot_id)
+            for parent in parent_chunks
+            if any(b.slot_id == slot.slot_id for b in parent.slot_evidence_bindings)
+        }
+        if len(member_sets) > 1:
+            parent_chunks = [replace(parent, slot_evidence_bindings=tuple(
+                b for b in parent.slot_evidence_bindings if b.slot_id != slot.slot_id
+            )) for parent in parent_chunks]
 
     # When one captured source unit proves every required obligation, prefer
     # that complete ownership group over partial matches from other

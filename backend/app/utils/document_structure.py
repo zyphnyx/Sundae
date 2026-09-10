@@ -299,12 +299,13 @@ class LocatorPlan:
 _THAI_DIGIT_TRANSLATION = str.maketrans("๐๑๒๓๔๕๖๗๘๙", "0123456789")
 _ORDINAL_VALUE = r"[0-9๐-๙]{1,4}|[ivxlcdm]{1,8}"
 
-# This is intentionally the existing production syntax.  Query classification
-# continues to consume only these exact markers, preserving PR1 behavior.
+# Keep exact marker kinds shared by classification, planning and navigation.
+# Thai article references use both "ข้อ 18" and "ข้อที่ 18"; the optional
+# particle does not change the requested article or its ordinal.
 _EXPLICIT_LOCATOR_PATTERN = re.compile(
     r"(?:"
     r"(?P<thai_section>(?:หมวด|ทมวด)\s*ที่)|(?P<thai_chapter>บท\s*ที่)|"
-    r"(?P<thai_part>ส่วน\s*ที่)|(?P<thai_article>ข้อ)|"
+    r"(?P<thai_part>ส่วน\s*ที่)|(?P<thai_article>ข้อ(?:\s*ที่)?)|"
     r"(?P<english_section>\bsection)|(?P<english_part>\bpart)|"
     r"(?P<english_chapter>\bchapter)|"
     r"(?P<english_article>\barticle)"
@@ -323,6 +324,18 @@ _UNDERSPECIFIED_ORDINAL_PATTERN = re.compile(
 )
 
 _NAMED_HEADING_PATTERNS = (
+    # An explicit copy/quote command and a source delimiter bound an
+    # unquoted heading. Never infer an abbreviated title from its contents.
+    re.compile(
+        r"(?:คัดลอก|ยกข้อความ)\s*(?:ข้อความ)?\s*(?:ส่วน|หัวข้อ|หมวด)\s+"
+        r"(?P<name>[^\"“”\n]{2,160}?)(?=\s*(?:ตามต้นฉบับ|จากเอกสาร|จากรายงาน|จากนโยบาย))",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:quote|copy)\s+(?:the\s+)?(?:section|heading|chapter)\s+"
+        r"(?P<name>[^\"“”\n]{2,160}?)(?=\s+(?:from|verbatim)\b)",
+        re.IGNORECASE,
+    ),
     re.compile(
         r"(?:หัวข้อ|เรื่อง)\s*[\"“](?P<name>[^\"”]{2,160})[\"”]",
         re.IGNORECASE,
@@ -505,6 +518,49 @@ def extract_heading_locators(text: str) -> tuple[LocatorMention, ...]:
     """Return exact locators positioned at the beginning of source lines."""
 
     return tuple(mention for mention, _line in _marker_first_lines(text))
+
+
+def locator_constraints_match_headings(locators: Sequence[Any], text: str) -> bool:
+    """Validate ordinal and full title ownership on the same source heading."""
+    if not locators:
+        return True
+    # Locator mentions carry the ordinal marker, not the heading title.
+    # Keep each marker paired with its own line so another section cannot
+    # donate a requested name through broad context.
+    mentions = tuple((mention, line) for line in text.splitlines()
+                     for mention in extract_heading_locators(line))
+
+    def matches(locator: Any, mention: Any, heading_line: str) -> bool:
+        marker_start = heading_line.casefold().find(mention.raw_text.casefold())
+        title = heading_line[marker_start + len(mention.raw_text):] if marker_start >= 0 else ""
+        name_matches = not locator.name or normalized_heading_key(locator.name) in {
+            normalized_heading_key(title), normalized_heading_key(heading_line),
+        }
+        if (not locator.kind or locator.kind == mention.kind) and (
+            not locator.ordinal or locator.ordinal == mention.ordinal
+        ):
+            return name_matches
+        # Ingested native headings are sometimes represented as ``12. ...``
+        # even when the user asks for ``section 12``.  The leading ordinal is
+        # safe structural evidence only when the heading text itself names a
+        # section/chapter/part; this is not a general kind relaxation.
+        if (
+            locator.kind == "section"
+            and mention.kind == "ordinal"
+            and locator.ordinal
+            and locator.ordinal == mention.ordinal
+            and re.search(r"\b(?:section|chapter|part)\b|หมวด|บท|ส่วน", mention.raw_text, re.IGNORECASE)
+        ):
+            return name_matches
+        return False
+
+    for locator in locators:
+        if not any(
+            matches(locator, mention, line)
+            for mention, line in mentions
+        ):
+            return False
+    return True
 
 
 def canonical_structural_heading(raw_line: str) -> str | None:

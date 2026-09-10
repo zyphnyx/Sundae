@@ -128,7 +128,7 @@ class QueryPlan:
             "standalone_query": self.standalone_query,
             "answer_contract": self.answer_contract.value,
         }
-        if self.answer_spec is not None and self.answer_spec.is_records:
+        if self.answer_spec is not None:
             metadata["answer_spec"] = self.answer_spec.to_dict()
         if self.evidence_slot_plan.slots:
             metadata["evidence_slot_plan"] = self.evidence_slot_plan.to_dict()
@@ -282,6 +282,13 @@ def resolve_follow_up_query(
     """Resolve a conservative follow-up without asking an LLM to invent context."""
 
     normalized = " ".join(user_query.split())
+    if (
+        not classification.locators
+        and classify_query(user_query).answer_contract is AnswerContract.CLARIFY
+    ):
+        # A subjectless follow-up inherits the previous user scope while
+        # retaining the new question, rather than answering the old turn.
+        return f"{' '.join(previous_query.split())} {normalized}"
     locators = classification.locators
     if len(locators) == 1:
         offset = 0
@@ -522,6 +529,8 @@ async def plan_and_retrieve(
         decision = (
             "policy_refusal"
             if plan.answer_contract is AnswerContract.REFUSE
+            else "follow_up_history_missing"
+            if plan.unresolved_follow_up
             else "clarification_required"
         )
         transformed = fallback_transformed_query(plan.standalone_query, decision)

@@ -36,6 +36,7 @@ from app.core.config import get_settings
 from app.services.answer_acceptance import assess_answer_coherence
 from app.services.citation_utils import (
     build_server_validated_canonical_draft,
+    build_structured_table_projection,
     extract_entity_source_units,
     extract_numbered_article_source_units,
     extract_summary_source_units,
@@ -122,6 +123,11 @@ GROUNDING_RULES = (
 
 DIRECT_RESPONSE_FORMAT_RULES = (
     "[กฎรูปแบบคำตอบที่ห้ามละเมิด]\n"
+    "- ให้คำตอบที่สั้นที่สุดซึ่งตอบสิ่งที่ผู้ใช้ถามครบถ้วน เริ่มด้วยคำตอบทันที\n"
+    "- คำถามข้อเท็จจริงเดียวให้ตอบหนึ่ง bullet เมื่อเพียงพอ จำนวน bullet สูงสุดไม่ใช่จำนวนที่ต้องเติมให้ครบ\n"
+    "- ไม่เพิ่มบทนำ บทสรุปซ้ำ หรือหัวข้อข้างเคียงเพียงเพราะปรากฏใน Context\n"
+    "- ความกระชับต้องไม่ตัดขั้นตอนที่จำเป็น ข้อยกเว้น เงื่อนไข หน่วย ตัวเลข การปฏิเสธ หรือ citation\n"
+    "- ถ้าผู้ใช้ขอรายละเอียด ขั้นตอน การเปรียบเทียบ หรือข้อมูลครบทุกข้อ ให้รักษารายละเอียดที่ร้องขอทั้งหมด\n"
     "- ตอบตรงคำถามไม่เกิน 3 bullet โดยขึ้นต้นแต่ละข้อด้วย '- '\n"
     "- แต่ละ bullet ต้องยาวไม่เกิน 280 ตัวอักษรและมี citation ในบรรทัดเดียวกัน\n"
     "- ห้ามแสดงข้อความดิบทั้งย่อหน้า ลายเซ็น เลขหน้า header footer หรือ metadata เอกสาร\n"
@@ -3961,6 +3967,21 @@ async def generate_response(
         logger.info("Skipping LLM generation due to clarification contract.")
         return build_clarification_response(user_query)
 
+    table_projection = build_structured_table_projection(
+        query_text=user_query,
+        source_texts=retrieved_contexts,
+        source_metadata=retrieved_sources,
+        slot_plan=evidence_slot_plan,
+    )
+    if table_projection is not None:
+        if table_projection.draft is None:
+            return NO_EVIDENCE_MESSAGE
+        if structured_acquisition_trace is not None:
+            structured_acquisition_trace["canonical_answer_draft"] = (
+                table_projection.draft.to_dict()
+            )
+        return table_projection.draft.rendered_answer
+
     intent = _coerce_query_intent(query_intent, user_query)
     canonical_scope_sources = resolved_structural_scope_sources(
         retrieved_contexts,
@@ -4633,6 +4654,23 @@ async def generate_response_stream(
     if contract is AnswerContract.CLARIFY:
         logger.info("Skipping streaming LLM due to clarification contract.")
         yield build_clarification_response(user_query)
+        return
+
+    table_projection = build_structured_table_projection(
+        query_text=user_query,
+        source_texts=retrieved_contexts,
+        source_metadata=retrieved_sources,
+        slot_plan=evidence_slot_plan,
+    )
+    if table_projection is not None:
+        if table_projection.draft is None:
+            yield NO_EVIDENCE_MESSAGE
+        else:
+            if structured_acquisition_trace is not None:
+                structured_acquisition_trace["canonical_answer_draft"] = (
+                    table_projection.draft.to_dict()
+                )
+            yield table_projection.draft.rendered_answer
         return
 
     intent = _coerce_query_intent(query_intent, user_query)

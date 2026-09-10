@@ -704,6 +704,55 @@ def build_structural_scope_evidence_catalog(
     return "\n".join(catalog_lines), catalog, coverage_groups
 
 
+def _render_complete_article(
+    located: _LocatedStructure,
+    contract: SectionAnswerContract,
+) -> str | None:
+    """Preserve a literal article in full, with source-owned continuations."""
+
+    groups: list[tuple[int, list[str]]] = []
+    seen_headings: set[str] = set()
+    repeated_heading = False
+    for line in located.lines:
+        text = line.text
+        if _is_document_artifact_line(text):
+            continue
+        locator = _marker_first_locator(text)
+        if locator is not None and locator.kind == "article":
+            text = _normalize_article_display(text, locator)
+            # Docling repeats context headings, not whole answer units. Keep
+            # the body after every repetition, including restarted sublists.
+            if text in seen_headings:
+                repeated_heading = True
+                continue
+            seen_headings.add(text)
+        if not groups or groups[-1][0] != line.source_index:
+            groups.append((line.source_index, []))
+        groups[-1][1].append(text)
+
+    if not groups:
+        return None
+    complete = " ".join(text for _source, lines in groups for text in lines)
+    # Validate the complete article, not each short subitem such as "(1) ตาย".
+    if not _is_safe_render_unit(complete, max_chars=None):
+        return None
+    preserve_lines = repeated_heading or any(
+        re.match(r"^\(?[0-9๐-๙]+[.)]", text)
+        for _source, lines in groups for text in lines
+    )
+    rendered: list[str] = []
+    for source_index, lines in groups:
+        # Never substitute a title/summary for rejected or over-budget body
+        # text. Preserve list boundaries and cite each complete source line;
+        # joining across removed context headings creates a non-source unit.
+        units = lines if preserve_lines else [" ".join(lines)]
+        rendered.extend(f"- {unit} [{source_index}]" for unit in units)
+    if contract.max_bullets is not None and len(rendered) > contract.max_bullets:
+        return None
+    answer = "\n".join(rendered)
+    return answer if len(answer) <= contract.max_response_chars else None
+
+
 def build_section_lookup_response(
     query_text: str,
     source_texts: Sequence[str],
@@ -729,6 +778,8 @@ def build_section_lookup_response(
     located = _locate_structure(query_text, source_texts)
     if located is None:
         return None
+    if located.selector.kind == "article":
+        return _render_complete_article(located, contract)
 
     rendered: list[str] = []
     if located.heading and located.heading_source_index is not None:

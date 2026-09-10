@@ -2,6 +2,7 @@ from app.services.answer_acceptance import (
     AnswerAcceptanceStatus,
     SourceQuality,
     assess_answer_acceptance,
+    assess_answer_coherence,
     assess_source_quality,
     direct_answer_relevance_score,
     extract_query_focus_phrases,
@@ -118,6 +119,18 @@ def test_long_summary_cannot_dilute_multiple_mixed_script_corruptions():
     assert "mixed_script_corruption" in quality.reasons
 
 
+def test_bilingual_labels_separated_by_punctuation_are_not_corruption():
+    source = (
+        "เรื่องที่เรียน/กิจกรรม/Assignment: การจัดการเชิงกลยุทธ์ "
+        "Case Study/กิจกรรมในห้องเรียน"
+    )
+
+    quality = assess_source_quality([source])
+
+    assert quality.quality is SourceQuality.ACCEPTABLE
+    assert "mixed_script_corruption" not in quality.reasons
+
+
 def test_grounded_citation_valid_but_irrelevant_fact_answer_fails():
     answer = (
         "กรรมการต้องปฏิบัติหน้าที่ตามกฎหมายและข้อบังคับของบริษัท [1]"
@@ -207,6 +220,20 @@ def test_clean_literal_extract_cannot_pass_with_dangling_list_introduction():
     assert result.query_satisfied is False
     assert result.status is AnswerAcceptanceStatus.FAIL
     assert result.failure_reason == "answer_incoherent"
+
+
+def test_literal_list_introduction_is_complete_when_numbered_items_follow():
+    for ending in ("เมื่อ", "ได้แก่", "ดังต่อไปนี้"):
+        answer = f"- ข้อ 18. กรรมการพ้นจากตำแหน่ง{ending} [1]\n- (1) ตาย [1]\n- (2) ลาออก [1]"
+        assert assess_answer_coherence(answer, operation="extract", literal=True)
+
+
+def test_literal_list_introduction_cannot_borrow_unrelated_or_unfinished_text():
+    for continuation in ("", "\n- ข้อ 19. ให้ยื่นใบลาออก [1]", "\n- (1) อำนาจหน้าที่ดังต่อไปนี้ [1]"):
+        assert not assess_answer_coherence(
+            "- ข้อ 18. กรรมการพ้นจากตำแหน่งเมื่อ [1]" + continuation,
+            operation="extract", literal=True,
+        )
 
 
 def test_degraded_literal_fragment_remains_degraded_instead_of_clean_pass():

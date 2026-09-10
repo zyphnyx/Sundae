@@ -51,7 +51,7 @@ class ThaiDocumentSelector:
 
 _THAI_DIGIT_TRANSLATION = str.maketrans("๐๑๒๓๔๕๖๗๘๙", "0123456789")
 _THAI_DOCUMENT_SELECTOR_RE = re.compile(
-    r"(?:(?P<section>หมวด\s*ที่)|(?P<article>ข้อ))"
+    r"(?:(?P<section>หมวด\s*ที่)|(?P<article>ข้อ(?:\s*ที่)?))"
     r"\s*(?P<number>[0-9๐-๙]{1,4})(?![0-9๐-๙])"
 )
 

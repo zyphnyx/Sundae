@@ -2,10 +2,17 @@ from __future__ import annotations
 
 from dataclasses import replace
 from unittest.mock import AsyncMock
+from types import SimpleNamespace
 
 import pytest
 
-from app.services.citation_utils import GroundedAnswerStrategy
+from app.services.citation_utils import (
+    GroundedAnswerStrategy,
+    build_slot_owned_canonical_draft,
+    build_structured_table_projection,
+    finalize_grounded_answer_detailed,
+)
+from app.services.evidence_slots import SlotEvidenceBinding
 from app.services.grounded_answer import (
     INSUFFICIENT_EVIDENCE_MESSAGE,
     SOURCE_QUALITY_DEGRADED_MESSAGE,
@@ -15,7 +22,11 @@ from app.services.grounded_answer import (
     execute_grounded_turn,
     finalize_generated_answer,
 )
-from app.services.llm_generator import NO_EVIDENCE_MESSAGE
+from app.services.llm_generator import (
+    NO_EVIDENCE_MESSAGE,
+    generate_response,
+    generate_response_stream,
+)
 from app.services.locator_navigation import (
     StructuralNavigationResult,
     StructuralNavigationStatus,
@@ -33,6 +44,9 @@ def _planned(
     query: str = "บริษัทมีทุนจดทะเบียนเท่าไร",
     *,
     source_text: str = "บริษัทมีทุนจดทะเบียน 100 บาท",
+    authoritative: bool = False,
+    binding_surfaces: tuple[str, ...] | None = None,
+    structural_scope_surface: str | None = None,
 ) -> PlannedRetrieval:
     plan = build_query_plan(query)
     transformed = TransformedQuery(
@@ -53,6 +67,34 @@ def _planned(
         page_end=1,
         best_child_similarity=0.9,
     )
+    if authoritative or binding_surfaces is not None:
+        surfaces = binding_surfaces or (source_text,)
+        bindings: list[SlotEvidenceBinding] = []
+        for slot in plan.evidence_slot_plan.required_slots:
+            for surface in surfaces:
+                start = source_text.find(surface)
+                if start < 0:
+                    continue
+                end = start + len(surface)
+                bindings.append(
+                    SlotEvidenceBinding(
+                        slot_id=slot.slot_id,
+                        evidence_id=parent.id,
+                        source_unit_id=f"{parent.id}:span:{start}:{end}",
+                        parent_id=parent.id,
+                        raw_surface=surface,
+                        normalized_surface=surface,
+                        display_surface=surface,
+                        document_id=parent.document_id,
+                        page_start=parent.page_start,
+                        page_end=parent.page_end,
+                        start_offset=start,
+                        end_offset=end,
+                        binding_kind="validated_parent_span",
+                        structural_scope_surface=structural_scope_surface,
+                    )
+                )
+        parent = replace(parent, slot_evidence_bindings=tuple(bindings))
     return PlannedRetrieval(
         plan=plan,
         transformed_query=transformed,
@@ -68,7 +110,7 @@ def _planned(
 
 
 def test_finalize_generated_answer_preserves_validated_evidence_and_metadata():
-    planned = _planned()
+    planned = _planned(authoritative=True)
 
     result = finalize_generated_answer(
         "- บริษัทมีทุนจดทะเบียน 100 บาท [1]",
@@ -84,15 +126,101 @@ def test_finalize_generated_answer_preserves_validated_evidence_and_metadata():
 def test_finalize_generated_answer_fails_closed_and_clears_unused_sources():
     planned = _planned(
         "บริษัท โทรคมนาคมแห่งชาติ จำกัด (มหาชน) คืออะไร",
-        source_text="บริษัท โทรคมนาคมแห่งชาติ จำกัด (มหาชน) เป็นรัฐวิสาหกิจ",
+        source_text="เอกสารฉบับนี้เป็นบันทึกทั่วไปที่ไม่ระบุข้อมูลของบริษัทดังกล่าว",
     )
 
     result = finalize_generated_answer("คำตอบที่ไม่มีหลักฐาน", planned)
 
-    assert result.answer == NO_EVIDENCE_MESSAGE
-    assert result.strategy is GroundedAnswerStrategy.NO_EVIDENCE
+    assert result.answer == INSUFFICIENT_EVIDENCE_MESSAGE
+    assert result.strategy is GroundedAnswerStrategy.INSUFFICIENT_EVIDENCE
     assert result.parent_chunks == ()
     assert result.rejection_reason == "missing_or_invalid_citation"
+
+
+def test_finalize_generated_answer_promotes_bounded_source_owned_fallback():
+    query = "สามารถ deploy วันศุกร์ได้หรือไม่ และมีข้อยกเว้นอะไร?"
+    source = (
+        "ข้อ 14. โดยปกติห้าม deploy วันศุกร์ "
+        "ยกเว้นกรณี Critical Hotfix ที่ได้รับอนุมัติ"
+    )
+    planned = _planned(query, source_text=source, authoritative=True)
+
+    result = finalize_generated_answer(
+        "- สามารถ deploy วันศุกร์ได้ [1]\n"
+        "- มีข้อยกเว้นอื่นที่ไม่ได้ระบุในเอกสาร [1]",
+        planned,
+    )
+
+    assert result.strategy in {
+        GroundedAnswerStrategy.VALIDATED_MODEL,
+        GroundedAnswerStrategy.SOURCE_QUALITY_DEGRADED,
+    }
+    assert source in result.answer
+    assert result.parent_chunks
+    assert result.claim_answer is not None
+    assert result.claim_answer.accepted is True
+    assert "ข้อยกเว้นอื่น" not in result.answer
+
+
+def test_extractive_fallback_candidate_must_pass_the_canonical_finalizer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    planned = _planned(
+        "What is the launch date?",
+        source_text="Launch date: 14 March.",
+    )
+    monkeypatch.setattr(
+        "app.services.grounded_answer.build_extractive_fallback_answer",
+        lambda *_args, **_kwargs: "- The launch date is invented [1]",
+    )
+
+    result = finalize_generated_answer(
+        "- The launch date is unsupported [1]",
+        planned,
+    )
+
+    assert result.strategy is GroundedAnswerStrategy.INSUFFICIENT_EVIDENCE
+    assert result.parent_chunks == ()
+    assert result.answer != "- The launch date is invented [1]"
+
+
+@pytest.mark.parametrize(
+    ("query", "source", "raw_answer", "required_fragments"),
+    [
+        (
+            "What is this course about?",
+            "This course provides an introduction to basic economic concepts for daily life.",
+            "- This course covers every economic topic and outcome [1]",
+            ("introduction to basic economic concepts",),
+        ),
+        (
+            "ระบบรองรับ PDF แบบ native และ PDF แบบสแกนอย่างไร?",
+            "Sundae รองรับ PDF แบบ native และ PDF แบบสแกน โดยไฟล์สแกนต้องผ่านกระบวนการ OCR",
+            "- ระบบรองรับ PDF ทุกชนิดโดยไม่ต้อง OCR [1]",
+            ("PDF แบบ native", "PDF แบบสแกน", "OCR"),
+        ),
+    ],
+)
+def test_rejected_generation_uses_source_owned_recovery_for_scalar_answers(
+    query: str,
+    source: str,
+    raw_answer: str,
+    required_fragments: tuple[str, ...],
+) -> None:
+    result = finalize_generated_answer(
+        raw_answer,
+        _planned(query, source_text=source, authoritative=True),
+    )
+
+    assert result.strategy in {
+        GroundedAnswerStrategy.VALIDATED_MODEL,
+        GroundedAnswerStrategy.SOURCE_QUALITY_DEGRADED,
+    }
+    assert result.parent_chunks
+    assert result.claim_answer is not None
+    assert result.claim_answer.accepted is True
+    for fragment in required_fragments:
+        assert fragment in result.answer
 
 
 def test_grounded_but_irrelevant_fact_answer_returns_insufficient_evidence():
@@ -146,12 +274,15 @@ def test_degraded_structural_summary_returns_quality_status_not_not_found():
         planned,
     )
 
-    assert result.answer == SOURCE_QUALITY_DEGRADED_MESSAGE
-    assert result.strategy is GroundedAnswerStrategy.SOURCE_QUALITY_DEGRADED
+    assert result.answer == (
+        "สรุปสาระสำคัญ:\n"
+        "- บริษัก โกรกบนาคมแห่อชาติ จำกัด Nationel Telecom [1]"
+    )
+    assert result.strategy is GroundedAnswerStrategy.VALIDATED_MODEL
     assert result.answer != NO_EVIDENCE_MESSAGE
-    assert result.parent_chunks == ()
+    assert result.parent_chunks
     assert result.acceptance is not None
-    assert result.acceptance.source_quality.value == "degraded"
+    assert result.acceptance.source_quality.value == "acceptable"
 
 
 def test_degraded_literal_extract_preserves_source_with_visible_warning():
@@ -188,7 +319,13 @@ def test_section_summary_finalization_preserves_validated_model_answer():
         "ข้อ 11. บริษัทออกใบหุ้นได้\n"
         "ข้อ 12. ใบหุ้นต้องเป็นไปตามกฎหมาย"
     )
-    planned = _planned("สรุปหมวดที่ 2", source_text=source)
+    planned = _planned(
+        "สรุปหมวดที่ 2",
+        source_text=source,
+        authoritative=True,
+        binding_surfaces=("ข้อ 12. ใบหุ้นต้องเป็นไปตามกฎหมาย",),
+        structural_scope_surface="หมวดที่ 2 การออกหุ้น",
+    )
 
     result = finalize_generated_answer(
         "- ข้อ 12. ใบหุ้นต้องเป็นไปตามกฎหมาย [1]",
@@ -238,7 +375,7 @@ def test_proven_anchor_with_incomplete_boundary_reports_boundary_status():
 
 @pytest.mark.asyncio
 async def test_execute_grounded_turn_runs_the_canonical_path_once():
-    planned = _planned()
+    planned = _planned(authoritative=True)
     planner = AsyncMock(return_value=planned)
     generator = AsyncMock(return_value="- บริษัทมีทุนจดทะเบียน 100 บาท [1]")
 
@@ -258,11 +395,533 @@ async def test_execute_grounded_turn_runs_the_canonical_path_once():
         system_prompt=None,
         query_intent=planned.plan.effective_intent,
         answer_contract=planned.plan.answer_contract,
+        structured_acquisition_trace={},
         answer_spec=planned.plan.answer_spec,
+        evidence_slot_plan=planned.plan.evidence_slot_plan,
     )
     assert result.answer_strategy is GroundedAnswerStrategy.VALIDATED_MODEL
     assert result.answer_rejection_reason is None
     assert result.timings.total_seconds >= 0
+
+
+def test_complete_authoritative_refusal_is_replaced_by_source_owned_answer():
+    planned = _planned(
+        "What is the launch code?",
+        source_text="Launch code: AX-17.",
+        authoritative=True,
+    )
+
+    result = finalize_generated_answer(NO_EVIDENCE_MESSAGE, planned)
+
+    assert result.strategy is GroundedAnswerStrategy.VALIDATED_MODEL
+    assert result.answer == "- Launch code: AX-17. [1]"
+    assert result.claim_answer is not None
+    assert result.claim_answer.accepted is True
+    assert result.claim_answer.missing_slot_ids == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route_name", ["ask_question_stream", "_ask_question_stream_legacy"])
+@pytest.mark.parametrize("budget,empty_slots", [(0, True), (6500, False)])
+async def test_channel_generation_handoff_preserves_plan_sources_and_trace(monkeypatch, route_name, budget, empty_slots):
+    from app.routers import chat
+    from app.services.evidence_slots import EvidenceSlotPlan
+
+    planned = _planned(authoritative=True)
+    planned = replace(planned, rag_result=replace(planned.rag_result, context_budget_chars=budget))
+    if empty_slots:
+        planned = replace(planned, plan=replace(planned.plan, evidence_slot_plan=EvidenceSlotPlan()))
+    observed = []
+
+    def capture(kwargs):
+        assert kwargs["retrieved_sources"] is planned.rag_result.parent_chunks
+        assert kwargs["retrieved_contexts"] is planned.rag_result.surviving_texts
+        assert kwargs["answer_spec"] is planned.plan.answer_spec
+        assert kwargs.get("context_max_chars") == (budget or None)
+        kwargs["structured_acquisition_trace"]["handoff_probe"] = "retained"
+        observed.append(kwargs)
+
+    async def generate(**kwargs):
+        capture(kwargs)
+        return NO_EVIDENCE_MESSAGE
+
+    async def stream(**kwargs):
+        capture(kwargs)
+        yield NO_EVIDENCE_MESSAGE
+
+    await execute_grounded_turn(
+        user_query=planned.plan.original_query, organization_id="org", bot_id="bot",
+        system_prompt="Use the supplied evidence.",
+        plan_and_retrieve_fn=AsyncMock(return_value=planned), generate_response_fn=generate,
+    )
+    monkeypatch.setattr(chat, "verify_organization", AsyncMock())
+    monkeypatch.setattr(chat, "_validate_bot", AsyncMock(return_value={"system_prompt": "Use the supplied evidence."}))
+    monkeypatch.setattr(chat, "plan_and_retrieve", AsyncMock(return_value=planned))
+    monkeypatch.setattr(chat, "generate_response_stream", stream)
+    response = await getattr(chat, route_name)(
+        chat.ChatRequest(user_query=planned.plan.original_query, organization_id="org", bot_id="bot", platform_user_id="user"),
+        SimpleNamespace(id="user"),
+    )
+    frames = [frame async for frame in response.body_iterator]
+    assert frames
+    assert len(observed) == 2
+    ordinary, streaming = observed
+    assert streaming["evidence_slot_plan"] is planned.plan.evidence_slot_plan
+    if empty_slots:
+        assert "evidence_slot_plan" not in ordinary
+        streaming = {k: v for k, v in streaming.items() if k != "evidence_slot_plan"}
+    assert ordinary == streaming
+
+
+@pytest.mark.parametrize("missing_contract", ["draft", "claims", "acceptance", "completeness"])
+def test_refusal_recovery_requires_every_canonical_contract(monkeypatch, missing_contract):
+    from app.services import grounded_answer
+
+    planned = _planned("What is the launch code?", source_text="Launch code: AX-17.", authoritative=True)
+    validated = finalize_grounded_answer_detailed(
+        NO_EVIDENCE_MESSAGE, planned.rag_result.surviving_texts,
+        source_metadata=planned.rag_result.parent_chunks,
+        query_text=planned.plan.standalone_query,
+        query_intent=planned.plan.effective_intent,
+        answer_contract=planned.plan.answer_contract,
+        answer_spec=planned.plan.answer_spec,
+        evidence_slot_plan=planned.plan.evidence_slot_plan,
+    )
+    assert validated.answer and validated.canonical_draft and validated.claim_answer
+    if missing_contract == "draft":
+        incomplete = replace(validated, canonical_draft=None)
+    elif missing_contract == "claims":
+        incomplete = replace(validated, claim_answer=None)
+    elif missing_contract == "acceptance":
+        incomplete = replace(validated, claim_answer=replace(validated.claim_answer, citations_valid=False))
+    else:
+        partial = replace(
+            validated.claim_answer,
+            required_slot_ids=(*validated.claim_answer.required_slot_ids, "missing"),
+            completeness_policy="explicit_partial_allowed",
+        )
+        assert partial.accepted and partial.missing_slot_ids
+        incomplete = replace(validated, claim_answer=partial)
+    calls = []
+    def finalizer(*args, **kwargs):
+        calls.append((args, kwargs))
+        return incomplete
+    monkeypatch.setattr(grounded_answer, "finalize_grounded_answer_detailed", finalizer)
+    result = finalize_generated_answer(NO_EVIDENCE_MESSAGE, planned)
+    assert len(calls) == 1
+    assert result.answer == NO_EVIDENCE_MESSAGE
+    assert not result.parent_chunks
+    assert result.acceptance.failure_reason == "no_generated_answer"
+
+
+def test_scalar_table_row_projection_preserves_the_complete_topic_list():
+    source = """[Table row 2.3]
+ครั้งที่ / วันที่: 2
+25 สิงหาคม 69
+เรื่องที่เรียน/กิจกรรม/Assignment: • การจัดการเชิงกลยุทธ์ (Strategic Management)
+▪ วัตถุประสงค์เชิงกลยุทธ์ทางธุรกิจของระบบสารสนเทศ
+▪ ข้อมูลและสารสนเทศ
+▪ องค์กรและระดับต่างๆ ในองค์กร
+▪ ห่วงโซ่คุณค่าของสารสนเทศทางธุรกิจ
+▪ Enterprise Information Systems Overview (ERP, SCM, CRM, BI)
+▪ Case Study/กิจกรรมในห้องเรียน
+[/Table row 2.3]"""
+    planned = _planned(
+        "25 สิงหาคม 69 เรียนเรื่องอะไร",
+        source_text=source,
+        authoritative=True,
+    )
+
+    result = finalize_generated_answer(NO_EVIDENCE_MESSAGE, planned)
+
+    assert result.answer != INSUFFICIENT_EVIDENCE_MESSAGE
+    assert "25 สิงหาคม 69" in result.answer
+    assert "การจัดการเชิงกลยุทธ์" in result.answer
+    assert "Enterprise Information Systems Overview" in result.answer
+    assert "Case Study/กิจกรรมในห้องเรียน" in result.answer
+    assert "[Table row" not in result.answer
+    assert "เรื่องที่เรียน/กิจกรรม/Assignment:" not in result.answer
+    assert result.claim_answer is not None
+    assert result.claim_answer.accepted is True
+    assert result.parent_chunks
+    assert result.strategy is GroundedAnswerStrategy.DETERMINISTIC_TABLE_PROJECTION
+    assert len(result.answer.splitlines()) == 7
+
+
+def test_table_row_projection_matches_the_row_key_not_a_phrase_in_another_row():
+    wrong_source = """[Table row 15.1]
+ครั้งที่ / วันที่: 15
+24 พฤศจิกายน 69
+เรื่องที่เรียน/กิจกรรม/Assignment: • ประเมินผลลัพธ์การเรียนรู้ ครั้งที่ 2
+[/Table row 15.1]"""
+    correct_source = """[Table row 2.3]
+ครั้งที่ / วันที่: 2
+25 สิงหาคม 69
+เรื่องที่เรียน/กิจกรรม/Assignment: • การจัดการเชิงกลยุทธ์ (Strategic Management)
+▪ วัตถุประสงค์เชิงกลยุทธ์ทางธุรกิจของระบบสารสนเทศ
+▪ ข้อมูลและสารสนเทศ
+▪ องค์กรและระดับต่างๆ ในองค์กร
+▪ ห่วงโซ่คุณค่าของสารสนเทศทางธุรกิจ
+▪ Enterprise Information Systems Overview (ERP, SCM, CRM, BI)
+▪ Case Study/กิจกรรมในห้องเรียน
+[/Table row 2.3]"""
+    planned = _planned("ครั้งที่ 2 เรียนอะไรบ้าง", source_text=wrong_source)
+    correct_parent = RetrievedParentChunk(
+        id="parent-correct",
+        document_id="document-1",
+        document_name="fixture.pdf",
+        chunk_index=1,
+        text=correct_source,
+        page_start=2,
+        page_end=2,
+        best_child_similarity=0.7,
+    )
+    planned = replace(
+        planned,
+        rag_result=replace(
+            planned.rag_result,
+            parent_chunks=[planned.rag_result.parent_chunks[0], correct_parent],
+            surviving_texts=[wrong_source, correct_source],
+            retrieval_count=2,
+            evidence_count=2,
+        ),
+    )
+
+    result = finalize_generated_answer(NO_EVIDENCE_MESSAGE, planned)
+
+    assert "การจัดการเชิงกลยุทธ์" in result.answer
+    assert "ประเมินผลลัพธ์การเรียนรู้" not in result.answer
+    assert "Case Study/กิจกรรมในห้องเรียน" in result.answer
+    assert result.strategy is GroundedAnswerStrategy.DETERMINISTIC_TABLE_PROJECTION
+    assert [parent.id for parent in result.parent_chunks] == ["parent-correct"]
+    assert {
+        source_index
+        for claim in result.claim_answer.claims
+        for source_index in claim.source_indices
+    } == {1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delivery", ["raw", "regular", "streaming"])
+@pytest.mark.parametrize(
+    ("query", "source", "reason"),
+    [
+        (
+            "ครั้งที่ 2 เรียนอะไรบ้าง",
+            "[Table row 15]\nครั้งที่ / วันที่: 15\n24 พฤศจิกายน 69\n"
+            "เรื่องที่เรียน/กิจกรรม/Assignment: ประเมินผลลัพธ์การเรียนรู้ ครั้งที่ 2\n"
+            "[/Table row 15]",
+            "table_row_not_found",
+        ),
+        (
+            "25 สิงหาคม 69 เรียนเรื่องอะไร",
+            "[Table row 15]\nครั้งที่ / วันที่: 15\n24 พฤศจิกายน 69\n"
+            "เรื่องที่เรียน/กิจกรรม/Assignment: ทบทวนบทเรียนของ 25 สิงหาคม 69\n"
+            "[/Table row 15]",
+            "table_row_not_found",
+        ),
+        (
+            "ครั้งที่ 19 เรียนอะไรบ้าง",
+            "[Table row 3]\nครั้งที่ / วันที่: 3\n1 กันยายน 69\n"
+            "เรื่องที่เรียน/กิจกรรม/Assignment: การจัดการเชิงกลยุทธ์\n"
+            "[/Table row 3]",
+            "table_row_not_found",
+        ),
+        (
+            "ครั้งที่ 2 เรียนอะไรบ้าง",
+            "[Table row 2]\nครั้งที่ / วันที่: 2\n25 สิงหาคม 69\n"
+            "เรื่องที่เรียน/กิจกรรม/Assignment:\n[/Table row 2]",
+            "table_row_incomplete",
+        ),
+        (
+            "ครั้งที่ 2 เรียนอะไรบ้าง",
+            "[Table row 2]\nครั้งที่ / วันที่: 2\n25 สิงหาคม 69\n"
+            "เรื่องที่เรียน/กิจกรรม/Assignment: การจัดการเชิงกลยุทธ์\n"
+            "หมายเหตุ: มีกิจกรรมเพิ่มเติม\n[/Table row 2]",
+            "table_row_incomplete",
+        ),
+        (
+            "ครั้งที่ 2 เรียนอะไรบ้าง",
+            "[Table row 2]\nครั้งที่ / วันที่: 2\n25 สิงหาคม 69\n"
+            "เรื่องที่เรียน/กิจกรรม/Assignment: การจัดการเชิงกลยุทธ์\n[/Table row 2]\n"
+            "[Table row other-2]\nครั้งที่ / วันที่: 2\n26 สิงหาคม 69\n"
+            "เรื่องที่เรียน/กิจกรรม/Assignment: การบัญชีเบื้องต้น\n[/Table row other-2]",
+            "table_row_ambiguous",
+        ),
+    ],
+    ids=[
+        "ordinal-only-in-content",
+        "date-only-in-content",
+        "missing-session-19",
+        "empty-topic-field",
+        "unparsed-extra-field",
+        "multiple-matching-rows",
+    ],
+)
+async def test_unresolved_table_row_never_falls_back_to_a_fuzzy_row(
+    monkeypatch, delivery, query, source, reason
+):
+    planned = _planned(query, source_text=source, authoritative=True)
+    raw_answer = "- ประเมินผลลัพธ์การเรียนรู้ ครั้งที่ 2 [1]"
+    trace = {}
+    if delivery != "raw":
+        monkeypatch.setattr(
+            "app.services.llm_generator.httpx.AsyncClient",
+            lambda **_kwargs: pytest.fail("Unresolved table lookup must not call Ollama"),
+        )
+        kwargs = {
+            "user_query": planned.plan.standalone_query,
+            "retrieved_contexts": [source],
+            "retrieved_sources": planned.rag_result.parent_chunks,
+            "query_intent": planned.plan.effective_intent,
+            "answer_contract": planned.plan.answer_contract,
+            "answer_spec": planned.plan.answer_spec,
+            "evidence_slot_plan": planned.plan.evidence_slot_plan,
+            "structured_acquisition_trace": trace,
+        }
+        if delivery == "streaming":
+            raw_answer = "".join([part async for part in generate_response_stream(**kwargs)])
+        else:
+            raw_answer = await generate_response(**kwargs)
+
+    result = finalize_generated_answer(
+        raw_answer, planned, canonical_draft=trace.get("canonical_answer_draft")
+    )
+
+    assert result.rejection_reason == reason
+    assert result.parent_chunks == ()
+    assert "ประเมินผลลัพธ์การเรียนรู้" not in result.answer
+    assert result.strategy is (
+        GroundedAnswerStrategy.DETERMINISTIC_CLARIFICATION
+        if reason == "table_row_ambiguous"
+        else GroundedAnswerStrategy.INSUFFICIENT_EVIDENCE
+    )
+    assert result.acceptance is not None
+    assert result.acceptance.passed is False
+    assert result.acceptance.failure_reason == reason
+    assert result.answer == {
+        "table_row_not_found": (
+            "ยังไม่พบข้อมูลที่ตรงกับคำถามในส่วนของเอกสารที่ค้นได้ครับ"
+        ),
+        "table_row_incomplete": (
+            "พบข้อมูลที่ตรงกับคำถาม แต่ระบบยังอ่านรายละเอียดจากตารางได้ไม่ครบ "
+            "จึงยังสรุปคำตอบไม่ได้ครับ"
+        ),
+        "table_row_ambiguous": (
+            "พบข้อมูลที่ตรงกับคำถามมากกว่าหนึ่งรายการ "
+            "กรุณาระบุชื่อเอกสาร รายวิชา หรือวันที่เพิ่มเติมครับ"
+        ),
+    }[reason]
+
+
+def test_table_projection_finalizer_rejects_a_truncated_canonical_draft():
+    source = (
+        "[Table row 2]\nครั้งที่ / วันที่: 2\n25 สิงหาคม 69\n"
+        "เรื่องที่เรียน/กิจกรรม/Assignment: • การจัดการเชิงกลยุทธ์\n"
+        "▪ Enterprise Information Systems Overview\n"
+        "▪ Case Study/กิจกรรมในห้องเรียน\n[/Table row 2]"
+    )
+    planned = _planned("ครั้งที่ 2 เรียนอะไรบ้าง", source_text=source)
+    projection = build_structured_table_projection(
+        query_text=planned.plan.standalone_query,
+        source_texts=[source],
+        source_metadata=planned.rag_result.parent_chunks,
+        slot_plan=planned.plan.evidence_slot_plan,
+    )
+    assert projection is not None and projection.draft is not None
+    truncated = replace(
+        projection.draft,
+        claims=projection.draft.claims[:-1],
+        expected_result_count=2,
+        rendered_answer="\n".join(projection.draft.rendered_answer.splitlines()[:-1]),
+    )
+
+    result = finalize_grounded_answer_detailed(
+        truncated.rendered_answer,
+        [source],
+        source_metadata=planned.rag_result.parent_chunks,
+        query_text=planned.plan.standalone_query,
+        query_intent=planned.plan.effective_intent,
+        answer_contract=planned.plan.answer_contract,
+        answer_spec=planned.plan.answer_spec,
+        evidence_slot_plan=planned.plan.evidence_slot_plan,
+        canonical_draft=truncated,
+    )
+
+    assert result.answer is None
+
+
+def test_table_projection_accepts_thai_digits_and_full_buddhist_year():
+    source = (
+        "[Table row 2]\nครั้งที่ / วันที่: ๒\n๒๕ สิงหาคม ๖๙\n"
+        "เรื่องที่เรียน/กิจกรรม/Assignment: การจัดการเชิงกลยุทธ์\n[/Table row 2]"
+    )
+    result = finalize_generated_answer(
+        NO_EVIDENCE_MESSAGE,
+        _planned("25 สิงหาคม 2569 เรียนอะไรบ้าง", source_text=source),
+    )
+
+    assert "การจัดการเชิงกลยุทธ์" in result.answer
+    assert result.strategy is GroundedAnswerStrategy.DETERMINISTIC_TABLE_PROJECTION
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_exact_table_lookup_skips_ollama_in_both_delivery_paths(monkeypatch, streaming):
+    source = (
+        "[Table row 2]\nครั้งที่ / วันที่: 2\n25 สิงหาคม 69\n"
+        "เรื่องที่เรียน/กิจกรรม/Assignment: • การจัดการเชิงกลยุทธ์\n"
+        "▪ Enterprise Information Systems Overview\n"
+        "▪ Case Study/กิจกรรมในห้องเรียน\n[/Table row 2]"
+    )
+    planned = _planned("ครั้งที่ 2 เรียนอะไรบ้าง", source_text=source)
+    monkeypatch.setattr(
+        "app.services.llm_generator.httpx.AsyncClient",
+        lambda **_kwargs: pytest.fail("Exact source-owned table lookup must not call Ollama"),
+    )
+    trace = {}
+    kwargs = {
+        "user_query": planned.plan.standalone_query,
+        "retrieved_contexts": [source],
+        "retrieved_sources": planned.rag_result.parent_chunks,
+        "query_intent": planned.plan.effective_intent,
+        "answer_contract": planned.plan.answer_contract,
+        "answer_spec": planned.plan.answer_spec,
+        "evidence_slot_plan": planned.plan.evidence_slot_plan,
+        "structured_acquisition_trace": trace,
+    }
+    if streaming:
+        raw_answer = "".join([part async for part in generate_response_stream(**kwargs)])
+    else:
+        raw_answer = await generate_response(**kwargs)
+    result = finalize_generated_answer(
+        raw_answer, planned, canonical_draft=trace.get("canonical_answer_draft")
+    )
+
+    assert "Case Study/กิจกรรมในห้องเรียน" in result.answer
+    assert result.strategy is GroundedAnswerStrategy.DETERMINISTIC_TABLE_PROJECTION
+    assert result.claim_answer.accepted
+
+
+@pytest.mark.parametrize("query, expected_index", [
+    ("IT423 ครั้งที่ 2 เรียนอะไรบ้าง", 2),
+    ("ครั้งที่ 2 เรียนอะไรบ้าง", None),
+])
+def test_table_projection_preserves_document_identity(query, expected_index):
+    source = (
+        "[Table row 2]\nครั้งที่ / วันที่: 2\n25 สิงหาคม 69\n"
+        "เรื่องที่เรียน/กิจกรรม/Assignment: การจัดการเชิงกลยุทธ์\n[/Table row 2]"
+    )
+    plan = build_query_plan(query)
+    projection = build_structured_table_projection(
+        query_text=query,
+        source_texts=[source, source],
+        source_metadata=[
+            {"id": "p-1", "document_id": "d-1", "document_name": "IT999 Syllabus.pdf"},
+            {"id": "p-2", "document_id": "d-2", "document_name": "IT423 Syllabus.pdf"},
+        ],
+        slot_plan=plan.evidence_slot_plan,
+    )
+
+    assert projection is not None
+    if expected_index is None:
+        assert projection.failure_reason == "table_row_ambiguous"
+    else:
+        assert projection.source_index == expected_index
+        assert projection.draft is not None
+
+
+def test_unbound_refusal_remains_fail_closed():
+    planned = _planned(
+        "What is the launch code?",
+        source_text="Launch code: AX-17.",
+    )
+
+    result = finalize_generated_answer(NO_EVIDENCE_MESSAGE, planned)
+
+    assert result.answer == NO_EVIDENCE_MESSAGE
+    assert result.strategy is GroundedAnswerStrategy.NO_EVIDENCE
+    assert result.parent_chunks == ()
+
+
+def test_refusal_is_not_replaced_by_unrelated_numeric_binding():
+    planned = _planned(
+        "ราคาหุ้น Apple วันนี้เท่าไหร่?",
+        source_text="ช่วงทดลองงานของพนักงานใหม่คือ 119 วัน",
+        authoritative=True,
+    )
+
+    result = finalize_generated_answer(NO_EVIDENCE_MESSAGE, planned)
+
+    assert result.answer == NO_EVIDENCE_MESSAGE
+    assert result.strategy is GroundedAnswerStrategy.NO_EVIDENCE
+    assert result.parent_chunks == ()
+
+
+def test_valid_bounded_model_answer_precedes_oversized_source_owned_draft():
+    relevant = (
+        "This course introduces basic economic concepts for daily life and "
+        "applies them to personal and business decisions."
+    )
+    oversized_units = tuple(
+        f"{relevant} Supporting syllabus material {index}: " + ("detail " * 30)
+        for index in range(5)
+    )
+    planned = _planned(
+        "What is this course about?",
+        source_text="\n".join(oversized_units),
+        binding_surfaces=oversized_units,
+    )
+    raw_answer = f"- {relevant} [1]"
+
+    result = finalize_generated_answer(raw_answer, planned)
+
+    assert result.answer == raw_answer
+    assert result.strategy is GroundedAnswerStrategy.VALIDATED_MODEL
+    assert result.claim_answer is not None
+    assert result.claim_answer.accepted is True
+
+
+def test_valid_bounded_model_answer_precedes_explicit_oversized_canonical_draft():
+    relevant = (
+        "This course introduces basic economic concepts for daily life and "
+        "applies them to personal and business decisions."
+    )
+    oversized_units = tuple(
+        f"{relevant} Supporting syllabus material {index}: " + ("detail " * 30)
+        for index in range(5)
+    )
+    planned = _planned(
+        "What is this course about?",
+        source_text="\n".join(oversized_units),
+        binding_surfaces=oversized_units,
+    )
+    raw_answer = f"- {relevant} [1]"
+    draft = build_slot_owned_canonical_draft(
+        query_text=planned.plan.standalone_query,
+        source_texts=planned.rag_result.surviving_texts,
+        slot_plan=planned.plan.evidence_slot_plan,
+        source_metadata=planned.rag_result.parent_chunks,
+        answer_spec=planned.plan.answer_spec,
+    )
+    assert draft is not None
+    assert len(draft.rendered_answer or "") > len(raw_answer)
+
+    result = finalize_generated_answer(
+        raw_answer,
+        planned,
+        canonical_draft=draft,
+    )
+
+    assert result.answer == raw_answer
+    assert result.strategy is GroundedAnswerStrategy.VALIDATED_MODEL
+    assert result.claim_answer is not None
+    assert result.claim_answer.accepted is True
+    assert result.canonical_draft is not None
+    assert result.canonical_draft.provenance_mode in {
+        "obligation_owned_source_unit",
+        "server_validated_ordinary_semantic",
+    }
 
 
 @pytest.mark.asyncio

@@ -19,6 +19,7 @@ from app.services.answer_acceptance import (
 from app.services.citation_utils import (
     GroundedAnswerStrategy,
     build_extractive_fallback_answer,
+    build_structured_table_projection,
     finalize_grounded_answer_detailed,
 )
 from app.services.evidence_slots import (
@@ -63,6 +64,20 @@ SOURCE_QUALITY_WARNING = (
     "สถานะ: ข้อความต้นฉบับมีความคลาดเคลื่อนจากการสกัด/OCR "
     "จึงแสดงตามหลักฐานโดยไม่รับรองความสมบูรณ์ของถ้อยคำ"
 )
+_TABLE_PROJECTION_FAILURE_MESSAGES = {
+    # A miss in retrieved excerpts does not prove absence from the whole document.
+    "table_row_not_found": (
+        "ยังไม่พบข้อมูลที่ตรงกับคำถามในส่วนของเอกสารที่ค้นได้ครับ"
+    ),
+    "table_row_incomplete": (
+        "พบข้อมูลที่ตรงกับคำถาม แต่ระบบยังอ่านรายละเอียดจากตารางได้ไม่ครบ "
+        "จึงยังสรุปคำตอบไม่ได้ครับ"
+    ),
+    "table_row_ambiguous": (
+        "พบข้อมูลที่ตรงกับคำถามมากกว่าหนึ่งรายการ "
+        "กรุณาระบุชื่อเอกสาร รายวิชา หรือวันที่เพิ่มเติมครับ"
+    ),
+}
 
 
 PlanAndRetrieveFn = Callable[..., Awaitable[PlannedRetrieval]]
@@ -212,7 +227,55 @@ def finalize_generated_answer(
         citation_count=len(planned.rag_result.surviving_texts),
         query_text=planned.plan.standalone_query,
     )
-    if answer in {NO_EVIDENCE_MESSAGE, FALLBACK_MESSAGE}:
+    finalization_source_texts = list(planned.rag_result.surviving_texts)
+    finalization_parent_chunks = tuple(planned.rag_result.parent_chunks)
+
+    # Exact row-key projection outranks fuzzy retrieval order and model prose.
+    # Rebuild against the single matched parent so the user-visible citation
+    # is [1] and the UI exposes only the source that actually proved the row.
+    table_projection = build_structured_table_projection(
+        query_text=planned.plan.standalone_query,
+        source_texts=finalization_source_texts,
+        slot_plan=getattr(planned.plan, "evidence_slot_plan", None),
+        source_metadata=finalization_parent_chunks,
+    )
+    if table_projection is not None and table_projection.failure_reason:
+        ambiguous = table_projection.failure_reason == "table_row_ambiguous"
+        return FinalizedGeneratedAnswer(
+            answer=_TABLE_PROJECTION_FAILURE_MESSAGES.get(
+                table_projection.failure_reason, INSUFFICIENT_EVIDENCE_MESSAGE
+            ),
+            parent_chunks=(),
+            strategy=(
+                GroundedAnswerStrategy.DETERMINISTIC_CLARIFICATION
+                if ambiguous else GroundedAnswerStrategy.INSUFFICIENT_EVIDENCE
+            ),
+            rejection_reason=table_projection.failure_reason,
+            acceptance=failed_answer_acceptance(table_projection.failure_reason),
+        )
+    if table_projection is not None:
+        selected_index = table_projection.source_index - 1
+        if (
+            0 <= selected_index < len(finalization_source_texts)
+            and selected_index < len(finalization_parent_chunks)
+        ):
+            selected_text = finalization_source_texts[selected_index]
+            selected_parent = finalization_parent_chunks[selected_index]
+            scoped_projection = build_structured_table_projection(
+                query_text=planned.plan.standalone_query,
+                source_texts=[selected_text],
+                slot_plan=getattr(planned.plan, "evidence_slot_plan", None),
+                source_metadata=(selected_parent,),
+            )
+            if scoped_projection is not None and scoped_projection.draft is not None:
+                finalization_source_texts = [selected_text]
+                finalization_parent_chunks = (selected_parent,)
+                canonical_draft = scoped_projection.draft
+                answer = scoped_projection.draft.rendered_answer
+
+    is_refusal = answer in {NO_EVIDENCE_MESSAGE, FALLBACK_MESSAGE}
+    evidence_slot_plan = getattr(planned.plan, "evidence_slot_plan", None)
+    if is_refusal:
         structural_failure = _proven_structure_failure(planned)
         if structural_failure is not None:
             message, reason = structural_failure
@@ -228,59 +291,41 @@ def finalize_generated_answer(
                     else None
                 ),
             )
-        evidence_slot_plan = getattr(planned.plan, "evidence_slot_plan", None)
-        if (
-            evidence_slot_plan is not None
-            and evidence_slot_plan.required_slots
-            and planned.rag_result.surviving_texts
-        ):
-            # A refusal may be replaced only by a complete, server-owned
-            # canonical draft.  The detailed finalizer either rebuilds such a
-            # draft from authoritative bindings or returns no answer; it
-            # never scans arbitrary parent prose in this lane.
-            refusal_finalization = finalize_grounded_answer_detailed(
-                answer,
-                planned.rag_result.surviving_texts,
-                source_metadata=planned.rag_result.parent_chunks,
-                query_text=planned.plan.standalone_query,
-                query_intent=planned.plan.effective_intent,
-                answer_contract=planned.plan.answer_contract,
-                answer_spec=getattr(planned.plan, "answer_spec", None),
-                evidence_slot_plan=evidence_slot_plan,
-                comparison_trace=getattr(
-                    planned.rag_result,
-                    "comparison_trace",
-                    None,
-                ),
-                canonical_draft=canonical_draft,
-            )
-            refusal_claim_answer = refusal_finalization.claim_answer
-            if (
-                refusal_finalization.answer is not None
-                and refusal_finalization.canonical_draft is not None
-                and refusal_claim_answer is not None
-                and refusal_claim_answer.accepted
-                and not refusal_claim_answer.missing_slot_ids
-            ):
-                delivered_answer = refusal_finalization.answer
-                if (
-                    refusal_finalization.acceptance is not None
-                    and refusal_finalization.acceptance.status
-                    is AnswerAcceptanceStatus.DEGRADED
-                ):
-                    delivered_answer = (
-                        f"{SOURCE_QUALITY_WARNING}\n{delivered_answer}"
-                    )
-                return FinalizedGeneratedAnswer(
-                    answer=delivered_answer,
-                    parent_chunks=tuple(planned.rag_result.parent_chunks),
-                    strategy=refusal_finalization.strategy,
-                    rejection_reason=refusal_finalization.rejection_reason,
-                    acceptance=refusal_finalization.acceptance,
-                    claim_answer=refusal_claim_answer,
-                    repair_trace=refusal_finalization.repair_trace,
-                    canonical_draft=refusal_finalization.canonical_draft,
-                )
+
+    # Both ordinary prose and eligible refusals use the same canonical check.
+    # Refusals additionally require a complete accepted draft before delivery.
+    can_finalize_refusal = bool(
+        evidence_slot_plan is not None
+        and evidence_slot_plan.required_slots
+        and finalization_source_texts
+    )
+    finalization = None
+    if not is_refusal or can_finalize_refusal:
+        finalization = finalize_grounded_answer_detailed(
+            answer,
+            finalization_source_texts,
+            source_metadata=finalization_parent_chunks,
+            query_text=planned.plan.standalone_query,
+            query_intent=planned.plan.effective_intent,
+            answer_contract=planned.plan.answer_contract,
+            answer_spec=getattr(planned.plan, "answer_spec", None),
+            evidence_slot_plan=getattr(
+                planned.plan,
+                "evidence_slot_plan",
+                None,
+            ),
+            comparison_trace=getattr(planned.rag_result, "comparison_trace", None),
+            canonical_draft=canonical_draft,
+        )
+
+    if is_refusal and not (
+        finalization is not None
+        and finalization.answer is not None
+        and finalization.canonical_draft is not None
+        and finalization.claim_answer is not None
+        and finalization.claim_answer.accepted
+        and not finalization.claim_answer.missing_slot_ids
+    ):
         return FinalizedGeneratedAnswer(
             answer=(
                 NO_EVIDENCE_MESSAGE
@@ -301,25 +346,13 @@ def finalize_generated_answer(
             ),
         )
 
-    finalization = finalize_grounded_answer_detailed(
-        answer,
-        planned.rag_result.surviving_texts,
-        source_metadata=planned.rag_result.parent_chunks,
-        query_text=planned.plan.standalone_query,
-        query_intent=planned.plan.effective_intent,
-        answer_contract=planned.plan.answer_contract,
-        answer_spec=getattr(planned.plan, "answer_spec", None),
-        evidence_slot_plan=getattr(
-            planned.plan,
-            "evidence_slot_plan",
-            None,
-        ),
-        comparison_trace=getattr(planned.rag_result, "comparison_trace", None),
-        canonical_draft=canonical_draft,
-    )
+    # Ordinary answers are always checked; refusals reach here only after
+    # passing their stronger recovery contract above.
+    assert finalization is not None
     used_extractive_fallback = False
     if (
-        finalization.answer is None
+        not is_refusal
+        and finalization.answer is None
         and canonical_draft is None
         and not (
             getattr(planned.plan, "evidence_slot_plan", None) is not None
@@ -332,20 +365,20 @@ def finalize_generated_answer(
         # before it can be delivered.
         fallback_answer = build_extractive_fallback_answer(
             planned.plan.standalone_query,
-            planned.rag_result.surviving_texts,
+            finalization_source_texts,
             answer_spec=getattr(planned.plan, "answer_spec", None),
             evidence_slot_plan=getattr(
                 planned.plan,
                 "evidence_slot_plan",
                 None,
             ),
-            source_metadata=planned.rag_result.parent_chunks,
+            source_metadata=finalization_parent_chunks,
         )
         if fallback_answer is not None:
             fallback_finalization = finalize_grounded_answer_detailed(
                 fallback_answer,
-                planned.rag_result.surviving_texts,
-                source_metadata=planned.rag_result.parent_chunks,
+                finalization_source_texts,
+                source_metadata=finalization_parent_chunks,
                 query_text=planned.plan.standalone_query,
                 query_intent=planned.plan.effective_intent,
                 answer_contract=planned.plan.answer_contract,
@@ -368,55 +401,30 @@ def finalize_generated_answer(
                 finalization = fallback_finalization
                 used_extractive_fallback = True
     if finalization.answer is None:
-        if finalization.strategy is GroundedAnswerStrategy.SOURCE_QUALITY_DEGRADED:
-            return FinalizedGeneratedAnswer(
-                answer=SOURCE_QUALITY_DEGRADED_MESSAGE,
-                parent_chunks=(),
-                strategy=finalization.strategy,
-                rejection_reason=finalization.rejection_reason,
-                acceptance=finalization.acceptance,
-                claim_answer=finalization.claim_answer,
-                repair_trace=finalization.repair_trace,
-                canonical_draft=finalization.canonical_draft,
-            )
-        if finalization.strategy is GroundedAnswerStrategy.INSUFFICIENT_EVIDENCE:
-            return FinalizedGeneratedAnswer(
-                answer=INSUFFICIENT_EVIDENCE_MESSAGE,
-                parent_chunks=(),
-                strategy=finalization.strategy,
-                rejection_reason=finalization.rejection_reason,
-                acceptance=finalization.acceptance,
-                claim_answer=finalization.claim_answer,
-                repair_trace=finalization.repair_trace,
-                canonical_draft=finalization.canonical_draft,
-            )
-        structural_failure = _proven_structure_failure(planned)
-        if structural_failure is not None:
-            message, reason = structural_failure
-            return FinalizedGeneratedAnswer(
-                answer=message,
-                parent_chunks=(),
-                strategy=GroundedAnswerStrategy.STRUCTURE_STATUS,
-                rejection_reason=reason,
-                acceptance=finalization.acceptance or failed_answer_acceptance(reason),
-                claim_answer=finalization.claim_answer,
-                repair_trace=finalization.repair_trace,
-                canonical_draft=finalization.canonical_draft,
-            )
+        strategy = finalization.strategy
+        reason = finalization.rejection_reason
+        acceptance = finalization.acceptance
+        if strategy is GroundedAnswerStrategy.SOURCE_QUALITY_DEGRADED:
+            rejection_message = SOURCE_QUALITY_DEGRADED_MESSAGE
+        elif strategy is GroundedAnswerStrategy.INSUFFICIENT_EVIDENCE:
+            rejection_message = INSUFFICIENT_EVIDENCE_MESSAGE
+        else:
+            structural_failure = _proven_structure_failure(planned)
+            if structural_failure is not None:
+                rejection_message, reason = structural_failure
+                strategy = GroundedAnswerStrategy.STRUCTURE_STATUS
+                acceptance = acceptance or failed_answer_acceptance(reason)
+            elif finalization_source_texts:
+                rejection_message = INSUFFICIENT_EVIDENCE_MESSAGE
+                strategy = GroundedAnswerStrategy.INSUFFICIENT_EVIDENCE
+            else:
+                rejection_message = NO_EVIDENCE_MESSAGE
         return FinalizedGeneratedAnswer(
-            answer=(
-                INSUFFICIENT_EVIDENCE_MESSAGE
-                if planned.rag_result.surviving_texts
-                else NO_EVIDENCE_MESSAGE
-            ),
+            answer=rejection_message,
             parent_chunks=(),
-            strategy=(
-                GroundedAnswerStrategy.INSUFFICIENT_EVIDENCE
-                if planned.rag_result.surviving_texts
-                else finalization.strategy
-            ),
-            rejection_reason=finalization.rejection_reason,
-            acceptance=finalization.acceptance,
+            strategy=strategy,
+            rejection_reason=reason,
+            acceptance=acceptance,
             claim_answer=finalization.claim_answer,
             repair_trace=finalization.repair_trace,
             canonical_draft=finalization.canonical_draft,
@@ -430,7 +438,7 @@ def finalize_generated_answer(
         delivered_answer = f"{SOURCE_QUALITY_WARNING}\n{delivered_answer}"
     return FinalizedGeneratedAnswer(
         answer=delivered_answer,
-        parent_chunks=tuple(planned.rag_result.parent_chunks),
+        parent_chunks=finalization_parent_chunks,
         strategy=(
             GroundedAnswerStrategy.EXTRACTIVE_FALLBACK
             if used_extractive_fallback
@@ -442,6 +450,38 @@ def finalize_generated_answer(
         repair_trace=finalization.repair_trace,
         canonical_draft=finalization.canonical_draft,
     )
+
+
+def planned_generation_kwargs(
+    planned: PlannedRetrieval,
+    *,
+    system_prompt: str | None,
+    generation_trace: dict[str, Any],
+) -> dict[str, Any]:
+    """Project an existing plan into generation without reinterpreting it.
+
+    Used by Web streaming and the shared Web/LINE executor. Preserve source
+    objects and trace identity so generation diagnostics reach finalization.
+    """
+    kwargs: dict[str, Any] = {
+        "user_query": planned.plan.standalone_query,
+        "retrieved_contexts": planned.rag_result.surviving_texts,
+        "retrieved_sources": planned.rag_result.parent_chunks,
+        "system_prompt": system_prompt,
+        "query_intent": planned.plan.effective_intent,
+        "answer_contract": planned.plan.answer_contract,
+        "structured_acquisition_trace": generation_trace,
+    }
+    context_budget = getattr(planned.rag_result, "context_budget_chars", 0)
+    if context_budget:
+        kwargs["context_max_chars"] = context_budget
+    answer_spec = getattr(planned.plan, "answer_spec", None)
+    if answer_spec is not None:
+        kwargs["answer_spec"] = answer_spec
+    evidence_slot_plan = getattr(planned.plan, "evidence_slot_plan", None)
+    if evidence_slot_plan is not None:
+        kwargs["evidence_slot_plan"] = evidence_slot_plan
+    return kwargs
 
 
 async def execute_grounded_turn(
@@ -489,24 +529,14 @@ async def execute_grounded_turn(
     )
     planned_at = time.perf_counter()
 
-    generator_kwargs: dict[str, Any] = {
-        "user_query": planned.plan.standalone_query,
-        "retrieved_contexts": planned.rag_result.surviving_texts,
-        "retrieved_sources": planned.rag_result.parent_chunks,
-        "system_prompt": system_prompt,
-        "query_intent": planned.plan.effective_intent,
-        "answer_contract": planned.plan.answer_contract,
-        "structured_acquisition_trace": generation_trace,
-    }
-    context_budget = getattr(planned.rag_result, "context_budget_chars", 0)
-    if context_budget:
-        generator_kwargs["context_max_chars"] = context_budget
-    answer_spec = getattr(planned.plan, "answer_spec", None)
-    if answer_spec is not None:
-        generator_kwargs["answer_spec"] = answer_spec
-    evidence_slot_plan = getattr(planned.plan, "evidence_slot_plan", None)
-    if evidence_slot_plan is not None and evidence_slot_plan.slots:
-        generator_kwargs["evidence_slot_plan"] = evidence_slot_plan
+    generator_kwargs = planned_generation_kwargs(
+        planned, system_prompt=system_prompt, generation_trace=generation_trace,
+    )
+    # Preserve the existing nonstreaming empty-plan omission. Streaming
+    # explicitly supplies empty plans; changing that distinction needs its
+    # own generation-policy contract, not a transport refactor.
+    if not getattr(generator_kwargs.get("evidence_slot_plan"), "slots", ()):
+        generator_kwargs.pop("evidence_slot_plan", None)
     if planned.plan.answer_contract is AnswerContract.CLARIFY:
         raw_answer = build_clarification_response(
             planned.plan.standalone_query,

@@ -76,7 +76,7 @@ from app.utils.query_intent import (
     classify_query,
     extract_query_locators,
 )
-from app.utils.document_structure import build_locator_plan, extract_heading_locators
+from app.utils.document_structure import build_locator_plan, extract_heading_locators, locator_constraints_match_headings
 from app.utils.text_normalization import (
     extract_normalized_identifiers,
     normalize_display_surface,
@@ -122,6 +122,7 @@ class GroundedAnswerStrategy(str, Enum):
     DETERMINISTIC_SECTION = "deterministic_section"
     DETERMINISTIC_COMPARISON = "deterministic_comparison"
     DETERMINISTIC_CLARIFICATION = "deterministic_clarification"
+    DETERMINISTIC_TABLE_PROJECTION = "deterministic_table_projection"
     EVIDENCE_ENTITY_OVERVIEW = "evidence_entity_overview"
     EVIDENCE_ENTITY_LIST = "evidence_entity_list"
     VALIDATED_MODEL = "validated_model"
@@ -145,6 +146,15 @@ class GroundedAnswerFinalization:
     claim_answer: ClaimEvidenceAnswer | None = None
     repair_trace: RepairTrace = RepairTrace()
     canonical_draft: CanonicalAnswerDraft | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class StructuredTableProjection:
+    """One exact, source-owned projection from a marked table row."""
+
+    source_index: int = 0
+    draft: CanonicalAnswerDraft | None = None
+    failure_reason: str | None = None
 
 
 class QueryScopeStatus(str, Enum):
@@ -1591,6 +1601,8 @@ def validate_ordinary_semantic_grounded_claims(
 def validate_extractively_grounded_claims(
     text: str,
     source_texts: List[str],
+    *,
+    allow_source_lines: bool = False,
 ) -> bool:
     """Require every answer claim line to be extractive from a cited source.
 
@@ -1605,7 +1617,10 @@ def validate_extractively_grounded_claims(
     compact_source_units = [
         {
             _compact_claim_text(unit)
-            for unit in _validation_source_units(source)
+            for unit in (
+                *_validation_source_units(source),
+                *(source.splitlines() if allow_source_lines else ()),
+            )
             if _compact_claim_text(unit)
         }
         for source in source_texts
@@ -3081,6 +3096,7 @@ def _validate_intent_response_bounds(
     answer_spec: AnswerSpecification | None = None,
     *,
     canonical_structural_scope: bool = False,
+    structured_projection_expected_count: int | None = None,
 ) -> bool:
     """Enforce server-owned response size limits after model generation."""
 
@@ -3095,7 +3111,13 @@ def _validate_intent_response_bounds(
     )
     if structural_selection and len(text) > 8_000:
         return False
-    if is_record_answer_spec(answer_spec):
+    if structured_projection_expected_count is not None:
+        # A validated list-valued table cell is bounded by the number of
+        # source-owned items discovered in that cell. It must not be reduced
+        # to the generic three-line scalar limit or cut by character count.
+        max_units = max(1, structured_projection_expected_count)
+        max_chars = _TABLE_MAX_PROJECTED_ITEM_CHARS
+    elif is_record_answer_spec(answer_spec):
         max_units = answer_spec.max_records
         max_chars = 440
     elif structural_selection:
@@ -5188,6 +5210,7 @@ _AUTHORITATIVE_DRAFT_MODES = frozenset(
     {
         "obligation_owned_source_unit",
         "structured_validation",
+        "structured_table_projection",
         "server_validated_ordinary_semantic",
         "server_validated_structural_synthesis",
         "entity_catalog_selection",
@@ -5401,6 +5424,21 @@ def _canonical_draft_claim_authority(
         return False
     if set(draft.required_slot_ids) != set(slot_plan.required_slot_ids):
         return False
+    if mode == "structured_table_projection":
+        # Recompute row identity and the complete field projection from the
+        # captured sources. A provenance label or a supported subset alone is
+        # never sufficient authority for this answer shape.
+        projection = build_structured_table_projection(
+            query_text=query_text,
+            source_texts=source_texts,
+            slot_plan=slot_plan,
+            source_metadata=source_metadata,
+        )
+        return bool(
+            projection is not None
+            and projection.draft is not None
+            and draft == projection.draft
+        )
     if mode in _BINDING_REQUIRED_DRAFT_MODES:
         return all(
             any(
@@ -5491,6 +5529,7 @@ def _canonical_validation_callbacks(
     slot_plan: EvidenceSlotPlan | None,
     source_texts: Sequence[str],
     source_metadata: Sequence[Any] | None,
+    structured_projection_expected_count: int | None = None,
 ) -> tuple[Callable[[str], bool], Callable[[str], bool]]:
     """Build the validators shared by draft production and finalization.
 
@@ -5546,6 +5585,9 @@ def _canonical_validation_callbacks(
                     contract,
                     resolved_spec,
                     canonical_structural_scope=bool(canonical_scope_sources),
+                    structured_projection_expected_count=(
+                        structured_projection_expected_count
+                    ),
                 )
             )
             and _preserves_excluded_basis_contract(
@@ -6702,10 +6744,13 @@ def _source_metadata_text(metadata: Any) -> str:
 
 
 def _canonical_binding_expected_count(slot: Any, slot_plan: EvidenceSlotPlan) -> int | None:
-    """Return exact collection cardinality only for collection obligations."""
+    """Return member cardinality for collection obligations, not scalar facets."""
 
     obligation_kind = str(getattr(slot, "obligation_kind", "") or "").casefold()
-    if obligation_kind not in {"bounded_summary", "summary_collection"}:
+    named_collection = obligation_kind == "record_field" and any(
+        c.kind == "scope.collection" for c in getattr(slot, "source_constraints", ())
+    )
+    if obligation_kind not in {"bounded_summary", "summary_collection"} and not named_collection:
         return None
     declared = str(getattr(slot, "expected_cardinality", "") or "")
     match = re.fullmatch(r"exact:(\d+)", declared.casefold())
@@ -6827,7 +6872,7 @@ def _binding_satisfies_slot_invariants(
         if value
     )
     identity_key = _compact_claim_text(identity_text)
-    locator_surface = " ".join(
+    locator_surface = "\n".join(
         value
         for value in (
             binding.structural_scope_surface,
@@ -6837,37 +6882,10 @@ def _binding_satisfies_slot_invariants(
         )
         if value
     )
-    locator_mentions = extract_heading_locators(locator_surface)
-    for locator in tuple(getattr(slot, "locator_constraints", ()) or ()):
-        if not any(
-            (
-                (
-                    not locator.kind
-                    or mention.kind == locator.kind
-                    or (
-                        locator.kind == "section"
-                        and mention.kind == "ordinal"
-                        and bool(locator.ordinal)
-                        and mention.ordinal == locator.ordinal
-                        and bool(
-                            re.search(
-                                r"\b(?:section|chapter|part)\b|หมวด|บท|ส่วน",
-                                mention.raw_text,
-                                re.IGNORECASE,
-                            )
-                        )
-                    )
-                )
-                and (not locator.ordinal or mention.ordinal == locator.ordinal)
-            )
-            and (
-                not locator.name
-                or _compact_claim_text(locator.name)
-                in _compact_claim_text(mention.raw_text)
-            )
-            for mention in locator_mentions
-        ):
-            return False
+    if not locator_constraints_match_headings(
+        tuple(getattr(slot, "locator_constraints", ()) or ()), locator_surface,
+    ):
+        return False
     # Canonical fallback must re-check hard query-owned scope instead of
     # trusting a datatype-compatible binding. This is intentionally limited
     # to explicit identifiers/named operands; broad semantic relevance is not
@@ -7429,6 +7447,329 @@ def _render_canonical_claim_draft(
     return "\n".join(lines)
 
 
+_STRUCTURED_TABLE_PROJECTION_MODE = "structured_table_projection"
+_STRUCTURED_TABLE_ROW_RE = re.compile(
+    r"\[Table row\s+(?P<row_id>[^\]]+)\]\s*"
+    r"(?P<body>[\s\S]*?)\s*"
+    r"\[/Table row\s+(?P=row_id)\]",
+    re.IGNORECASE,
+)
+_TABLE_ROW_ORDINAL_QUERY_RE = re.compile(
+    r"(?:ครั้ง|ลำดับ)\s*ที่\s*(?P<value>[0-9๐-๙]+)",
+    re.IGNORECASE,
+)
+_TABLE_ROW_ORDINAL_FIELD_RE = re.compile(
+    r"^\s*(?P<kind>ครั้ง|ลำดับ)\s*ที่(?:\s*/\s*วันที่)?\s*:\s*"
+    r"(?P<value>[0-9๐-๙]+)(?:\s|$)",
+    re.IGNORECASE,
+)
+_THAI_MONTH_NAMES = (
+    "มกราคม|กุมภาพันธ์|มีนาคม|เมษายน|พฤษภาคม|มิถุนายน|กรกฎาคม|"
+    "สิงหาคม|กันยายน|ตุลาคม|พฤศจิกายน|ธันวาคม"
+)
+_THAI_DATE_RE = re.compile(
+    rf"(?<![0-9๐-๙])(?P<day>[0-9๐-๙]{{1,2}})\s*"
+    rf"(?P<month>{_THAI_MONTH_NAMES})\s*"
+    rf"(?P<year>[0-9๐-๙]{{2,4}})(?![0-9๐-๙])",
+    re.IGNORECASE,
+)
+_TABLE_TOPIC_QUERY_RE = re.compile(
+    r"(?:(?:เรียน(?:เรื่อง)?|หัวข้อ|กิจกรรม).{0,40}(?:อะไร|ใด|บ้าง)|"
+    r"(?:ขอ|แสดง|บอก).{0,30}(?:หัวข้อ|เรื่องที่เรียน)|"
+    r"what\s+(?:is|was|are|were)\s+(?:being\s+)?(?:taught|learned)|"
+    r"lesson\s+topics?)",
+    re.IGNORECASE,
+)
+_TABLE_TOPIC_FIELD_RE = re.compile(
+    r"^\s*(?:เรื่องที่เรียน(?:\s*/\s*กิจกรรม)?(?:\s*/\s*Assignment)?|"
+    r"หัวข้อ(?:ที่เรียน)?|lesson\s+topics?|topics?|activities?)\s*:\s*"
+    r"(?P<value>.*)$",
+    re.IGNORECASE,
+)
+_TABLE_BULLET_PREFIX_RE = re.compile(r"^\s*[-*•·●▪◦]\s*")
+_TABLE_MAX_PROJECTED_ITEMS = 64
+_TABLE_MAX_PROJECTED_ITEM_CHARS = 2_000
+
+
+def _ascii_digits(value: str) -> str:
+    return str(value or "").translate(_THAI_DIGIT_TRANSLATION)
+
+
+def _thai_date_keys(text: str) -> tuple[str, ...]:
+    keys: list[str] = []
+    for match in _THAI_DATE_RE.finditer(str(text or "")):
+        try:
+            day = str(int(_ascii_digits(match.group("day"))))
+            year_number = int(_ascii_digits(match.group("year")))
+            year = str(year_number + 2500 if year_number < 100 else year_number)
+        except ValueError:
+            continue
+        month = match.group("month").casefold()
+        keys.append(f"{day}:{month}:{year}")
+    return tuple(dict.fromkeys(keys))
+
+
+def _project_table_topic_items(body: str) -> tuple[str, ...]:
+    """Return the complete list-valued topic field from one captured row."""
+
+    lines = [
+        normalize_display_surface(" ".join(line.split())).strip()
+        for line in str(body or "").splitlines()
+    ]
+    lines = [line for line in lines if line]
+    field_index: int | None = None
+    first_value = ""
+    for index, line in enumerate(lines):
+        match = _TABLE_TOPIC_FIELD_RE.match(line)
+        if match is not None:
+            field_index = index
+            first_value = match.group("value").strip()
+            break
+    if field_index is None:
+        return ()
+
+    raw_values = [first_value, *lines[field_index + 1 :]]
+    items: list[str] = []
+    for value_index, raw_value in enumerate(raw_values):
+        value = raw_value.strip()
+        if not value:
+            continue
+        # Do not claim completeness when another unparsed field may follow.
+        # Colons inside the initial cell value or a bullet remain content.
+        is_bullet = _TABLE_BULLET_PREFIX_RE.match(value) is not None
+        if (
+            value_index > 0
+            and not is_bullet
+            and re.match(r"^[^:：]{1,80}[:：]\s*\S", value)
+        ):
+            return ()
+        cleaned = _TABLE_BULLET_PREFIX_RE.sub("", value, count=1).strip()
+        if not cleaned:
+            continue
+        if len(cleaned) > _TABLE_MAX_PROJECTED_ITEM_CHARS:
+            return ()
+        if is_bullet or not items:
+            items.append(cleaned)
+        else:
+            # Wrapped parser lines belong to the preceding source-owned item.
+            items[-1] = f"{items[-1]} {cleaned}".strip()
+            if len(items[-1]) > _TABLE_MAX_PROJECTED_ITEM_CHARS:
+                return ()
+
+    deduped = tuple(dict.fromkeys(items))
+    if not deduped or len(deduped) > _TABLE_MAX_PROJECTED_ITEMS:
+        return ()
+    return deduped
+
+
+def build_structured_table_projection(
+    *,
+    query_text: str,
+    source_texts: Sequence[str],
+    slot_plan: EvidenceSlotPlan | None,
+    source_metadata: Sequence[Any] | None = None,
+) -> StructuredTableProjection | None:
+    """Resolve a requested schedule row by its key and project every topic.
+
+    Selection is deliberately structural: an ordinal must occur in the row's
+    ordinal field, never merely in its content. A date must occur in the same
+    captured row. Distinct matching rows are treated as ambiguous and fail
+    closed. No answer text or domain-specific fact is hard-coded here.
+    """
+
+    if (
+        slot_plan is None
+        or slot_plan.overflowed
+        or len(slot_plan.required_slots) != 1
+        or slot_plan.operation != "extract"
+        or slot_plan.required_slots[0].obligation_kind != "scalar"
+        or slot_plan.expected_result_count is not None
+        or slot_plan.constraints
+        or not source_texts
+        or _TABLE_TOPIC_QUERY_RE.search(query_text) is None
+    ):
+        return None
+
+    ordinal_matches = tuple(_TABLE_ROW_ORDINAL_QUERY_RE.finditer(query_text))
+    if len(ordinal_matches) > 1:
+        return None
+    ordinal_match = ordinal_matches[0] if ordinal_matches else None
+    requested_ordinal = (
+        str(int(_ascii_digits(ordinal_match.group("value"))))
+        if ordinal_match is not None
+        else None
+    )
+    requested_dates = set(_thai_date_keys(query_text))
+    if len(requested_dates) > 1 or (
+        ordinal_match is not None
+        and re.match(r"\s*(?:และ|กับ|หรือ|ถึง|[,&–-])\s*[0-9๐-๙]", query_text[ordinal_match.end():])
+    ):
+        return None
+    if requested_ordinal is None and not requested_dates:
+        return None
+
+    candidates: list[tuple[int, str, str, tuple[str, ...]]] = []
+    has_topic_rows = False
+    matching_key_found = False
+    requested_identifiers = extract_normalized_identifiers(query_text)
+    for source_index, source_text in enumerate(source_texts, start=1):
+        metadata = (
+            source_metadata[source_index - 1]
+            if source_metadata is not None and source_index <= len(source_metadata)
+            else None
+        )
+        source_identifiers = extract_normalized_identifiers(
+            source_text + " " + str(_comparison_metadata_value(metadata, "document_name") or "")
+        )
+        for row_match in _STRUCTURED_TABLE_ROW_RE.finditer(source_text):
+            body = row_match.group("body").strip()
+            body_lines = body.splitlines()
+            field_index = next(
+                (index for index, line in enumerate(body_lines)
+                 if _TABLE_TOPIC_FIELD_RE.match(line)),
+                None,
+            )
+            if field_index is None:
+                continue
+            has_topic_rows = True
+            if not requested_identifiers.issubset(source_identifiers):
+                continue
+            key_lines = body_lines[:field_index]
+            row_ordinal_match = next(
+                (
+                    match for line in key_lines
+                    if (match := _TABLE_ROW_ORDINAL_FIELD_RE.match(line)) is not None
+                ),
+                None,
+            )
+            row_ordinal = (
+                str(int(_ascii_digits(row_ordinal_match.group("value"))))
+                if row_ordinal_match is not None
+                else None
+            )
+            if requested_ordinal is not None and row_ordinal != requested_ordinal:
+                continue
+            row_dates = set(_thai_date_keys("\n".join(key_lines)))
+            if requested_dates and not requested_dates.intersection(row_dates):
+                continue
+            matching_key_found = True
+            items = _project_table_topic_items(body)
+            if not items:
+                continue
+            candidates.append(
+                (source_index, row_match.group("row_id").strip(), body, items)
+            )
+
+    if not candidates:
+        return (
+            StructuredTableProjection(failure_reason=(
+                "table_row_incomplete" if matching_key_found else "table_row_not_found"
+            ))
+            if has_topic_rows else None
+        )
+    distinct_rows: dict[tuple[str, str], tuple[int, str, str, tuple[str, ...]]] = {}
+    for candidate in candidates:
+        candidate_metadata = (
+            source_metadata[candidate[0] - 1]
+            if source_metadata is not None and candidate[0] <= len(source_metadata)
+            else None
+        )
+        document_key = str(
+            _comparison_metadata_value(candidate_metadata, "document_id")
+            or f"source:{candidate[0]}"
+        )
+        identity = (document_key, _compact_claim_text(candidate[2]))
+        distinct_rows.setdefault(identity, candidate)
+    if len(distinct_rows) != 1:
+        return StructuredTableProjection(failure_reason="table_row_ambiguous")
+
+    source_index, row_id, row_body, items = next(iter(distinct_rows.values()))
+    metadata = (
+        source_metadata[source_index - 1]
+        if source_metadata is not None and source_index <= len(source_metadata)
+        else None
+    )
+    parent_id_value = _comparison_metadata_value(metadata, "id")
+    parent_id = str(parent_id_value) if parent_id_value is not None else None
+    evidence_id = parent_id or f"source:{source_index}"
+    document_id_value = _comparison_metadata_value(metadata, "document_id")
+    document_id = (
+        str(document_id_value) if document_id_value is not None else None
+    )
+    page_start = _metadata_int(metadata, "page_start", "page_number", "page")
+    page_end = _metadata_int(metadata, "page_end", "page_number", "page")
+    slot_id = slot_plan.required_slots[0].slot_id
+    selected_key_lines: list[str] = []
+    for line in row_body.splitlines():
+        if _TABLE_TOPIC_FIELD_RE.match(line):
+            break
+        selected_key_lines.append(line)
+    selected_ordinal_match = next(
+        (
+            match
+            for line in selected_key_lines
+            if (match := _TABLE_ROW_ORDINAL_FIELD_RE.match(line)) is not None
+        ),
+        None,
+    )
+    selected_date_match = _THAI_DATE_RE.search("\n".join(selected_key_lines))
+    context_parts: list[str] = []
+    if selected_ordinal_match is not None:
+        context_parts.append(
+            f"{selected_ordinal_match.group('kind')}ที่ "
+            f"{int(_ascii_digits(selected_ordinal_match.group('value')))}"
+        )
+    if selected_date_match is not None:
+        context_parts.append(" ".join(selected_date_match.group(0).split()))
+    context_prefix = " — ".join(context_parts)
+    claims: list[CanonicalClaimDraft] = []
+    for item_index, item in enumerate(items, start=1):
+        edge = EvidenceEdge(
+            evidence_id=evidence_id,
+            source_index=source_index,
+            source_text=item,
+            document_id=document_id,
+            parent_id=parent_id,
+            source_unit_id=(
+                f"{evidence_id}:table-row:{row_id}:topic:{item_index}"
+            ),
+            page_start=page_start,
+            page_end=page_end,
+            row_id=row_id,
+            support_reason="validated_table_row_projection",
+            structural_scope_surface=row_body,
+        )
+        claims.append(
+            CanonicalClaimDraft(
+                text=(
+                    f"{context_prefix}: {item}"
+                    if item_index == 1 and context_prefix
+                    else item
+                ),
+                slot_ids=(slot_id,),
+                evidence_edges=(edge,),
+                source_surface_values=(item,),
+                result_identity=f"{row_id}:topic:{item_index}",
+            )
+        )
+
+    draft = CanonicalAnswerDraft(
+        claims=tuple(claims),
+        required_slot_ids=slot_plan.required_slot_ids,
+        operation=slot_plan.operation,
+        completeness_policy="all_required",
+        expected_result_count=len(claims),
+        provenance_mode=_STRUCTURED_TABLE_PROJECTION_MODE,
+    )
+    rendered = _render_canonical_claim_draft(draft)
+    if not rendered:
+        return None
+    return StructuredTableProjection(
+        source_index=source_index,
+        draft=replace(draft, rendered_answer=rendered),
+    )
+
+
 def _bounded_extractive_segments(
     text: str,
     *,
@@ -7482,12 +7823,28 @@ def _bounded_extractive_segments(
     return tuple(dict.fromkeys(segment for segment in segments if segment))
 
 
+def _uses_focused_explanation_fallback(query_text: str, slot_plan: EvidenceSlotPlan) -> bool:
+    return bool(
+        slot_plan.operation.casefold() == "explain"
+        and slot_plan.decomposition_reason == "simple_scalar"
+        and len(slot_plan.required_slots) == 1
+        and slot_plan.required_slots[0].obligation_kind == "summary_collection"
+        and _canonical_binding_expected_count(slot_plan.required_slots[0], slot_plan) is None
+        and not re.search(
+            r"\b(?:all|every|each|steps?|detailed|detail|comprehensive|verbatim)\b|"
+            r"ขั้นตอน|ทั้งหมด|ทุกข้อ|ละเอียด|ตามต้นฉบับ",
+            query_text, re.IGNORECASE,
+        )
+    )
+
+
 def _minimal_source_owned_fallback_claims(
     claims: Sequence[CanonicalClaimDraft],
     *,
     query_text: str,
     slot_plan: EvidenceSlotPlan,
     slots_by_id: Mapping[str, EvidenceSlot],
+    source_metadata: Sequence[Any] | None = None,
 ) -> tuple[CanonicalClaimDraft, ...]:
     """Bound generic source fallback without changing source facts."""
 
@@ -7519,6 +7876,61 @@ def _minimal_source_owned_fallback_claims(
         return tuple(claims)
 
     structural = obligation_kind == "structural_locator"
+    # For an ordinary, single-topic explanation, select whole captured
+    # units before rendering. Do not turn a request for steps, exhaustive
+    # detail or an explicit collection into a one-fact answer.
+    if _uses_focused_explanation_fallback(query_text, slot_plan):
+        focus_query = re.sub(r"^\s*(?:explain|describe)\s+", "", query_text, flags=re.IGNORECASE)
+        focuses = extract_query_focus_phrases(focus_query)
+        direct_units = []
+        for claim in claims:
+            names = " ".join(
+                str(_comparison_metadata_value(source_metadata[e.source_index - 1], "document_name") or "")
+                for e in claim.evidence_edges
+                if source_metadata and e.source_index is not None
+                and 1 <= e.source_index <= len(source_metadata)
+            )
+            # A document name can establish the requested source, but cannot
+            # substitute for the subject/predicate inside its answer unit.
+            content_focuses = [f for f in focuses
+                               if _compact_claim_text(f) not in _compact_claim_text(names)]
+            if content_focuses and all(
+                _compact_claim_text(f) in _compact_claim_text(claim.text)
+                for f in content_focuses
+            ):
+                direct_units.append(claim)
+        if direct_units:
+            direct_sources = {
+                (edge.source_index, edge.evidence_id)
+                for claim in direct_units for edge in claim.evidence_edges
+            }
+            # A following qualification can omit the subject entirely.
+            # Retain dependent exception/condition units from the same
+            # evidence rather than interpreting absent keywords as optional.
+            direct_units.extend(
+                claim for claim in claims if claim not in direct_units
+                and any((e.source_index, e.evidence_id) in direct_sources
+                        for e in claim.evidence_edges)
+                and re.match(
+                    r"^\s*(?:(?:ข้อ|article|section)\s*[0-9๐-๙]+\s*[.:]?\s*)?"
+                    r"(?:unless\b|except\b|exceptions?\b|provided\b|otherwise\b|"
+                    r"if\b|only\s+if\b|this\b|these\b|those\b|it\b|they\b|such\b|"
+                    r"เว้นแต่|ยกเว้น|ข้อยกเว้น|หาก|ถ้า|กรณี|ทั้งนี้|อย่างไรก็ตาม|โดย|ซึ่ง)",
+                    claim.text, re.IGNORECASE,
+                )
+            )
+            # Keep every distinct direct unit, including its conditions.
+            # Drop only duplicate/contained surfaces from the same source.
+            selected_units = tuple(c for i, c in enumerate(direct_units) if not any(
+                c.slot_ids == other.slot_ids
+                and {(e.source_index, e.evidence_id) for e in c.evidence_edges}
+                == {(e.source_index, e.evidence_id) for e in other.evidence_edges}
+                and _compact_claim_text(c.text) in _compact_claim_text(other.text)
+                and (len(_compact_claim_text(other.text)), -j)
+                > (len(_compact_claim_text(c.text)), -i)
+                for j, other in enumerate(direct_units)
+            ))
+            return tuple(claim for claim in claims if claim in selected_units)
     max_chars = 760 if structural else 260
     segmented: list[tuple[int, CanonicalClaimDraft]] = []
     order = 0
@@ -7778,6 +8190,7 @@ def build_slot_owned_canonical_draft(
     # merge fragments from one source-owned unit because no cardinality would
     # be hidden by that presentation merge.
     merged_claims: list[CanonicalClaimDraft] = []
+    preserve_source_units = _uses_focused_explanation_fallback(query_text, slot_plan)
     merge_index: dict[tuple[Any, ...], int] = {}
     collection_kinds = {"bounded_summary", "summary_collection"}
     for claim in claims:
@@ -7820,6 +8233,11 @@ def build_slot_owned_canonical_draft(
             primary_edge.row_id,
             primary_edge.record_id,
             primary_edge.entity_key,
+            # Keep source clauses separate only for focused explanations.
+            # Scalar qualifiers and row/record fragments still merge.
+            primary_edge.source_unit_id
+            if preserve_source_units and not (primary_edge.row_id or primary_edge.record_id)
+            else None,
         )
         existing_index = merge_index.get(merge_key)
         if existing_index is None:
@@ -7855,6 +8273,7 @@ def build_slot_owned_canonical_draft(
             query_text=query_text,
             slot_plan=slot_plan,
             slots_by_id=slots_by_id,
+            source_metadata=source_metadata,
         )
     )
     draft = CanonicalAnswerDraft(
@@ -8088,7 +8507,10 @@ def _acceptance_from_claim_state(
                 edge.record_id,
             )
             retained_units.setdefault(unit_key, surface)
-    retained_edge_texts = tuple(retained_units.values())
+    # Several claims may project distinct values from one structural row.
+    # Assess that captured row once; repeating the identical scope per claim
+    # otherwise creates a false repeated-boilerplate/OCR degradation signal.
+    retained_edge_texts = tuple(dict.fromkeys(retained_units.values()))
     quality = assess_source_quality(retained_edge_texts or source_texts)
     grounded = claim_answer.supported
     citation_valid = claim_answer.citations_valid
@@ -8239,9 +8661,20 @@ def finalize_grounded_answer_detailed(
     # builder labels only a genuinely accepted model draft with this mode;
     # when validation fails it returns the ordinary source-owned fallback and
     # the supplied draft remains authoritative below.
+    draft_was_supplied = canonical_draft is not None
     supplied_draft = _coerce_canonical_draft(canonical_draft)
-    supplied_draft_authoritative = bool(
+    canonical_draft = supplied_draft
+    supplied_matches_visible_answer = bool(
         supplied_draft is not None
+        and _compact_claim_text(supplied_draft.rendered_answer)
+        == _compact_claim_text(text)
+    )
+    # The authority probe only decides whether different model wording may
+    # supersede a supplied draft. Matching wording goes directly to the full
+    # claim rebuild below, including response-bound and coverage validation.
+    if (
+        supplied_draft is not None
+        and not supplied_matches_visible_answer
         and resolved_slot_plan is not None
         and _claim_evidence_answer_from_canonical_draft(
             supplied_draft,
@@ -8252,18 +8685,7 @@ def finalize_grounded_answer_detailed(
             source_metadata=source_metadata,
             response_bounds_validator=None,
             query_coverage_validator=None,
-        )
-        is not None
-    )
-    supplied_matches_visible_answer = bool(
-        supplied_draft is not None
-        and _compact_claim_text(supplied_draft.rendered_answer)
-        == _compact_claim_text(text)
-    )
-    if (
-        supplied_draft_authoritative
-        and not supplied_matches_visible_answer
-        and resolved_slot_plan is not None
+        ) is not None
     ):
         model_precedence_mode = "server_validated_ordinary_semantic"
         model_draft = build_server_validated_canonical_draft(
@@ -8284,7 +8706,7 @@ def finalize_grounded_answer_detailed(
         ):
             canonical_draft = model_draft
     if (
-        canonical_draft is None
+        not draft_was_supplied
         and resolved_slot_plan is not None
         and query_text is not None
     ):
@@ -8329,6 +8751,11 @@ def finalize_grounded_answer_detailed(
             literal_grounded = validate_extractively_grounded_claims(
                 section_answer,
                 source_texts,
+                # The renderer has bounded the requested structural range.
+                # A complete quoted line (including a short list item) need
+                # not also qualify as a standalone summary sentence. Exact
+                # equality and ownership by its cited source still apply.
+                allow_source_lines=True,
             )
             literal_citations = validate_citation_coverage(
                 section_answer,
@@ -8422,6 +8849,15 @@ def finalize_grounded_answer_detailed(
             slot_plan=resolved_slot_plan,
             source_texts=source_texts,
             source_metadata=source_metadata,
+            structured_projection_expected_count=(
+                canonical_draft.expected_result_count
+                if (
+                    canonical_draft is not None
+                    and canonical_draft.provenance_mode
+                    == _STRUCTURED_TABLE_PROJECTION_MODE
+                )
+                else None
+            ),
         )
         canonical_response_bounds = canonical_response_validator(cleaned)
         canonical_prevalidated = False
@@ -8607,7 +9043,6 @@ def finalize_grounded_answer_detailed(
                 # from the rebuilt canonical raw answer.  Once pruning or
                 # citation reownership changes the claim set, render solely
                 # from canonical claims so removed prose cannot reappear.
-                materialized_draft = _coerce_canonical_draft(canonical_draft)
                 if scope_validation is None or scope_validation.removed_claims:
                     canonical_output = canonical_render
                 elif supplied_matches_visible_answer:
@@ -8616,8 +9051,8 @@ def finalize_grounded_answer_detailed(
                     # rebuilt claim graph remains the acceptance authority.
                     canonical_output = text.strip()
                 elif (
-                    materialized_draft is not None
-                    and materialized_draft.provenance_mode
+                    canonical_draft is not None
+                    and canonical_draft.provenance_mode
                     == "server_validated_ordinary_semantic"
                 ):
                     authoritative_bindings_present = any(
@@ -8630,9 +9065,9 @@ def finalize_grounded_answer_detailed(
                     canonical_output = (
                         canonical_render
                         if authoritative_bindings_present
-                        else materialized_draft.rendered_answer.strip()
+                        else canonical_draft.rendered_answer.strip()
                     )
-                elif materialized_draft is not None:
+                elif canonical_draft is not None:
                     canonical_output = canonical_render
                 else:
                     canonical_output = canonical_claim_answer.raw_answer
@@ -8641,6 +9076,12 @@ def finalize_grounded_answer_detailed(
                     if intent is QueryIntent.DOCUMENT_OUTLINE
                     else GroundedAnswerStrategy.DETERMINISTIC_SUMMARY
                     if intent is QueryIntent.DOCUMENT_SUMMARY
+                    else GroundedAnswerStrategy.DETERMINISTIC_TABLE_PROJECTION
+                    if (
+                        canonical_draft is not None
+                        and canonical_draft.provenance_mode
+                        == _STRUCTURED_TABLE_PROJECTION_MODE
+                    )
                     else GroundedAnswerStrategy.EVIDENCE_ENTITY_OVERVIEW
                     if contract is AnswerContract.ENTITY_OVERVIEW
                     else GroundedAnswerStrategy.EVIDENCE_ENTITY_LIST
@@ -8657,7 +9098,7 @@ def finalize_grounded_answer_detailed(
                     comparison_validation=comparison_validation,
                     claim_answer=canonical_claim_answer,
                     repair_trace=RepairTrace(),
-                    canonical_draft=_coerce_canonical_draft(canonical_draft),
+                    canonical_draft=canonical_draft,
                 )
             return GroundedAnswerFinalization(
                 None,
@@ -8676,7 +9117,7 @@ def finalize_grounded_answer_detailed(
                 comparison_validation,
                 canonical_claim_answer,
                 RepairTrace(),
-                _coerce_canonical_draft(canonical_draft),
+                canonical_draft,
             )
         rejection_reason = "canonical_support_state_unavailable"
         acceptance = failed_answer_acceptance(rejection_reason)

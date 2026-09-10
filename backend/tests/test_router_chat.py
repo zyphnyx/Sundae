@@ -7,6 +7,7 @@ requiring a live database, GPU, or Ollama instance.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -16,7 +17,9 @@ from fastapi.testclient import TestClient
 from app.main import app
 from app.services.ai_models import RerankResult
 from app.services.grounded_answer import INSUFFICIENT_EVIDENCE_MESSAGE
+from app.services.evidence_slots import SlotEvidenceBinding
 from app.services.llm_generator import NO_EVIDENCE_MESSAGE
+from app.services.query_orchestrator import build_query_plan
 from app.services.vector_search import RetrievedParentChunk
 from app.core.auth import require_approved, CurrentUser
 
@@ -75,6 +78,47 @@ def _make_parent_result(
     )
 
 
+def _bind_parent_to_plan(
+    parent: RetrievedParentChunk,
+    plan,
+    *,
+    surface: str | None = None,
+) -> RetrievedParentChunk:
+    """Represent a validated source-unit acquisition in a router fixture."""
+
+    slot_plan = plan.evidence_slot_plan
+    source_surface = surface or parent.text
+    start = parent.text.find(source_surface)
+    assert start >= 0, source_surface
+    end = start + len(source_surface)
+    bindings = []
+    for slot in slot_plan.required_slots:
+        subject = str(getattr(slot, "subject", "") or "").strip()
+        bindings.append(
+            SlotEvidenceBinding(
+                slot_id=slot.slot_id,
+                evidence_id=parent.id,
+                source_unit_id=f"{parent.id}:span:{start}:{end}",
+                parent_id=parent.id,
+                raw_surface=source_surface,
+                normalized_surface=source_surface,
+                display_surface=source_surface,
+                document_id=parent.document_id,
+                page_start=parent.page_start,
+                page_end=parent.page_end,
+                start_offset=start,
+                end_offset=end,
+                entity_key=(
+                    subject
+                    if subject and subject.casefold() in parent.text.casefold()
+                    else None
+                ),
+                binding_kind="validated_parent_span",
+            )
+        )
+    return replace(parent, slot_evidence_bindings=tuple(bindings))
+
+
 def _make_rerank_result(
     text: str = "เนื้อหาทดสอบจากเอกสาร",
     score: float = 0.85,
@@ -129,7 +173,12 @@ class TestChatAsk:
         mock_val_bot.return_value = {"id": "bot-001-test", "system_prompt": None}
 
         from app.services.rag_pipeline import RerankedResult
-        parent = _make_parent_result(text="บริษัทมีข้อมูลทดสอบจากเอกสาร")
+        query = "บริษัทมีข้อมูลอะไร"
+        plan = build_query_plan(query)
+        parent = _bind_parent_to_plan(
+            _make_parent_result(text="บริษัทมีข้อมูลทดสอบจากเอกสาร"),
+            plan,
+        )
         mock_rag.return_value = RerankedResult(parent_chunks=[parent], surviving_texts=[parent.text])
 
         mock_generate.return_value = "บริษัทมีข้อมูลทดสอบจากเอกสาร [1]"
@@ -137,7 +186,7 @@ class TestChatAsk:
         response = client.post(
             "/api/chat/ask",
             json={
-                "user_query": "บริษัทมีข้อมูลอะไร",
+                "user_query": query,
                 "organization_id": FAKE_ORG_ID,
                 "bot_id": "bot-001-test",
                 "platform_user_id": "user-001-test",
@@ -147,7 +196,7 @@ class TestChatAsk:
 
         assert response.status_code == 200
         data = response.json()
-        assert data["answer"] == "บริษัทมีข้อมูลทดสอบจากเอกสาร [1]"
+        assert data["answer"] == "- บริษัทมีข้อมูลทดสอบจากเอกสาร [1]"
         assert len(data["sources"]) == 1
         assert data["sources"][0]["document_id"] == "doc-001"
         assert data["sources"][0]["chunk_id"] == "p1"
@@ -417,7 +466,12 @@ class TestChatAsk:
         mock_val_bot.return_value = {"id": "bot-001-test", "system_prompt": None}
 
         from app.services.rag_pipeline import RerankedResult
-        parent = _make_parent_result(text="บริษัทมีข้อมูลทดสอบจากเอกสาร")
+        query = "บริษัทมีข้อมูลอะไร"
+        plan = build_query_plan(query)
+        parent = _bind_parent_to_plan(
+            _make_parent_result(text="บริษัทมีข้อมูลทดสอบจากเอกสาร"),
+            plan,
+        )
         mock_rag.return_value = RerankedResult(parent_chunks=[parent], surviving_texts=[parent.text])
 
         mock_generate.return_value = f"{parent.text} [1]"
@@ -430,7 +484,7 @@ class TestChatAsk:
             response = client.post(
                 "/api/chat/ask",
                 json={
-                    "user_query": "บริษัทมีข้อมูลอะไร",
+                    "user_query": query,
                     "organization_id": FAKE_ORG_ID,
                     "bot_id": "bot-001-test",
                     "platform_user_id": "user-001-test",
@@ -457,12 +511,27 @@ class TestChatAsk:
         assistant_row = next(
             row for row in inserted_rows if row.get("role") == "assistant"
         )
-        assert user_row["metadata"] == {
+        user_metadata = user_row["metadata"]
+        assert {
+            key: user_metadata[key]
+            for key in (
+                "query_intent",
+                "effective_query_intent",
+                "answer_contract",
+                "standalone_query",
+            )
+        } == {
             "query_intent": "FACT_QA",
             "effective_query_intent": "FACT_QA",
             "answer_contract": "DIRECT",
             "standalone_query": "บริษัทมีข้อมูลอะไร",
         }
+        assert user_metadata["evidence_slot_plan"]["operation"] == "extract"
+        assert (
+            user_metadata["evidence_slot_plan"]["decomposition_reason"]
+            == "simple_scalar"
+        )
+        assert len(user_metadata["evidence_slot_plan"]["required_slot_ids"]) == 1
         assert assistant_row["metadata"]["answer_strategy"] == "validated_model"
 
     @patch("app.routers.chat.generate_response", new_callable=AsyncMock)
@@ -480,10 +549,13 @@ class TestChatAsk:
 
         mock_val_bot.return_value = {"id": "bot-001-test", "system_prompt": None}
 
+        query = "บริษัทมีข้อมูลอะไร"
+        plan = build_query_plan(query)
         parents = [
             _make_parent_result("p1", "doc-A", 0, "บริษัทมีข้อมูลข้อความ A", 0.95),
             _make_parent_result("p2", "doc-B", 3, "บริษัทมีข้อมูลข้อความ B", 0.80),
         ]
+        parents = [_bind_parent_to_plan(parent, plan) for parent in parents]
         # Set scores to show that it returns in response
         parents[0].best_child_similarity = 0.9
         parents[1].best_child_similarity = 0.6
@@ -499,7 +571,7 @@ class TestChatAsk:
         response = client.post(
             "/api/chat/ask",
             json={
-                "user_query": "บริษัทมีข้อมูลอะไร",
+                "user_query": query,
                 "organization_id": FAKE_ORG_ID,
                 "bot_id": "bot-001-test",
                 "platform_user_id": "user-001-test",
@@ -533,6 +605,7 @@ class TestChatAsk:
         mock_val_bot.return_value = {"id": "bot-001-test", "system_prompt": None}
 
         from app.services.rag_pipeline import RerankedResult
+        query = "คำถาม"
         parent = _make_parent_result(text="เนื้อหาจริง")
         mock_rag.return_value = RerankedResult(parent_chunks=[parent], surviving_texts=[parent.text])
 
@@ -545,7 +618,7 @@ class TestChatAsk:
         response = client.post(
             "/api/chat/ask/stream",
             json={
-                "user_query": "คำถาม",
+                "user_query": query,
                 "organization_id": FAKE_ORG_ID,
                 "bot_id": "bot-001-test",
                 "platform_user_id": "user-001-test",
@@ -564,7 +637,7 @@ class TestChatAsk:
         token_events = [line for line in sse_lines if 'type": "token' in line]
         assert len(token_events) == 1
         event_data = json.loads(token_events[0].replace("data: ", ""))
-        assert event_data["content"] == INSUFFICIENT_EVIDENCE_MESSAGE
+        assert event_data["content"] == NO_EVIDENCE_MESSAGE
         status_events = [
             json.loads(line.replace("data: ", ""))
             for line in sse_lines
@@ -721,7 +794,7 @@ def test_invalid_summary_does_not_fall_back_to_outline(
     )
 
     assert response.status_code == 200
-    assert response.json()["answer"] == NO_EVIDENCE_MESSAGE
+    assert response.json()["answer"] == INSUFFICIENT_EVIDENCE_MESSAGE
     assert response.json()["sources"] == []
 
 
@@ -736,26 +809,27 @@ def test_stream_summary_returns_grounded_content_not_outline(
     mock_generate_stream,
 ):
     from app.services.rag_pipeline import RerankedResult
-    from app.utils.query_intent import AnswerContract, QueryIntent
+    from app.utils.query_intent import QueryIntent
 
+    query = "สรุปเอกสารนี้"
+    generated_fact = (
+        "ผู้สอบบัญชีมีอำนาจตรวจสอบบัญชี เอกสาร และหลักฐานเกี่ยวกับรายได้ "
+        "รายจ่าย ตลอดจนทรัพย์สินและหนี้สินของบริษัทได้"
+    )
     parent = _make_parent_result(
         text=(
-            "ผู้สอบบัญชีมีอำนาจตรวจสอบบัญชี เอกสาร และหลักฐานเกี่ยวกับรายได้ "
-            "รายจ่าย ตลอดจนทรัพย์สินและหนี้สินของบริษัทได้\n\n"
+            f"{generated_fact}\n\n"
             "หมวดที่ 1 บททั่วไป\nหมวดที่ 2 การออกหุ้นและการโอนหุ้น"
         )
     )
-    plan = SimpleNamespace(
-        standalone_query="สรุปเอกสารนี้",
-        intent=QueryIntent.DOCUMENT_SUMMARY,
-        effective_intent=QueryIntent.DOCUMENT_SUMMARY,
-        answer_contract=AnswerContract.DIRECT,
-    )
+    plan = build_query_plan(query)
+    assert plan.effective_intent is QueryIntent.DOCUMENT_SUMMARY
+    parent = _bind_parent_to_plan(parent, plan, surface=generated_fact)
     mock_plan_and_retrieve.return_value = SimpleNamespace(
         plan=plan,
         rag_result=RerankedResult(
             parent_chunks=[parent],
-            surviving_texts=[parent.text],
+            surviving_texts=[generated_fact],
         ),
     )
     mock_validate_bot.return_value = {"id": "bot-001-test", "system_prompt": None}
@@ -772,7 +846,7 @@ def test_stream_summary_returns_grounded_content_not_outline(
     response = client.post(
         "/api/chat/ask/stream",
         json={
-            "user_query": "สรุปเอกสารนี้",
+                "user_query": "สรุปเอกสารนี้",
             "organization_id": FAKE_ORG_ID,
             "bot_id": "bot-001-test",
             "platform_user_id": "user-001-test",
@@ -789,9 +863,5 @@ def test_stream_summary_returns_grounded_content_not_outline(
         if line.startswith("data: ")
     ]
     token_event = next(event for event in events if event["type"] == "token")
-    assert token_event["content"] == (
-        "สรุปสาระสำคัญ:\n"
-        "- ผู้สอบบัญชีมีอำนาจตรวจสอบบัญชี เอกสาร และหลักฐานเกี่ยวกับรายได้ "
-        "รายจ่าย ตลอดจนทรัพย์สินและหนี้สินของบริษัทได้ [1]"
-    )
+    assert token_event["content"] == f"- {generated_fact} [1]"
     assert "หมวดที่ 1 บททั่วไป" not in token_event["content"]
