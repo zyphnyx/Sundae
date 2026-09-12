@@ -12,6 +12,7 @@ from app.services.query_orchestrator import build_query_plan
 
 @pytest.mark.parametrize("query,facets", [
     ("สรุปสิทธิการลาและเวลาทำงานในหมวดที่ 3 ของนโยบายบุคลากร", ("สิทธิการลา", "เวลาทำงาน")),
+    ("สรุปนโยบายการลา รวมถึงสิทธิและขั้นตอน", ("สิทธิ", "ขั้นตอน")),
     ("Summarize benefits and working hours in section 3 of the staff policy", ("benefits", "working hours")),
     ("Summarize the archive policy including revision, effective condition, and retention period", ("revision", "effective condition", "retention period")),
 ])
