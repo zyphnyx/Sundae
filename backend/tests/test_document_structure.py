@@ -44,6 +44,27 @@ def test_generic_heading_noun_does_not_infer_article_kind_from_substring() -> No
     assert mentions[0].specificity is LocatorSpecificity.UNDERSPECIFIED
 
 
+def test_ordinal_and_named_heading_remain_one_paired_locator() -> None:
+    mention, = extract_locator_mentions(
+        "ขอข้อความทั้งหมดของหัวข้อ 2 การรับแขก ในคู่มือบ้านพัก"
+    )
+
+    assert mention.kind is None
+    assert mention.ordinal == "2"
+    assert mention.name == "การรับแขก"
+    assert mention.specificity is LocatorSpecificity.UNDERSPECIFIED
+
+
+def test_generic_ordinal_heading_is_indexed_only_at_the_start_of_a_line() -> None:
+    headings = extract_heading_locators(
+        "หัวข้อ 2 การรับแขก\nโปรดดูหัวข้อ 3 การรับพัสดุ"
+    )
+
+    assert [(heading.kind, heading.ordinal) for heading in headings] == [
+        ("ordinal", "2")
+    ]
+
+
 def test_exact_locator_mentions_preserve_existing_query_classification() -> None:
     plan = build_query_plan("หมวดที่ 2 กล่าวถึงอะไร")
 

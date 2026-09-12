@@ -111,6 +111,35 @@ def test_named_heading_resolves_against_actual_heading_text() -> None:
     assert [item.parent_id for item in resolved.resolutions[0].selected] == ["risk"]
 
 
+def test_ordinal_and_named_heading_conflict_requires_clarification() -> None:
+    plan = build_locator_plan("ขอข้อความทั้งหมดของหัวข้อ 2 การรับแขก ในคู่มือบ้านพัก")
+    parents = [
+        _parent("visitors", "หัวข้อ 1 การรับแขก\nต้องลงชื่อ", chunk_index=1),
+        _parent("parcels", "หัวข้อ 2 การรับพัสดุ\nรับที่เคาน์เตอร์", chunk_index=2),
+    ]
+
+    resolved = resolve_locator_plan_against_parents(plan, parents)
+
+    assert resolved.status is LocatorResolutionStatus.AMBIGUOUS
+    assert resolved.resolutions[0].reason == "ordinal_and_named_heading_conflict"
+    assert resolved.resolutions[0].selected == ()
+    assert {item.parent_id for item in resolved.resolutions[0].candidates} == {
+        "visitors", "parcels"
+    }
+
+
+def test_ordinal_and_named_heading_resolves_when_both_identify_one_anchor() -> None:
+    plan = build_locator_plan("ขอข้อความทั้งหมดของหัวข้อ 2 การรับแขก ในคู่มือบ้านพัก")
+
+    resolved = resolve_locator_plan_against_parents(
+        plan,
+        [_parent("visitors", "หัวข้อ 2 การรับแขก\nต้องลงชื่อ", chunk_index=2)],
+    )
+
+    assert resolved.status is LocatorResolutionStatus.RESOLVED
+    assert [item.parent_id for item in resolved.resolutions[0].selected] == ["visitors"]
+
+
 class _Response:
     def __init__(self, data: list[dict]):
         self.data = data

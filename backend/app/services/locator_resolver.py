@@ -200,7 +200,38 @@ def _resolve_one(
     scopes_by_anchor_id: dict[str, StructuralScope] | None = None,
 ) -> LocatorResolution:
     confidence = 0.0
-    if mention.specificity is LocatorSpecificity.NAMED:
+    if mention.ordinal is not None and mention.name:
+        ordinal_candidates = tuple(
+            anchor for anchor in anchors if anchor.ordinal == mention.ordinal
+        )
+        named_candidates, named_reason, confidence = _named_candidates(
+            mention, anchors
+        )
+        named_ids = {anchor.anchor_id for anchor in named_candidates}
+        candidates = tuple(
+            anchor for anchor in ordinal_candidates if anchor.anchor_id in named_ids
+        )
+        if ordinal_candidates and named_candidates and not candidates:
+            all_candidates = tuple(
+                dict.fromkeys((*ordinal_candidates, *named_candidates))
+            )
+            candidate_scopes = tuple(
+                scope
+                for anchor in all_candidates
+                if (scope := (scopes_by_anchor_id or {}).get(anchor.anchor_id))
+                is not None
+            )
+            return LocatorResolution(
+                mention=mention,
+                status=LocatorResolutionStatus.AMBIGUOUS,
+                candidates=all_candidates,
+                candidate_scopes=candidate_scopes,
+                confidence=0.0,
+                reason="ordinal_and_named_heading_conflict",
+            )
+        reason = f"ordinal_and_{named_reason}"
+        confidence = min(0.95, confidence)
+    elif mention.specificity is LocatorSpecificity.NAMED:
         candidates, reason, confidence = _named_candidates(mention, anchors)
     elif mention.kind is not None and mention.ordinal is not None:
         candidates = tuple(

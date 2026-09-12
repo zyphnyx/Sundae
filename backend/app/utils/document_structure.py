@@ -323,6 +323,16 @@ _UNDERSPECIFIED_ORDINAL_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+# Keep an explicitly supplied ordinal and heading title together.  Resolving
+# either half independently could select a different section than the one the
+# user named. The source delimiter is mandatory so ordinary prose after
+# ``หัวข้อ 2`` is not promoted into a structural title.
+_THAI_ORDINAL_NAMED_HEADING_PATTERN = re.compile(
+    r"หัวข้อ\s*(?:ที่\s*)?(?P<value>" + _ORDINAL_VALUE + r")\s+"
+    r"(?P<name>[^\n]{2,160}?)(?=\s+(?:ใน|จาก|ของ|ตาม)|[?.!]*\s*$)",
+    re.IGNORECASE,
+)
+
 _NAMED_HEADING_PATTERNS = (
     # Literal quotation commands may put the explicit heading in straight or
     # typographic quotes, before or after the word ``section``.  The heading
@@ -374,6 +384,12 @@ _MARKDOWN_HEADING_RE = re.compile(r"^\s*#{1,6}\s+(?P<title>\S.*)$")
 _ORDINAL_LEADING_HEADING_RE = re.compile(
     r"^\s*(?P<ordinal>[0-9๐-๙]{1,4})[.)]\s+(?P<title>\S.{1,180})$"
 )
+_GENERIC_ORDINAL_LEADING_HEADING_RE = re.compile(
+    r"^\s*(?P<label>หัวข้อ|requirement|item)\s*"
+    r"(?:ที่|หมายเลข|number|no\.?\s*)?\s*"
+    r"(?P<ordinal>" + _ORDINAL_VALUE + r")\s+(?P<title>\S.{1,180})$",
+    re.IGNORECASE,
+)
 _STRUCTURAL_LEVELS = {
     "chapter": 1,
     "section": 2,
@@ -406,6 +422,25 @@ def _leading_ordinal_heading(line: str) -> LocatorMention | None:
     ordinal = _normalise_ordinal(match.group("ordinal"))
     return LocatorMention(
         raw_text=match.group(0).strip(),
+        span=(0, len(line)),
+        kind="ordinal",
+        ordinal=ordinal,
+        specificity=LocatorSpecificity.EXACT,
+    )
+
+
+def _leading_generic_ordinal_heading(line: str) -> LocatorMention | None:
+    """Recognize a generic numbered heading only when it starts its line."""
+
+    match = _GENERIC_ORDINAL_LEADING_HEADING_RE.fullmatch(line or "")
+    if match is None:
+        return None
+    title = " ".join(match.group("title").split()).strip()
+    if len(title) < 2:
+        return None
+    ordinal = _normalise_ordinal(match.group("ordinal"))
+    return LocatorMention(
+        raw_text=(match.group("label") + " " + match.group("ordinal")).strip(),
         span=(0, len(line)),
         kind="ordinal",
         ordinal=ordinal,
@@ -453,7 +488,9 @@ def extract_locator_mentions(text: str) -> tuple[LocatorMention, ...]:
     """Extract exact and provisional locations without inferring anchor kind."""
 
     source = text or ""
+    named_ordinal_matches = list(_THAI_ORDINAL_NAMED_HEADING_PATTERN.finditer(source))
     provisional_matches = list(_UNDERSPECIFIED_ORDINAL_PATTERN.finditer(source))
+    named_ordinal_spans = [match.span() for match in named_ordinal_matches]
     provisional_spans = [match.span() for match in provisional_matches]
     mentions = [
         mention
@@ -462,10 +499,27 @@ def extract_locator_mentions(text: str) -> tuple[LocatorMention, ...]:
     ]
     occupied = [item.span for item in mentions]
 
+    for match in named_ordinal_matches:
+        name = " ".join(match.group("name").split()).strip()
+        if not name:
+            continue
+        mentions.append(
+            LocatorMention(
+                raw_text=match.group(0).strip(),
+                span=match.span(),
+                ordinal=_normalise_ordinal(match.group("value")),
+                name=name,
+                specificity=LocatorSpecificity.UNDERSPECIFIED,
+            )
+        )
+        occupied.append(match.span())
+
     # Prefer the full provisional phrase over an exact-looking substring.
     # For example, the existing ``ข้อ 2`` parser sees that substring inside
     # ``หัวข้อ 2``; the locator layer must still leave the anchor kind unknown.
     for match in provisional_matches:
+        if _overlaps(match.span(), named_ordinal_spans):
+            continue
         mentions.append(
             LocatorMention(
                 raw_text=match.group(0).strip(),
@@ -521,6 +575,12 @@ def _marker_first_lines(text: str) -> list[tuple[LocatorMention, str]]:
             key = (leading_ordinal.kind or "", leading_ordinal.ordinal or "")
             if key not in seen:
                 accepted.append((leading_ordinal, line))
+                seen.add(key)
+        generic_ordinal = _leading_generic_ordinal_heading(line)
+        if generic_ordinal is not None:
+            key = (generic_ordinal.kind or "", generic_ordinal.ordinal or "")
+            if key not in seen:
+                accepted.append((generic_ordinal, line))
                 seen.add(key)
         for mention in extract_explicit_locator_mentions(line):
             index = line.casefold().find(mention.raw_text.casefold())
@@ -812,6 +872,9 @@ def _line_anchor_occurrences(
             leading_ordinal = _leading_ordinal_heading(compact_line)
             if leading_ordinal is not None:
                 line_mentions.insert(0, leading_ordinal)
+            generic_ordinal = _leading_generic_ordinal_heading(compact_line)
+            if generic_ordinal is not None:
+                line_mentions.insert(0, generic_ordinal)
             for mention in line_mentions:
                 marker_index = undecorated.casefold().find(
                     mention.raw_text.casefold()
