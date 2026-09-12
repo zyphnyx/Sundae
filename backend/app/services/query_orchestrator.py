@@ -297,6 +297,20 @@ def resolve_follow_up_query(
         elif re.search(r"ก่อนหน้า|ที่แล้ว|\bprevious\b", normalized, re.IGNORECASE):
             offset = -1
         locator_text = _shift_locator(locators[0], offset)
+        if re.search(
+            r"(?:คัดข้อความ|ขอข้อความ(?:ทั้งหมด|ครบ)?|quote|verbatim|"
+            r"entire\s+(?:section|chapter)|full\s+(?:section|chapter))",
+            previous_query,
+            re.IGNORECASE,
+        ):
+            # Keep the user's literal-quotation operation and document scope;
+            # only advance the explicit ordinal proven by the prior turn.
+            return re.sub(
+                re.escape(locators[0].raw_text),
+                locator_text,
+                " ".join(previous_query.split()),
+                count=1,
+            )
         if _contains_thai(user_query + previous_query):
             return f"{locator_text} กล่าวถึงอะไร"
         return f"What does {locator_text} say?"

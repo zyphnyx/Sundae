@@ -94,6 +94,25 @@ def test_follow_up_next_preserves_locator_kind_and_increments_value():
     assert plan.history_used is True
 
 
+def test_follow_up_next_preserves_prior_literal_quotation_scope():
+    plan = build_query_plan(
+        "แล้วหัวข้อถัดไปล่ะ ขอข้อความครบเหมือนเดิม",
+        previous_query="คัดข้อความหัวข้อ 1 จากคู่มือความปลอดภัย",
+    )
+
+    assert plan.intent is QueryIntent.FOLLOW_UP
+    assert plan.effective_intent is QueryIntent.SECTION_LOOKUP
+    assert plan.standalone_query == "คัดข้อความหัวข้อ 2 จากคู่มือความปลอดภัย"
+    assert plan.history_used is True
+
+
+def test_literal_next_follow_up_without_history_fails_closed():
+    plan = build_query_plan("แล้วหัวข้อถัดไปล่ะ ขอข้อความครบเหมือนเดิม")
+
+    assert plan.answer_contract is AnswerContract.CLARIFY
+    assert plan.unresolved_follow_up is True
+
+
 def test_repeated_next_follow_ups_chain_from_the_resolved_standalone_query():
     first = build_query_plan("หมวดที่ 5 กล่าวถึงอะไร")
     second = build_query_plan(

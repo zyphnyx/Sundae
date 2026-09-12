@@ -427,7 +427,8 @@ _COMPARISON_COLLECTION_DESCRIPTOR_RE = re.compile(
 _FOLLOW_UP_PATTERNS = (
     re.compile(
         r"^(?:แล้ว\s*)?(?:ข้อ|หมวด|บท|หัวข้อ|ส่วน|อัน)?\s*"
-        r"(?:ถัดไป|ต่อไป|ก่อนหน้า|ที่แล้ว)(?:\s*(?:ล่ะ|ละ|คืออะไร|ว่าอย่างไร|ว่ายังไง))?[?.!]*$",
+        r"(?:ถัดไป|ต่อไป|ก่อนหน้า|ที่แล้ว)(?:\s*(?:ล่ะ|ละ|คืออะไร|ว่าอย่างไร|ว่ายังไง))?"
+        r"(?:\s*(?:ขอ|เอา)?\s*(?:(?:ข้อความ(?:ครบ|ทั้งหมด)?|คัดข้อความ(?:ครบ)?)(?:\s*เหมือนเดิม)?|เหมือนเดิม))?[?.!]*$",
         re.IGNORECASE,
     ),
     re.compile(r"^(?:แล้ว\s*)?(?:อันนี้|เรื่องนี้|ข้อนี้|ส่วนนั้น|อันนั้น)(?:\s*ล่ะ)?[?.!]*$", re.IGNORECASE),
@@ -1071,6 +1072,29 @@ def classify_query(text: str, previous_query: str | None = None) -> QueryClassif
             answer_contract=AnswerContract.REFUSE,
         )
 
+    # Without conversation history, a bounded relative-navigation phrase has
+    # no source locator to advance.  Clarify before broad similarity matching
+    # sees a trailing "เหมือนเดิม".
+    if not _normalize(previous_query or "") and _matches_any(
+        normalized, _FOLLOW_UP_PATTERNS
+    ):
+        return QueryClassification(
+            intent=QueryIntent.FACT_QA,
+            confidence=0.96,
+            reason="missing_query_scope",
+            answer_contract=AnswerContract.CLARIFY,
+        )
+
+    # Relative navigation may end in "เหมือนเดิม" (same as before).  It is
+    # contextual, not a comparison, when it fits a bounded follow-up phrase.
+    if _is_follow_up(normalized, previous_query):
+        return QueryClassification(
+            intent=QueryIntent.FOLLOW_UP,
+            confidence=0.96,
+            reason="contextual_follow_up_phrase",
+            locators=_extract_locators(_normalize(previous_query or "")),
+        )
+
     if _matches_any(normalized, _COMPARISON_CUES):
         comparison_plan = _build_comparison_plan(normalized)
         return QueryClassification(
@@ -1090,14 +1114,6 @@ def classify_query(text: str, previous_query: str | None = None) -> QueryClassif
             confidence=0.99,
             reason="explicit_structural_locator",
             locators=locators,
-        )
-
-    if _is_follow_up(normalized, previous_query):
-        return QueryClassification(
-            intent=QueryIntent.FOLLOW_UP,
-            confidence=0.96,
-            reason="contextual_follow_up_phrase",
-            locators=_extract_locators(_normalize(previous_query or "")),
         )
 
     if _matches_any(normalized, _DOCUMENT_OUTLINE_PATTERNS):

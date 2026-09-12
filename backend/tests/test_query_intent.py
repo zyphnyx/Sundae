@@ -307,6 +307,16 @@ def test_follow_up_requires_conversation_context_and_preserves_prior_locator():
     )
 
 
+def test_literal_relative_follow_up_is_not_misclassified_as_a_comparison():
+    result = classify_query(
+        "แล้วหัวข้อถัดไปล่ะ ขอข้อความครบเหมือนเดิม",
+        previous_query="คัดข้อความหัวข้อ 1 จากคู่มือ",
+    )
+
+    assert result.intent is QueryIntent.FOLLOW_UP
+    assert result.locators == (QueryLocator("article", "1", "ข้อ 1"),)
+
+
 def test_explicit_locator_is_self_contained_even_with_previous_query():
     result = classify_query(
         "แล้วหมวดที่ 6 ล่ะ",
