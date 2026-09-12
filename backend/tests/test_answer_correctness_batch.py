@@ -43,6 +43,23 @@ def test_named_thai_definition_does_not_require_literal_entity_type(name, defini
     assert row["passed"], row["errors"]
 
 
+def test_compound_thai_definition_and_purpose_stays_owned_by_the_named_subject():
+    source = "ลานเมฆคือระบบจัดตารางห้องซ้อมของศูนย์ดนตรีชุมชน ใช้ให้ผู้สอนจองเวลาและตรวจสอบห้องว่าง"
+    row = evaluate({
+        "id": "control",
+        "family": "definition",
+        "query": "ลานเมฆคืออะไร ใช้ทำอะไร",
+        "sources": [source],
+        "candidate": source + " [1]",
+        "expected": {
+            "mode": "answer",
+            "contains": ["ระบบจัดตารางห้องซ้อม", "ผู้สอนจองเวลา", "ตรวจสอบห้องว่าง"],
+        },
+    })
+
+    assert row["passed"], row["errors"]
+
+
 def test_definition_cannot_borrow_another_subject():
     row = evaluate({"id": "control", "family": "definition", "query": "เครื่องแสงคืออะไร",
         "sources": ["เครื่องเสียงคืออุปกรณ์ขยายเสียง"], "candidate": "เครื่องแสงคืออุปกรณ์ขยายเสียง [1]",

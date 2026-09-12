@@ -21,6 +21,14 @@ def test_entity_definition_keeps_fact_routing_and_adds_answer_contract():
     assert result.answer_subject == "บริษัท โทรคมนาคมแห่งชาติ จำากัด (มหาชน)"
 
 
+def test_compound_thai_definition_and_purpose_keeps_the_named_subject():
+    result = classify_query("ลานเมฆคืออะไร ใช้ทำอะไร")
+
+    assert result.intent is QueryIntent.FACT_QA
+    assert result.answer_contract is AnswerContract.ENTITY_OVERVIEW
+    assert result.answer_subject == "ลานเมฆ"
+
+
 def test_attribute_question_is_not_misclassified_as_entity_overview():
     result = classify_query("What is the revenue?")
 

@@ -500,7 +500,8 @@ _THAI_ENTITY_OVERVIEW_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 _THAI_ENTITY_OVERVIEW_RE = re.compile(
-    r"^(?P<subject>.{2,180}?)\s*(?:คืออะไร|เป็น(?:องค์กร|หน่วยงาน|บริษัท)?อะไร)[?.!]*$",
+    r"^(?P<subject>.{2,180}?)\s*(?:คืออะไร|เป็น(?:องค์กร|หน่วยงาน|บริษัท)?อะไร)"
+    r"(?:\s*ใช้ทำอะไร)?[?.!]*$",
     re.IGNORECASE,
 )
 _ENGLISH_ENTITY_OVERVIEW_RE = re.compile(
