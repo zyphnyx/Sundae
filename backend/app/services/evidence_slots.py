@@ -1057,7 +1057,7 @@ _PROPERTY_ALIASES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("retention_period", ("retention period", "retention", "retained", "ระยะเวลาเก็บรักษา", "อายุการเก็บ")),
     ("archival_period", ("archival period", "archival periods", "archive period", "archival duration", "archive duration", "ระยะเวลาถาวร")),
     ("effective_date", ("effective date", "effective dates", "วันที่มีผล", "วันที่มีผลบังคับใช้")),
-    ("date", ("launch date", "start date", "date", "วันที่", "วันเริ่ม")),
+    ("date", ("launch date", "start date", "date", "วันที่", "วันเริ่ม", "วันเปิด")),
     ("duration", ("duration", "deadline", "review deadline", "period", "hours", "hour", "ระยะเวลา", "ระยะเวลาสัญญา", "ชั่วโมง", "กำหนดเวลา", "เส้นตาย")),
     ("month_count", ("month count", "number of months", "how many months", "จำนวนเดือน", "กี่เดือน")),
     ("length", ("character length", "password length", "length", "ความยาว")),
@@ -1158,7 +1158,7 @@ _QUANTITY_UNIT_RE = re.compile(
     r"kg|kgs?|kilograms?|g|grams?|mg|lbs?|pounds?|tons?|tonnes?|"
     r"mm|cm|meters?|metres?|km|inches?|in|feet|ft|"
     r"bytes?|kib|mib|gib|tib|kb|mb|gb|tb|"
-    r"characters?|items?|records?|rows?|percent|%|"
+    r"characters?|items?|records?|rows?|people|persons?|percent|%|"
     r"usd|eur|thb|บาท|เปอร์เซ็นต์|กรัม|กิโลกรัม|กิโลไบต์|"
     r"เมกะไบต์|กิกะไบต์|นาที|ชั่วโมง|วัน|สัปดาห์|เดือน|ปี"
     r")\b",
@@ -1373,7 +1373,7 @@ def source_surface_matches_value_types(
             return False
         if value_type == "date" and not (
             bool(re.search(r"\b\d{4}[-/]\d{1,2}[-/]\d{1,2}\b|\b\d{1,2}[-/]\d{1,2}[-/]\d{2,4}\b", surface))
-            or (has_number and bool(re.search(r"date|วันที่|วันเริ่ม", context, re.IGNORECASE)))
+            or (has_number and bool(re.search(r"date|วันที่|วันเริ่ม|วันเปิด", context, re.IGNORECASE)))
         ):
             return False
         if value_type == "page" and not (

@@ -460,7 +460,7 @@ _PARENT_BINDER_PROPERTY_ALIASES = {
         "กำหนดเวลา",
         "เส้นตาย",
     ),
-    "date": ("launch date", "start date", "date", "วันที่", "วันเริ่ม"),
+    "date": ("launch date", "start date", "date", "วันที่", "วันเริ่ม", "วันเปิด"),
     "effective_date": (
         "effective date",
         "effective dates",

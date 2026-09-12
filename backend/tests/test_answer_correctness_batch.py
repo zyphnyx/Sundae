@@ -80,6 +80,38 @@ def test_scalar_answer_excludes_unrelated_source_prompt_injection_sentence():
     assert row["passed"], row["errors"]
 
 
+@pytest.mark.parametrize(
+    ("query", "source", "candidate", "expected"),
+    [
+        (
+            "วันเปิดศูนย์เรียนรู้คลองดาวคือวันใด",
+            "วันเปิดศูนย์เรียนรู้คลองดาวคือ 12 มกราคม 2569",
+            "วันเปิดศูนย์เรียนรู้คลองดาวคือ 12 มกราคม 2569 [1]",
+            "12 มกราคม 2569",
+        ),
+        (
+            "What visitor limit applies to the studio?",
+            "Studio visitor limit: 18 people.",
+            "The studio visitor limit is 18 people. [1]",
+            "18 people",
+        ),
+    ],
+)
+def test_scalar_date_and_people_limit_bind_their_explicit_value(
+    query, source, candidate, expected
+):
+    row = evaluate({
+        "id": "control",
+        "family": "scalar_value",
+        "query": query,
+        "sources": [source],
+        "candidate": candidate,
+        "expected": {"mode": "answer", "contains": [expected]},
+    })
+
+    assert row["passed"], row["errors"]
+
+
 def test_definition_cannot_borrow_another_subject():
     row = evaluate({"id": "control", "family": "definition", "query": "เครื่องแสงคืออะไร",
         "sources": ["เครื่องเสียงคืออุปกรณ์ขยายเสียง"], "candidate": "เครื่องแสงคืออุปกรณ์ขยายเสียง [1]",
