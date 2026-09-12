@@ -3718,7 +3718,11 @@ def build_evidence_slot_plan(
         operation == "extract"
         and len(locators) == 1 and locators[0].name
         and expected_count is None
-        and re.match(r"(?:คัดลอก|ยกข้อความ|quote\b|copy\b)", normalized, re.IGNORECASE)
+        and re.match(
+            r"(?:ขอ\s*)?(?:คัดลอก|คัดข้อความ|ยกข้อความ|ขอข้อความทั้งหมดของ|quote\b|copy\b)",
+            normalized,
+            re.IGNORECASE,
+        )
         and not re.search(r"\b(?:and|then)\s+(?:report|state|give|show|list|tell)\b|และ\s*(?:บอก|ระบุ|แสดง|รายงาน|ขอ)", normalized, re.IGNORECASE)
     ):
         slot = _new_slot(

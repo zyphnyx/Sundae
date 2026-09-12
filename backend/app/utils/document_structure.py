@@ -324,6 +324,25 @@ _UNDERSPECIFIED_ORDINAL_PATTERN = re.compile(
 )
 
 _NAMED_HEADING_PATTERNS = (
+    # Literal quotation commands may put the explicit heading in straight or
+    # typographic quotes, before or after the word ``section``.  The heading
+    # must still be delimited by a source/preposition or the end of the
+    # request; never infer it from ordinary quoted prose.
+    re.compile(
+        r"\b(?:quote|copy)\s+(?:(?:the\s+)?(?:entire|full|complete)\s*"
+        r"(?:section\s+)?|all\s+of\s+)[\"'“](?P<name>[^\"'“”\n]{2,160})[\"'”]"
+        r"(?=\s*(?:(?:section\s+)?(?:from|in)\b|verbatim\b|exactly\b|[.!?]?\s*$))",
+        re.IGNORECASE,
+    ),
+    # Thai requests have no quotation marks in normal use. Require both a
+    # literal-copy verb and an explicit heading noun, then stop at a source
+    # delimiter rather than treating the document title as part of the name.
+    re.compile(
+        r"(?:ขอ\s*)?(?:คัดลอก|คัดข้อความ|ยกข้อความ|ขอข้อความทั้งหมดของ)\s*"
+        r"(?:ข้อความ\s*)?(?:ทั้ง\s*)?(?:ส่วน|หัวข้อ|หมวด)\s+"
+        r"(?P<name>[^\"'“”\n]{2,160}?)(?=\s*(?:จาก|ของ|ตาม)|\s*$)",
+        re.IGNORECASE,
+    ),
     # An explicit copy/quote command and a source delimiter bound an
     # unquoted heading. Never infer an abbreviated title from its contents.
     re.compile(

@@ -87,6 +87,9 @@ def test_source_names_and_relationship_operands_are_not_summary_facets(query):
 @pytest.mark.parametrize("query,name", [
     ("คัดลอกส่วน Next Steps ความร่วมมือระหว่างสถาบัน ก และสมาคม ข ตามต้นฉบับรายงานการประชุม", "Next Steps ความร่วมมือระหว่างสถาบัน ก และสมาคม ข"),
     ("Quote section Leave and Working Hours from the staff policy verbatim", "Leave and Working Hours"),
+    ("Quote the entire section 'Sensor cleaning' from the Harbor Instrument Guide verbatim.", "Sensor cleaning"),
+    ("Quote all of 'Pump shutdown' in the Canal Station Manual exactly.", "Pump shutdown"),
+    ("ขอคัดข้อความทั้งหัวข้อ การคืนอุปกรณ์ จากคู่มือห้องเสียง แบบคำต่อคำ", "การคืนอุปกรณ์"),
 ])
 def test_named_quotation_keeps_heading_as_one_locator(query, name):
     plan = build_query_plan(query)

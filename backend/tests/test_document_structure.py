@@ -73,6 +73,21 @@ def test_named_heading_mention_is_conservative_and_explicit() -> None:
     assert mentions[0].specificity is LocatorSpecificity.NAMED
 
 
+@pytest.mark.parametrize(("query", "name"), [
+    ("Quote the entire section 'Sensor cleaning' from the Harbor Instrument Guide verbatim.", "Sensor cleaning"),
+    ("Quote all of 'Pump shutdown' in the Canal Station Manual exactly.", "Pump shutdown"),
+    ("Quote the full 'Roof access' section in the Atrium Handbook.", "Roof access"),
+    ("ขอคัดข้อความทั้งหัวข้อ การคืนอุปกรณ์ จากคู่มือห้องเสียง แบบคำต่อคำ", "การคืนอุปกรณ์"),
+    ("คัดข้อความหัวข้อ การยกเลิกการจอง ของระเบียบห้องประชุมให้ครบทั้งหัวข้อ", "การยกเลิกการจอง"),
+])
+def test_literal_named_quotation_forms_extract_only_the_explicit_heading(query, name) -> None:
+    mentions = extract_locator_mentions(query)
+
+    assert len(mentions) == 1
+    assert mentions[0].name == name
+    assert mentions[0].specificity is LocatorSpecificity.NAMED
+
+
 def test_shared_heading_parser_requires_marker_first_structure() -> None:
     headings = extract_heading_locators(
         "หมวดที่ 2 การออกหุ้น\nโปรดดูหมวดที่ 3 เพิ่มเติม\nข้อ 4 หุ้นของบริษัท"
