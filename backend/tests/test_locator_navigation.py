@@ -10,7 +10,10 @@ from app.services.locator_navigation import (
     merge_structural_evidence,
     navigate_locator_plan,
 )
-from app.services.locator_resolver import resolve_locator_plan_against_parents
+from app.services.locator_resolver import (
+    resolve_locator_plan_against_parents,
+    resolve_locator_plan_with_kind_relaxation_against_parents,
+)
 from app.services.rag_pipeline import RerankedResult
 from app.services.vector_search import ActiveParentPage, RetrievedParentChunk
 from app.utils.document_structure import (
@@ -347,6 +350,228 @@ def test_ordinary_semantic_evidence_is_unchanged_when_within_budget() -> None:
     assert budgeted.parent_chunks == parents
     assert budgeted.surviving_texts == [parent.text for parent in parents]
     assert budgeted.context_budget_status == "within_budget"
+
+
+def _relaxed(query: str, parents: list[RetrievedParentChunk]):
+    return resolve_locator_plan_with_kind_relaxation_against_parents(
+        build_locator_plan(query), parents,
+    )
+
+
+# F06 reachability: the earliest boundary where production could accept an
+# unproven, potentially heading-only structural unit as SUFFICIENT.
+#
+# `plan_and_retrieve` fails closed for almost every structural-navigation
+# outcome (see query_orchestrator.py). The one exception is the semantic
+# kind-relaxation recovery branch, used when an explicit-kind mention (e.g.
+# "Section 5") is not found by exact kind+ordinal, is retried with kind
+# relaxed, and matches a differently-classified anchor (e.g. a bare
+# numbered heading such as "5. Refund Policy", classified kind="ordinal").
+# `resolve_locator_plan_with_kind_relaxation_against_parents` deliberately
+# clears `selected_scopes` for that recovered resolution (see its own
+# comment: candidate parents "only prove the anchor identity"), forcing
+# `navigate_locator_plan` through `_navigate_one` instead of the
+# document-structure-index `_group_from_scope` path used by ordinary
+# chapter/section/article locators.
+#
+# `_navigate_one` only performs peer-boundary search when
+# `anchor.kind in {"chapter", "section", "article"}`. For every other kind
+# (including "ordinal" and "named") it has no reliable hierarchy level to
+# bound against, so it collects exactly one parent-chunk window and (as of
+# the fix below) now proves that window is actually complete before
+# accepting it: either nothing contiguous follows, or the next contiguous
+# content visibly starts an unrelated heading of any kind. If neither is
+# provable -- e.g. ingestion split the heading into its own chunk, separate
+# from plain-prose body text with no heading marker of its own -- navigation
+# now fails closed (BOUNDARY_NOT_FOUND) instead of silently reporting
+# SUFFICIENT with only the heading. This reproduces the F06 symptom through
+# real production code (not a synthetic raw-parent harness) and verifies
+# the fix.
+
+
+@pytest.mark.asyncio
+async def test_kind_relaxed_recovery_accepts_complete_single_chunk_quotation() -> None:
+    """Positive control: heading and full body share one contiguous chunk."""
+
+    parents = [
+        _parent(
+            "policy-5",
+            "5. Refund Policy\n"
+            "Refunds are issued within 14 days of the return request.",
+            chunk_index=30,
+        ),
+    ]
+    plan = _relaxed("Please quote me Section 5 in full.", parents)
+    assert plan.status is LocatorResolutionStatus.RESOLVED
+    assert plan.resolutions[0].mention.kind == "section"
+
+    result = await navigate_locator_plan(
+        plan,
+        organization_id="org-1",
+        bot_id="bot-1",
+        context_budget_chars=10_000,
+        fetch_page_fn=_page_fetcher(parents),
+    )
+
+    assert result.status is StructuralNavigationStatus.SUFFICIENT
+    assert [parent.id for parent in result.parent_chunks] == ["policy-5"]
+    assert "14 days" in result.parent_chunks[0].text
+
+
+@pytest.mark.asyncio
+async def test_kind_relaxed_recovery_fails_closed_on_split_heading() -> None:
+    """Negative control (truncated): body lives in the very next contiguous
+    chunk, with no heading marker of its own and no intervening peer
+    heading. Fixed behavior: navigation cannot prove the single window is
+    complete, so it fails closed instead of accepting a heading-only unit
+    as SUFFICIENT (the reachable F06 gap this fix closes)."""
+
+    parents = [
+        _parent("policy-5-heading", "5. Refund Policy", chunk_index=30),
+        _parent(
+            "policy-5-body",
+            "Refunds are issued within 14 days of the return request.",
+            chunk_index=31,
+        ),
+    ]
+    plan = _relaxed("Please quote me Section 5 in full.", parents)
+
+    result = await navigate_locator_plan(
+        plan,
+        organization_id="org-1",
+        bot_id="bot-1",
+        context_budget_chars=10_000,
+        fetch_page_fn=_page_fetcher(parents),
+    )
+
+    assert result.status is StructuralNavigationStatus.BOUNDARY_NOT_FOUND
+    assert result.parent_chunks == ()
+    assert result.groups[0].boundary_proven is False
+    assert result.groups[0].sufficient is False
+
+
+@pytest.mark.asyncio
+async def test_kind_relaxed_recovery_accepts_short_entry_before_unrelated_heading() -> None:
+    """Confirms the fix is not overly conservative: when the next contiguous
+    chunk visibly starts a different heading (of any kind), the single short
+    entry genuinely is complete and should still resolve as SUFFICIENT."""
+
+    parents = [
+        _parent("policy-5-heading", "5. Refund Policy", chunk_index=30),
+        _parent(
+            "termination-6",
+            "6. Termination\nThis agreement may be terminated with 30 days notice.",
+            chunk_index=31,
+        ),
+    ]
+    plan = _relaxed("Please quote me Section 5 in full.", parents)
+
+    result = await navigate_locator_plan(
+        plan,
+        organization_id="org-1",
+        bot_id="bot-1",
+        context_budget_chars=10_000,
+        fetch_page_fn=_page_fetcher(parents),
+    )
+
+    assert result.status is StructuralNavigationStatus.SUFFICIENT
+    assert [parent.id for parent in result.parent_chunks] == ["policy-5-heading"]
+    assert result.groups[0].boundary_proven is True
+    assert result.groups[0].boundary_reason == "unrelated_heading_follows"
+
+
+@pytest.mark.asyncio
+async def test_kind_relaxed_recovery_rejects_a_gapped_boundary_peek() -> None:
+    """A later heading cannot prove the missing adjacent chunk is harmless."""
+
+    parents = [
+        _parent("policy-5-heading", "5. Refund Policy", chunk_index=30),
+        _parent("termination-6", "6. Termination", chunk_index=32),
+    ]
+    result = await navigate_locator_plan(
+        _relaxed("Please quote me Section 5 in full.", parents),
+        organization_id="org-1",
+        bot_id="bot-1",
+        context_budget_chars=10_000,
+        fetch_page_fn=_page_fetcher(parents),
+    )
+
+    assert result.status is StructuralNavigationStatus.NON_CONTIGUOUS
+    assert result.parent_chunks == ()
+
+
+@pytest.mark.asyncio
+async def test_kind_relaxed_recovery_propagates_peek_active_run_failure() -> None:
+    """A failed boundary proof must preserve the active-run failure reason."""
+
+    parent = _parent("policy-5-heading", "5. Refund Policy", chunk_index=30)
+    plan = _relaxed("Please quote me Section 5 in full.", [parent])
+
+    async def fetch_page(*, start_chunk_index, **_kwargs):
+        if start_chunk_index == 30:
+            return ActiveParentPage(parents=(parent,), reached_document_end=False)
+        return ActiveParentPage(status="active_run_mismatch")
+
+    result = await navigate_locator_plan(
+        plan,
+        organization_id="org-1",
+        bot_id="bot-1",
+        context_budget_chars=10_000,
+        fetch_page_fn=fetch_page,
+    )
+
+    assert result.status is StructuralNavigationStatus.ACTIVE_RUN_MISMATCH
+    assert result.parent_chunks == ()
+
+
+@pytest.mark.asyncio
+async def test_kind_relaxed_recovery_never_fabricates_absent_ordinal() -> None:
+    """Control: genuinely absent ordinal still fails closed, no fabrication."""
+
+    parents = [_parent("unrelated", "9. Warranty Terms", chunk_index=5)]
+    plan = _relaxed("Please quote me Section 5 in full.", parents)
+    fetch_page = AsyncMock()
+
+    result = await navigate_locator_plan(
+        plan,
+        organization_id="org-1",
+        bot_id="bot-1",
+        context_budget_chars=10_000,
+        fetch_page_fn=fetch_page,
+    )
+
+    assert result.status is StructuralNavigationStatus.NOT_FOUND
+    assert result.parent_chunks == ()
+    fetch_page.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_kind_relaxed_recovery_stays_ambiguous_for_duplicate_ordinal() -> None:
+    """Control (wrong-section risk): relaxation matches ordinal across kinds,
+    so two differently-classified headings sharing ordinal 5 must stay
+    AMBIGUOUS rather than an arbitrary pick. (Note: two anchors of the *same*
+    kind and ordinal are a distinct, separately-worth-flagging behavior --
+    they collapse into one "continuation" anchor by ordinal alone, without
+    comparing titles; that is not exercised by this control.)"""
+
+    parents = [
+        _parent("policy-5", "5. Refund Policy", chunk_index=30),
+        _parent("chapter-5", "Chapter 5 Miscellaneous", chunk_index=80),
+    ]
+    plan = _relaxed("Please quote me Section 5 in full.", parents)
+    fetch_page = AsyncMock()
+
+    result = await navigate_locator_plan(
+        plan,
+        organization_id="org-1",
+        bot_id="bot-1",
+        context_budget_chars=10_000,
+        fetch_page_fn=fetch_page,
+    )
+
+    assert result.status is StructuralNavigationStatus.AMBIGUOUS
+    assert result.parent_chunks == ()
+    fetch_page.assert_not_awaited()
 
 
 @pytest.mark.asyncio

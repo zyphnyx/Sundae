@@ -26,6 +26,7 @@ from app.utils.document_structure import (
     StructuralEvidenceSlice,
     StructuralReasonCode,
     StructuralScope,
+    extract_heading_locators,
     starts_peer_or_higher_boundary,
 )
 
@@ -501,6 +502,89 @@ async def _navigate_one(
             status=StructuralNavigationStatus.HARD_CAP_REACHED,
             reason="structural_parent_cap_reached",
         )
+
+    if not needs_boundary and boundary_reason == "leaf_anchor" and not page.reached_document_end:
+        # A named/ordinal anchor has no reliable hierarchy level to bound
+        # against (see the comment at the top of this function), so its
+        # single collected window is only provably complete when nothing
+        # contiguous follows. Otherwise this would silently accept a
+        # heading captured separately from its own body -- the reachable
+        # F06 gap (see test_kind_relaxed_recovery_falsely_marks_split_heading_
+        # sufficient in test_locator_navigation.py). Prove completeness by
+        # confirming either the document actually ends here, or the very
+        # next contiguous content visibly starts some other heading (of any
+        # kind -- a natural break, even without a known hierarchy level).
+        # If neither is provable, fail closed instead of guessing.
+        boundary_confirmed = False
+        try:
+            peek = await _fetch_page(
+                anchor=anchor,
+                start_chunk_index=collected[-1].chunk_index + 1,
+                limit=1,
+                organization_id=organization_id,
+                bot_id=bot_id,
+                supabase=supabase,
+                fetch_page_fn=fetch_page_fn,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Structural navigation boundary peek failed "
+                "(document=%s, run=%s): %s",
+                anchor.document_id,
+                anchor.ingestion_run_id,
+                exc,
+            )
+            return _failed_group(
+                group_id=group_id,
+                resolution=resolution,
+                anchor=anchor,
+                status=StructuralNavigationStatus.ERROR,
+                reason="parent_page_error",
+            )
+        if peek.status != "ok":
+            return _failed_group(
+                group_id=group_id,
+                resolution=resolution,
+                anchor=anchor,
+                status=_page_failure_status(peek),
+                reason=peek.status,
+            )
+        next_parents = list(peek.parents)
+        if not next_parents:
+            boundary_confirmed = True
+            boundary_reason = "document_end"
+        elif (
+            next_parents[0].document_id != anchor.document_id
+            or next_parents[0].ingestion_run_id != anchor.ingestion_run_id
+        ):
+            return _failed_group(
+                group_id=group_id,
+                resolution=resolution,
+                anchor=anchor,
+                status=StructuralNavigationStatus.ACTIVE_RUN_MISMATCH,
+                reason="parent_identity_mismatch",
+            )
+        elif next_parents[0].chunk_index != collected[-1].chunk_index + 1:
+            return _failed_group(
+                group_id=group_id,
+                resolution=resolution,
+                anchor=anchor,
+                status=StructuralNavigationStatus.NON_CONTIGUOUS,
+                reason="chunk_index_gap",
+            )
+        else:
+            leading_text = "\n".join(next_parents[0].text.splitlines()[:4])[:500]
+            if extract_heading_locators(leading_text):
+                boundary_confirmed = True
+                boundary_reason = "unrelated_heading_follows"
+        if not boundary_confirmed:
+            return _failed_group(
+                group_id=group_id,
+                resolution=resolution,
+                anchor=anchor,
+                status=StructuralNavigationStatus.BOUNDARY_NOT_FOUND,
+                reason="named_or_ordinal_anchor_boundary_unprovable",
+            )
 
     return StructuralEvidenceGroup(
         group_id=group_id,
