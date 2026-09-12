@@ -111,6 +111,33 @@ def test_named_heading_resolves_against_actual_heading_text() -> None:
     assert [item.parent_id for item in resolved.resolutions[0].selected] == ["risk"]
 
 
+def test_duplicate_named_heading_across_documents_requires_clarification() -> None:
+    plan = build_locator_plan("ขอข้อความทั้งหมดของหัวข้อ การรับบัตร")
+    parents = [
+        _parent(
+            "visitors",
+            "# การรับบัตร\nรับได้ที่ศูนย์บริการ",
+            chunk_index=2,
+            document_id="visitor-guide",
+        ),
+        _parent(
+            "staff",
+            "# การรับบัตร\nรับได้หลังยืนยันตัวตน",
+            chunk_index=4,
+            document_id="staff-handbook",
+        ),
+    ]
+
+    resolved = resolve_locator_plan_against_parents(plan, parents)
+
+    assert resolved.status is LocatorResolutionStatus.AMBIGUOUS
+    assert resolved.resolutions[0].selected == ()
+    assert {item.parent_id for item in resolved.resolutions[0].candidates} == {
+        "visitors",
+        "staff",
+    }
+
+
 def test_ordinal_and_named_heading_conflict_requires_clarification() -> None:
     plan = build_locator_plan("ขอข้อความทั้งหมดของหัวข้อ 2 การรับแขก ในคู่มือบ้านพัก")
     parents = [
