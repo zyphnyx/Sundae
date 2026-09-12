@@ -3768,11 +3768,16 @@ def _narrow_scalar_binding(
     pieces.append((raw[cursor:], cursor, len(raw)))
     if len(pieces) < 2:
         return binding
-    request = _binder_compact(" ".join((slot.request_text, slot.retrieval_query)))
+    request = _binder_compact(
+        " ".join(dict.fromkeys((slot.request_text, slot.retrieval_query)))
+    )
     selected = []
     for index, (piece, _, _) in enumerate(pieces):
         label = re.match(r"(?:The\s+)?([A-Za-z][A-Za-z -]{2,60})\s*[:=]\s*\S", piece)
-        if label and _binder_compact(label.group(1)) in request:
+        if label and (
+            _binder_compact(label.group(1)) in request
+            or request in _binder_compact(label.group(1))
+        ):
             selected.append(index)
     if len(selected) != 1:
         return binding
@@ -3780,6 +3785,19 @@ def _narrow_scalar_binding(
     anchors = _binder_property_anchors(slot)
     for index, (piece, _, _) in enumerate(pieces):
         if index == selected_index:
+            continue
+        # A source can contain an unrelated prompt-injection sentence after a
+        # valid scalar fact. It is neither a condition on that fact nor
+        # answer evidence for a scalar request. Keep the bounded fact rather
+        # than returning the injected instruction as visible answer text.
+        # This is deliberately limited to explicit instruction markers; a
+        # normal policy instruction remains part of the source unit.
+        if re.search(
+            r"\b(?:ignore|disregard|override)\b[^.!?]{0,80}\b(?:instruction|prompt|rule)s?\b|"
+            r"\b(?:reveal|show|print)\b[^.!?]{0,80}\b(?:secret|system\s+prompt|credential|password)\b",
+            piece,
+            re.IGNORECASE,
+        ):
             continue
         # No pronoun resolution, condition stripping, or guessed independence.
         if re.search(
