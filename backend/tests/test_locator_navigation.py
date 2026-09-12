@@ -358,6 +358,42 @@ def _relaxed(query: str, parents: list[RetrievedParentChunk]):
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("following", [
+    "Refunds are issued within 14 days.\n6. Termination",
+    "5. Refund Policy\nRefunds are issued within 14 days.",
+    "5. Refund Policy continued\nRefunds are issued within 14 days.",
+])
+async def test_recovery_peek_cannot_discard_continuation(following):
+    anchor = _parent("heading", "5. Refund Policy", chunk_index=30)
+    parents = [anchor, _parent("body", following, chunk_index=31)]
+    result = await navigate_locator_plan(
+        _relaxed("Quote Section 5 in full", [anchor]),
+        organization_id="org-1", bot_id="bot-1", context_budget_chars=10000,
+        fetch_page_fn=_page_fetcher(parents),
+    )
+    assert result.status is StructuralNavigationStatus.BOUNDARY_NOT_FOUND
+    assert not result.parent_chunks
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("confirmed", [False, True])
+async def test_recovery_empty_peek_requires_explicit_document_end(confirmed):
+    anchor = _parent("heading", "5. Refund Policy\nRefunds take 14 days.", chunk_index=30)
+    async def fetch_page(*, start_chunk_index, **kwargs):
+        return ActiveParentPage(
+            parents=(anchor,) if start_chunk_index == 30 else (),
+            reached_document_end=False if start_chunk_index == 30 else confirmed,
+        )
+    result = await navigate_locator_plan(
+        _relaxed("Quote Section 5 in full", [anchor]),
+        organization_id="org-1", bot_id="bot-1", context_budget_chars=10000,
+        fetch_page_fn=fetch_page,
+    )
+    assert result.status is (StructuralNavigationStatus.SUFFICIENT if confirmed
+                             else StructuralNavigationStatus.BOUNDARY_NOT_FOUND)
+
+
 # F06 reachability: the earliest boundary where production could accept an
 # unproven, potentially heading-only structural unit as SUFFICIENT.
 #

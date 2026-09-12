@@ -26,7 +26,8 @@ from app.utils.document_structure import (
     StructuralEvidenceSlice,
     StructuralReasonCode,
     StructuralScope,
-    extract_heading_locators,
+    extract_structural_anchors,
+    normalized_heading_key,
     starts_peer_or_higher_boundary,
 )
 
@@ -509,8 +510,7 @@ async def _navigate_one(
         # single collected window is only provably complete when nothing
         # contiguous follows. Otherwise this would silently accept a
         # heading captured separately from its own body -- the reachable
-        # F06 gap (see test_kind_relaxed_recovery_falsely_marks_split_heading_
-        # sufficient in test_locator_navigation.py). Prove completeness by
+        # F06 gap. Prove completeness by
         # confirming either the document actually ends here, or the very
         # next contiguous content visibly starts some other heading (of any
         # kind -- a natural break, even without a known hierarchy level).
@@ -551,8 +551,9 @@ async def _navigate_one(
             )
         next_parents = list(peek.parents)
         if not next_parents:
-            boundary_confirmed = True
-            boundary_reason = "document_end"
+            boundary_confirmed = peek.reached_document_end
+            if boundary_confirmed:
+                boundary_reason = "document_end"
         elif (
             next_parents[0].document_id != anchor.document_id
             or next_parents[0].ingestion_run_id != anchor.ingestion_run_id
@@ -573,10 +574,26 @@ async def _navigate_one(
                 reason="chunk_index_gap",
             )
         else:
-            leading_text = "\n".join(next_parents[0].text.splitlines()[:4])[:500]
-            if extract_heading_locators(leading_text):
-                boundary_confirmed = True
-                boundary_reason = "unrelated_heading_follows"
+            leading_line = next(
+                (line.strip() for line in next_parents[0].text.splitlines() if line.strip()),
+                "",
+            )
+            headings = extract_structural_anchors(
+                leading_line, document_id=anchor.document_id,
+                ingestion_run_id=anchor.ingestion_run_id,
+                parent_id=next_parents[0].id, chunk_index=next_parents[0].chunk_index,
+            )
+            if len(headings) == 1:
+                heading = headings[0]
+                old_title = normalized_heading_key(anchor.title)
+                new_title = normalized_heading_key(heading.title)
+                repeated_ordinal = bool(anchor.ordinal and heading.ordinal == anchor.ordinal)
+                repeated_title = bool(old_title and new_title and (
+                    old_title.startswith(new_title) or new_title.startswith(old_title)
+                ))
+                if new_title and not repeated_ordinal and not repeated_title:
+                    boundary_confirmed = True
+                    boundary_reason = "unrelated_heading_follows"
         if not boundary_confirmed:
             return _failed_group(
                 group_id=group_id,
