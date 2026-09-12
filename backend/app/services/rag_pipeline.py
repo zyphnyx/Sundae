@@ -3810,35 +3810,65 @@ def _narrow_scalar_binding(
 
 
 def _inline_collection_slot_bindings(parent: RetrievedParentChunk, slot: Any) -> tuple[SlotEvidenceBinding, ...]:
-    """Bind noun-list members to exact spans under one explicit collection label."""
+    """Bind exact members under one counted or uncounted collection label."""
     labels = [c.value for c in slot.source_constraints if c.kind == "scope.collection"]
     count = _binding_expected_count(slot)
-    if len(labels) != 1 or count is None or slot.property != "name":
+    if len(labels) != 1 or slot.property != "name":
         return ()
+
+    def label_matches(value: str) -> bool:
+        actual = _binder_compact(value)
+        expected = _binder_compact(labels[0])
+        if actual == expected:
+            return True
+        # Required document(s) and item(s) are the same source label for this
+        # narrow collection contract; no other stemming or synonym expansion
+        # is allowed at this boundary.
+        return actual.rstrip("s") == expected.rstrip("s")
+
     lines = []
     for match in re.finditer(r"[^\r\n]+", parent.text):
         label, sep, body = match.group().partition(":")
-        if sep and _binder_compact(label) == _binder_compact(labels[0]):
+        if sep and label_matches(label):
             lines.append((match, label, body))
     if len(lines) != 1:
         return ()
     match, label, body = lines[0]
-    if re.search(r"\b(?:if|unless|except|when|without|not|only|or|including|such|must|may)\b|[();]|,\s*,|^\s*,|,\s*$", body, re.IGNORECASE):
-        return ()
-    values = []
-    body_start = match.start() + len(label) + 1
-    for item in re.finditer(r"[^,]+", body):
-        value = item.group().strip().rstrip(".").strip()
-        value = re.sub(r"^and\s+", "", value, flags=re.IGNORECASE)
-        if not re.fullmatch(r"[A-Za-z][A-Za-z -]{0,80}", value) or re.search(r"\band\b", value, re.IGNORECASE):
+    values: list[tuple[str, int, int]] = []
+    scope_text = match.group()
+    if body.strip():
+        if re.search(r"\b(?:if|unless|except|when|without|not|only|or|including|such|must|may)\b|[()]|,\s*,|^\s*,|[;,]\s*$", body, re.IGNORECASE):
             return ()
-        start = body_start + item.start() + item.group().find(value)
-        values.append((value, start, start + len(value)))
-    if len(values) != count or len({_binder_compact(v) for v, _, _ in values}) != count:
+        body_start = match.start() + len(label) + 1
+        for item in re.finditer(r"[^,;]+", body):
+            value = item.group().strip().rstrip(".").strip()
+            value = re.sub(r"^and\s+", "", value, flags=re.IGNORECASE)
+            start = body_start + item.start() + item.group().find(value)
+            values.append((value, start, start + len(value)))
+    else:
+        cursor = match.end()
+        bullet_pattern = re.compile(r"\s*[-*•]\s+(?P<value>[^\r\n]+)")
+        for following in re.finditer(r"[^\r\n]+", parent.text[cursor:]):
+            line = following.group()
+            bullet = bullet_pattern.fullmatch(line)
+            if bullet is None:
+                break
+            value = bullet.group("value").strip().rstrip(".").strip()
+            start = cursor + following.start() + bullet.start("value")
+            values.append((value, start, start + len(value)))
+            scope_text += "\n" + line
+    if not values or any(
+        not re.fullmatch(r"[A-Za-z][A-Za-z -]{0,80}", value)
+        or re.search(r"\band\b", value, re.IGNORECASE)
+        for value, _, _ in values
+    ):
+        return ()
+    unique_values = {_binder_compact(value) for value, _, _ in values}
+    if len(unique_values) != len(values) or (count is not None and len(values) != count):
         return ()
     return tuple(_binding_for_parent_span(
         parent, slot, value, start, end, source_unit_id=f"{parent.id}:span:{start}:{end}",
-        binding_kind="validated_inline_collection_item", scope_text=match.group(),
+        binding_kind="validated_inline_collection_item", scope_text=scope_text,
     ) for value, start, end in values)
 
 

@@ -83,6 +83,58 @@ def test_exact_collection_does_not_choose_between_conflicting_complete_sources()
     assert row["passed"], row["errors"]
 
 
+@pytest.mark.parametrize("query,source,items", [
+    (
+        "List all required inspection items.",
+        "Required inspection items: camera; tripod; torch.",
+        ["camera", "tripod", "torch"],
+    ),
+    (
+        "Which documents must I bring? Please list every required document.",
+        "Required documents:\n- completed application form\n- proof of address\n- one portrait photo\n- signed studio agreement\nOptional: portfolio",
+        [
+            "completed application form",
+            "proof of address",
+            "one portrait photo",
+            "signed studio agreement",
+        ],
+    ),
+])
+def test_uncounted_required_collection_is_complete_and_excludes_optional_items(
+    query, source, items
+):
+    row = evaluate({
+        "id": "control",
+        "family": "exhaustive",
+        "query": query,
+        "sources": [source],
+        "candidate": ", ".join(items) + " [1]",
+        "expected": {"mode": "answer", "contains": items},
+    })
+
+    assert row["passed"], row["errors"]
+    plan = build_query_plan(query).evidence_slot_plan
+    assert plan.expected_result_count is None
+    assert any(c.kind == "scope.collection" for c in plan.required_slots[0].source_constraints)
+
+
+@pytest.mark.parametrize("source", [
+    "Required inspection items: camera; tripod; camera.",
+    "Required inspection items: camera; tripod; torch unless restricted.",
+])
+def test_uncounted_required_collection_fails_closed_on_duplicates_or_qualifiers(source):
+    row = evaluate({
+        "id": "control",
+        "family": "exhaustive",
+        "query": "List all required inspection items.",
+        "sources": [source],
+        "candidate": "camera, tripod, torch [1]",
+        "expected": {"mode": "abstain"},
+    })
+
+    assert row["passed"], row["errors"]
+
+
 def test_named_heading_cannot_borrow_title_from_another_line():
     from app.services.rag_pipeline import _binder_locator_proof
     from dataclasses import replace
