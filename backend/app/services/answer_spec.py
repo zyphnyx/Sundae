@@ -138,19 +138,45 @@ def is_literal_answer_spec(spec: AnswerSpecification | None) -> bool:
     return spec is not None and spec.operation.casefold() in LITERAL_ANSWER_OPERATIONS
 
 
+_NAMED_COLLECTION_COMMAND_RE = re.compile(
+    r"\b(?:list|name|enumerate|show)\s+(?:all|every|the\s+complete)\s+"
+    r"(?:(?P<count>[1-9][0-9]?|one|two|three|four|five|six|seven|eight)\s+"
+    r"(?P<counted_label>[A-Za-z][A-Za-z -]{1,100}?\s+items?)"
+    r"|(?P<label>(?:required|mandatory)\s+(?:[A-Za-z][A-Za-z -]{0,60}?\s+)?"
+    r"(?:items?|documents?)))\b", re.IGNORECASE,
+)
+
+
+def supported_named_collection_request(query_text: str) -> bool:
+    """The bounded shortcut must account for the entire original request."""
+    matches = list(_NAMED_COLLECTION_COMMAND_RE.finditer(query_text))
+    if len(matches) != 1:
+        return False
+    match = matches[0]
+    prefix, suffix = query_text[:match.start()].strip(), query_text[match.end():].strip()
+    label = match.group("counted_label") or match.group("label")
+    return bool(
+        re.fullmatch(
+            r"(?:(?:which documents must I bring\?\s*)?"
+            r"(?:(?:could|can|would) you\s*)?(?:please\s*)?)", prefix, re.IGNORECASE,
+        )
+        and re.fullmatch(r"[,.!?]*\s*(?:please)?[.!?]*", suffix, re.IGNORECASE)
+        and not re.search(
+            r"\b(?:and|or|with|without|from|in|of|before|after|except|excluding|only|if|unless|for)\b",
+            label, re.IGNORECASE,
+        )
+    )
+
+
 def explicit_named_collection(query_text: str) -> tuple[int | None, str] | None:
     """Recognize a named exhaustive collection without inventing its size."""
-    match = re.fullmatch(
-        r"(?:list|name|enumerate|show)\s+all\s+"
-        r"(?P<count>[1-9][0-9]?|one|two|three|four|five|six|seven|eight)\s+"
-        r"(?P<label>[A-Za-z][A-Za-z -]{1,100}\s+items)\s*[?.!]?",
-        query_text.strip(), re.IGNORECASE,
-    )
-    if match and not re.search(
-        r"\b(?:and|or|with|without|from|in|of|before|after)\b",
-        match.group("label"),
-        re.IGNORECASE,
-    ):
+    # Detection deliberately retains unsupported tails. Binding and canonical
+    # acceptance use the whole-request guard; generic fallback must not erase
+    # an exclusion just because this shortcut cannot implement it.
+    match = _NAMED_COLLECTION_COMMAND_RE.search(query_text)
+    if match is None:
+        return None
+    if match.group("count"):
         count = match.group("count").casefold()
         words = {
             word: number
@@ -159,22 +185,8 @@ def explicit_named_collection(query_text: str) -> tuple[int | None, str] | None:
                 1,
             )
         }
-        return (int(count) if count.isdigit() else words[count], match.group("label").strip())
-
-    # An uncounted exhaustive request is still bounded when it explicitly
-    # names Required/Mandatory documents or items. Do not promote generic
-    # "list all" requests: without a source-owned collection label they have
-    # no safe stopping boundary.
-    uncounted = re.search(
-        r"\b(?:list|name|enumerate|show)\s+(?:all|every|the\s+complete)\s+"
-        r"(?P<label>(?:required|mandatory)\s+(?:[A-Za-z][A-Za-z -]{0,60}?\s+)?"
-        r"(?:items?|documents?))\b",
-        query_text,
-        re.IGNORECASE,
-    )
-    if uncounted is None:
-        return None
-    return (None, " ".join(uncounted.group("label").split()))
+        return (int(count) if count.isdigit() else words[count], match.group("counted_label").strip())
+    return (None, " ".join(match.group("label").split()))
 
 
 def source_scope_ranges(query_text: str) -> tuple[tuple[int, int], ...]:

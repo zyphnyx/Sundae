@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Iterable, Mapping, Sequence
 
-from app.services.answer_spec import AnswerSpecification, AnswerShape, source_scope_ranges, explicit_named_collection
+from app.services.answer_spec import AnswerSpecification, AnswerShape, source_scope_ranges, explicit_named_collection, supported_named_collection_request
 from app.utils.document_structure import LocatorPlan
 from app.utils.query_intent import ComparisonPlan, QueryClassification
 from app.utils.text_normalization import (
@@ -2328,6 +2328,15 @@ def _scalar_topic_scope(query_text: str) -> str | None:
     return topic
 
 
+def collection_request_supported(slot: Any) -> bool:
+    """Use captured query ownership, not a field label or inferred scope."""
+    constraints = tuple(getattr(slot, "source_constraints", ()) or ())
+    if not any(c.kind == "scope.collection" for c in constraints):
+        return True
+    requests = [c.value for c in constraints if c.kind == "collection.request"]
+    return len(requests) == 1 and supported_named_collection_request(requests[0])
+
+
 def _source_constraints(
     query_text: str,
     answer_spec: AnswerSpecification,
@@ -2337,6 +2346,7 @@ def _source_constraints(
         if key == "collection":
             # The full explicit label is source ownership, including "items".
             constraints.append(SourceConstraint(kind="scope.collection", request_text=value, value=value))
+            constraints.append(SourceConstraint(kind="collection.request", request_text=query_text, value=query_text))
             continue
         bounded_value = _clean_bounded_subject(value)
         if bounded_value and not re.search(

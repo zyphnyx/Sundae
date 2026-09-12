@@ -14,6 +14,7 @@ from app.core.config import get_settings
 from app.services.ai_models import get_embedding_service, get_reranker_service
 from app.services.evidence_slots import (
     EvidenceSlotPlan,
+    collection_request_supported,
     SlotAcquisitionTrace,
     SlotEvidenceBinding,
     SlotEvidenceState,
@@ -3835,6 +3836,8 @@ def _narrow_scalar_binding(
 
 def _inline_collection_slot_bindings(parent: RetrievedParentChunk, slot: Any) -> tuple[SlotEvidenceBinding, ...]:
     """Bind exact members under one counted or uncounted collection label."""
+    if not collection_request_supported(slot):
+        return ()
     labels = [c.value for c in slot.source_constraints if c.kind == "scope.collection"]
     count = _binding_expected_count(slot)
     if len(labels) != 1 or slot.property != "name":

@@ -59,6 +59,7 @@ from app.services.evidence_slots import (
     ClaimSupportState,
     EvidenceEdge,
     EvidenceSlotPlan,
+    collection_request_supported,
     RepairTrace,
     build_evidence_slot_plan,
     SlotEvidenceBinding,
@@ -6840,6 +6841,9 @@ def _binding_satisfies_slot_invariants(
     analysis, while concrete values are enforced here.
     """
 
+    if not collection_request_supported(slot):
+        return False
+
     # Keep row/record identity separate from the enclosing collection scope.
     # The latter may prove a qualifier such as ``staff`` or a document
     # condition, but it must never be allowed to satisfy an entity/identifier
@@ -8655,6 +8659,16 @@ def finalize_grounded_answer_detailed(
             resolved_spec,
             build_locator_plan(canonical_query_text),
         )
+    if resolved_slot_plan is not None and any(
+        not collection_request_supported(slot)
+        for slot in resolved_slot_plan.required_slots
+    ):
+        reason = "unsupported_collection_request"
+        return GroundedAnswerFinalization(
+            None, GroundedAnswerStrategy.INSUFFICIENT_EVIDENCE, reason,
+            failed_answer_acceptance(reason),
+        )
+
     # An externally supplied source-owned draft is the safe fallback, not an
     # instruction to replace valid model prose.  First attempt to materialize
     # the bounded model answer against the same authoritative bindings.  The
