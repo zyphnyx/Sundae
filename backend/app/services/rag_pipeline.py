@@ -3768,17 +3768,23 @@ def _narrow_scalar_binding(
     pieces.append((raw[cursor:], cursor, len(raw)))
     if len(pieces) < 2:
         return binding
-    request = _binder_compact(
-        " ".join(dict.fromkeys((slot.request_text, slot.retrieval_query)))
+    request_surface = " ".join(
+        dict.fromkeys((slot.request_text, slot.retrieval_query))
     )
+    request = _binder_compact(request_surface)
+    request_words = set(re.findall(r"[A-Za-z]{3,}", request_surface.casefold()))
     selected = []
     for index, (piece, _, _) in enumerate(pieces):
         label = re.match(r"(?:The\s+)?([A-Za-z][A-Za-z -]{2,60})\s*[:=]\s*\S", piece)
-        if label and (
-            _binder_compact(label.group(1)) in request
-            or request in _binder_compact(label.group(1))
-        ):
-            selected.append(index)
+        if label:
+            label_key = _binder_compact(label.group(1))
+            label_words = set(re.findall(r"[A-Za-z]{3,}", label.group(1).casefold()))
+            if (
+                label_key in request
+                or request in label_key
+                or len(label_words & request_words) >= 2
+            ):
+                selected.append(index)
     if len(selected) != 1:
         return binding
     selected_index = selected[0]
