@@ -220,3 +220,38 @@ Verification:
 - Frozen replay (`backend/scripts/audit_answer_refactor.py`) was not run: it requires a `--captures` file holding the 36 frozen cases, which this checkout does not have (raw captures are explicitly local-only per this handoff's baseline section). It would not have exercised this fix regardless -- it replays `finalize_generated_answer` against an already-navigated frozen `PlannedRetrieval` and never re-invokes `plan_and_retrieve` or `navigate_locator_plan`. Frozen replay is not relevant to a navigation-layer change; noting its absence explicitly rather than silently skipping it.
 
 Qualification: this closes the one gap that was actually traced and reproduced through real code for `ordinal`/`named` anchors reached via kind-relaxation recovery. It does not claim the harness's original "Section 1 / Section 2" scenario was ever a live defect (it was not reachable as described), and it does not address the separate, unverified continuation-merging finding above. Independent acceptance evaluation (Stage 3 in the roadmap) still has not run; this stage is offline verification of one specific, previously-open reachability question.
+
+## Ninth stage: live LINE delivery and answer-quality check
+
+Executed 2026-09-12 against the real SUNDAE LINE channel after explicitly selecting the `HR` document context. This is a small diagnostic live check, not a benchmark, representative sample, or production-readiness score. No production code, configuration, database record, or Git remote was changed during the check.
+
+Transport and delivery evidence:
+
+- Local backend health endpoint, public ngrok health endpoint, and frontend each returned HTTP 200 before testing.
+- LINE delivered the selection prompt, accepted the `HR` context selection, displayed the interim processing response, and delivered final replies with source citations and `HR DOC.pdf` attachments.
+- End-to-end final response time for the completed cases was roughly 50--90 seconds. This is observed latency on this machine and tunnel only; it is not an operating limit or load-test result.
+
+Observed answer cases:
+
+| Case | Observed outcome | Qualification |
+| --- | --- | --- |
+| Starting annual leave allowance | Answered 6--15 days depending on tenure, with citation/document attachment | Pass |
+| Paid personal leave allowance | Answered 3--6 days per year, with citations | Pass |
+| Notice period for resignation | Answered at least 30 days, with citations | Pass |
+| "What does this HR document cover?" | Returned "no information found" despite answering several HR-policy facts from the same document | Fail: broad summary/retrieval coverage |
+| "What time does the office open?" | Returned an unrelated resignation/offboarding passage with citations | Fail: unsupported-question guard/relevance |
+| Follow-up: "What about starting annual leave?" | Returned "no information found" despite an immediately preceding supported annual-leave answer | Fail: follow-up/history resolution |
+
+Next implementation gate: turn each of the three observed failures into a minimal, source-controlled regression before changing behavior. Diagnose broad-document intent/routing, reject unsupported semantic matches before generation, and trace the history handoff/classification path for explicit-topic follow-ups. Then run the relevant offline suites and repeat the same real LINE cases. Do not represent the channel as pilot-ready until those failures are corrected and rechecked live.
+
+### Worklog for 2026-09-12
+
+Completed today, after taking over the existing answer-pipeline work:
+
+- Pulled together the existing correctness work into local commits only (no GitHub push): fail-closed kind-relaxed quotation navigation, literal quotation routing, ambiguous-heading handling, collection completeness, Thai definition/relative-follow-up/scalar-fact coverage, source-instruction exclusion, and accompanying regression tests.
+- Added and ran several small offline acceptance/holdout fixture sets. They exposed defects first and were retained as regression cases after bounded corrections; they are not independent quality scores once used this way.
+- Ran the targeted offline regression suite after the latest corrections: 147 passed. Earlier broader suite results and their qualification remain recorded in the stages above; overlapping test counts must not be added together.
+- Prepared the local runtime for live checking: backend, ngrok public tunnel, and frontend each returned HTTP 200. Generated server/test artifacts remain under ignored `backend/artifacts/`; none were staged or published.
+- Performed the first real LINE check in the HR document context. Confirmed selection routing, webhook delivery, interim status message, final answer delivery, citations, and HR document attachments.
+- Recorded six answer-quality observations from the real LINE conversation: three direct factual questions passed; broad document summary, unsupported office-hours question, and an explicit-topic follow-up failed. See the live-check table above for exact outcomes.
+- Updated this handoff with the live evidence, the remaining quality gate, and the next ordered work. No code/config/database change, Git push, or modification to the user-owned `manual/` work occurred during the live test/documentation update.
