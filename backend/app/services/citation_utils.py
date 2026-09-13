@@ -60,6 +60,7 @@ from app.services.evidence_slots import (
     EvidenceEdge,
     EvidenceSlotPlan,
     collection_request_supported,
+    collection_source_spans,
     RepairTrace,
     build_evidence_slot_plan,
     SlotEvidenceBinding,
@@ -6843,6 +6844,10 @@ def _binding_satisfies_slot_invariants(
 
     if not collection_request_supported(slot):
         return False
+    if any(c.kind == "scope.collection" for c in getattr(slot, "source_constraints", ())):
+        spans = collection_source_spans(slot, source_context_text or "")
+        if (binding.raw_surface, binding.start_offset, binding.end_offset) not in spans:
+            return False
 
     # Keep row/record identity separate from the enclosing collection scope.
     # The latter may prove a qualifier such as ``staff`` or a document
@@ -8613,6 +8618,35 @@ def _scope_projection_from_claim_state(
     )
 
 
+def _collection_sources_complete(
+    slot_plan: EvidenceSlotPlan, source_metadata: Sequence[Any] | None,
+) -> bool:
+    """Recheck every member against actual source text, not claimed scope."""
+    captured = _source_slot_bindings(source_metadata, slot_plan)
+    for slot in slot_plan.required_slots:
+        if not any(c.kind == "scope.collection" for c in slot.source_constraints):
+            continue
+        by_source: dict[int, list[SlotEvidenceBinding]] = {}
+        for index, binding in captured:
+            if binding.slot_id == slot.slot_id:
+                by_source.setdefault(index, []).append(binding)
+        if not by_source:
+            return False
+        member_sets = set()
+        for index, bindings in by_source.items():
+            if source_metadata is None or not 1 <= index <= len(source_metadata):
+                return False
+            text = _source_metadata_text(source_metadata[index - 1]) or ""
+            spans = collection_source_spans(slot, text)
+            actual = {(b.raw_surface, b.start_offset, b.end_offset) for b in bindings}
+            if not spans or actual != set(spans):
+                return False
+            member_sets.add(frozenset(value.casefold() for value, _, _ in spans))
+        if len(member_sets) != 1:
+            return False
+    return True
+
+
 def finalize_grounded_answer_detailed(
     text: str,
     source_texts: List[str],
@@ -8668,6 +8702,28 @@ def finalize_grounded_answer_detailed(
             None, GroundedAnswerStrategy.INSUFFICIENT_EVIDENCE, reason,
             failed_answer_acceptance(reason),
         )
+
+    if resolved_slot_plan is not None and any(
+        any(c.kind == "scope.collection" for c in slot.source_constraints)
+        for slot in resolved_slot_plan.required_slots
+    ):
+        collection_draft = None
+        if _collection_sources_complete(resolved_slot_plan, source_metadata):
+            collection_draft = build_slot_owned_canonical_draft(
+                query_text=canonical_query_text, source_texts=source_texts,
+                slot_plan=resolved_slot_plan, source_metadata=source_metadata,
+                answer_spec=resolved_spec,
+            )
+        if collection_draft is None:
+            reason = "incomplete_collection_source"
+            return GroundedAnswerFinalization(
+                None, GroundedAnswerStrategy.INSUFFICIENT_EVIDENCE, reason,
+                failed_answer_acceptance(reason),
+            )
+        # This literal exhaustive contract renders the complete proven set.
+        # Neither partial model wording nor a supplied draft may drop members.
+        canonical_draft = collection_draft
+        text = collection_draft.rendered_answer
 
     # An externally supplied source-owned draft is the safe fallback, not an
     # instruction to replace valid model prose.  First attempt to materialize

@@ -1,5 +1,7 @@
 # Answer pipeline refactor: implementation handoff
 
+> Latest checkpoint (2026-09-13): the three defects reproduced after the Sawasdichai merge are corrected within the agreed conservative scope. See `docs/architecture/three-boundary-fixes.md` for implementation, 459-test verification, unchanged diagnostic/frozen replay results, limitations, and rollback. Earlier F06-closure claims below are historical; the later review and correction record take precedence.
+
 Internal Codex record, 2026-09-09. Planning ownership and the outer canonical finalizer cleanup are complete. Deeper canonical representation review and channel consolidation remain pending.
 
 ## Preserved baseline and rollback

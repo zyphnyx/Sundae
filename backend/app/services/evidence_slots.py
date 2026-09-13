@@ -2337,6 +2337,74 @@ def collection_request_supported(slot: Any) -> bool:
     return len(requests) == 1 and supported_named_collection_request(requests[0])
 
 
+def collection_source_spans(slot: Any, text: str) -> tuple[tuple[str, int, int], ...]:
+    """Prove one complete labeled collection using exact original offsets.
+
+    Shared by acquisition and acceptance; replaces the permissive bullet-prefix
+    parser. Parent end is not a closure for an uncounted bullet collection.
+    """
+    if not collection_request_supported(slot) or slot.property != "name":
+        return ()
+    labels = [c.value for c in slot.source_constraints if c.kind == "scope.collection"]
+    requests = [c.value for c in slot.source_constraints if c.kind == "collection.request"]
+    if len(labels) != 1 or len(requests) != 1:
+        return ()
+    recognized = explicit_named_collection(requests[0])
+    if recognized is None:
+        return ()
+    count = recognized[0]
+    def label_key(value: str) -> str:
+        return re.sub(r"[^a-z0-9]+", "", value.casefold()).rstrip("s")
+    lines = list(re.finditer(r"[^\r\n]+", text))
+    matches = [(i, line) for i, line in enumerate(lines)
+               if ":" in line.group() and label_key(line.group().partition(":")[0]) == label_key(labels[0])]
+    if len(matches) != 1:
+        return ()
+    index, line = matches[0]
+    label, _, body = line.group().partition(":")
+    following = [m for m in lines[index + 1:] if m.group().strip()]
+    # Only a separately labeled optional collection closes this bounded
+    # required/mandatory list. Notes and arbitrary prose are not boundaries.
+    closing = re.compile(r"\s*optional(?:\s+(?:[A-Za-z -]+\s+)?(?:items?|documents?))?\s*:", re.I)
+    forbidden = re.compile(r"\b(?:if|unless|except|when|without|not|only|or|including|such|must|may|and)\b", re.I)
+    values: list[tuple[str, int, int]] = []
+    if body.strip():
+        if count is None and not body.rstrip().endswith("."):
+            return ()
+        if following and not closing.match(following[0].group()):
+            return ()
+        if re.search(r"[()]|[,;]\s*[,;]|^\s*[,;]|[,;]\s*\.?\s*$", body):
+            return ()
+        for item in re.finditer(r"[^,;]+", body):
+            raw = item.group()
+            value = raw.strip().removesuffix(".").strip()
+            value = re.sub(r"^and\s+", "", value, flags=re.I)
+            start = line.start() + len(label) + 1 + item.start() + raw.find(value)
+            values.append((value, start, start + len(value)))
+    else:
+        closed = False
+        for item in following:
+            if closing.match(item.group()):
+                closed = True
+                break
+            bullet = re.fullmatch(r"\s*[-*•]\s+(?P<value>\S[^\r\n]*)", item.group())
+            if bullet is None:
+                return ()
+            value = bullet.group("value").strip().removesuffix(".").strip()
+            start = item.start() + bullet.start("value")
+            values.append((value, start, start + len(value)))
+        if count is None and not closed:
+            return ()
+    if not values or any(not re.fullmatch(r"[A-Za-z][A-Za-z -]{0,80}", v)
+                         or forbidden.search(v) for v, _, _ in values):
+        return ()
+    if len({label_key(v) for v, _, _ in values}) != len(values):
+        return ()
+    if count is not None and len(values) != count:
+        return ()
+    return tuple(values)
+
+
 def _source_constraints(
     query_text: str,
     answer_spec: AnswerSpecification,
