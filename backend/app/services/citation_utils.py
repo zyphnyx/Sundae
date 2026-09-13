@@ -29,6 +29,7 @@ from app.services.answer_acceptance import (
     AnswerAcceptanceStatus,
     SourceQuality,
     assess_answer_acceptance,
+    assess_query_satisfaction,
     assess_source_quality,
     direct_answer_relevance_score,
     extract_query_focus_phrases,
@@ -6905,6 +6906,15 @@ def _binding_satisfies_slot_invariants(
         if kind != "scope.topic":
             continue
         expected = str(getattr(constraint, "value", "") or "").strip()
+        if (
+            str(getattr(slot, "obligation_kind", "") or "").casefold() == "scalar"
+            and expected
+            and not assess_query_satisfaction(
+                expected, locator_surface, intent=None, answer_spec=None,
+                grounded=True, scope_covered=True, answer_coherent=True,
+            )
+        ):
+            return False
         hard_terms = {
             _compact_claim_text(term)
             for term in (

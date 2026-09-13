@@ -12,6 +12,7 @@ from typing import Any, List, Sequence
 
 from app.core.config import get_settings
 from app.services.ai_models import get_embedding_service, get_reranker_service
+from app.services.answer_acceptance import assess_query_satisfaction
 from app.services.evidence_slots import (
     EvidenceSlotPlan,
     collection_source_spans,
@@ -1321,6 +1322,14 @@ def _binder_span_has_explicit_proof(
             )
             or local_context_proven
         )
+        if obligation_kind == "scalar" and requested_topic:
+            # Scalar ownership uses the existing relevance decision, not the
+            # looser fragment overlap intended for structural acquisition.
+            local_topic_proven = assess_query_satisfaction(
+                requested_topic, local_topic_surface, intent=None,
+                answer_spec=None, grounded=True, scope_covered=True,
+                answer_coherent=True,
+            )
         if obligation_kind == "summary_collection":
             # A named explanation topic must survive as a whole. A shared
             # generic word (e.g. "Next Step") cannot transfer ownership
