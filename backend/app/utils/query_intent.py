@@ -1048,6 +1048,10 @@ def extract_named_document_subject(text: str) -> str | None:
     if match is None:
         return None
     subject = " ".join(match.group("subject").split()).strip(" .,:;!?()")
+    # A separately written demonstrative describes the selected document; it
+    # is not part of its title. Preserve attached title characters rather
+    # than stripping arbitrary Thai suffixes from document names.
+    subject = re.sub(r"\s+(?:นี้|ดังกล่าว)$", "", subject).strip()
     if not subject or subject.casefold() in {"นี้", "ดังกล่าว"}:
         return None
     return subject
