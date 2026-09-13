@@ -3,6 +3,34 @@ from scripts.evaluate_fresh_answer_boundaries import evaluate
 import pytest
 
 
+def test_thai_explicit_topic_particles_do_not_hide_source_owned_answer():
+    result = evaluate(dict(id="thai-particle-development", family="context",
+        query="แล้วระยะเวลารับประกันล่ะ",
+        previous_query="มีค่าจัดส่งเท่าไหร่",
+        sources=["ระยะเวลารับประกัน: 9 เดือน ยกเว้นความเสียหายจากน้ำ"],
+        candidate="ระยะเวลารับประกัน: 9 เดือน ยกเว้นความเสียหายจากน้ำ [1]",
+        expected={"mode":"answer","contains":["9", "ยกเว้นความเสียหายจากน้ำ"]}))
+    assert result["passed"], result["errors"]
+
+
+def test_explicit_leave_topic_with_synthetic_source_and_unrelated_history():
+    result = evaluate(dict(id="leave-development", family="context",
+        query="แล้ววันพักร้อนเริ่มต้นล่ะ", previous_query="สำนักงานเปิดกี่โมง",
+        sources=["ลาพักร้อน: เริ่มต้น 8 วัน ตามอายุงาน"],
+        candidate="ลาพักร้อน: เริ่มต้น 8 วัน ตามอายุงาน [1]",
+        expected={"mode":"answer","contains":["8", "ตามอายุงาน"]}))
+    assert result["passed"], result["errors"]
+
+
+@pytest.mark.parametrize("query", ["แล้ววันพักร้อนเริ่มต้นล่ะ", "แล้วค่าเช่าอุปกรณ์ล่ะ"])
+def test_explicit_thai_topic_does_not_accept_previous_topic_source(query):
+    source = "การลาออก: ต้องแจ้งล่วงหน้า 20 วัน"
+    result = evaluate(dict(id="thai-negative-development", family="context", query=query,
+        previous_query="การลาออกต้องแจ้งล่วงหน้ากี่วัน", sources=[source],
+        candidate=source + " [1]", expected={"mode":"abstain"}))
+    assert result["passed"], result["errors"]
+
+
 def test_unrelated_source_cannot_answer_opening_time():
     source = "การแจ้งลาออก: ต้องแจ้งล่วงหน้าไม่น้อยกว่า 30 วัน โดยยื่นเป็นลายลักษณ์อักษร"
     result = evaluate(dict(id="development-only", family="relevance", query="สำนักงานเปิดกี่โมง",

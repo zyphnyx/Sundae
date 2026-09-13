@@ -309,6 +309,13 @@ def extract_query_focus_phrases(query_text: str) -> tuple[str, ...]:
     normalized = _normalize(_CITATION_RE.sub("", query_text))
     if not normalized:
         return ()
+    conversational_topic = re.fullmatch(
+        r"แล้ว\s*(?P<topic>.+?)\s*(?:ล่ะ|ละ)[?.!]*", normalized,
+    )
+    if conversational_topic is not None:
+        # Keep the current explicit topic. These discourse particles are
+        # neither source facts nor instructions to borrow the previous topic.
+        normalized = conversational_topic.group("topic").strip()
     about_match = _ENGLISH_ABOUT_QUERY_RE.match(normalized)
     if about_match is not None:
         subject = about_match.group("subject").strip()

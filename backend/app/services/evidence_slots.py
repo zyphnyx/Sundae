@@ -2283,8 +2283,14 @@ def _scalar_topic_scope(query_text: str) -> str | None:
             re.IGNORECASE,
         )
         if value_cue is None:
-            return None
-        work = normalized[: value_cue.start()]
+            explicit_topic = re.fullmatch(
+                r"แล้ว\s*(?P<topic>.+?)\s*(?:ล่ะ|ละ)", normalized,
+            )
+            if explicit_topic is None:
+                return None
+            work = explicit_topic.group("topic").strip()
+        else:
+            work = normalized[: value_cue.start()]
         work = re.sub(r"(?:ได้|คือ|เป็น|เท่ากับ)\s*$", "", work).strip()
 
     # A source noun tail is a search boundary, not part of the subject.  In
