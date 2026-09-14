@@ -14,7 +14,7 @@ from app.services.grounded_answer import finalize_generated_answer
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("channel", ["web", "stream", "legacy", "widget", "line"])
-@pytest.mark.parametrize("case", ["query_scope", "collection", "quotation"])
+@pytest.mark.parametrize("case", ["query_scope", "collection", "quotation", "unrelated_topic"])
 async def test_channels_withhold_rejected_boundary_answer(monkeypatch, channel, case):
     from app.routers import chat, widget, webhook_line
     source = "Required inspection items:\n- camera\nNote: clean items\n- tripod"
@@ -22,6 +22,9 @@ async def test_channels_withhold_rejected_boundary_answer(monkeypatch, channel, 
     if case == "query_scope":
         query = "List all required inspection items except camera."
         source = "Required inspection items: camera; tripod; torch."
+    if case == "unrelated_topic":
+        query = "สำนักงานเปิดกี่โมง"
+        source = "เวลาฝึกอบรม: 09:00 น. อุปกรณ์การฝึก: camera"
     plan = build_query_plan(query)
     nav = None
     parents = [RetrievedParentChunk(id="p", document_id="d", text=source)]
@@ -56,6 +59,13 @@ async def test_channels_withhold_rejected_boundary_answer(monkeypatch, channel, 
     for method in ("table", "insert", "update", "eq", "select", "limit"):
         getattr(db, method).return_value = db
     db.execute = AsyncMock(return_value=SimpleNamespace(data=[]))
+    def assert_persisted_rejection():
+        messages = [call.args[0] for call in db.insert.call_args_list
+                    if call.args and call.args[0].get("role") == "assistant"]
+        assert len(messages) == 1
+        assert messages[0]["content"] == expected.answer
+        assert not messages[0]["metadata"].get("sources")
+
     module = widget if channel == "widget" else webhook_line if channel == "line" else chat
     monkeypatch.setattr(module, "get_supabase", lambda: db)
     monkeypatch.setattr(module, "load_previous_user_query", AsyncMock(return_value=None))
@@ -68,6 +78,10 @@ async def test_channels_withhold_rejected_boundary_answer(monkeypatch, channel, 
         await module._process_line_message(query, "token", "user",
             {"id": "session", "organization_id": "org", "bot_id": "bot", "status": "active"}, "access")
         assert reply.await_args.args[1] == expected.answer
+        saved = [call for call in module._save_message.await_args_list
+                 if call.args[2] == "assistant"]
+        assert len(saved) == 1
+        assert saved[0].args[3] == reply.await_args.args[1]
         return
     if channel == "widget":
         monkeypatch.setattr(module, "_get_widget_bot", AsyncMock(return_value={"organization_id": "org"}))
@@ -79,12 +93,14 @@ async def test_channels_withhold_rejected_boundary_answer(monkeypatch, channel, 
     else:
         monkeypatch.setattr(chat, "verify_organization", AsyncMock())
         monkeypatch.setattr(chat, "_validate_bot", AsyncMock(return_value={"system_prompt": None}))
-        body = chat.ChatRequest(user_query=query, organization_id="org", bot_id="bot", platform_user_id="user")
+        body = chat.ChatRequest(user_query=query, organization_id="org", bot_id="bot",
+                                platform_user_id="user", session_id="session")
         if channel == "web":
             monkeypatch.setattr(chat, "generate_response", AsyncMock(return_value=raw))
             response = await chat.ask_question(body, SimpleNamespace(id="user"))
             assert response.answer == expected.answer
             assert not response.sources
+            assert_persisted_rejection()
             return
         monkeypatch.setattr(chat, "generate_response_stream", stream)
         route = chat.ask_question_stream if channel == "stream" else chat._ask_question_stream_legacy
@@ -95,3 +111,4 @@ async def test_channels_withhold_rejected_boundary_answer(monkeypatch, channel, 
     assert all("camera" not in e.get("content", "") for e in events)
     assert any(e.get("type") == "token" and e.get("content") == expected.answer for e in events)
     assert all(not e.get("sources") for e in events)
+    assert_persisted_rejection()
