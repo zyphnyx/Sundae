@@ -77,8 +77,12 @@ def _normalise_number(value: str) -> str:
         return translated
 
 
-def _is_safe_title(text: str, *, max_chars: int = _MAX_TOPIC_CHARS) -> bool:
-    if not text or not (8 <= len(text) <= max_chars):
+def _is_safe_title(
+    text: str, *, max_chars: int = _MAX_TOPIC_CHARS, explicit_heading: bool = False,
+) -> bool:
+    if not text or len(text) > max_chars:
+        return False
+    if not explicit_heading and len(text) < 8:
         return False
     if not any(character.isalpha() for character in text):
         return False
@@ -196,7 +200,9 @@ def extract_overview_topics(text: str) -> list[str]:
             or _TITLE_BULLET_RE.match(raw_line)
             or _IDENTIFIER_LED_RE.match(line)
         )
-        if explicitly_title_like and _is_safe_title(line):
+        if explicitly_title_like and _is_safe_title(
+            line, explicit_heading=bool(_MARKDOWN_HEADING_RE.match(raw_line)),
+        ):
             title_like.append(line)
 
     # A numbered outline is stronger evidence than a title-shaped bullet from
