@@ -3787,6 +3787,77 @@ def _structural_slice_slot_bindings(
 ) -> tuple[SlotEvidenceBinding, ...]:
     """Bind a proven full structural range before narrower semantic matches."""
 
+    if not (
+        parent.structurally_required
+        and parent.structural_slice_id
+        and str(getattr(slot, "obligation_kind", "") or "").casefold()
+        == "structural_locator"
+    ):
+        return ()
+
+    locators = tuple(getattr(slot, "locator_constraints", ()) or ())
+    heading_locators = extract_heading_locators(parent.text)
+    canonical_navigation_identity = bool(
+        parent.structurally_required
+        and parent.structural_group_ids
+        and parent.structural_scope_id
+        and parent.structural_slice_id
+        and parent.document_id
+        and parent.ingestion_run_id
+        and "structural_anchor" in parent.evidence_provenance
+        and "locator_kind_relaxed" in parent.evidence_provenance
+        and any(
+            f":{parent.document_id}:{parent.ingestion_run_id}:" in group_id
+            for group_id in parent.structural_group_ids
+        )
+        and parent.source_start_offset is not None
+        and parent.source_end_offset is not None
+        and parent.source_start_offset >= 0
+        and parent.source_end_offset > parent.source_start_offset
+        and parent.source_end_offset - parent.source_start_offset == len(parent.text)
+    )
+    strict_proof = _binder_span_has_explicit_proof(
+        slot,
+        parent.text,
+        allow_collection_unit=True,
+        scope_text=parent.text,
+        source_scope_text=_parent_collection_scope(parent),
+        invariant_scope_text=parent.text,
+    )
+    # Semantic evidence may not turn a bare ordinal into a requested section.
+    # A canonical slice produced only after successful kind-relaxed navigation
+    # already owns that resolved source anchor, so re-check the same ordinal
+    # and optional title while relaxing only the requested kind.
+    recovered_kind_proof = bool(
+        canonical_navigation_identity
+        and locators
+        and all(
+            locator.kind == "section" and locator.ordinal
+            for locator in locators
+        )
+        and all(
+            any(
+                heading.kind == "ordinal"
+                and heading.ordinal == locator.ordinal
+                for heading in heading_locators
+            )
+            for locator in locators
+        )
+        and _binder_span_has_explicit_proof(
+            replace(
+                slot,
+                locator_constraints=tuple(
+                    replace(locator, kind=None) for locator in locators
+                ),
+            ),
+            parent.text,
+            allow_collection_unit=True,
+            scope_text=parent.text,
+            source_scope_text=_parent_collection_scope(parent),
+            invariant_scope_text=parent.text,
+        )
+    )
+
     # Structural navigation may select an exact bounded slice directly,
     # without retaining a retrieval child object.  The slice identity and
     # offsets are authoritative source-unit ownership; do not demote it to a
@@ -3797,14 +3868,7 @@ def _structural_slice_slot_bindings(
         and parent.structural_slice_id
         and str(getattr(slot, "obligation_kind", "") or "").casefold()
         == "structural_locator"
-        and _binder_span_has_explicit_proof(
-            slot,
-            parent.text,
-            allow_collection_unit=True,
-            scope_text=parent.text,
-            source_scope_text=_parent_collection_scope(parent),
-            invariant_scope_text=parent.text,
-        )
+        and (strict_proof or recovered_kind_proof)
     ):
         return (
             _binding_for_parent_span(

@@ -452,6 +452,43 @@ async def test_kind_relaxed_recovery_accepts_complete_single_chunk_quotation() -
     assert result.status is StructuralNavigationStatus.SUFFICIENT
     assert [parent.id for parent in result.parent_chunks] == ["policy-5"]
     assert "14 days" in result.parent_chunks[0].text
+    assert result.parent_chunks[0].structural_slice_id
+    assert result.parent_chunks[0].source_start_offset == 0
+    assert result.parent_chunks[0].source_end_offset == len(parents[0].text)
+
+
+@pytest.mark.asyncio
+async def test_kind_relaxed_recovery_slices_before_adjacent_heading() -> None:
+    """A proven parent can contain the next peer heading after the answer."""
+
+    source = (
+        "5. Refund Policy\n"
+        "Refunds are issued within 14 days of the return request.\n"
+        "6. Termination\n"
+        "Either party may terminate with notice."
+    )
+    parent = _parent("policy-5", source, chunk_index=30)
+    result = await navigate_locator_plan(
+        _relaxed("Please quote me Section 5 in full.", [parent]),
+        organization_id="org-1",
+        bot_id="bot-1",
+        context_budget_chars=10_000,
+        fetch_page_fn=_page_fetcher([parent]),
+    )
+
+    expected = (
+        "5. Refund Policy\n"
+        "Refunds are issued within 14 days of the return request.\n"
+    )
+    assert result.status is StructuralNavigationStatus.SUFFICIENT
+    assert len(result.parent_chunks) == 1
+    recovered = result.parent_chunks[0]
+    assert recovered.text == expected.rstrip()
+    assert recovered.source_start_offset == 0
+    assert recovered.source_end_offset == len(expected.rstrip())
+    assert source[recovered.source_start_offset:recovered.source_end_offset] == recovered.text
+    assert "locator_kind_relaxed" in recovered.evidence_provenance
+    assert "Termination" not in recovered.text
 
 
 @pytest.mark.asyncio

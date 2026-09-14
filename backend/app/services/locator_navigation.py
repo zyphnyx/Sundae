@@ -26,6 +26,7 @@ from app.utils.document_structure import (
     StructuralEvidenceSlice,
     StructuralReasonCode,
     StructuralScope,
+    build_document_structure_index,
     extract_structural_anchors,
     normalized_heading_key,
     starts_peer_or_higher_boundary,
@@ -603,19 +604,83 @@ async def _navigate_one(
                 reason="named_or_ordinal_anchor_boundary_unprovable",
             )
 
+    # Candidate-parent recovery deliberately discards its partial canonical
+    # scope before reading the authorized active-run window.  Now that this
+    # window has passed the run, contiguity, and boundary checks above, rebuild
+    # the same source-owned slices used by ordinary structural navigation.
+    # Keeping this after sufficiency proof prevents an incomplete window from
+    # acquiring authoritative slice identity.
+    recovered_index = build_document_structure_index(collected)
+    recovered_scope = next(
+        (
+            scope
+            for scope in recovered_index.scopes
+            if scope.anchor.anchor_id == anchor.anchor_id
+        ),
+        None,
+    )
+    if recovered_scope is None:
+        return _failed_group(
+            group_id=group_id,
+            resolution=resolution,
+            anchor=anchor,
+            status=StructuralNavigationStatus.ANCHOR_MISSING,
+            reason="recovered_scope_anchor_missing",
+        )
+    source_parent_by_id = {parent.id: parent for parent in collected}
+    recovered_parents_list: list[RetrievedParentChunk] = []
+    for item in recovered_scope.evidence_slices:
+        recovered_parent = _slice_parent(
+            item,
+            group_id=group_id,
+            anchor_parent_id=anchor.parent_id,
+        )
+        source_parent = source_parent_by_id[item.parent_id]
+        source_span = source_parent.text[item.start_offset:item.end_offset]
+        local_start = source_span.find(item.text)
+        if local_start < 0:
+            return _failed_group(
+                group_id=group_id,
+                resolution=resolution,
+                anchor=anchor,
+                status=StructuralNavigationStatus.ERROR,
+                reason="recovered_slice_offset_mismatch",
+            )
+        exact_start = item.start_offset + local_start
+        provenance = recovered_parent.evidence_provenance
+        if "kind_relaxed" in resolution.reason:
+            provenance = (*provenance, "locator_kind_relaxed")
+        recovered_parents_list.append(replace(
+            recovered_parent,
+            evidence_provenance=provenance,
+            source_start_offset=exact_start,
+            source_end_offset=exact_start + len(item.text),
+        ))
+    recovered_parents = tuple(recovered_parents_list)
+    if not recovered_parents:
+        return _failed_group(
+            group_id=group_id,
+            resolution=resolution,
+            anchor=anchor,
+            status=StructuralNavigationStatus.ANCHOR_MISSING,
+            reason="recovered_scope_empty",
+        )
+
     return StructuralEvidenceGroup(
         group_id=group_id,
         resolution=resolution,
         anchor=anchor,
-        parent_chunks=tuple(collected),
+        parent_chunks=recovered_parents,
         status=StructuralNavigationStatus.SUFFICIENT,
         sufficient=True,
         contiguous=True,
         boundary_proven=boundary_proven,
         boundary_reason=boundary_reason,
         context_chars=formatted_context_char_count(
-            [parent.text for parent in collected]
+            [parent.text for parent in recovered_parents]
         ),
+        scope=recovered_scope,
+        evidence_slices=recovered_scope.evidence_slices,
         reason_code=StructuralReasonCode.STRUCTURE_FOUND,
         generation_strategy="single_pass",
         window_count=1,
