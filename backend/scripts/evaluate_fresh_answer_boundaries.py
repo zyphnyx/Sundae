@@ -57,7 +57,7 @@ def check_expected(expected, answer, parents, strategy):
 
 
 def evaluate(case):
-    plan = build_query_plan(case["query"])
+    plan = build_query_plan(case["query"], previous_query=case.get("previous_query"))
     parents = [RetrievedParentChunk(
         id=f"source-{n}", document_id=f"document-{n}", document_name=f"Synthetic source {n}", text=text,
     ) for n, text in enumerate(case["sources"], 1)]

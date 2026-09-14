@@ -6897,6 +6897,19 @@ def _binding_satisfies_slot_invariants(
         tuple(getattr(slot, "locator_constraints", ()) or ()), locator_surface,
     ):
         return False
+    if (
+        str(getattr(slot, "obligation_kind", "") or "").casefold() == "scalar"
+        and str(getattr(slot, "property", "") or "").casefold()
+        in {"answer", "extract", "summary", "comparison"}
+        and not tuple(getattr(slot, "locator_constraints", ()) or ())
+        and re.fullmatch(
+            r"\s*#{1,6}\s+\S.*",
+            str(binding.effective_surface or ""),
+        )
+    ):
+        # Reconstructed bindings must obey the same Markdown heading boundary
+        # as acquisition: a section title cannot become an ordinary scalar.
+        return False
     # Canonical fallback must re-check hard query-owned scope instead of
     # trusting a datatype-compatible binding. This is intentionally limited
     # to explicit identifiers/named operands; broad semantic relevance is not

@@ -1373,6 +1373,7 @@ def source_surface_matches_value_types(
             return False
         if value_type == "date" and not (
             bool(re.search(r"\b\d{4}[-/]\d{1,2}[-/]\d{1,2}\b|\b\d{1,2}[-/]\d{1,2}[-/]\d{2,4}\b", surface))
+            or bool(_TEMPORAL_VALUE_SURFACE_RE.search(surface))
             or (has_number and bool(re.search(r"date|วันที่|วันเริ่ม|วันเปิด", context, re.IGNORECASE)))
         ):
             return False
@@ -1394,8 +1395,8 @@ def source_surface_matches_value_types(
             return False
         if value_type == "boolean" and not re.search(
             r"\b(?:true|false|yes|no|active|inactive|approved|rejected|allowed|denied|enabled|disabled|open|closed)\b|"
-            r"\b(?:must|may|can|cannot|prohibited|forbidden)\b|ใช่|ไม่ใช่|อนุมัติ|ห้าม|ได้|ไม่ได้|เปิด|ปิด",
-            context,
+            r"\b(?:must|may|can|cannot|prohibited|forbidden|optional|required|mandatory)\b|ใช่|ไม่ใช่|อนุมัติ|ห้าม|ได้|ไม่ได้|เปิด|ปิด",
+            surface,
             re.IGNORECASE,
         ):
             return False

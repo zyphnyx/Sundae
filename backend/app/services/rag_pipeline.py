@@ -1394,6 +1394,27 @@ def _binder_span_has_explicit_proof(
         return False
     property_anchors = _binder_property_anchors(slot)
     property_name = str(getattr(slot, "property", "") or "").casefold()
+    generic_scalar = bool(
+        obligation_kind == "scalar"
+        and property_name in {"answer", "extract", "summary", "comparison"}
+    )
+    markdown_heading = bool(
+        re.fullmatch(r"\s*#{1,6}\s+\S.*", str(text or ""))
+    )
+    text_is_structural_heading = bool(
+        extract_heading_locators(text) or markdown_heading
+    )
+    if (
+        generic_scalar
+        and text_is_structural_heading
+        and (
+            markdown_heading
+            or not _binder_summary_content_unit(slot, text, scope_text)
+        )
+    ):
+        # A matching section title owns the following bounded body; it is not
+        # itself the value of an ordinary scalar question.
+        return False
     if obligation_kind in {"bounded_summary", "summary_collection", "summary_facet"}:
         if not _binder_summary_content_unit(slot, text, scope_text):
             return False
@@ -1503,6 +1524,15 @@ def _binder_span_has_explicit_proof(
         structured_field_label
         and _binder_compact(structured_field_label) in span_key
     )
+    active_structural_heading = next(
+        (
+            line
+            for line in str(scope_text or "").splitlines()
+            if extract_heading_locators(line)
+            or re.fullmatch(r"\s*#{1,6}\s+\S.*", line)
+        ),
+        "",
+    )
     anchor_proven = (
         structured_field_proven
         or structural_heading_proven
@@ -1516,6 +1546,16 @@ def _binder_span_has_explicit_proof(
         and (
             bool(getattr(slot, "subject", "") or getattr(slot, "entity_key", ""))
             or bool(getattr(slot, "locator_constraints", ()) or ())
+            or bool(
+                generic_scalar
+                and not text_is_structural_heading
+                and active_structural_heading
+                and any(
+                    anchor
+                    and anchor in _binder_compact(active_structural_heading)
+                    for anchor in property_anchors
+                )
+            )
         )
     )
     )
@@ -1833,7 +1873,10 @@ def _parent_line_units(
             structural_scope = ""
         start = match.start() + len(raw_line) - len(raw_line.lstrip())
         end = start + len(text)
-        if extract_heading_locators(text):
+        if (
+            extract_heading_locators(text)
+            or re.fullmatch(r"\s*#{1,6}\s+\S.*", text)
+        ):
             structural_scope = text
         units.append((text, start, end, structural_scope))
     return tuple(units)
@@ -2108,6 +2151,7 @@ def _record_key_value_fields(
 def _source_scope_boundary(text: str) -> bool:
     return bool(
         extract_heading_locators(text)
+        or re.fullmatch(r"\s*#{1,6}\s+\S.*", str(text or ""))
         or re.match(r"^(?:page|หน้า)\s*\d+\b", text, re.IGNORECASE)
         or re.match(r"^(?:next\s+steps?\b|action\s+items?\b|ขั้นตอนถัดไป|มติที่ประชุม)", text, re.IGNORECASE)
     )
@@ -2891,6 +2935,12 @@ def _vertical_layout_slot_bindings(
         and bool(getattr(invariant, "required", True))
         for invariant in tuple(getattr(slot, "invariants", ()) or ())
     )
+    has_required_boolean_type = any(
+        str(getattr(invariant, "kind", "") or "").casefold() == "value_type"
+        and str(getattr(invariant, "value", "") or "").casefold() == "boolean"
+        and bool(getattr(invariant, "required", True))
+        for invariant in tuple(getattr(slot, "invariants", ()) or ())
+    )
     direct_properties = {
         "policy",
         "revision",
@@ -3042,6 +3092,15 @@ def _vertical_layout_slot_bindings(
         has_raw_property_anchor = any(
             anchor and anchor in raw_key for anchor in _binder_property_anchors(slot)
         )
+        if (
+            str(getattr(slot, "obligation_kind", "") or "").casefold()
+            == "scalar"
+            and property_name in {"answer", "extract", "summary", "comparison"}
+            and re.fullmatch(r"\s*#{1,6}\s+\S.*", raw)
+        ):
+            # Markdown section titles delimit the body source unit. They are
+            # not vertical field labels for an ordinary scalar value.
+            continue
         if property_name in direct_properties or has_raw_property_anchor:
             # Policy/revision identity is best represented by a source ID;
             # structural headings by their actual heading surface.
@@ -3124,6 +3183,21 @@ def _vertical_layout_slot_bindings(
         else:
             table_schema_found, table_value_index = False, None
         if not subject and not has_raw_property_anchor:
+            continue
+        if (
+            has_required_boolean_type
+            and property_name in {"answer", "extract", "summary", "comparison"}
+            and not re.search(
+                r"\b(?:boolean|true|false|yes|no|active|inactive|approved|"
+                r"rejected|allowed|denied|enabled|disabled|open|closed|must|"
+                r"may|can|cannot|prohibited|forbidden|optional|required|mandatory)\b|"
+                r"ใช่|ไม่ใช่|อนุมัติ|ห้าม|ได้|ไม่ได้|เปิด|ปิด",
+                raw,
+                re.IGNORECASE,
+            )
+        ):
+            # For generic yes/no questions, a topical neighboring label is
+            # not enough to own a later boolean value from another row.
             continue
         value_indices = (
             (table_value_index,)
