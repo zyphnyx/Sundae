@@ -230,6 +230,12 @@ _NAMED_DOCUMENT_OUTLINE_RE = re.compile(
 )
 
 _DOCUMENT_OUTLINE_PATTERNS = (
+    re.compile(
+        r"^(?:what|which)\s+(?:major\s+)?topics\s+"
+        r"(?:does\s+(?:this|that|the)\s+(?:document|file|pdf)\s+cover|"
+        r"are\s+covered\s+in\s+(?:this|that|the)\s+(?:document|file|pdf))[?.!]*$",
+        re.IGNORECASE,
+    ),
     re.compile(r"สารบัญ|โครงสร้าง(?:ของ)?(?:เอกสาร|ไฟล์)", re.IGNORECASE),
     # Asking which named topics/issues a document covers is an outline request,
     # not a request to narratively summarize the whole document.  Requiring an

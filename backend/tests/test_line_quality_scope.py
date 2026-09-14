@@ -5,6 +5,7 @@ from app.services.query_orchestrator import build_query_plan
 from app.services.rag_pipeline import _scope_named_document_coverage
 from app.services.vector_search import RetrievedParentChunk
 from app.utils.query_intent import extract_named_document_subject
+from app.utils.query_intent import QueryIntent
 
 
 @pytest.mark.parametrize("title", ["HR", "IT", "คู่มือความปลอดภัย"])
@@ -42,3 +43,19 @@ async def test_named_overview_reaches_linked_document_coverage(monkeypatch):
     fetch.assert_awaited_once_with(organization_id="org", bot_id="bot")
     assert result.parent_chunks
     assert {p.document_id for p in result.parent_chunks} == {"d"}
+
+
+@pytest.mark.parametrize("query", [
+    "What topics does this document cover?",
+    "Which major topics does the file cover?",
+    "Which topics are covered in this document?",
+])
+def test_document_topic_inventory_is_outline(query):
+    assert build_query_plan(query).effective_intent is QueryIntent.DOCUMENT_OUTLINE
+
+
+@pytest.mark.parametrize("query", [
+    "What topics does astronomy cover?", "What is the document storage fee?",
+])
+def test_subject_specific_question_is_not_document_outline(query):
+    assert build_query_plan(query).effective_intent is QueryIntent.FACT_QA
