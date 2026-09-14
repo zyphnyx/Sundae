@@ -4365,6 +4365,29 @@ def merge_slot_ids(*groups: Iterable[str]) -> tuple[str, ...]:
     )
 
 
+def scalar_bindings_have_conflicting_numbers(slot: Any, bindings: Iterable[SlotEvidenceBinding]) -> bool:
+    """Detect contradictory numbers in otherwise identical scalar statements.
+
+    A matching statement retains its units and conditions. Different wording
+    or units do not establish a numerical contradiction through this check.
+    Ranking cannot decide between different values of the same statement.
+    """
+    if slot.obligation_kind != "scalar" or slot.expected_cardinality != "one":
+        return False
+    values_by_statement: dict[str, set[tuple[str, ...]]] = {}
+    number_re = re.compile(r"(?<![A-Za-z])[-+]?\d+(?:[.,]\d+)*(?![A-Za-z])")
+    for binding in bindings:
+        if binding.slot_id != slot.slot_id:
+            continue
+        surface = _normalized(binding.effective_surface).casefold()
+        values = tuple(number_re.findall(surface))
+        if not values:
+            continue
+        statement = number_re.sub("<number>", surface)
+        values_by_statement.setdefault(statement, set()).add(values)
+    return any(len(values) > 1 for values in values_by_statement.values())
+
+
 def merge_slot_bindings(
     *groups: Iterable[SlotEvidenceBinding],
 ) -> tuple[SlotEvidenceBinding, ...]:

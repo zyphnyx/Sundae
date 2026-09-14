@@ -16,6 +16,7 @@ from app.services.answer_acceptance import assess_query_satisfaction
 from app.services.evidence_slots import (
     EvidenceSlotPlan,
     collection_source_spans,
+    scalar_bindings_have_conflicting_numbers,
     SlotAcquisitionTrace,
     SlotEvidenceBinding,
     SlotEvidenceState,
@@ -5035,6 +5036,12 @@ def annotate_result_with_slot_plan(
     # complete source lists. Identical repeats are harmless; differing member
     # sets remove that slot's authority and use the existing missing-slot gate.
     for slot in plan.required_slots:
+        if scalar_bindings_have_conflicting_numbers(slot, (
+            binding for parent in parent_chunks for binding in parent.slot_evidence_bindings
+        )):
+            parent_chunks = [replace(parent, slot_evidence_bindings=tuple(
+                binding for binding in parent.slot_evidence_bindings if binding.slot_id != slot.slot_id
+            )) for parent in parent_chunks]
         if not any(c.kind == "scope.collection" for c in slot.source_constraints):
             continue
         member_sets = {

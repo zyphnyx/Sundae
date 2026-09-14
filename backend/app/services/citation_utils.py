@@ -68,6 +68,7 @@ from app.services.evidence_slots import (
     edge_from_slot_binding,
     operand_identity_proven,
     source_surface_matches_value_types,
+    scalar_bindings_have_conflicting_numbers,
 )
 from app.utils.overview_evidence import (
     extract_overview_topics,
@@ -8702,6 +8703,17 @@ def finalize_grounded_answer_detailed(
             slot_classification,
             resolved_spec,
             build_locator_plan(canonical_query_text),
+        )
+    if resolved_slot_plan is not None and any(
+        scalar_bindings_have_conflicting_numbers(slot, (
+            binding for _, binding in _source_slot_bindings(source_metadata, resolved_slot_plan)
+        ))
+        for slot in resolved_slot_plan.required_slots
+    ):
+        reason = "conflicting_scalar_values"
+        return GroundedAnswerFinalization(
+            None, GroundedAnswerStrategy.INSUFFICIENT_EVIDENCE, reason,
+            failed_answer_acceptance(reason),
         )
     if resolved_slot_plan is not None and any(
         not collection_request_supported(slot)
