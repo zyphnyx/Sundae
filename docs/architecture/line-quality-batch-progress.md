@@ -23,17 +23,17 @@ Status: investigation in progress; neither offline nor controlled end-to-end ver
   semantic locator matching remains unchanged.
 - History ownership checks independently reject organization, bot, session,
   and user mismatches (five loader tests passed including metadata control).
-- Fresh independent scenarios are being authored without access to the
-  implementation or prior fixtures; none has been executed yet.
+- Fresh independent scenarios are frozen in the 2026-09-15 manifest without
+  reusing earlier fixtures. Their synthetic capture is development evidence;
+  semantic acceptance remains pending independent review.
 
 Live budget remains diagnostic 0/8, final 0/24. No deployment or push.
 
-Coverage generation integration remains open: pass topic requirements through
-the generator's existing required-ID groups for both streaming and nonstreaming.
-LINE/widget user-message metadata is an initial planning snapshot, saved before
-retrieval. Its unchanged standalone query supports history continuity; it must
-not be mistaken for complete final retrieval/replay state. Controlled capture
-must retain the returned PlannedRetrieval, including source bindings.
+Coverage generation integration is complete. LINE/widget user-message metadata
+is an initial planning snapshot, saved before retrieval. Its unchanged
+standalone query supports history continuity; it must not be mistaken for
+complete final retrieval/replay state. Controlled capture must retain the
+returned PlannedRetrieval, including source bindings.
 
 Coverage generation integration is now implemented in `f582d27`. It derives
 per-topic groups from authoritative bindings and passes them through the
@@ -183,9 +183,7 @@ was executed. Raw conversation remains private; do not commit source documents.
 
 ## Next work
 
-Recover document/run identity without treating current parents as historical
-retrieval. Reproduce named-document scope parsing and acquisition with offline
-mocks; inspect relevance bypasses only against reproducible states. Freeze 24
-fresh acceptance scenarios before candidate execution. Complete regression,
-independent acceptance, and all channel checks before presenting the concrete
-live gate. Live budget used: diagnostic 0/8, final 0/24.
+Review the frozen source contracts and prepare the exact controlled gate. The
+historical evidence still lacks the original retrieved parents, model input and
+output, runtime fingerprint, and actual LINE delivery proof. Live budget used:
+diagnostic 0/8, final 0/24.
