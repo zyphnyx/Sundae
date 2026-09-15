@@ -144,8 +144,13 @@ execution was used to bypass the approval rejection.
 - Confirm the exact test organization, bot, document version, model/runtime,
   accounts, and LINE recipient for the controlled gate. No live execution is
   authorized by this batch yet; budget remains 0/8 + 0/24.
-Rollback is by correction commit, newest dependency first: `39f4fc3`,
-`abb3320`, `19432f9`; `574cebd` is independent of numerical/relevance changes.
+Rollback is by correction commit, newest dependency first: `f582d27` (coverage
+ownership/generator), `2a5a98d` (recovered section provenance), `ab0b1fb`
+(qualified scalar binding), `39f4fc3` (scalar conflicts), `abb3320`
+(follow-up ownership), `19432f9` (scalar relevance), `85f5f37` (explicit short
+headings), `1fa500b` (English overview routing), and `574cebd` (named-document
+scope). `049facc` and `25f3fdb` are test/handoff artifacts. Roll back only the
+relevant correction commit and preserve unrelated working-tree changes.
 Never reset the dirty working tree or revert the merged baseline wholesale.
 
 ## Evidence recovered
