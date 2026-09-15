@@ -1,7 +1,7 @@
 # LINE correctness batch — working ledger
 
 Baseline: `727ed67`, inspected 2026-09-13. Unrelated working-tree edits preserved.
-Status: investigation in progress; neither offline nor controlled end-to-end verified.
+Status: offline regression verified; controlled end-to-end verification pending. Pilot-ready is not claimed.
 
 ## Resumed 2026-09-15
 
@@ -11,10 +11,10 @@ Status: investigation in progress; neither offline nor controlled end-to-end ver
   positive regressions failed before the correction; all ten title controls
   pass. Summary generation/retrieval/vector-search affected suites: 180 passed.
 - `049facc`: committed 20 passing rejection delivery/persistence checks.
-- Coverage ownership implementation remains under review, not committed.
-  Its nine current tests pass, including real coverage selection with external
-  fetch mocked; missing/reconstructed topic state and structural-boundary
-  interpretation are still being reviewed.
+- `f582d27`: coverage ownership and summary-generator integration are committed.
+  Nineteen focused controls pass, including real coverage selection with
+  external fetch mocked, missing/reconstructed topic state, structural-boundary
+  interpretation, and both generator modes.
 - `2a5a98d`: recovered section navigation now emits canonical slices and exact
   offsets after sufficiency proof. Binding retains narrowly proven kind
   relaxation with actual ordinal, title, and active-run checks. Real Section 3
