@@ -674,16 +674,15 @@ class _FakeSupabase:
 
 
 @pytest.mark.asyncio
-async def test_history_loader_requires_exact_org_bot_session_and_user_scope():
+@pytest.mark.parametrize("wrong_field", [
+    "session_id", "organization_id", "bot_id", "platform_user_id",
+])
+async def test_history_loader_requires_exact_org_bot_session_and_user_scope(wrong_field):
     client = _FakeSupabase()
-
-    denied = await load_previous_user_query(
-        session_id="session-1",
-        organization_id="org-1",
-        bot_id="wrong-bot",
-        platform_user_id="user-1",
-        supabase=client,
-    )
+    scope = dict(session_id="session-1", organization_id="org-1",
+                 bot_id="bot-1", platform_user_id="user-1")
+    scope[wrong_field] = "different-owner"
+    denied = await load_previous_user_query(**scope, supabase=client)
     allowed = await load_previous_user_query(
         session_id="session-1",
         organization_id="org-1",

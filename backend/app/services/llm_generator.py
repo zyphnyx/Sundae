@@ -796,11 +796,14 @@ def build_document_overview_response(
     return _build_structural_outline_response(user_query, retrieved_contexts)
 
 
+_SUMMARY_CATALOG_MAX_UNITS = 40
+
+
 def _build_summary_evidence_catalog(
     retrieved_contexts: List[str],
     *,
     max_units_per_source: int = 4,
-    max_units: int = 40,
+    max_units: int = _SUMMARY_CATALOG_MAX_UNITS,
 ) -> tuple[str, dict[str, tuple[int, str]]]:
     """Expose bounded substantive source units for model selection.
 
@@ -866,6 +869,135 @@ def _build_summary_evidence_catalog(
             if len(catalog) >= max_units:
                 return "\n".join(lines), catalog
     return "\n".join(lines), catalog
+
+
+def _required_summary_catalog_groups(
+    catalog: dict[str, tuple[int, str]],
+    retrieved_contexts: Sequence[str],
+    *,
+    slot_plan: EvidenceSlotPlan | None,
+    retrieved_sources: Sequence[RetrievedParentChunk] | None,
+) -> tuple[str, dict[str, tuple[int, str]], dict[str, tuple[str, ...]]] | None:
+    """Ensure each materialized summary topic has one catalog-owned unit."""
+
+    required_slots = tuple(
+        slot
+        for slot in (slot_plan.required_slots if slot_plan is not None else ())
+        if slot.obligation_kind in {"summary_collection", "summary_facet"}
+    )
+    if (
+        slot_plan is None
+        or slot_plan.decomposition_reason != "summary_facets"
+        or len(required_slots) != len(slot_plan.required_slots)
+        or not required_slots
+    ):
+        catalog_text = "\n".join(
+            f"{evidence_id} | แหล่งอ้างอิง {source_index} | {unit}"
+            for evidence_id, (source_index, unit) in catalog.items()
+        )
+        return catalog_text, catalog, {}
+    if retrieved_sources is None or len(retrieved_sources) != len(retrieved_contexts):
+        return None
+
+    def groups_for(
+        candidate_catalog: dict[str, tuple[int, str]],
+    ) -> dict[str, tuple[str, ...]]:
+        grouped: dict[str, list[str]] = {
+            slot.slot_id: [] for slot in required_slots
+        }
+        for evidence_id, (source_index, unit) in candidate_catalog.items():
+            owned_slot_ids = _source_owned_slots_for_unit(
+                source_index,
+                unit,
+                unit,
+                slot_plan,
+                retrieved_sources,
+            )
+            for slot_id in owned_slot_ids:
+                if slot_id in grouped:
+                    grouped[slot_id].append(evidence_id)
+        return {
+            slot_id: tuple(evidence_ids)
+            for slot_id, evidence_ids in grouped.items()
+        }
+
+    groups = groups_for(catalog)
+    for slot in required_slots:
+        if groups[slot.slot_id]:
+            continue
+        added = False
+        for source_index, (context, source) in enumerate(
+            zip(retrieved_contexts, retrieved_sources),
+            start=1,
+        ):
+            safe_units = extract_summary_source_units(context)
+            safe_by_key = {
+                _compact_relevance_text(unit): unit
+                for unit in safe_units
+                if _compact_relevance_text(unit)
+            }
+            binding_surfaces = tuple(
+                binding.effective_surface
+                for binding in source.slot_evidence_bindings
+                if binding.slot_id == slot.slot_id
+                and binding.binding_kind != "parent_chunk_compatibility"
+                and (
+                    binding.source_index is None
+                    or binding.source_index == source_index
+                )
+            )
+            unit = next(
+                (
+                    safe_by_key[key]
+                    for surface in binding_surfaces
+                    if (key := _compact_relevance_text(surface)) in safe_by_key
+                ),
+                None,
+            )
+            if unit is None:
+                continue
+            while len(catalog) >= _SUMMARY_CATALOG_MAX_UNITS:
+                protected_ids = {
+                    evidence_id
+                    for evidence_ids in groups.values()
+                    for evidence_id in evidence_ids
+                }
+                removable = next(
+                    (
+                        evidence_id
+                        for evidence_id in reversed(catalog)
+                        if evidence_id not in protected_ids
+                    ),
+                    None,
+                )
+                if removable is None:
+                    return None
+                catalog.pop(removable)
+            next_unit = 1 + max(
+                (
+                    int(match.group(1))
+                    for evidence_id in catalog
+                    if (
+                        match := re.fullmatch(
+                            rf"S{source_index}U(\d+)", evidence_id
+                        )
+                    )
+                ),
+                default=0,
+            )
+            catalog[f"S{source_index}U{next_unit}"] = (source_index, unit)
+            groups = groups_for(catalog)
+            added = bool(groups[slot.slot_id])
+            if added:
+                break
+        if not added:
+            return None
+
+    catalog_text = "\n".join(
+        f"{evidence_id} | แหล่งอ้างอิง {source_index} | {unit}"
+        for evidence_id, (source_index, unit) in catalog.items()
+    )
+    return catalog_text, catalog, groups
 
 
 def _build_summary_user_message(
@@ -4124,6 +4256,7 @@ async def generate_response(
     )
     summary_catalog: dict[str, tuple[int, str]] = {}
     structural_evidence_groups: dict[str, tuple[str, ...]] = {}
+    summary_required_groups: dict[str, tuple[str, ...]] = {}
     entity_catalog: dict[str, tuple[int, str]] = {}
     entity_fallback_ids: list[str] = []
     if record_mode:
@@ -4150,6 +4283,20 @@ async def generate_response(
         summary_catalog_text, summary_catalog = _build_summary_evidence_catalog(
             retrieved_contexts,
         )
+        grouped_summary = _required_summary_catalog_groups(
+            summary_catalog,
+            retrieved_contexts,
+            slot_plan=evidence_slot_plan,
+            retrieved_sources=retrieved_sources,
+        )
+        if grouped_summary is None:
+            logger.info("Required summary topic has no catalog-owned source unit.")
+            return NO_EVIDENCE_MESSAGE
+        (
+            summary_catalog_text,
+            summary_catalog,
+            summary_required_groups,
+        ) = grouped_summary
         if not summary_catalog:
             logger.info("No complete substantive units survived for document summary.")
             return NO_EVIDENCE_MESSAGE
@@ -4157,6 +4304,15 @@ async def generate_response(
             user_query,
             summary_catalog_text,
         )
+        if summary_required_groups:
+            user_message += (
+                "\n\n[Coverage requirement]\n"
+                "Select at least one Evidence ID from every required topic: "
+                + "; ".join(
+                    f"{slot_id} = {', '.join(evidence_ids)}"
+                    for slot_id, evidence_ids in summary_required_groups.items()
+                )
+            )
     elif structural_selection_mode:
         if canonical_scope_sources:
             (
@@ -4450,6 +4606,8 @@ async def generate_response(
                 assistant_message,
                 summary_catalog,
                 user_query=user_query,
+                max_items=None if summary_required_groups else 5,
+                required_id_groups=summary_required_groups or None,
             )
             if rendered_summary is None:
                 logger.warning(
@@ -4841,6 +4999,7 @@ async def generate_response_stream(
     )
     summary_catalog: dict[str, tuple[int, str]] = {}
     structural_evidence_groups: dict[str, tuple[str, ...]] = {}
+    summary_required_groups: dict[str, tuple[str, ...]] = {}
     entity_catalog: dict[str, tuple[int, str]] = {}
     entity_fallback_ids: list[str] = []
     if record_mode:
@@ -4868,6 +5027,21 @@ async def generate_response_stream(
         summary_catalog_text, summary_catalog = _build_summary_evidence_catalog(
             retrieved_contexts,
         )
+        grouped_summary = _required_summary_catalog_groups(
+            summary_catalog,
+            retrieved_contexts,
+            slot_plan=evidence_slot_plan,
+            retrieved_sources=retrieved_sources,
+        )
+        if grouped_summary is None:
+            logger.info("Required summary topic has no catalog-owned source unit.")
+            yield NO_EVIDENCE_MESSAGE
+            return
+        (
+            summary_catalog_text,
+            summary_catalog,
+            summary_required_groups,
+        ) = grouped_summary
         if not summary_catalog:
             logger.info("No complete substantive units survived for document summary.")
             yield NO_EVIDENCE_MESSAGE
@@ -4876,6 +5050,15 @@ async def generate_response_stream(
             user_query,
             summary_catalog_text,
         )
+        if summary_required_groups:
+            user_message += (
+                "\n\n[Coverage requirement]\n"
+                "Select at least one Evidence ID from every required topic: "
+                + "; ".join(
+                    f"{slot_id} = {', '.join(evidence_ids)}"
+                    for slot_id, evidence_ids in summary_required_groups.items()
+                )
+            )
     elif structural_selection_mode:
         if canonical_scope_sources:
             (
@@ -5088,6 +5271,8 @@ async def generate_response_stream(
                 "".join(summary_parts),
                 summary_catalog,
                 user_query=user_query,
+                max_items=None if summary_required_groups else 5,
+                required_id_groups=summary_required_groups or None,
             )
             if rendered_summary is None:
                 logger.warning(

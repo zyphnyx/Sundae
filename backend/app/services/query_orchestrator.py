@@ -8,6 +8,7 @@ turn a short user follow-up into a standalone retrieval question.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import inspect
 import re
@@ -21,7 +22,16 @@ from app.core.config import get_settings
 from app.core.database import get_supabase
 from app.services.ai_models import get_embedding_service
 from app.services.answer_spec import AnswerSpecification, build_answer_spec
-from app.services.evidence_slots import EvidenceSlotPlan, build_evidence_slot_plan
+from app.services.evidence_slots import (
+    MAX_EVIDENCE_SLOTS,
+    EvidenceSlot,
+    EvidenceSlotPlan,
+    SlotEvidenceBinding,
+    SlotRequirement,
+    SourceConstraint,
+    build_evidence_slot_plan,
+)
+from app.services.citation_utils import extract_summary_source_units
 from app.services.locator_navigation import (
     StructuralNavigationResult,
     StructuralNavigationStatus,
@@ -60,7 +70,9 @@ from app.utils.document_structure import (
     LocatorPlan,
     LocatorResolutionStatus,
     build_locator_plan,
+    canonical_structural_heading,
 )
+from app.utils.overview_evidence import extract_overview_topics, overview_topic_key
 
 logger = logging.getLogger(__name__)
 
@@ -179,6 +191,343 @@ class QueryTimings:
             "retrieval_seconds": round(self.retrieval_seconds, 6),
             "total_seconds": round(self.total_seconds, 6),
         }
+
+
+@dataclass(frozen=True, slots=True)
+class _DocumentCoverageSection:
+    """One exact heading-owned section from a selected coverage parent."""
+
+    parent_position: int
+    document_id: str
+    topic: str
+    topic_key: str
+    heading_surface: str
+    heading_start: int
+    heading_end: int
+    body_start: int
+    body_end: int
+
+
+def _coverage_sections(
+    parent: Any,
+    *,
+    parent_position: int,
+    structural_boundaries_only: bool,
+) -> tuple[_DocumentCoverageSection, ...]:
+    """Return exact topic ranges without treating prose as structure."""
+
+    text = str(getattr(parent, "text", "") or "")
+    headings: list[tuple[str, str, int, int]] = []
+    for match in re.finditer(r"[^\r\n]+", text):
+        raw_line = match.group(0)
+        left_trim = len(raw_line) - len(raw_line.lstrip())
+        surface = raw_line.strip()
+        if not surface:
+            continue
+        if structural_boundaries_only and not (
+            canonical_structural_heading(surface) is not None
+            or re.fullmatch(r"#{1,6}\s+\S.*", surface)
+        ):
+            continue
+        topics = extract_overview_topics(surface)
+        if len(topics) != 1:
+            continue
+        start = match.start() + left_trim
+        headings.append((topics[0], surface, start, start + len(surface)))
+
+    document_id = str(getattr(parent, "document_id", "") or "").strip()
+    sections: list[_DocumentCoverageSection] = []
+    for index, (topic, surface, start, end) in enumerate(headings):
+        sections.append(
+            _DocumentCoverageSection(
+                parent_position=parent_position,
+                document_id=document_id,
+                topic=topic,
+                topic_key=overview_topic_key(topic),
+                heading_surface=surface,
+                heading_start=start,
+                heading_end=end,
+                body_start=end,
+                body_end=(
+                    headings[index + 1][2]
+                    if index + 1 < len(headings)
+                    else len(text)
+                ),
+            )
+        )
+    return tuple(section for section in sections if section.topic_key)
+
+
+def _exact_summary_spans(
+    text: str,
+    *,
+    start: int,
+    end: int,
+) -> tuple[tuple[str, int, int], ...]:
+    """Map safe summary units to maximal, exact, non-overlapping slices."""
+
+    body = text[start:end]
+    spans: set[tuple[int, int]] = set()
+    for unit in extract_summary_source_units(body):
+        tokens = unit.split()
+        if not tokens:
+            continue
+        match = re.search(r"\s+".join(re.escape(token) for token in tokens), body)
+        if match is None:
+            continue
+        spans.add((start + match.start(), start + match.end()))
+    maximal_spans = [
+        span
+        for span in spans
+        if not any(
+            other != span
+            and other[0] <= span[0]
+            and span[1] <= other[1]
+            for other in spans
+        )
+    ]
+    return tuple(
+        (text[span_start:span_end], span_start, span_end)
+        for span_start, span_end in sorted(maximal_spans)
+    )
+
+
+def _coverage_slot_id(
+    *,
+    intent: QueryIntent,
+    document_id: str,
+    topic_key: str,
+) -> str:
+    payload = "\x1f".join((intent.value, document_id, topic_key))
+    return f"slot-{hashlib.sha256(payload.encode('utf-8')).hexdigest()[:16]}"
+
+
+def _has_explicit_topic_constraint(plan: EvidenceSlotPlan) -> bool:
+    generic_document_scopes = {
+        "document",
+        "thisdocument",
+        "thedocument",
+        "เอกสาร",
+        "เอกสารนี้",
+        "ในเอกสารนี้",
+    }
+    for constraint in plan.constraints:
+        if constraint.kind.casefold() != "scope.topic" or constraint.excluded:
+            continue
+        value = re.sub(
+            r"[^0-9a-z\u0e00-\u0e7f]+",
+            "",
+            constraint.value.casefold(),
+        )
+        if value and value not in generic_document_scopes:
+            return True
+    return False
+
+
+def _materialize_document_coverage_ownership(
+    plan: QueryPlan,
+    result: RerankedResult,
+) -> tuple[QueryPlan, RerankedResult, str | None]:
+    """Compile selected whole-document topics into source-owned obligations."""
+
+    if plan.effective_intent not in {
+        QueryIntent.DOCUMENT_OUTLINE,
+        QueryIntent.DOCUMENT_SUMMARY,
+    }:
+        return plan, result, None
+    if (
+        result.decision != "document_coverage"
+        or not result.parent_chunks
+        or result.retrieval_count <= 0
+        or result.evidence_count != result.retrieval_count
+        or any(
+            parent.retrieval_source != "document_coverage"
+            for parent in result.parent_chunks
+        )
+        or _has_explicit_topic_constraint(plan.evidence_slot_plan)
+    ):
+        return plan, result, None
+
+    if any(not str(parent.document_id or "").strip() for parent in result.parent_chunks):
+        return (
+            plan,
+            replace(result, parent_chunks=[], surviving_texts=[]),
+            "document_coverage_topics_unavailable",
+        )
+
+    is_summary = plan.effective_intent is QueryIntent.DOCUMENT_SUMMARY
+    sections = tuple(
+        section
+        for position, parent in enumerate(result.parent_chunks)
+        for section in _coverage_sections(
+            parent,
+            parent_position=position,
+            structural_boundaries_only=is_summary,
+        )
+    )
+    if is_summary:
+        presentation_topics = {
+            (section.document_id, section.topic_key)
+            for position, parent in enumerate(result.parent_chunks)
+            for section in _coverage_sections(
+                parent,
+                parent_position=position,
+                structural_boundaries_only=False,
+            )
+        }
+        structural_topics = {
+            (section.document_id, section.topic_key) for section in sections
+        }
+        if presentation_topics != structural_topics:
+            return (
+                plan,
+                replace(result, parent_chunks=[], surviving_texts=[]),
+                "document_summary_topic_unavailable",
+            )
+    document_ids = {
+        str(parent.document_id).strip()
+        for parent in result.parent_chunks
+    }
+    documents_with_topics = {section.document_id for section in sections}
+    if not sections or document_ids != documents_with_topics:
+        return (
+            plan,
+            replace(result, parent_chunks=[], surviving_texts=[]),
+            "document_coverage_topics_unavailable",
+        )
+
+    ordered_sections: list[_DocumentCoverageSection] = []
+    occurrences: dict[tuple[str, str], list[_DocumentCoverageSection]] = {}
+    for section in sections:
+        identity = (section.document_id, section.topic_key)
+        if identity not in occurrences:
+            ordered_sections.append(section)
+            occurrences[identity] = []
+        occurrences[identity].append(section)
+
+    slots: list[EvidenceSlot] = []
+    bindings_by_parent: dict[int, list[SlotEvidenceBinding]] = {}
+    missing_summary_topic = False
+    for ordinal, representative in enumerate(ordered_sections, start=1):
+        identity = (representative.document_id, representative.topic_key)
+        slot_id = _coverage_slot_id(
+            intent=plan.effective_intent,
+            document_id=representative.document_id,
+            topic_key=representative.topic_key,
+        )
+        slots.append(
+            EvidenceSlot(
+                slot_id=slot_id,
+                subject=None,
+                property="summary" if is_summary else "heading",
+                request_text=plan.original_query,
+                retrieval_query=f"{plan.standalone_query} {representative.topic}",
+                requirement=SlotRequirement.REQUIRED,
+                ordinal=ordinal,
+                entity_key=representative.topic_key,
+                source_constraints=(
+                    SourceConstraint(
+                        kind="scope.topic",
+                        request_text=plan.original_query,
+                        value=representative.topic,
+                    ),
+                ),
+                expected_cardinality="many" if is_summary else "one",
+                obligation_kind=(
+                    "summary_collection" if is_summary else "structural_requirement"
+                ),
+                render_label=representative.topic,
+            )
+        )
+
+        selected = representative
+        if is_summary:
+            exact_spans: tuple[tuple[str, int, int], ...] = ()
+            for candidate in occurrences[identity]:
+                parent_text = result.parent_chunks[candidate.parent_position].text
+                exact_spans = _exact_summary_spans(
+                    parent_text,
+                    start=candidate.body_start,
+                    end=candidate.body_end,
+                )
+                if exact_spans:
+                    selected = candidate
+                    break
+            if not exact_spans:
+                missing_summary_topic = True
+                continue
+            selected_spans = exact_spans
+            binding_kind = "validated_parent_span"
+        else:
+            selected_spans = (
+                (
+                    selected.heading_surface,
+                    selected.heading_start,
+                    selected.heading_end,
+                ),
+            )
+            binding_kind = "validated_topic_owned_heading"
+
+        parent = result.parent_chunks[selected.parent_position]
+        bindings_by_parent.setdefault(selected.parent_position, []).extend(
+            SlotEvidenceBinding(
+                slot_id=slot_id,
+                evidence_id=parent.id,
+                source_unit_id=f"{parent.id}:span:{start}:{end}",
+                parent_id=parent.id,
+                raw_surface=surface,
+                document_id=parent.document_id,
+                page_start=parent.page_start,
+                page_end=parent.page_end,
+                start_offset=start,
+                end_offset=end,
+                entity_key=representative.topic_key,
+                binding_kind=binding_kind,
+                structural_scope_surface=representative.heading_surface,
+            )
+            for surface, start, end in selected_spans
+        )
+
+    original_constraints = tuple(
+        constraint
+        for constraint in plan.evidence_slot_plan.constraints
+        if not (
+            constraint.kind.casefold() == "scope.topic"
+            and not constraint.excluded
+        )
+    )
+    coverage_slot_plan = EvidenceSlotPlan(
+        slots=tuple(slots),
+        operation=plan.evidence_slot_plan.operation,
+        completeness_policy="all_required",
+        decomposition_reason=(
+            "summary_facets" if is_summary else "structural_requirements"
+        ),
+        max_subqueries=plan.evidence_slot_plan.max_subqueries,
+        constraints=original_constraints,
+        expected_result_count=len(slots),
+        overflowed=len(slots) > MAX_EVIDENCE_SLOTS,
+    )
+    bound_parents = [
+        replace(
+            parent,
+            evidence_slot_ids=tuple(
+                binding.slot_id for binding in bindings_by_parent.get(position, ())
+            ),
+            slot_evidence_bindings=tuple(bindings_by_parent.get(position, ())),
+        )
+        for position, parent in enumerate(result.parent_chunks)
+    ]
+    failure_decision = None
+    if coverage_slot_plan.overflowed:
+        failure_decision = "document_coverage_slot_overflow"
+    elif missing_summary_topic:
+        failure_decision = "document_summary_topic_unavailable"
+    return (
+        replace(plan, evidence_slot_plan=coverage_slot_plan),
+        replace(result, parent_chunks=bound_parents),
+        failure_decision,
+    )
 
 
 async def _emit_status(
@@ -799,10 +1148,20 @@ async def plan_and_retrieve(
         evidence_slot_plan=plan.evidence_slot_plan,
     )
     retrieval_seconds = perf_counter() - retrieval_started_at
+    plan, rag_result, coverage_failure_decision = (
+        _materialize_document_coverage_ownership(plan, rag_result)
+    )
     rag_result = annotate_result_with_slot_plan(
         rag_result,
         plan.evidence_slot_plan,
     )
+    if coverage_failure_decision is not None:
+        rag_result = replace(
+            rag_result,
+            parent_chunks=[],
+            surviving_texts=[],
+            decision=coverage_failure_decision,
+        )
 
     if structural_recovery_pending:
         recovered_plan = resolve_locator_plan_with_kind_relaxation_against_parents(
