@@ -166,11 +166,24 @@ def test_native_table_layout_preserves_repeated_body_columns_from_source_geometr
     )
     page = MagicMock()
     page.find_tables.return_value = SimpleNamespace(tables=[table])
-    page.get_textbox.side_effect = lambda rect: (
-        "Industry association\n• Person A"
-        if rect[2] <= divider
-        else "Example University\n• Dr. Person B\nPresident"
-    )
+
+    def textbox(rect: tuple[float, float, float, float]) -> str:
+        is_left = rect[2] <= divider
+        if rect[3] - rect[1] > 200:
+            return (
+                "Industry association\n• Person A"
+                if is_left
+                else "Example University\n• Dr. Person B\nPresident"
+            )
+        if rect[1] < 100:
+            return "Affiliation" if is_left else "Person"
+        if rect[1] < 180:
+            return "Industry association" if is_left else "Example University"
+        if rect[1] < 260:
+            return "" if is_left else "Dr. Person B"
+        return "Person A" if is_left else "President"
+
+    page.get_textbox.side_effect = textbox
 
     layouts = _extract_native_table_layouts(page)
 
@@ -180,6 +193,201 @@ def test_native_table_layout_preserves_repeated_body_columns_from_source_geometr
     assert "Person A" in layouts[0][1]
     assert "[Table column 2]" in layouts[0][1]
     assert "Dr. Person B\nPresident" in layouts[0][1]
+
+
+def test_native_dense_table_layout_preserves_source_row_relationships():
+    table = SimpleNamespace(
+        bbox=(60.0, 60.0, 540.0, 180.0),
+        rows=[
+            SimpleNamespace(
+                cells=[
+                    (60.0, 60.0, 120.0, 90.0),
+                    (120.0, 60.0, 260.0, 90.0),
+                    (260.0, 60.0, 540.0, 90.0),
+                ]
+            ),
+            SimpleNamespace(
+                cells=[
+                    (60.0, 90.0, 120.0, 130.0),
+                    (120.0, 90.0, 260.0, 130.0),
+                    (260.0, 90.0, 540.0, 130.0),
+                ]
+            ),
+            SimpleNamespace(
+                cells=[
+                    (60.0, 130.0, 120.0, 180.0),
+                    (120.0, 130.0, 260.0, 180.0),
+                    (260.0, 130.0, 540.0, 180.0),
+                ]
+            ),
+        ],
+    )
+    matrix = [
+        ["ครั้งที่", "วันที่", "เรื่องที่เรียน"],
+        ["14", "17 พฤศจิกายน 69", "จริยธรรมในระบบสารสนเทศ"],
+        ["15", "24 พฤศจิกายน 69", "ประเมินผลลัพธ์การเรียนรู้ ครั้งที่ 2"],
+    ]
+
+    def textbox(rect: tuple[float, float, float, float]) -> str:
+        center_x = (rect[0] + rect[2]) / 2
+        center_y = (rect[1] + rect[3]) / 2
+        column = 0 if center_x < 120 else 1 if center_x < 260 else 2
+        if rect[3] - rect[1] > 60:
+            return "\n".join(row[column] for row in matrix)
+        row = 0 if center_y < 90 else 1 if center_y < 130 else 2
+        return matrix[row][column]
+
+    page = MagicMock()
+    page.find_tables.return_value = SimpleNamespace(tables=[table])
+    page.get_textbox.side_effect = textbox
+
+    layouts = _extract_native_table_layouts(page)
+    rendered = "\n\n".join(text for _, text in layouts)
+
+    assert "[Table row" in rendered
+    assert (
+        "วันที่: 24 พฤศจิกายน 69\n"
+        "เรื่องที่เรียน: ประเมินผลลัพธ์การเรียนรู้ ครั้งที่ 2"
+    ) in rendered
+
+    parents = create_parent_child_chunks_from_segments(
+        [
+            StructuredTextSegment(
+                text=text,
+                page_start=4,
+                page_end=4,
+                structural_owner=f"table-layout-{index}",
+            )
+            for index, (_, text) in enumerate(layouts)
+        ],
+        "document-id",
+    )
+    child_texts = [
+        child.text
+        for parent in parents
+        for child in parent.children
+    ]
+    matching_children = [
+        text for text in child_texts if "24 พฤศจิกายน 69" in text
+    ]
+    assert len(matching_children) == 1
+    assert "ประเมินผลลัพธ์การเรียนรู้ ครั้งที่ 2" in matching_children[0]
+
+
+def test_native_table_discards_envelope_row_and_stops_before_full_width_prose():
+    """A detector envelope must not replace the real header/body ownership."""
+
+    header_bottom = 20.0
+    body_bottom = 100.0
+    table = SimpleNamespace(
+        bbox=(0.0, 0.0, 400.0, 140.0),
+        rows=[
+            SimpleNamespace(
+                bbox=(0.0, 0.0, 400.0, body_bottom),
+                cells=[
+                    (0.0, 0.0, 20.0, body_bottom),
+                    (20.0, 0.0, 100.0, header_bottom),
+                    (100.0, 0.0, 300.0, header_bottom),
+                    (300.0, 0.0, 350.0, header_bottom),
+                    (350.0, 0.0, 400.0, header_bottom),
+                ],
+            ),
+            *[
+                SimpleNamespace(
+                    bbox=(20.0, top, 400.0, top + 20.0),
+                    cells=[
+                        None,
+                        (20.0, top, 100.0, top + 20.0),
+                        (100.0, top, 300.0, top + 20.0),
+                        (300.0, top, 350.0, top + 20.0),
+                        (350.0, top, 400.0, top + 20.0),
+                    ],
+                )
+                for top in (20.0, 40.0, 60.0, 80.0)
+            ],
+            SimpleNamespace(
+                bbox=(0.0, 100.0, 380.0, 120.0),
+                cells=[(0.0, 100.0, 380.0, 120.0), None, None, None, None],
+            ),
+        ],
+    )
+    headers = ("Order", "Documents", "File type", "Quantity")
+    descriptions = (
+        "Portrait photo",
+        "Name-change certificate (if applicable)",
+        "English test result (if available)",
+        "Signed consent form",
+    )
+
+    def textbox(rect: tuple[float, float, float, float]) -> str:
+        left, top, right, bottom = rect
+        column = 0 if right <= 100.0 else 1 if right <= 300.0 else 2 if right <= 350.0 else 3
+        if top == 0.0 and bottom == header_bottom:
+            return headers[column]
+        if top == 0.0 and bottom == body_bottom:
+            values = [str(index) for index in range(1, 5)]
+            if column == 1:
+                values = list(descriptions)
+            elif column == 2:
+                values = ["PDF"] * 4
+            elif column == 3:
+                values = ["1 set"] * 4
+            return "\n".join((headers[column], *values))
+        if header_bottom <= top < body_bottom:
+            row = int((top - header_bottom) // 20.0)
+            return (
+                str(row + 1)
+                if column == 0
+                else descriptions[row]
+                if column == 1
+                else "PDF"
+                if column == 2
+                else "1 set"
+            )
+        if top >= body_bottom and column == 0:
+            return "5. Submission method"
+        return ""
+
+    page = MagicMock()
+    page.find_tables.return_value = SimpleNamespace(tables=[table])
+    page.get_textbox.side_effect = textbox
+
+    layouts = _extract_native_table_layouts(page, page_number=2)
+    rendered = "\n\n".join(text for _bbox, text in layouts)
+
+    assert len(layouts) == 5
+    assert "[Table header p2.t1]" in rendered
+    assert "[Table row p2.t1.r2]" in rendered
+    assert "Name-change certificate (if applicable)" in rendered
+    assert "5. Submission method" not in rendered
+    assert "Order\n1\n2\n3\n4" not in rendered
+    assert max(bbox[3] for bbox, _text in layouts) == body_bottom
+
+
+def test_table_row_segment_is_atomic_during_identifier_splitting():
+    row = """[Table row p1.t1.r2]
+Order: 1
+Documents: Policy ID: A-100 signed consent form
+File type: PDF
+Quantity: 1 set
+[/Table row p1.t1.r2]"""
+
+    parents = create_parent_child_chunks_from_segments(
+        [
+            StructuredTextSegment(
+                text=row,
+                page_start=1,
+                page_end=1,
+                structural_owner="pymupdf:p1:table1",
+            )
+        ],
+        "document-id",
+        parent_chunk_size=80,
+    )
+
+    children = [child for parent in parents for child in parent.children]
+    assert len(children) == 1
+    assert children[0].text == row
 
 
 class _FakeReceiveConnection:

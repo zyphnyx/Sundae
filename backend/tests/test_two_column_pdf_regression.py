@@ -31,7 +31,7 @@ def _make_two_column_pdf() -> bytes:
         pdf.close()
 
 
-def test_second_native_two_column_pdf_preserves_columns_and_never_cross_pairs():
+def test_second_native_two_column_pdf_preserves_rows_and_never_cross_pairs():
     settings = Settings(
         supabase_url="http://localhost:54321",
         supabase_service_role_key="test-service-role-key",
@@ -46,9 +46,9 @@ def test_second_native_two_column_pdf_preserves_columns_and_never_cross_pairs():
     )
     source = "\n\n".join(segment.text for segment in parsed.segments)
 
-    assert "[Table column 1]" in source
+    assert "[Table row p1.t1.r2]" in source
     assert "Alice Example" in source and "Bob Example" in source
-    assert "[Table column 2]" in source
+    assert "[Table row p1.t1.r3]" in source
     assert "Director" in source and "Manager" in source
 
     query = "List each person with their role"
@@ -61,7 +61,14 @@ def test_second_native_two_column_pdf_preserves_columns_and_never_cross_pairs():
                     "name": {"source": 1, "quote": "Alice Example"},
                     "role": {"source": 1, "quote": "Director"},
                 },
-            }
+            },
+            {
+                "fields": {"name": "Bob Example", "role": "Manager"},
+                "evidence": {
+                    "name": {"source": 1, "quote": "Bob Example"},
+                    "role": {"source": 1, "quote": "Manager"},
+                },
+            },
         ]
     }
 
@@ -71,7 +78,26 @@ def test_second_native_two_column_pdf_preserves_columns_and_never_cross_pairs():
         [source],
     )
 
-    # The parser exposes column ownership but not a row key.  Refuse the
-    # unsafe cross-column pair instead of silently inventing a relationship.
-    assert validation.status == "invalid"
-    assert "cross_column_or_row_pairing" in validation.errors
+    assert validation.status == "complete", validation.errors
+
+    cross_row_payload = {
+        "records": [
+            {
+                "fields": {"name": "Alice Example", "role": "Manager"},
+                "evidence": {
+                    "name": {"source": 1, "quote": "Alice Example"},
+                    "role": {"source": 1, "quote": "Manager"},
+                },
+            }
+        ]
+    }
+    cross_row_validation = parse_and_validate_records(
+        json.dumps(cross_row_payload),
+        spec,
+        [source],
+    )
+
+    # Explicit row ownership allows a real pair and still rejects values from
+    # different rows instead of relying on their nearby text positions.
+    assert cross_row_validation.status == "invalid"
+    assert "cross_column_or_row_pairing" in cross_row_validation.errors

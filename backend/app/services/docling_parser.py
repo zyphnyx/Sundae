@@ -658,9 +658,7 @@ def _native_table_rows(
     if len(table_bbox) != 4:
         return []
 
-    extracted: list[
-        tuple[tuple[float, float, float, float], tuple[str, ...]]
-    ] = []
+    physical_rows: list[tuple[float, float]] = []
     for row in getattr(table, "rows", ()) or ():
         row_bbox = tuple(float(value) for value in getattr(row, "bbox", ()) or ())
         if len(row_bbox) != 4:
@@ -677,12 +675,48 @@ def _native_table_rows(
                 table_bbox[2],
                 max(cell[3] for cell in cells),
             )
-
         top = max(table_bbox[1], row_bbox[1])
         bottom = min(table_bbox[3], row_bbox[3])
-        if bottom - top < 1.0:
-            continue
+        if bottom - top >= 1.0:
+            physical_rows.append((top, bottom))
 
+    # Some PDFs expose a detector envelope as the first "row": one cell spans
+    # the entire body while the remaining cells describe only the header. It
+    # is not a record boundary. Remove any band that strictly contains two or
+    # more source rows, then recover the header band above the first leaf row.
+    envelope_rows = {
+        index
+        for index, (top, bottom) in enumerate(physical_rows)
+        if sum(
+            other_index != index
+            and other_top >= top - 0.5
+            and other_bottom <= bottom + 0.5
+            and (other_top > top + 0.5 or other_bottom < bottom - 0.5)
+            for other_index, (other_top, other_bottom) in enumerate(physical_rows)
+        )
+        >= 2
+    }
+    leaf_rows = [
+        band for index, band in enumerate(physical_rows) if index not in envelope_rows
+    ]
+    leaf_rows.sort(key=lambda band: (band[0], band[1]))
+    deduplicated_rows: list[tuple[float, float]] = []
+    for band in leaf_rows:
+        if deduplicated_rows and all(
+            abs(value - previous) <= 0.5
+            for value, previous in zip(band, deduplicated_rows[-1])
+        ):
+            continue
+        deduplicated_rows.append(band)
+    if envelope_rows and deduplicated_rows:
+        first_leaf_top = deduplicated_rows[0][0]
+        if first_leaf_top - table_bbox[1] >= 1.0:
+            deduplicated_rows.insert(0, (table_bbox[1], first_leaf_top))
+
+    extracted: list[
+        tuple[tuple[float, float, float, float], tuple[str, ...]]
+    ] = []
+    for top, bottom in deduplicated_rows:
         values: list[str] = []
         for left, right in zip(boundaries, boundaries[1:]):
             # Avoid vertical border strokes while retaining all source glyphs.
@@ -705,6 +739,36 @@ def _native_table_rows(
     return extracted
 
 
+def _native_table_relational_prefix(
+    rows: list[tuple[tuple[float, float, float, float], tuple[str, ...]]],
+) -> list[tuple[tuple[float, float, float, float], tuple[str, ...]]]:
+    """Return the header plus the contiguous, geometry-owned record rows."""
+
+    if len(rows) < 3:
+        return []
+    column_count = max((len(values) for _, values in rows), default=0)
+    if column_count < 2:
+        return []
+    header_index = next(
+        (index for index, (_bbox, values) in enumerate(rows) if any(values)), None
+    )
+    if header_index is None or sum(bool(value) for value in rows[header_index][1]) < 2:
+        return []
+
+    minimum_fields = max(2, (column_count * 3 + 3) // 4)
+    body: list[tuple[tuple[float, float, float, float], tuple[str, ...]]] = []
+    for row in rows[header_index + 1 :]:
+        values = row[1]
+        if not any(values):
+            continue
+        if sum(bool(value) for value in values) < minimum_fields:
+            break
+        body.append(row)
+    if len(body) < 2:
+        return []
+    return [rows[header_index], *body]
+
+
 def _native_table_is_row_relational(
     rows: list[tuple[tuple[float, float, float, float], tuple[str, ...]]],
 ) -> bool:
@@ -715,41 +779,14 @@ def _native_table_is_row_relational(
     entity in one column is never paired with a role from another column.
     """
 
-    if len(rows) < 3:
-        return False
-    column_count = max((len(values) for _, values in rows), default=0)
-    if column_count < 2:
-        return False
-
-    header_index = next(
-        (index for index, (_, values) in enumerate(rows) if any(values)),
-        None,
-    )
-    if header_index is None:
-        return False
-    header_values = rows[header_index][1]
-    if sum(bool(value) for value in header_values) < 2:
-        return False
-
-    body_rows = [
-        values
-        for _, values in rows[header_index + 1 :]
-        if any(values)
-    ]
-    if len(body_rows) < 2:
-        return False
-
-    minimum_fields = max(2, (column_count * 3 + 3) // 4)
-    dense_rows = sum(
-        sum(bool(value) for value in values) >= minimum_fields
-        for values in body_rows
-    )
-    return dense_rows * 4 >= len(body_rows) * 3
+    return bool(_native_table_relational_prefix(rows))
 
 
 def _render_native_table_rows(
     table_index: int,
     rows: list[tuple[tuple[float, float, float, float], tuple[str, ...]]],
+    *,
+    page_number: int | None = None,
 ) -> list[tuple[tuple[float, ...], str]]:
     """Serialize each relational row as its own retrieval-owned region."""
 
@@ -757,13 +794,17 @@ def _render_native_table_rows(
         index for index, (_, values) in enumerate(rows) if any(values)
     )
     header_bbox, headers = rows[header_index]
-    header_id = str(table_index + 1)
+    table_id = (
+        f"p{page_number}.t{table_index + 1}"
+        if page_number is not None
+        else f"t{table_index + 1}"
+    )
     rendered: list[tuple[tuple[float, ...], str]] = [
         (
             header_bbox,
-            f"[Table header {header_id}]\n"
+            f"[Table header {table_id}]\n"
             + " | ".join(value for value in headers if value)
-            + f"\n[/Table header {header_id}]",
+            + f"\n[/Table header {table_id}]",
         )
     ]
 
@@ -784,7 +825,7 @@ def _render_native_table_rows(
             )
         if not fields:
             continue
-        marker_id = f"{table_index + 1}.{row_index}"
+        marker_id = f"{table_id}.r{row_index}"
         rendered.append(
             (
                 row_bbox,
@@ -796,7 +837,9 @@ def _render_native_table_rows(
     return rendered
 
 
-def _extract_native_table_layouts(page: Any) -> list[tuple[tuple[float, ...], str]]:
+def _extract_native_table_layouts(
+    page: Any, *, page_number: int | None = None
+) -> list[tuple[tuple[float, ...], str]]:
     """Extract table rows or columns as explicit source-owned regions.
 
     Only tables with a repeated body divider are rewritten. Borderless prose
@@ -824,8 +867,13 @@ def _extract_native_table_layouts(page: Any) -> list[tuple[tuple[float, ...], st
             continue
         boundaries = [bbox[0], *dividers, bbox[2]]
         rows = _native_table_rows(page, table, boundaries)
-        if _native_table_is_row_relational(rows):
-            layouts.extend(_render_native_table_rows(table_index, rows))
+        relational_rows = _native_table_relational_prefix(rows)
+        if relational_rows:
+            layouts.extend(
+                _render_native_table_rows(
+                    table_index, relational_rows, page_number=page_number
+                )
+            )
             continue
 
         rendered_columns: list[str] = []
@@ -894,9 +942,20 @@ def _extract_primary_native_page_blocks(
 
     raw_page_blocks: list[str] = []
     page_repair_count = 0
-    table_layouts = _extract_native_table_layouts(page)
+    table_layouts = _extract_native_table_layouts(page, page_number=page_number)
     page_elements: list[tuple[float, float, CanonicalBlock]] = []
     for table_index, (bbox, text) in enumerate(table_layouts):
+        marker = re.search(r"\[Table (?:header|row)\s+(?P<id>[^\]]+)\]", text, re.I)
+        marker_id = marker.group("id") if marker is not None else ""
+        table_scope = re.sub(r"[.]r\d+$", "", marker_id)
+        table_owner = (
+            f"pymupdf:{table_scope}"
+            if table_scope
+            else f"pymupdf:p{page_number}:table{table_index}"
+        )
+        source_owner = (
+            f"pymupdf:{marker_id}" if marker_id else table_owner
+        )
         page_elements.append(
             (
                 bbox[1],
@@ -907,8 +966,8 @@ def _extract_primary_native_page_blocks(
                     bbox=tuple(float(value) for value in bbox),
                     reading_order=0,
                     block_type="table",
-                    table_id=f"pymupdf:p{page_number}:table{table_index}",
-                    source_block_ids=(f"pymupdf:p{page_number}:table{table_index}",),
+                    table_id=table_owner,
+                    source_block_ids=(source_owner,),
                 ),
             )
         )
@@ -920,15 +979,24 @@ def _extract_primary_native_page_blocks(
             region = tuple(float(value) for value in line.get("bbox", ()))
             if len(region) != 4:
                 continue
+            spans = list(line.get("spans", ()))
+            raw_text = "".join(str(span.get("text") or "") for span in spans)
             if any(
                 _rectangle_intersection(region, table_bbox) is not None
                 for table_bbox, _ in table_layouts
             ):
-                continue
-            raw_text = "".join(
-                str(span.get("text") or "")
-                for span in line.get("spans", ())
-            )
+                unowned_spans = []
+                for span in spans:
+                    span_bbox = tuple(float(value) for value in span.get("bbox", ()))
+                    if len(span_bbox) != 4 or any(
+                        _rectangle_intersection(span_bbox, table_bbox) is not None
+                        for table_bbox, _ in table_layouts
+                    ):
+                        continue
+                    unowned_spans.append(str(span.get("text") or ""))
+                raw_text = "".join(unowned_spans)
+                if not raw_text.strip():
+                    continue
             raw_page_blocks.append(raw_text)
             region_text, repair_count = _normalize_native_block_text(raw_text)
             page_repair_count += repair_count

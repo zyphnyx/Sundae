@@ -28,6 +28,11 @@ from app.utils.text_normalization import (
 
 # Matches page sentinels injected by extract_text_from_pdf
 _PAGE_SENTINEL_RE = re.compile(r"<<<PAGE:(\d+)>>>")
+_ATOMIC_TABLE_BLOCK_RE = re.compile(
+    r"^\s*\[Table (?:header|row|column)\s+[^\]]+\][\s\S]*"
+    r"\[/Table (?:header|row|column)\s+[^\]]+\]\s*$",
+    re.IGNORECASE,
+)
 
 
 def _extract_pages_from_text(text: str) -> Tuple[Optional[int], Optional[int]]:
@@ -103,7 +108,12 @@ def create_parent_child_chunks_from_segments(
         # Docling can place adjacent course/catalogue records in one hybrid
         # segment. Split those records before creating retrieval children and
         # canonicalize layout-spaced identifiers at the same boundary.
-        for section in split_identifier_sections(segment.text):
+        sections = (
+            [segment.text]
+            if _ATOMIC_TABLE_BLOCK_RE.fullmatch(segment.text)
+            else split_identifier_sections(segment.text)
+        )
+        for section in sections:
             candidates.append(
                 StructuredTextSegment(
                     text=section,
