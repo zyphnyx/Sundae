@@ -60,6 +60,8 @@ from app.services.evidence_slots import (
     ClaimSupportState,
     EvidenceEdge,
     EvidenceSlotPlan,
+    application_collection_category,
+    application_collection_source_spans,
     collection_request_supported,
     collection_source_spans,
     RepairTrace,
@@ -6754,7 +6756,12 @@ def _canonical_binding_expected_count(slot: Any, slot_plan: EvidenceSlotPlan) ->
     named_collection = obligation_kind == "record_field" and any(
         c.kind == "scope.collection" for c in getattr(slot, "source_constraints", ())
     )
-    if obligation_kind not in {"bounded_summary", "summary_collection"} and not named_collection:
+    application_collection = application_collection_category(slot) is not None
+    if (
+        obligation_kind not in {"bounded_summary", "summary_collection"}
+        and not named_collection
+        and not application_collection
+    ):
         return None
     declared = str(getattr(slot, "expected_cardinality", "") or "")
     match = re.fullmatch(r"exact:(\d+)", declared.casefold())
@@ -6849,6 +6856,18 @@ def _binding_satisfies_slot_invariants(
     if any(c.kind == "scope.collection" for c in getattr(slot, "source_constraints", ())):
         spans = collection_source_spans(slot, source_context_text or "")
         if (binding.raw_surface, binding.start_offset, binding.end_offset) not in spans:
+            return False
+    if application_collection_category(slot) is not None:
+        source = source_context_text or ""
+        if (
+            binding.binding_kind != "validated_application_collection_item"
+            or not binding.entity_key
+            or binding.start_offset is None
+            or binding.end_offset is None
+            or binding.start_offset < 0
+            or binding.end_offset > len(source)
+            or source[binding.start_offset:binding.end_offset] != binding.raw_surface
+        ):
             return False
 
     # Keep row/record identity separate from the enclosing collection scope.
@@ -8109,9 +8128,18 @@ def build_slot_owned_canonical_draft(
             ordered.append((source_index, binding))
         expected_count = _canonical_binding_expected_count(slot, slot_plan)
         if expected_count is not None:
-            if len(ordered) < expected_count:
-                return None
-            ordered = ordered[:expected_count]
+            if application_collection_category(slot) is not None:
+                identities = {
+                    binding.entity_key
+                    for _source_index, binding in ordered
+                    if binding.entity_key
+                }
+                if len(identities) != expected_count:
+                    return None
+            else:
+                if len(ordered) < expected_count:
+                    return None
+                ordered = ordered[:expected_count]
         selected_by_slot[slot.slot_id] = tuple(ordered)
 
     record_slots = tuple(
@@ -8156,20 +8184,23 @@ def build_slot_owned_canonical_draft(
     }
     for slot in slot_plan.required_slots:
         for source_index, binding in selected_by_slot[slot.slot_id]:
+            application_item = application_collection_category(slot) is not None
             row_owned = _canonical_binding_is_row_owned(slot, binding)
             group_key = (
-                "row"
-                if row_owned
-                else "source_unit",
-                source_index,
-                binding.evidence_id,
-                (
-                    binding.row_id,
-                    binding.record_id,
-                    binding.entity_key,
+                ("application_item", binding.entity_key)
+                if application_item
+                else (
+                    "row" if row_owned else "source_unit",
+                    source_index,
+                    binding.evidence_id,
+                    (
+                        binding.row_id,
+                        binding.record_id,
+                        binding.entity_key,
+                    )
+                    if row_owned
+                    else binding.source_unit_id,
                 )
-                if row_owned
-                else binding.source_unit_id,
             )
             grouped.setdefault(group_key, []).append((source_index, slot, binding))
 
@@ -8648,7 +8679,47 @@ def _collection_sources_complete(
     """Recheck every member against actual source text, not claimed scope."""
     captured = _source_slot_bindings(source_metadata, slot_plan)
     for slot in slot_plan.required_slots:
-        if not any(c.kind == "scope.collection" for c in slot.source_constraints):
+        application_category = application_collection_category(slot)
+        if (
+            not any(c.kind == "scope.collection" for c in slot.source_constraints)
+            and application_category is None
+        ):
+            continue
+        if application_category is not None:
+            if source_metadata is None:
+                return False
+            sources = tuple(
+                (
+                    _source_metadata_text(metadata),
+                    _comparison_metadata_value(metadata, "document_id"),
+                    _comparison_metadata_value(metadata, "ingestion_run_id"),
+                    _comparison_metadata_value(metadata, "chunk_index"),
+                )
+                for metadata in source_metadata
+            )
+            spans = application_collection_source_spans(slot, sources)
+            expected = {
+                (position + 1, item_key, surface, start, end)
+                for position, item_key, surface, start, end in spans
+            }
+            actual = {
+                (
+                    source_index,
+                    str(binding.entity_key or ""),
+                    binding.raw_surface,
+                    binding.start_offset,
+                    binding.end_offset,
+                )
+                for source_index, binding in captured
+                if binding.slot_id == slot.slot_id
+            }
+            if not expected or actual != expected:
+                return False
+            expected_count = _canonical_binding_expected_count(slot, slot_plan)
+            if expected_count is not None and len(
+                {item_key for _index, item_key, _surface, _start, _end in expected}
+            ) != expected_count:
+                return False
             continue
         by_source: dict[int, list[SlotEvidenceBinding]] = {}
         for index, binding in captured:
@@ -8740,6 +8811,7 @@ def finalize_grounded_answer_detailed(
 
     if resolved_slot_plan is not None and any(
         any(c.kind == "scope.collection" for c in slot.source_constraints)
+        or application_collection_category(slot) is not None
         for slot in resolved_slot_plan.required_slots
     ):
         collection_draft = None

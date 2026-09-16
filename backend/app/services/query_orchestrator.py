@@ -35,6 +35,8 @@ from app.services.evidence_slots import (
     SlotEvidenceBinding,
     SlotRequirement,
     SourceConstraint,
+    application_collection_category,
+    application_collection_source_spans,
     build_evidence_slot_plan,
 )
 from app.services.citation_utils import extract_summary_source_units
@@ -533,6 +535,77 @@ def _materialize_document_coverage_ownership(
         replace(plan, evidence_slot_plan=coverage_slot_plan),
         replace(result, parent_chunks=bound_parents),
         failure_decision,
+    )
+
+
+def _materialize_application_collection_ownership(
+    plan: QueryPlan,
+    result: RerankedResult,
+) -> tuple[QueryPlan, RerankedResult, str | None]:
+    """Bind a complete selected application category from captured parents."""
+
+    required = plan.evidence_slot_plan.required_slots
+    if len(required) != 1:
+        return plan, result, None
+    slot = required[0]
+    category = application_collection_category(slot)
+    if category is None:
+        return plan, result, None
+    sources = tuple(
+        (
+            parent.text,
+            parent.document_id,
+            parent.ingestion_run_id,
+            parent.chunk_index,
+        )
+        for parent in result.parent_chunks
+    )
+    spans = application_collection_source_spans(slot, sources)
+    if not spans:
+        return (
+            plan,
+            replace(result, parent_chunks=[], surviving_texts=[]),
+            "application_collection_incomplete",
+        )
+
+    item_keys = tuple(dict.fromkeys(item_key for _p, item_key, _v, _s, _e in spans))
+    bindings_by_parent: dict[int, list[SlotEvidenceBinding]] = {}
+    for position, item_key, surface, start, end in spans:
+        parent = result.parent_chunks[position]
+        bindings_by_parent.setdefault(position, []).append(
+            SlotEvidenceBinding(
+                slot_id=slot.slot_id,
+                evidence_id=parent.id,
+                source_unit_id=f"{parent.id}:application:{item_key}:{start}:{end}",
+                parent_id=parent.id,
+                raw_surface=surface,
+                document_id=parent.document_id,
+                page_start=parent.page_start,
+                page_end=parent.page_end,
+                start_offset=start,
+                end_offset=end,
+                entity_key=item_key,
+                binding_kind="validated_application_collection_item",
+                structural_scope_surface=category,
+            )
+        )
+    bound_parents = [
+        replace(
+            parent,
+            evidence_slot_ids=(slot.slot_id,) if position in bindings_by_parent else (),
+            slot_evidence_bindings=tuple(bindings_by_parent.get(position, ())),
+        )
+        for position, parent in enumerate(result.parent_chunks)
+    ]
+    slot_plan = replace(
+        plan.evidence_slot_plan,
+        expected_result_count=len(item_keys),
+        decomposition_reason="application_category_collection",
+    )
+    return (
+        replace(plan, evidence_slot_plan=slot_plan),
+        replace(result, parent_chunks=bound_parents),
+        None,
     )
 
 
@@ -1198,16 +1271,22 @@ async def plan_and_retrieve(
     plan, rag_result, coverage_failure_decision = (
         _materialize_document_coverage_ownership(plan, rag_result)
     )
+    plan, rag_result, application_failure_decision = (
+        _materialize_application_collection_ownership(plan, rag_result)
+    )
     rag_result = annotate_result_with_slot_plan(
         rag_result,
         plan.evidence_slot_plan,
     )
-    if coverage_failure_decision is not None:
+    ownership_failure_decision = (
+        coverage_failure_decision or application_failure_decision
+    )
+    if ownership_failure_decision is not None:
         rag_result = replace(
             rag_result,
             parent_chunks=[],
             surviving_texts=[],
-            decision=coverage_failure_decision,
+            decision=ownership_failure_decision,
         )
 
     if structural_recovery_pending:

@@ -79,6 +79,13 @@ _AMBIGUOUS_APPLICATION_NEED_RE = re.compile(
     r"\bwhat\s+is\s+required\s+to\s+apply\b",
     re.IGNORECASE,
 )
+_UNSUPPORTED_APPLICATION_COLLECTION_RE = re.compile(
+    r"ยกเว้น|เว้นแต่|เฉพาะ|ถ้า|หาก|กรณี|จากเอกสาร|จากประกาศ|"
+    r"(?:และ|พร้อม)(?:อธิบาย|สรุป|เปรียบเทียบ|คำนวณ)|"
+    r"\b(?:except|unless|only|if|when|from\s+(?:the\s+)?(?:other\s+)?"
+    r"(?:document|manual|policy)|and\s+(?:explain|summarize|compare|calculate))\b",
+    re.IGNORECASE,
+)
 
 
 def classify_application_request(text: str) -> ApplicationRequestKind:
@@ -111,6 +118,15 @@ def application_category_reply(text: str) -> ApplicationRequestKind:
         if pattern.fullmatch(normalized):
             return kind
     return ApplicationRequestKind.NONE
+
+
+def supported_application_collection_request(text: str) -> bool:
+    """Return whether the bounded category contract covers the whole request."""
+
+    normalized = " ".join((text or "").split())
+    return bool(normalized) and _UNSUPPORTED_APPLICATION_COLLECTION_RE.search(
+        normalized
+    ) is None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1495,7 +1511,10 @@ def build_answer_spec(
             requested_fields=(
                 RequestedField(field_key, description, required=True),
             ),
-            scope={"application_category": application_kind.value},
+            scope={
+                "application_category": application_kind.value,
+                "application_request": normalized,
+            },
             allow_partial=False,
             confidence=0.98,
             planner_reason="application_category_collection",

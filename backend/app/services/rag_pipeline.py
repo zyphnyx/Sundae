@@ -15,6 +15,7 @@ from app.services.ai_models import get_embedding_service, get_reranker_service
 from app.services.answer_acceptance import assess_query_satisfaction
 from app.services.evidence_slots import (
     EvidenceSlotPlan,
+    application_collection_category,
     collection_source_spans,
     scalar_bindings_have_conflicting_numbers,
     SlotAcquisitionTrace,
@@ -4003,6 +4004,10 @@ def _slot_binding_for_parent(
     never creates a provenance identifier from model text or expected facts.
     """
 
+    if application_collection_category(slot) is not None:
+        # Application collections require a cross-parent completeness proof
+        # in the orchestrator. A single parent must not recreate ownership.
+        return ()
     if any(c.kind == "scope.collection" for c in slot.source_constraints):
         # A counted named list must prove its members, not borrow an entire
         # paragraph through the generic record fallback after a count miss.

@@ -17,7 +17,14 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Iterable, Mapping, Sequence
 
-from app.services.answer_spec import AnswerSpecification, AnswerShape, source_scope_ranges, explicit_named_collection, supported_named_collection_request
+from app.services.answer_spec import (
+    AnswerSpecification,
+    AnswerShape,
+    explicit_named_collection,
+    source_scope_ranges,
+    supported_application_collection_request,
+    supported_named_collection_request,
+)
 from app.utils.document_structure import LocatorPlan
 from app.utils.query_intent import ComparisonPlan, QueryClassification
 from app.utils.text_normalization import (
@@ -2412,6 +2419,386 @@ def collection_source_spans(slot: Any, text: str) -> tuple[tuple[str, int, int],
     return tuple(values)
 
 
+def application_collection_category(slot: Any) -> str | None:
+    """Return the application category owned by the answer specification."""
+
+    values = [
+        str(constraint.value or "").strip().casefold()
+        for constraint in tuple(getattr(slot, "source_constraints", ()) or ())
+        if constraint.kind == "scope.application_category"
+    ]
+    if len(values) != 1 or values[0] not in {
+        "documents",
+        "eligibility",
+        "procedure",
+    }:
+        return None
+    return values[0]
+
+
+def application_collection_request_supported(slot: Any) -> bool:
+    requests = [
+        str(constraint.value or "")
+        for constraint in tuple(getattr(slot, "source_constraints", ()) or ())
+        if constraint.kind == "scope.application_request"
+    ]
+    return len(requests) == 1 and supported_application_collection_request(
+        requests[0]
+    )
+
+
+_APPLICATION_HEADING_PATTERNS = {
+    "documents": re.compile(
+        r"(?:เอกสาร|หลักฐาน).*(?:สมัคร|application)|"
+        r"(?:สมัคร|application).*(?:เอกสาร|หลักฐาน|documents?)",
+        re.IGNORECASE,
+    ),
+    "eligibility": re.compile(
+        r"คุณสมบัติ.*(?:ผู้สมัคร|ผู้มีสิทธิ์)|(?:ผู้สมัคร|ผู้มีสิทธิ์).*คุณสมบัติ|"
+        r"\b(?:eligibility|applicant\s+qualifications?)\b",
+        re.IGNORECASE,
+    ),
+    "procedure": re.compile(
+        r"(?:ขั้นตอน|วิธีการ|วิธี).*(?:สมัคร|application)|"
+        r"(?:สมัคร|application).*(?:ขั้นตอน|procedure|process)",
+        re.IGNORECASE,
+    ),
+}
+_APPLICATION_MAJOR_HEADING_RE = re.compile(
+    r"^\s*(?P<major>[0-9๐-๙]+)[.)]\s+(?P<body>\S.*)$"
+)
+_APPLICATION_MARKDOWN_HEADING_RE = re.compile(r"^\s*#{1,6}\s+(?P<body>\S.*)$")
+_APPLICATION_TABLE_BLOCK_RE = re.compile(
+    r"\[Table column\s+(?P<column>[0-9]+)\]\s*"
+    r"(?P<body>[\s\S]*?)\s*"
+    r"\[/Table column\s+(?P=column)\]",
+    re.IGNORECASE,
+)
+_THAI_DIGITS = str.maketrans("๐๑๒๓๔๕๖๗๘๙", "0123456789")
+
+
+def _application_number(value: str) -> int | None:
+    try:
+        return int(str(value or "").translate(_THAI_DIGITS))
+    except ValueError:
+        return None
+
+
+def _application_source_groups(
+    sources: Sequence[tuple[str, str | None, str | None, int | None]],
+) -> tuple[tuple[tuple[int, str, str | None, str | None, int], ...], ...]:
+    """Group captured parents by one verified document/run and contiguity."""
+
+    by_identity: dict[
+        tuple[str, str], list[tuple[int, str, str | None, str | None, int]]
+    ] = {}
+    for position, source in enumerate(sources):
+        text, document_id, ingestion_run_id, chunk_index = source
+        if (
+            not str(text or "").strip()
+            or not str(document_id or "").strip()
+            or not str(ingestion_run_id or "").strip()
+            or chunk_index is None
+        ):
+            continue
+        by_identity.setdefault(
+            (str(document_id), str(ingestion_run_id)), []
+        ).append(
+            (position, str(text), document_id, ingestion_run_id, int(chunk_index))
+        )
+
+    groups: list[tuple[tuple[int, str, str | None, str | None, int], ...]] = []
+    for rows in by_identity.values():
+        ordered = sorted(rows, key=lambda row: row[4])
+        current: list[tuple[int, str, str | None, str | None, int]] = []
+        for row in ordered:
+            if current and row[4] != current[-1][4] + 1:
+                groups.append(tuple(current))
+                current = []
+            current.append(row)
+        if current:
+            groups.append(tuple(current))
+    return tuple(groups)
+
+
+def _application_section_lines(
+    group: Sequence[tuple[int, str, str | None, str | None, int]],
+    category: str,
+) -> tuple[str, list[tuple[int, str, int, int]], int, int] | None:
+    """Locate one explicitly closed category section and retain local offsets."""
+
+    lines = [
+        (position, match.group(), match.start(), match.end())
+        for position, text, _document_id, _run_id, _chunk_index in group
+        for match in re.finditer(r"[^\r\n]+", text)
+    ]
+    candidates: list[tuple[int, str | None]] = []
+    pattern = _APPLICATION_HEADING_PATTERNS[category]
+    table_depth = 0
+    for index, (_position, raw, _start, _end) in enumerate(lines):
+        stripped = raw.strip()
+        if re.fullmatch(r"\[Table (?:column|row|header)[^\]]*\]", stripped, re.I):
+            table_depth += 1
+            continue
+        if re.fullmatch(r"\[/Table (?:column|row|header)[^\]]*\]", stripped, re.I):
+            table_depth = max(0, table_depth - 1)
+            continue
+        if table_depth:
+            continue
+        major = _APPLICATION_MAJOR_HEADING_RE.match(raw)
+        markdown = _APPLICATION_MARKDOWN_HEADING_RE.match(raw)
+        body = major.group("body") if major else markdown.group("body") if markdown else ""
+        if body and pattern.search(body):
+            candidates.append((index, major.group("major") if major else None))
+    if len(candidates) != 1:
+        return None
+    heading_index, major_surface = candidates[0]
+    boundary_index: int | None = None
+    table_depth = 0
+    for index in range(heading_index + 1, len(lines)):
+        raw = lines[index][1]
+        stripped = raw.strip()
+        if re.fullmatch(r"\[Table (?:column|row|header)[^\]]*\]", stripped, re.I):
+            table_depth += 1
+            continue
+        if re.fullmatch(r"\[/Table (?:column|row|header)[^\]]*\]", stripped, re.I):
+            table_depth = max(0, table_depth - 1)
+            continue
+        if table_depth:
+            continue
+        major = _APPLICATION_MAJOR_HEADING_RE.match(raw)
+        markdown = _APPLICATION_MARKDOWN_HEADING_RE.match(raw)
+        if markdown is not None or (
+            major is not None and major.group("major") != major_surface
+        ):
+            boundary_index = index
+            break
+    if boundary_index is None:
+        return None
+    major = str(_application_number(major_surface) or "")
+    return major, lines, heading_index, boundary_index
+
+
+def _application_numbered_spans(
+    *,
+    category: str,
+    major: str,
+    source_texts: Mapping[int, str],
+    lines: Sequence[tuple[int, str, int, int]],
+    heading_index: int,
+    boundary_index: int,
+) -> tuple[tuple[int, str, str, int, int], ...]:
+    if not major:
+        return ()
+    item_re = re.compile(
+        rf"^\s*{re.escape(major)}[.]\s*(?P<minor>[0-9๐-๙]+)\s+"
+        r"(?P<body>\S.*)$"
+    )
+    starts: list[tuple[int, int, int]] = []
+    for index in range(heading_index + 1, boundary_index):
+        match = item_re.match(lines[index][1])
+        if match is not None:
+            minor = _application_number(match.group("minor"))
+            if minor is None:
+                return ()
+            starts.append((index, minor, match.start("body")))
+    if len(starts) < 2 or [minor for _index, minor, _start in starts] != list(
+        range(1, len(starts) + 1)
+    ):
+        return ()
+
+    spans: list[tuple[int, str, str, int, int]] = []
+    for ordinal, (start_index, minor, body_start) in enumerate(starts):
+        stop_index = (
+            starts[ordinal + 1][0]
+            if ordinal + 1 < len(starts)
+            else boundary_index
+        )
+        item_lines = list(lines[start_index:stop_index])
+        if category == "procedure":
+            marker = next(
+                (
+                    offset
+                    for offset, (_position, raw, _start, _end) in enumerate(item_lines)
+                    if re.match(r"\s*\[Table ", raw, re.I)
+                ),
+                None,
+            )
+            if marker is not None:
+                item_lines = item_lines[:marker]
+        by_source: dict[int, list[tuple[str, int, int]]] = {}
+        for line_offset, (position, raw, start, end) in enumerate(item_lines):
+            if not raw.strip() or re.match(r"\s*\[/?Table ", raw, re.I):
+                continue
+            local_start = start + (body_start if line_offset == 0 else len(raw) - len(raw.lstrip()))
+            value = raw[local_start - start :].strip()
+            if not value:
+                continue
+            value_start = start + raw.find(value)
+            by_source.setdefault(position, []).append((value, value_start, value_start + len(value)))
+        if not by_source:
+            return ()
+        item_key = f"{category}:{major}.{minor}"
+        for position, fragments in by_source.items():
+            start = fragments[0][1]
+            end = fragments[-1][2]
+            value = source_texts[position][start:end]
+            spans.append((position, item_key, value, start, end))
+    return tuple(spans)
+
+
+def _application_document_spans(
+    *,
+    group: Sequence[tuple[int, str, str | None, str | None, int]],
+    lines: Sequence[tuple[int, str, int, int]],
+    heading_index: int,
+    boundary_index: int,
+) -> tuple[tuple[int, str, str, int, int], ...]:
+    section_positions = {line[0] for line in lines[heading_index:boundary_index]}
+    table_blocks: dict[int, list[tuple[int, re.Match[str]]]] = {}
+    for position, text, _document_id, _run_id, _chunk_index in group:
+        if position not in section_positions:
+            continue
+        for match in _APPLICATION_TABLE_BLOCK_RE.finditer(text):
+            table_blocks.setdefault(int(match.group("column")), []).append((position, match))
+    if len(table_blocks.get(1, ())) != 1 or len(table_blocks.get(2, ())) != 1:
+        return ()
+    ordinal_lines = [
+        line.strip()
+        for line in table_blocks[1][0][1].group("body").splitlines()
+        if line.strip()
+    ]
+    ordinals = [
+        number
+        for line in ordinal_lines
+        if (number := _application_number(line)) is not None
+    ]
+    if len(ordinals) < 2 or ordinals != list(range(1, len(ordinals) + 1)):
+        return ()
+
+    position, descriptions = table_blocks[2][0]
+    body = descriptions.group("body")
+    body_start = descriptions.start("body")
+    values: list[tuple[str, int, int]] = []
+    for match in re.finditer(r"[^\r\n]+", body):
+        value = match.group().strip()
+        if not value or re.fullmatch(r"(?:ประเภท\s*เอกสาร|documents?)", value, re.I):
+            continue
+        start = body_start + match.start() + match.group().find(value)
+        values.append((value, start, start + len(value)))
+    if len(values) != len(ordinals):
+        return ()
+    for column in (3, 4):
+        blocks = table_blocks.get(column, ())
+        if not blocks:
+            continue
+        if len(blocks) != 1:
+            return ()
+        column_values = [
+            line.strip()
+            for line in blocks[0][1].group("body").splitlines()
+            if line.strip()
+        ]
+        if column_values and not _application_number(column_values[0]):
+            column_values = column_values[1:]
+        if len(column_values) != len(ordinals):
+            return ()
+    return tuple(
+        (position, f"documents:{ordinal}", value, start, end)
+        for ordinal, (value, start, end) in zip(ordinals, values)
+    )
+
+
+def _application_bullet_spans(
+    *,
+    category: str,
+    lines: Sequence[tuple[int, str, int, int]],
+    heading_index: int,
+    boundary_index: int,
+) -> tuple[tuple[int, str, str, int, int], ...]:
+    values: list[tuple[int, str, str, int, int]] = []
+    for position, raw, start, _end in lines[heading_index + 1 : boundary_index]:
+        if not raw.strip():
+            continue
+        match = re.fullmatch(r"\s*[-*•]\s+(?P<value>\S.*)", raw)
+        if match is None:
+            return ()
+        value = match.group("value").strip()
+        value_start = start + match.start("value")
+        values.append(
+            (
+                position,
+                f"{category}:bullet:{len(values) + 1}",
+                value,
+                value_start,
+                value_start + len(value),
+            )
+        )
+    return tuple(values) if len(values) >= 2 else ()
+
+
+def application_collection_source_spans(
+    slot: Any,
+    sources: Sequence[tuple[str, str | None, str | None, int | None]],
+) -> tuple[tuple[int, str, str, int, int], ...]:
+    """Prove one complete application collection across captured parents.
+
+    Each returned tuple is ``(source_position, item_key, surface, start, end)``.
+    Parent order may differ from chunk order; offsets always address the
+    original parent text. Ambiguous or competing complete collections fail
+    closed.
+    """
+
+    category = application_collection_category(slot)
+    if (
+        category is None
+        or not application_collection_request_supported(slot)
+        or str(getattr(slot, "obligation_kind", "")) != "record_field"
+    ):
+        return ()
+    proofs: list[tuple[tuple[int, str, str, int, int], ...]] = []
+    for group in _application_source_groups(sources):
+        section = _application_section_lines(group, category)
+        if section is None:
+            continue
+        major, lines, heading_index, boundary_index = section
+        if category == "documents":
+            proof = _application_document_spans(
+                group=group,
+                lines=lines,
+                heading_index=heading_index,
+                boundary_index=boundary_index,
+            )
+            if not proof:
+                proof = _application_bullet_spans(
+                    category=category,
+                    lines=lines,
+                    heading_index=heading_index,
+                    boundary_index=boundary_index,
+                )
+        else:
+            proof = _application_numbered_spans(
+                category=category,
+                major=major,
+                source_texts={position: text for position, text, *_rest in group},
+                lines=lines,
+                heading_index=heading_index,
+                boundary_index=boundary_index,
+            )
+            if not proof:
+                proof = _application_bullet_spans(
+                    category=category,
+                    lines=lines,
+                    heading_index=heading_index,
+                    boundary_index=boundary_index,
+                )
+        if proof:
+            proofs.append(proof)
+    if len(proofs) != 1:
+        return ()
+    return proofs[0]
+
+
 def _source_constraints(
     query_text: str,
     answer_spec: AnswerSpecification,
@@ -2422,6 +2809,15 @@ def _source_constraints(
             # The full explicit label is source ownership, including "items".
             constraints.append(SourceConstraint(kind="scope.collection", request_text=value, value=value))
             constraints.append(SourceConstraint(kind="collection.request", request_text=query_text, value=query_text))
+            continue
+        if key == "application_request":
+            constraints.append(
+                SourceConstraint(
+                    kind="scope.application_request",
+                    request_text=query_text,
+                    value=query_text,
+                )
+            )
             continue
         bounded_value = _clean_bounded_subject(value)
         if bounded_value and not re.search(

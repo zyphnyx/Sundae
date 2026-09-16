@@ -48,7 +48,8 @@ def test_specific_application_category_owns_one_collection_spec(
     assert plan.answer_contract is AnswerContract.DIRECT
     assert plan.answer_spec.answer_shape is AnswerShape.RECORDS
     assert plan.answer_spec.cardinality == "many"
-    assert plan.answer_spec.scope == {"application_category": category}
+    assert plan.answer_spec.scope["application_category"] == category
+    assert plan.answer_spec.scope["application_request"] == plan.standalone_query
     assert plan.evidence_slot_plan.decomposition_reason == "record_fields"
     assert len(plan.evidence_slot_plan.required_slots) == 1
     slot = plan.evidence_slot_plan.required_slots[0]
@@ -97,7 +98,8 @@ def test_category_reply_resolves_only_an_ambiguous_application_request(
     assert plan.history_used is True
     assert plan.standalone_query == expected_query
     assert plan.answer_contract is AnswerContract.DIRECT
-    assert plan.answer_spec.scope == {"application_category": category}
+    assert plan.answer_spec.scope["application_category"] == category
+    assert plan.answer_spec.scope["application_request"] == plan.standalone_query
 
 
 def test_category_word_does_not_borrow_unrelated_previous_scope():
