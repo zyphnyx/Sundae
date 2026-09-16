@@ -5,9 +5,13 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from starlette.requests import Request
 
-from app.services.query_orchestrator import build_query_plan, PlannedRetrieval
+from app.services.query_orchestrator import (
+    PlannedRetrieval,
+    _materialize_application_collection_ownership,
+    build_query_plan,
+)
 from app.services.query_transformer import fallback_transformed_query
-from app.services.rag_pipeline import RerankedResult
+from app.services.rag_pipeline import RerankedResult, annotate_result_with_slot_plan
 from app.services.vector_search import RetrievedParentChunk
 from app.services.grounded_answer import finalize_generated_answer
 
@@ -112,3 +116,148 @@ async def test_channels_withhold_rejected_boundary_answer(monkeypatch, channel, 
     assert any(e.get("type") == "token" and e.get("content") == expected.answer for e in events)
     assert all(not e.get("sources") for e in events)
     assert_persisted_rejection()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("channel", ["web", "stream", "legacy", "widget", "line"])
+@pytest.mark.parametrize("case", ["application_clarification", "application_list"])
+async def test_application_policy_is_identical_across_delivery_channels(
+    monkeypatch, channel, case
+):
+    from app.routers import chat, widget, webhook_line
+
+    if case == "application_clarification":
+        query = "ถ้าต้องการสมัครต้องมีอะไรบ้าง"
+        plan = build_query_plan(query)
+        result = RerankedResult(parent_chunks=[], surviving_texts=[])
+        raw = "ข้อความที่ไม่ควรถูกส่ง"
+    else:
+        query = "What qualifications are required to apply?"
+        source = (
+            "2. Applicant qualifications\n"
+            "2.1 Must be at least 18 years old\n"
+            "2.2 Must not be suspended\n"
+            "3. Application period"
+        )
+        parent = RetrievedParentChunk(
+            id="application-parent",
+            document_id="application-document",
+            ingestion_run_id="application-run",
+            chunk_index=2,
+            text=source,
+        )
+        plan = build_query_plan(query)
+        plan, result, failure = _materialize_application_collection_ownership(
+            plan,
+            RerankedResult(
+                parent_chunks=[parent],
+                surviving_texts=[source],
+                retrieval_count=1,
+                evidence_count=1,
+            ),
+        )
+        assert failure is None
+        result = annotate_result_with_slot_plan(result, plan.evidence_slot_plan)
+        raw = "Must be at least 18 years old [1]"
+
+    planned = PlannedRetrieval(
+        plan=plan,
+        query_embedding=[],
+        rag_result=result,
+        transformed_query=fallback_transformed_query(query, "offline"),
+    )
+    expected = finalize_generated_answer(raw, planned)
+    assert "ข้อความที่ไม่ควรถูกส่ง" not in expected.answer
+
+    async def stream(**kwargs):
+        yield raw
+
+    db = MagicMock()
+    for method in ("table", "insert", "update", "eq", "select", "limit"):
+        getattr(db, method).return_value = db
+    db.execute = AsyncMock(return_value=SimpleNamespace(data=[]))
+    module = widget if channel == "widget" else webhook_line if channel == "line" else chat
+    monkeypatch.setattr(module, "get_supabase", lambda: db)
+    monkeypatch.setattr(module, "load_previous_user_query", AsyncMock(return_value=None))
+    monkeypatch.setattr(module, "plan_and_retrieve", AsyncMock(return_value=planned))
+
+    if channel == "line":
+        monkeypatch.setattr(module, "generate_response", AsyncMock(return_value=raw))
+        monkeypatch.setattr(module, "_save_message", AsyncMock())
+        reply = AsyncMock()
+        monkeypatch.setattr(module, "reply_message", reply)
+        await module._process_line_message(
+            query,
+            "token",
+            "user",
+            {
+                "id": "session",
+                "organization_id": "org",
+                "bot_id": "bot",
+                "status": "active",
+            },
+            "access",
+        )
+        delivered = reply.await_args.args[1]
+        if expected.parent_chunks:
+            assert delivered.startswith(expected.answer)
+            assert "[1]" in delivered
+        else:
+            assert delivered == expected.answer
+        saved = [
+            call
+            for call in module._save_message.await_args_list
+            if call.args[2] == "assistant"
+        ]
+        assert len(saved) == 1
+        assert saved[0].args[3] == delivered
+        return
+
+    if channel == "widget":
+        monkeypatch.setattr(
+            module,
+            "_get_widget_bot",
+            AsyncMock(return_value={"organization_id": "org"}),
+        )
+        monkeypatch.setattr(module, "_sign_session", lambda _: "signed")
+        monkeypatch.setattr(module, "generate_response_stream", stream)
+        response = await module.widget_chat.__wrapped__(
+            Request({"type": "http", "method": "POST", "path": "/", "headers": []}),
+            "bot",
+            module.WidgetChatRequest(message=query),
+        )
+    else:
+        monkeypatch.setattr(chat, "verify_organization", AsyncMock())
+        monkeypatch.setattr(
+            chat, "_validate_bot", AsyncMock(return_value={"system_prompt": None})
+        )
+        body = chat.ChatRequest(
+            user_query=query,
+            organization_id="org",
+            bot_id="bot",
+            platform_user_id="user",
+            session_id="session",
+        )
+        if channel == "web":
+            monkeypatch.setattr(chat, "generate_response", AsyncMock(return_value=raw))
+            response = await chat.ask_question(body, SimpleNamespace(id="user"))
+            assert response.answer == expected.answer
+            assert bool(response.sources) == bool(expected.parent_chunks)
+            return
+        monkeypatch.setattr(chat, "generate_response_stream", stream)
+        route = chat.ask_question_stream if channel == "stream" else chat._ask_question_stream_legacy
+        response = await route(body, SimpleNamespace(id="user"))
+
+    frames = "".join(
+        [
+            frame.decode() if isinstance(frame, bytes) else frame
+            async for frame in response.body_iterator
+        ]
+    )
+    events = [
+        json.loads(line[6:])
+        for line in frames.splitlines()
+        if line.startswith("data: ")
+    ]
+    visible_tokens = [event.get("content") for event in events if event.get("type") == "token"]
+    assert visible_tokens == [expected.answer]

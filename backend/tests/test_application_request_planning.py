@@ -14,6 +14,7 @@ from app.utils.query_intent import AnswerContract, QueryIntent
         "ถ้าต้องการสมัครต้องมีอะไรบ้าง",
         "สมัครต้องเตรียมอะไรบ้างครับ",
         "What do I need to apply?",
+        "What do we need to apply as a supplier?",
     ],
 )
 def test_broad_application_request_requires_category_clarification(query):

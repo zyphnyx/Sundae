@@ -1,0 +1,156 @@
+{
+  "version": "2026-09-16-frozen-v2",
+  "suite": "application request planning and collection ownership",
+  "status": "frozen-before-execution",
+  "cases": [
+    {
+      "id": "APP-SCH-01",
+      "domain": "community scholarship",
+      "query": "ถ้าจะสมัครทุนชุมชนต้องเตรียมอะไรบ้างครับ",
+      "previous_query": null,
+      "sources": [],
+      "expected_disposition": "clarify",
+      "expected_category": "ambiguous",
+      "required_phrases": ["คุณสมบัติผู้สมัคร", "เอกสารที่ต้องเตรียม", "ขั้นตอนการสมัคร"],
+      "forbidden_phrases": []
+    },
+    {
+      "id": "APP-SCH-02",
+      "domain": "community scholarship",
+      "query": "สมัครทุนชุมชนต้องแนบหลักฐานอะไรบ้าง",
+      "previous_query": null,
+      "sources": [
+        {"document_id": "SCH", "run_id": "R1", "chunk_index": 2, "text": "4. เอกสารประกอบการสมัคร\n- สำเนาบัตรนักเรียน\n- หนังสือรับรองรายได้ครัวเรือน (ถ้ามี)\n- แบบยินยอมที่ลงนามแล้ว\n5. ช่องทางส่งใบสมัคร"}
+      ],
+      "expected_disposition": "answer",
+      "expected_category": "documents",
+      "required_phrases": ["สำเนาบัตรนักเรียน", "หนังสือรับรองรายได้ครัวเรือน (ถ้ามี)", "แบบยินยอมที่ลงนามแล้ว"],
+      "forbidden_phrases": ["ช่องทางส่งใบสมัคร"]
+    },
+    {
+      "id": "APP-SCH-03",
+      "domain": "community scholarship",
+      "query": "ผู้ขอทุนต้องมีคุณสมบัติสมัครอย่างไร",
+      "previous_query": null,
+      "sources": [
+        {"document_id": "SCH", "run_id": "R1", "chunk_index": 1, "text": "2. คุณสมบัติของผู้สมัครทุน\n2.1 กำลังศึกษาในเขตเทศบาล\n2.2 มีผลการเรียนเฉลี่ยไม่น้อยกว่า 3.00\n2.3 ไม่อยู่ระหว่างรับทุนอื่น\n3. ระยะเวลารับสมัคร"}
+      ],
+      "expected_disposition": "answer",
+      "expected_category": "eligibility",
+      "required_phrases": ["กำลังศึกษาในเขตเทศบาล", "ไม่น้อยกว่า 3.00", "ไม่อยู่ระหว่างรับทุนอื่น"],
+      "forbidden_phrases": ["ระยะเวลารับสมัคร"]
+    },
+    {
+      "id": "APP-SCH-04",
+      "domain": "community scholarship",
+      "query": "มีขั้นตอนสมัครทุนอย่างไรบ้าง",
+      "previous_query": null,
+      "sources": [
+        {"document_id": "SCH", "run_id": "R1", "chunk_index": 4, "text": "4. ขั้นตอนการสมัครทุน\n4.1 กรอกแบบฟอร์มออนไลน์\n4.2 แนบหลักฐานและ"},
+        {"document_id": "SCH", "run_id": "R1", "chunk_index": 5, "text": "ตรวจสอบความถูกต้องก่อนส่ง\n5. การประกาศผล"}
+      ],
+      "expected_disposition": "answer",
+      "expected_category": "procedure",
+      "required_phrases": ["กรอกแบบฟอร์มออนไลน์", "แนบหลักฐาน", "ตรวจสอบความถูกต้องก่อนส่ง"],
+      "forbidden_phrases": ["การประกาศผล"]
+    },
+    {
+      "id": "APP-VEN-01",
+      "domain": "vendor onboarding",
+      "query": "For a supplier application, what should the company have ready?",
+      "previous_query": null,
+      "sources": [],
+      "expected_disposition": "clarify",
+      "expected_category": "ambiguous",
+      "required_phrases": ["คุณสมบัติผู้สมัคร", "เอกสารที่ต้องเตรียม", "ขั้นตอนการสมัคร"],
+      "forbidden_phrases": []
+    },
+    {
+      "id": "APP-VEN-02",
+      "domain": "vendor onboarding",
+      "query": "Which supporting documents are required to apply as a vendor?",
+      "previous_query": null,
+      "sources": [
+        {"document_id": "VEN", "run_id": "R8", "chunk_index": 7, "text": "4. Vendor application documents\n[Table column 1]\nOrder\n1\n2\n3\n[/Table column 1]\n[Table column 2]\nDocuments\nCertificate of incorporation\nTax registration certificate\nBank letter issued within 90 days\n[/Table column 2]\n[Table column 3]\nFormat\nPDF\nPDF\nPDF\n[/Table column 3]\n5. Submission channel"}
+      ],
+      "expected_disposition": "answer",
+      "expected_category": "documents",
+      "required_phrases": ["Certificate of incorporation", "Tax registration certificate", "Bank letter issued within 90 days"],
+      "forbidden_phrases": ["Submission channel"]
+    },
+    {
+      "id": "APP-VEN-03",
+      "domain": "vendor onboarding",
+      "query": "What qualifications must an applicant meet to apply as a vendor?",
+      "previous_query": null,
+      "sources": [
+        {"document_id": "VEN", "run_id": "R8", "chunk_index": 3, "text": "## Applicant qualifications\n- Registered for at least one year\n- Not suspended from public procurement\n- Holds liability insurance when onsite work is requested\n## Application documents"}
+      ],
+      "expected_disposition": "answer",
+      "expected_category": "eligibility",
+      "required_phrases": ["Registered for at least one year", "Not suspended from public procurement", "when onsite work is requested"],
+      "forbidden_phrases": ["Application documents"]
+    },
+    {
+      "id": "APP-VEN-04",
+      "domain": "vendor onboarding",
+      "query": "Please give me the steps in the vendor application process.",
+      "previous_query": null,
+      "sources": [
+        {"document_id": "VEN", "run_id": "R8", "chunk_index": 9, "text": "6. Vendor application process\n6.1 Create the company profile\n6.2 Upload the signed declarations\n6.3 Submit for compliance review\n7. Review outcome"}
+      ],
+      "expected_disposition": "answer",
+      "expected_category": "procedure",
+      "required_phrases": ["Create the company profile", "Upload the signed declarations", "Submit for compliance review"],
+      "forbidden_phrases": ["Review outcome"]
+    },
+    {
+      "id": "APP-LAB-01",
+      "domain": "laboratory access",
+      "query": "What is required to apply for laboratory access?",
+      "previous_query": null,
+      "sources": [],
+      "expected_disposition": "clarify",
+      "expected_category": "ambiguous",
+      "required_phrases": ["คุณสมบัติผู้สมัคร", "เอกสารที่ต้องเตรียม", "ขั้นตอนการสมัคร"],
+      "forbidden_phrases": []
+    },
+    {
+      "id": "APP-LAB-02",
+      "domain": "laboratory access",
+      "query": "documents please",
+      "previous_query": "What is required to apply for laboratory access?",
+      "sources": [
+        {"document_id": "LAB", "run_id": "R3", "chunk_index": 5, "text": "## Laboratory access application documents\n- Completed risk declaration\n- Supervisor approval memo\n- Training certificate (if the applicant has completed the course)\n## Application process"}
+      ],
+      "expected_disposition": "answer",
+      "expected_category": "documents",
+      "required_phrases": ["Completed risk declaration", "Supervisor approval memo", "if the applicant has completed the course"],
+      "forbidden_phrases": ["Application process"]
+    },
+    {
+      "id": "APP-LAB-03",
+      "domain": "laboratory access",
+      "query": "List the documents needed to apply except the risk declaration.",
+      "previous_query": null,
+      "sources": [
+        {"document_id": "LAB", "run_id": "R3", "chunk_index": 5, "text": "## Laboratory access application documents\n- Completed risk declaration\n- Supervisor approval memo\n- Training certificate\n## Application process"}
+      ],
+      "expected_disposition": "abstain",
+      "expected_category": "documents",
+      "required_phrases": [],
+      "forbidden_phrases": ["Supervisor approval memo", "Training certificate"]
+    },
+    {
+      "id": "APP-LAB-04",
+      "domain": "laboratory access",
+      "query": "How many documents are needed to apply for laboratory access?",
+      "previous_query": null,
+      "sources": [],
+      "expected_disposition": "scalar-plan",
+      "expected_category": "none",
+      "required_phrases": [],
+      "forbidden_phrases": []
+    }
+  ]
+}

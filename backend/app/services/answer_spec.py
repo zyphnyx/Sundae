@@ -75,8 +75,8 @@ _APPLICATION_CATEGORY_PATTERNS = (
 )
 _AMBIGUOUS_APPLICATION_NEED_RE = re.compile(
     r"(?:ต้อง|ควร)(?:การ)?\s*(?:มี|ใช้|เตรียม)?\s*อะไร(?:บ้าง)?|"
-    r"\bwhat\s+(?:do\s+i|does\s+one|is)\s+need(?:ed)?\s+to\s+apply\b|"
-    r"\bwhat\s+is\s+required\s+to\s+apply\b",
+    r"\bwhat\b[^?]{0,80}\b(?:need(?:ed)?|required|prepare|ready)\b|"
+    r"\b(?:need(?:ed)?|required)\b[^?]{0,80}\bwhat\b",
     re.IGNORECASE,
 )
 _UNSUPPORTED_APPLICATION_COLLECTION_RE = re.compile(
