@@ -113,6 +113,33 @@ Upload the files online.
 """
 
 
+DOCUMENT_ROW_TABLE = """4. Application documents
+[Table header p2.t1]
+Order | Documents | File type | Quantity
+[/Table header p2.t1]
+[Table row p2.t1.r2]
+Order: 1
+Documents: Identity card copy
+File type: PDF
+Quantity: 1 set
+[/Table row p2.t1.r2]
+[Table row p2.t1.r3]
+Order: 2
+Documents: Name-change certificate (if applicable)
+File type: PDF
+Quantity: 1 set
+[/Table row p2.t1.r3]
+[Table row p2.t1.r4]
+Order: 3
+Documents: English test result (if available)
+File type: PDF
+Quantity: 1 set
+[/Table row p2.t1.r4]
+5. Submission method
+Upload the files online.
+"""
+
+
 def test_aligned_split_column_document_table_is_complete_without_joining_facets():
     plan, result, failure = _materialize(
         "Which documents are required to apply?", [_parent(8, DOCUMENT_TABLE)]
@@ -130,6 +157,110 @@ def test_aligned_split_column_document_table_is_complete_without_joining_facets(
         "Signed consent form",
     ]
     assert all("PDF" not in surface for surface in surfaces)
+
+
+def test_row_owned_document_table_preserves_conditions_and_exact_offsets():
+    plan, result, failure = _materialize(
+        "Which documents are required to apply?", [_parent(8, DOCUMENT_ROW_TABLE)]
+    )
+
+    assert failure is None
+    assert plan.evidence_slot_plan.expected_result_count == 3
+    bindings = result.parent_chunks[0].slot_evidence_bindings
+    assert [binding.raw_surface for binding in bindings] == [
+        "Identity card copy",
+        "Name-change certificate (if applicable)",
+        "English test result (if available)",
+    ]
+    assert [binding.entity_key for binding in bindings] == [
+        "documents:1",
+        "documents:2",
+        "documents:3",
+    ]
+    for binding in bindings:
+        assert DOCUMENT_ROW_TABLE[binding.start_offset : binding.end_offset] == binding.raw_surface
+
+
+def test_row_owned_document_table_accepts_multiline_thai_labels_and_digits():
+    source = """4. ขั้นตอนการสมัคร เอกสาร หลักฐาน และวิธีการสมัคร
+[Table header p2.t2]
+ลำดับ\nที่ | ประเภทเอกสาร | ประเภท\nไฟล์ | จำนวน
+[/Table header p2.t2]
+[Table row p2.t2.r2]
+ลำดับ / ที่: ๑
+ประเภทเอกสาร: รูปถ่ายหน้าตรง\nโดยถ่ายไม่เกิน ๖ เดือน
+ประเภท / ไฟล์: GIF/JPEG
+จำนวน: ๑ รูป
+[/Table row p2.t2.r2]
+[Table row p2.t2.r3]
+ลำดับ / ที่: ๒
+ประเภทเอกสาร: สำเนาผลภาษาอังกฤษ (ถ้ามี)
+ประเภท / ไฟล์: PDF
+จำนวน: ๑ ชุด
+[/Table row p2.t2.r3]
+5. ผู้สมัครไม่ต้องเสียค่าธรรมเนียมการสมัครสอบ
+"""
+
+    plan, result, failure = _materialize(
+        "สมัครต้องใช้เอกสารอะไรบ้าง", [_parent(8, source)]
+    )
+
+    assert failure is None
+    assert plan.evidence_slot_plan.expected_result_count == 2
+    assert [
+        binding.raw_surface for binding in result.parent_chunks[0].slot_evidence_bindings
+    ] == [
+        "รูปถ่ายหน้าตรง\nโดยถ่ายไม่เกิน ๖ เดือน",
+        "สำเนาผลภาษาอังกฤษ (ถ้ามี)",
+    ]
+
+
+def test_invalid_row_owned_table_cannot_fall_back_to_injected_columns():
+    invalid_rows = DOCUMENT_ROW_TABLE.replace("Order: 2", "Order: 4")
+    injected = invalid_rows.replace(
+        "5. Submission method",
+        DOCUMENT_TABLE.split("4. Application documents\n", 1)[1].split(
+            "5. Submission method", 1
+        )[0]
+        + "5. Submission method",
+    )
+
+    _plan, result, failure = _materialize(
+        "Which documents are required to apply?", [_parent(8, injected)]
+    )
+
+    assert failure == "application_collection_incomplete"
+    assert result.parent_chunks == []
+
+
+def test_row_owned_document_table_continues_only_across_verified_parents():
+    split_at = DOCUMENT_ROW_TABLE.index("[Table row p2.t1.r4]")
+    first_text = DOCUMENT_ROW_TABLE[:split_at]
+    second_text = DOCUMENT_ROW_TABLE[split_at:]
+    first = _parent(8, first_text)
+    second = _parent(9, second_text)
+
+    plan, result, failure = _materialize(
+        "Which documents are required to apply?", [first, second]
+    )
+    assert failure is None
+    assert plan.evidence_slot_plan.expected_result_count == 3
+    assert [
+        binding.entity_key
+        for parent in result.parent_chunks
+        for binding in parent.slot_evidence_bindings
+    ] == ["documents:1", "documents:2", "documents:3"]
+
+    for mutation in (
+        replace(second, chunk_index=10),
+        replace(second, ingestion_run_id="other-run"),
+        replace(second, document_id="other-doc"),
+    ):
+        _plan, rejected, rejected_reason = _materialize(
+            "Which documents are required to apply?", [first, mutation]
+        )
+        assert rejected_reason == "application_collection_incomplete"
+        assert rejected.parent_chunks == []
 
 
 @pytest.mark.parametrize(

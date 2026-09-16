@@ -2001,6 +2001,28 @@ _STRUCTURED_RECORD_BLOCK_RE = re.compile(
     r"\[/(?P=marker)\s+(?P=id)\]",
     re.IGNORECASE,
 )
+
+
+def explicit_record_blocks(
+    source_text: str,
+) -> tuple[tuple[str, str, str, int, int], ...]:
+    """Return explicit source-owned record bodies with absolute offsets.
+
+    The tuple fields are ``(marker, row_id, body, body_start, body_end)``.
+    Keeping this reader shared prevents category-specific evidence code from
+    inventing a second interpretation of table-row boundaries.
+    """
+
+    return tuple(
+        (
+            match.group("marker"),
+            " ".join(match.group("id").split()).strip(),
+            match.group("body"),
+            match.start("body"),
+            match.end("body"),
+        )
+        for match in _STRUCTURED_RECORD_BLOCK_RE.finditer(source_text)
+    )
 _UNMARKED_RECORD_START_RE = re.compile(
     r"^\s*(?:record\s+id|policy\s+id|item\s+id|id)\s*:",
     re.IGNORECASE | re.MULTILINE,
@@ -2407,9 +2429,11 @@ def _record_candidate_blocks(
     """Extract deterministic record units without parsing a domain table."""
 
     marker_blocks = [
-        match.group("body")
-        for match in _STRUCTURED_RECORD_BLOCK_RE.finditer(scoped_text)
-        if _record_skeleton(match.group("body"))
+        body
+        for _marker, _row_id, body, _start, _end in explicit_record_blocks(
+            scoped_text
+        )
+        if _record_skeleton(body)
     ]
     if marker_blocks:
         return [block for block in marker_blocks if _record_skeleton(block)]

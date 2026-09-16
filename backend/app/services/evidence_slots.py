@@ -20,6 +20,7 @@ from typing import Any, Iterable, Mapping, Sequence
 from app.services.answer_spec import (
     AnswerSpecification,
     AnswerShape,
+    explicit_record_blocks,
     explicit_named_collection,
     source_scope_ranges,
     supported_application_collection_request,
@@ -2474,6 +2475,12 @@ _APPLICATION_TABLE_BLOCK_RE = re.compile(
     r"\[/Table column\s+(?P=column)\]",
     re.IGNORECASE,
 )
+_APPLICATION_TABLE_HEADER_RE = re.compile(
+    r"\[Table header\s+(?P<id>[^\]]+)\]\s*"
+    r"(?P<body>[\s\S]*?)\s*"
+    r"\[/Table header\s+(?P=id)\]",
+    re.IGNORECASE,
+)
 _THAI_DIGITS = str.maketrans("๐๑๒๓๔๕๖๗๘๙", "0123456789")
 
 
@@ -2654,6 +2661,38 @@ def _application_document_spans(
     heading_index: int,
     boundary_index: int,
 ) -> tuple[tuple[int, str, str, int, int], ...]:
+    section_ranges: dict[int, tuple[int, int]] = {}
+    for position, _raw, start, end in lines[heading_index:boundary_index]:
+        current = section_ranges.get(position)
+        section_ranges[position] = (
+            min(current[0], start) if current else start,
+            max(current[1], end) if current else end,
+        )
+
+    row_blocks: list[tuple[int, str, str, int, int]] = []
+    header_scopes: set[str] = set()
+    for position, text, _document_id, _run_id, _chunk_index in group:
+        section_range = section_ranges.get(position)
+        if section_range is None:
+            continue
+        section_start, section_end = section_range
+        for header in _APPLICATION_TABLE_HEADER_RE.finditer(text):
+            if section_start <= header.start() and header.end() <= section_end:
+                header_scopes.add(" ".join(header.group("id").split()).strip())
+        for marker, row_id, body, body_start, body_end in explicit_record_blocks(text):
+            if (
+                marker.casefold() == "table row"
+                and section_start <= body_start
+                and body_end <= section_end
+            ):
+                row_blocks.append((position, row_id, body, body_start, body_end))
+
+    if row_blocks:
+        row_proof = _application_document_row_spans(row_blocks, header_scopes)
+        # Explicit row ownership is authoritative. Malformed rows must not be
+        # bypassed by an injected or stale column representation.
+        return row_proof
+
     section_positions = {line[0] for line in lines[heading_index:boundary_index]}
     table_blocks: dict[int, list[tuple[int, re.Match[str]]]] = {}
     for position, text, _document_id, _run_id, _chunk_index in group:
@@ -2706,6 +2745,84 @@ def _application_document_spans(
     return tuple(
         (position, f"documents:{ordinal}", value, start, end)
         for ordinal, (value, start, end) in zip(ordinals, values)
+    )
+
+
+def _application_table_scope(row_id: str) -> str:
+    if re.search(r"[.]r[0-9]+$", row_id, re.I):
+        return re.sub(r"[.]r[0-9]+$", "", row_id, flags=re.I)
+    if re.search(r"[.][0-9]+$", row_id):
+        return re.sub(r"[.][0-9]+$", "", row_id)
+    return ""
+
+
+def _application_field_kind(label: str) -> str | None:
+    normalized = re.sub(
+        r"[\s/]+", "", unicodedata.normalize("NFKC", label)
+    ).casefold()
+    # NFKC decomposes Thai SARA AM (ำ) into NIKHAHIT + SARA AA. Restore the
+    # display form so semantic label literals remain stable.
+    normalized = normalized.replace("ํา", "ำ")
+    if re.fullmatch(r"(?:ลำดับ(?:ที่)?|order|no[.]?|number)", normalized):
+        return "ordinal"
+    if re.search(r"(?:ประเภท)?เอกสาร|หลักฐาน|documents?|attachments?", normalized):
+        return "description"
+    if re.search(r"ประเภทไฟล์|filetype|format", normalized):
+        return "file_type"
+    if re.fullmatch(r"(?:จำนวน|quantity|count)", normalized):
+        return "quantity"
+    return None
+
+
+def _application_row_fields(
+    body: str, body_start: int
+) -> dict[str, tuple[str, int, int]]:
+    label_re = re.compile(r"(?m)^\s*(?P<label>[^:\r\n]{1,80}):\s*")
+    labels = list(label_re.finditer(body))
+    fields: dict[str, tuple[str, int, int]] = {}
+    for index, match in enumerate(labels):
+        kind = _application_field_kind(match.group("label"))
+        if kind is None or kind in fields:
+            continue
+        value_start = match.end()
+        value_end = labels[index + 1].start() if index + 1 < len(labels) else len(body)
+        raw_value = body[value_start:value_end]
+        leading = len(raw_value) - len(raw_value.lstrip())
+        trailing = len(raw_value.rstrip())
+        value = raw_value.strip()
+        if value:
+            start = body_start + value_start + leading
+            fields[kind] = (value, start, body_start + value_start + trailing)
+    return fields
+
+
+def _application_document_row_spans(
+    row_blocks: Sequence[tuple[int, str, str, int, int]],
+    header_scopes: set[str],
+) -> tuple[tuple[int, str, str, int, int], ...]:
+    scopes = {_application_table_scope(row_id) for _p, row_id, *_rest in row_blocks}
+    if "" in scopes or len(scopes) != 1 or not scopes.issubset(header_scopes):
+        return ()
+
+    parsed: list[tuple[int, int, str, int, int]] = []
+    for position, _row_id, body, body_start, _body_end in row_blocks:
+        fields = _application_row_fields(body, body_start)
+        ordinal_field = fields.get("ordinal")
+        description_field = fields.get("description")
+        if ordinal_field is None or description_field is None:
+            return ()
+        ordinal = _application_number(ordinal_field[0])
+        if ordinal is None:
+            return ()
+        description, start, end = description_field
+        parsed.append((position, ordinal, description, start, end))
+
+    ordinals = [ordinal for _position, ordinal, _value, _start, _end in parsed]
+    if len(parsed) < 2 or ordinals != list(range(1, len(parsed) + 1)):
+        return ()
+    return tuple(
+        (position, f"documents:{ordinal}", value, start, end)
+        for position, ordinal, value, start, end in parsed
     )
 
 
