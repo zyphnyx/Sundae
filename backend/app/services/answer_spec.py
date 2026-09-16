@@ -29,6 +29,90 @@ class AnswerShape(str, Enum):
     COMPARISON = "comparison"
 
 
+class ApplicationRequestKind(str, Enum):
+    """One planning decision for natural-language application requests."""
+
+    NONE = "none"
+    AMBIGUOUS = "ambiguous"
+    DOCUMENTS = "documents"
+    ELIGIBILITY = "eligibility"
+    PROCEDURE = "procedure"
+
+
+_APPLICATION_CUE_RE = re.compile(
+    r"สมัคร|ผู้สมัคร|ใบสมัคร|\b(?:application|apply|applying)\b",
+    re.IGNORECASE,
+)
+_APPLICATION_COUNT_RE = re.compile(
+    r"กี่\s*(?:ฉบับ|รายการ|อย่าง|ข้อ)?|\bhow\s+many\b",
+    re.IGNORECASE,
+)
+_APPLICATION_CATEGORY_PATTERNS = (
+    (
+        ApplicationRequestKind.DOCUMENTS,
+        re.compile(
+            r"เอกสาร|หลักฐาน|สิ่งที่ต้องแนบ|"
+            r"\b(?:documents?|paperwork|attachments?|supporting\s+materials?)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        ApplicationRequestKind.ELIGIBILITY,
+        re.compile(
+            r"คุณสมบัติ|มีสิทธิ์|สิทธิ์สมัคร|"
+            r"\b(?:qualifications?|eligibility|eligible)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        ApplicationRequestKind.PROCEDURE,
+        re.compile(
+            r"ขั้นตอน(?:การสมัคร|สมัคร)?|วิธี(?:การ)?สมัคร|ช่องทางสมัคร|"
+            r"\b(?:steps?|procedure|process|how\s+to)\b",
+            re.IGNORECASE,
+        ),
+    ),
+)
+_AMBIGUOUS_APPLICATION_NEED_RE = re.compile(
+    r"(?:ต้อง|ควร)(?:การ)?\s*(?:มี|ใช้|เตรียม)?\s*อะไร(?:บ้าง)?|"
+    r"\bwhat\s+(?:do\s+i|does\s+one|is)\s+need(?:ed)?\s+to\s+apply\b|"
+    r"\bwhat\s+is\s+required\s+to\s+apply\b",
+    re.IGNORECASE,
+)
+
+
+def classify_application_request(text: str) -> ApplicationRequestKind:
+    """Classify answer scope once; retrieval never reinterprets the query."""
+
+    normalized = " ".join((text or "").split())
+    if not normalized or not _APPLICATION_CUE_RE.search(normalized):
+        return ApplicationRequestKind.NONE
+    if _APPLICATION_COUNT_RE.search(normalized):
+        return ApplicationRequestKind.NONE
+    for kind, pattern in _APPLICATION_CATEGORY_PATTERNS:
+        if pattern.search(normalized):
+            return kind
+    if _AMBIGUOUS_APPLICATION_NEED_RE.search(normalized):
+        return ApplicationRequestKind.AMBIGUOUS
+    return ApplicationRequestKind.NONE
+
+
+def application_category_reply(text: str) -> ApplicationRequestKind:
+    """Resolve only a bounded category reply to a prior application question."""
+
+    normalized = " ".join((text or "").split()).strip(" .?!")
+    normalized = re.sub(
+        r"(?:ครับ|ค่ะ|คะ|จ้ะ|please)$",
+        "",
+        normalized,
+        flags=re.IGNORECASE,
+    ).strip()
+    for kind, pattern in _APPLICATION_CATEGORY_PATTERNS:
+        if pattern.fullmatch(normalized):
+            return kind
+    return ApplicationRequestKind.NONE
+
+
 @dataclass(frozen=True, slots=True)
 class RequestedField:
     """One user-requested field in a structured answer."""
@@ -1360,6 +1444,7 @@ def build_answer_spec(
     )
     record_question = _is_generic_record_question(normalized, classification)
     operation = _infer_answer_operation(normalized, classification)
+    application_kind = classify_application_request(normalized)
     projection_fields: list[RequestedField] = []
     projection_identity = _identity_field(normalized)
     if projection_identity is not None:
@@ -1391,6 +1476,30 @@ def build_answer_spec(
             allow_partial=_explicit_partial_requested(normalized),
             confidence=0.99,
             planner_reason="high_level_comparison_intent",
+        )
+    if application_kind in {
+        ApplicationRequestKind.DOCUMENTS,
+        ApplicationRequestKind.ELIGIBILITY,
+        ApplicationRequestKind.PROCEDURE,
+    }:
+        labels = {
+            ApplicationRequestKind.DOCUMENTS: ("name", "เอกสารที่ต้องใช้สมัคร"),
+            ApplicationRequestKind.ELIGIBILITY: ("name", "คุณสมบัติผู้สมัคร"),
+            ApplicationRequestKind.PROCEDURE: ("step", "ขั้นตอนการสมัคร"),
+        }
+        field_key, description = labels[application_kind]
+        return AnswerSpecification(
+            answer_shape=AnswerShape.RECORDS,
+            operation="extract",
+            cardinality="many",
+            requested_fields=(
+                RequestedField(field_key, description, required=True),
+            ),
+            scope={"application_category": application_kind.value},
+            allow_partial=False,
+            confidence=0.98,
+            planner_reason="application_category_collection",
+            render_style="application_collection",
         )
     if operation in {"explain", "analyze"} and not record_question:
         return AnswerSpecification(

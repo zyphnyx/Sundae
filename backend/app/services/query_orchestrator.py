@@ -21,7 +21,13 @@ from supabase import AsyncClient
 from app.core.config import get_settings
 from app.core.database import get_supabase
 from app.services.ai_models import get_embedding_service
-from app.services.answer_spec import AnswerSpecification, build_answer_spec
+from app.services.answer_spec import (
+    AnswerSpecification,
+    ApplicationRequestKind,
+    application_category_reply,
+    build_answer_spec,
+    classify_application_request,
+)
 from app.services.evidence_slots import (
     MAX_EVIDENCE_SLOTS,
     EvidenceSlot,
@@ -693,6 +699,12 @@ def build_query_plan(
 ) -> QueryPlan:
     """Classify a turn and resolve FOLLOW_UP into a standalone query."""
 
+    previous_application_kind = classify_application_request(previous_query or "")
+    selected_application_kind = (
+        application_category_reply(user_query)
+        if previous_application_kind is ApplicationRequestKind.AMBIGUOUS
+        else ApplicationRequestKind.NONE
+    )
     classification = classify_query(user_query, previous_query=previous_query)
     standalone_query = user_query
     history_used = False
@@ -702,7 +714,30 @@ def build_query_plan(
         is QueryIntent.FOLLOW_UP
     )
 
-    if classification.intent is QueryIntent.FOLLOW_UP and previous_query:
+    if selected_application_kind is not ApplicationRequestKind.NONE:
+        thai = bool(re.search(r"[\u0e00-\u0e7f]", user_query))
+        standalone_query = {
+            ApplicationRequestKind.DOCUMENTS: (
+                "สมัครต้องใช้เอกสารอะไรบ้าง"
+                if thai else "Which documents are required to apply?"
+            ),
+            ApplicationRequestKind.ELIGIBILITY: (
+                "ผู้สมัครต้องมีคุณสมบัติอะไรบ้าง"
+                if thai else "What qualifications are required to apply?"
+            ),
+            ApplicationRequestKind.PROCEDURE: (
+                "ขั้นตอนการสมัครมีอะไรบ้าง"
+                if thai else "What are the steps to apply?"
+            ),
+        }[selected_application_kind]
+        classification = QueryClassification(
+            intent=QueryIntent.FOLLOW_UP,
+            confidence=0.99,
+            reason="application_category_follow_up",
+            answer_contract=AnswerContract.DIRECT,
+        )
+        history_used = True
+    elif classification.intent is QueryIntent.FOLLOW_UP and previous_query:
         standalone_query = resolve_follow_up_query(
             user_query,
             previous_query,
@@ -711,6 +746,12 @@ def build_query_plan(
         history_used = True
 
     effective = classify_query(standalone_query)
+    if classify_application_request(standalone_query) is ApplicationRequestKind.AMBIGUOUS:
+        effective = replace(
+            effective,
+            answer_contract=AnswerContract.CLARIFY,
+            reason="ambiguous_application_scope",
+        )
     if effective.intent is QueryIntent.FOLLOW_UP:
         # Defensive fallback: a standalone query cannot remain contextual.
         effective = QueryClassification(
@@ -721,11 +762,17 @@ def build_query_plan(
 
     answer_spec = build_answer_spec(standalone_query, effective)
     locator_plan = build_locator_plan(standalone_query)
-    evidence_slot_plan = build_evidence_slot_plan(
-        standalone_query,
-        effective,
-        answer_spec,
-        locator_plan,
+    evidence_slot_plan = (
+        EvidenceSlotPlan()
+        if effective.answer_contract is AnswerContract.CLARIFY
+        and classify_application_request(standalone_query)
+        is ApplicationRequestKind.AMBIGUOUS
+        else build_evidence_slot_plan(
+            standalone_query,
+            effective,
+            answer_spec,
+            locator_plan,
+        )
     )
     return QueryPlan(
         original_query=user_query,

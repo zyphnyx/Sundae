@@ -46,9 +46,11 @@ from app.services.citation_utils import (
 from app.services.answer_spec import (
     AnswerSpecification,
     AnswerShape,
+    ApplicationRequestKind,
     StructuredRecord,
     StructuredRecordCandidate,
     build_answer_spec,
+    classify_application_request,
     discover_structured_record_candidates,
     is_literal_answer_spec,
     is_record_answer_spec,
@@ -2153,6 +2155,11 @@ def build_clarification_response(
         return f"คุณหมายถึง {options} ครับ?"
 
     normalized = " ".join((user_query or "").split()).casefold()
+    if classify_application_request(normalized) is ApplicationRequestKind.AMBIGUOUS:
+        return (
+            "ต้องการทราบคุณสมบัติผู้สมัคร เอกสารที่ต้องเตรียม "
+            "หรือขั้นตอนการสมัครครับ?"
+        )
     if "อนุมัติ" in normalized:
         return (
             "กรุณาระบุว่าหมายถึงการอนุมัติเรื่องใด เช่น ค่าใช้จ่าย "
