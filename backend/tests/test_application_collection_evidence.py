@@ -263,6 +263,50 @@ def test_row_owned_document_table_continues_only_across_verified_parents():
         assert rejected.parent_chunks == []
 
 
+def test_row_collection_retains_unbound_heading_parent_for_final_acceptance():
+    heading = _parent(7, "4. Application documents\nPreparation notes")
+    rows = _parent(
+        8,
+        """[Table header p2.t8]
+Order | Documents | File type
+[/Table header p2.t8]
+[Table row p2.t8.r2]
+Order: 1
+Documents: Identity card copy
+File type: PDF
+[/Table row p2.t8.r2]
+[Table row p2.t8.r3]
+Order: 2
+Documents: Transcript (if available)
+File type: PDF
+[/Table row p2.t8.r3]""",
+    )
+    boundary = _parent(9, "5. Submission method\nUpload online.")
+    query = "Which documents are required to apply?"
+    plan, result, failure = _materialize(query, [heading, rows, boundary])
+
+    assert failure is None
+    assert not heading.slot_evidence_bindings
+    assert result.parent_chunks[0].evidence_slot_ids == (
+        plan.evidence_slot_plan.required_slots[0].slot_id,
+    )
+
+    result = annotate_result_with_slot_plan(result, plan.evidence_slot_plan)
+    assert [parent.chunk_index for parent in result.parent_chunks] == [7, 8, 9]
+    finalized = finalize_generated_answer(
+        "Identity card copy [2]",
+        PlannedRetrieval(
+            plan=plan,
+            query_embedding=[],
+            rag_result=result,
+            transformed_query=fallback_transformed_query(query, "offline"),
+        ),
+    )
+    assert finalized.parent_chunks
+    assert "Identity card copy" in finalized.answer
+    assert "Transcript (if available)" in finalized.answer
+
+
 @pytest.mark.parametrize(
     "source",
     [

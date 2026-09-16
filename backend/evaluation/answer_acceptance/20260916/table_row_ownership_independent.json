@@ -1,0 +1,66 @@
+{
+  "frozen_before_execution": "2026-09-16",
+  "purpose": "Independent table-row ownership acceptance after development regressions were fixed",
+  "cases": [
+    {
+      "id": "TRO-SCH-01", "domain": "scholarship", "query": "Which documents are required for the application?", "expected_disposition": "answer",
+      "sources": [{"chunk_index": 10, "text": "4. Application documents\n[Table header p1.t1]\nOrder | Documents | File type | Quantity\n[/Table header p1.t1]\n[Table row p1.t1.r2]\nOrder: 1\nDocuments: Portrait photo\nFile type: JPEG\nQuantity: 1 file\n[/Table row p1.t1.r2]\n[Table row p1.t1.r3]\nOrder: 2\nDocuments: Name-change certificate (if applicable)\nFile type: PDF\nQuantity: 1 set\n[/Table row p1.t1.r3]\n5. Submission\nUpload online."}],
+      "required": ["Portrait photo", "Name-change certificate (if applicable)"], "forbidden": ["Upload online"]
+    },
+    {
+      "id": "TRO-VEN-01", "domain": "vendor_onboarding", "query": "What paperwork must a vendor provide to apply?", "expected_disposition": "answer",
+      "sources": [{"chunk_index": 20, "text": "2. Application documents\n[Table header p2.t1]\nOrder | Documents | Format\n[/Table header p2.t1]\n[Table row p2.t1.r2]\nOrder: 1\nDocuments: Company registration certificate\nFormat: PDF\n[/Table row p2.t1.r2]\n[Table row p2.t1.r3]\nOrder: 2\nDocuments: Tax registration record\nFormat: PDF\n[/Table row p2.t1.r3]\n3. Review process\nReviewed in five days."}],
+      "required": ["Company registration certificate", "Tax registration record"], "forbidden": ["Reviewed in five days"]
+    },
+    {
+      "id": "TRO-LIC-01", "domain": "license_renewal", "query": "List the documents for the renewal application.", "expected_disposition": "answer",
+      "sources": [{"chunk_index": 30, "text": "6. Application documents\n[Table header p3.t1]\nNumber | Attachment | File type\n[/Table header p3.t1]\n[Table row p3.t1.r2]\nNumber: 1\nAttachment: Current license copy\nFile type: PDF\n[/Table row p3.t1.r2]\n[Table row p3.t1.r3]\nNumber: 2\nAttachment: Inspection report (when required)\nFile type: PDF\n[/Table row p3.t1.r3]\n7. Fees\nThe renewal fee is separate."}],
+      "required": ["Current license copy", "Inspection report (when required)"], "forbidden": ["renewal fee"]
+    },
+    {
+      "id": "TRO-SCH-02", "domain": "scholarship", "query": "Please list every application document.", "expected_disposition": "abstain",
+      "sources": [{"chunk_index": 11, "text": "4. Application documents\n[Table header p1.t2]\nOrder | Documents\n[/Table header p1.t2]\n[Table row p1.t2.r2]\nOrder: 1\nDocuments: Identity card copy\n[/Table row p1.t2.r2]\n[Table row p1.t2.r4]\nOrder: 3\nDocuments: Transcript\n[/Table row p1.t2.r4]\n5. Submission"}],
+      "required": [], "forbidden": []
+    },
+    {
+      "id": "TRO-VEN-02", "domain": "vendor_onboarding", "query": "Which attachments are needed for the application?", "expected_disposition": "abstain",
+      "sources": [{"chunk_index": 21, "text": "2. Application documents\n[Table header p2.t2]\nOrder | Documents\n[/Table header p2.t2]\n[Table row p2.t2.r2]\nOrder: 1\nDocuments: Bank letter\n[/Table row p2.t2.r2]\n[Table row p2.t2.r3]\nOrder: 2\nDocuments: Insurance certificate\n[/Table row p2.t2.r3]"}],
+      "required": [], "forbidden": []
+    },
+    {
+      "id": "TRO-LIC-02R", "domain": "license_renewal", "query": "What documents accompany the application?", "expected_disposition": "abstain",
+      "sources": [{"chunk_index": 31, "text": "6. Application documents\n[Table header p3.t2]\nOrder | Documents\n[/Table header p3.t2]\n[Table row p3.t2.r2]\nOrder: 1\nDocuments: Current permit\n[/Table row p3.t2.r2]\n[Table row p3.t3.r3]\nOrder: 2\nDocuments: Site plan\n[/Table row p3.t3.r3]\n7. Fees"}],
+      "required": [], "forbidden": []
+    },
+    {
+      "id": "TRO-SCH-03R", "domain": "scholarship", "query": "What documents are needed for the application?", "expected_disposition": "answer",
+      "sources": [{"chunk_index": 12, "text": "4. Application documents\n[Table header p1.t3]\nOrder | Documents\n[/Table header p1.t3]\n[Table row p1.t3.r2]\nOrder: 1\nDocuments: Academic transcript\n[/Table row p1.t3.r2]"}, {"chunk_index": 13, "text": "[Table row p1.t3.r3]\nOrder: 2\nDocuments: Conduct certificate\n[/Table row p1.t3.r3]\n5. Submission"}],
+      "required": ["Academic transcript", "Conduct certificate"], "forbidden": []
+    },
+    {
+      "id": "TRO-VEN-03", "domain": "vendor_onboarding", "query": "List the vendor application documents.", "expected_disposition": "abstain",
+      "sources": [{"chunk_index": 22, "text": "2. Application documents\n[Table header p2.t4]\nOrder | Documents\n[/Table header p2.t4]\n[Table row p2.t4.r2]\nOrder: 1\nDocuments: Ownership declaration\n[/Table row p2.t4.r2]"}, {"chunk_index": 24, "text": "[Table row p2.t4.r3]\nOrder: 2\nDocuments: Safety policy\n[/Table row p2.t4.r3]\n3. Review"}],
+      "required": [], "forbidden": []
+    },
+    {
+      "id": "TRO-LIC-03RR", "domain": "license_renewal", "query": "Which documents are mandatory for the application?", "expected_disposition": "answer",
+      "sources": [{"chunk_index": 32, "text": "6. Application documents\n[Table header p3.t5]\nOrder | Documents | Quantity\n[/Table header p3.t5]\n[Table row p3.t5.r2]\nOrder: 1\nDocuments: Signed renewal form\nQuantity: 1 original\n[/Table row p3.t5.r2]\n[Table row p3.t5.r3]\nOrder: 2\nDocuments: Technical drawing\nwith revision number visible\nQuantity: 1 set\n[/Table row p3.t5.r3]\n7. Fees"}],
+      "required": ["Signed renewal form", "Technical drawing", "with revision number visible"], "forbidden": []
+    },
+    {
+      "id": "TRO-SCH-04R", "domain": "scholarship", "query": "สมัครต้องใช้เอกสารอะไรบ้าง", "expected_disposition": "answer",
+      "sources": [{"chunk_index": 14, "text": "4. ขั้นตอนการสมัคร เอกสาร หลักฐาน และวิธีการสมัคร\n[Table header p4.t1]\nลำดับ ที่ | ประเภทเอกสาร | ประเภท ไฟล์ | จำนวน\n[/Table header p4.t1]\n[Table row p4.t1.r2]\nลำดับ / ที่: ๑\nประเภทเอกสาร: รูปถ่ายหน้าตรง\nโดยถ่ายไม่เกิน ๖ เดือน\nประเภท / ไฟล์: JPEG\nจำนวน: ๑ รูป\n[/Table row p4.t1.r2]\n[Table row p4.t1.r3]\nลำดับ / ที่: ๒\nประเภทเอกสาร: ผลภาษาอังกฤษ (ถ้ามี)\nประเภท / ไฟล์: PDF\nจำนวน: ๑ ชุด\n[/Table row p4.t1.r3]\n5. ค่าธรรมเนียม"}],
+      "required": ["รูปถ่ายหน้าตรง", "โดยถ่ายไม่เกิน ๖ เดือน", "ผลภาษาอังกฤษ (ถ้ามี)"], "forbidden": ["ค่าธรรมเนียม"]
+    },
+    {
+      "id": "TRO-VEN-04", "domain": "vendor_onboarding", "query": "Show all supporting documents for applying as a vendor.", "expected_disposition": "abstain",
+      "sources": [{"chunk_index": 23, "text": "2. Application documents\n[Table header p2.t6]\nOrder | Documents\n[/Table header p2.t6]\n[Table row p2.t6.r2]\nOrder: 1\nDocuments: Company profile\n[/Table row p2.t6.r2]\n[Table row p2.t6.r3]\nOrder: 2\nFile type: PDF\n[/Table row p2.t6.r3]\n3. Review"}],
+      "required": [], "forbidden": []
+    },
+    {
+      "id": "TRO-LIC-04", "domain": "license_renewal", "query": "List all renewal application attachments.", "expected_disposition": "abstain",
+      "sources": [{"chunk_index": 33, "text": "6. Application documents\n[Table header p3.t7]\nOrder | Documents\n[/Table header p3.t7]\n[Table row p3.t7.r2]\nOrder: 1\nDocuments: Existing certificate\n[/Table row p3.t7.r2]\n[Table row p3.t7.r4]\nOrder: 3\nDocuments: Compliance report\n[/Table row p3.t7.r4]\n[Table column 1]\nOrder\n1\n2\n[/Table column 1]\n[Table column 2]\nDocuments\nExisting certificate\nCompliance report\n[/Table column 2]\n7. Fees"}],
+      "required": [], "forbidden": []
+    }
+  ]
+}

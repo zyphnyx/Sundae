@@ -36,7 +36,7 @@ from app.services.evidence_slots import (
     SlotRequirement,
     SourceConstraint,
     application_collection_category,
-    application_collection_source_spans,
+    application_collection_source_proof,
     build_evidence_slot_plan,
 )
 from app.services.citation_utils import extract_summary_source_units
@@ -560,7 +560,7 @@ def _materialize_application_collection_ownership(
         )
         for parent in result.parent_chunks
     )
-    spans = application_collection_source_spans(slot, sources)
+    spans, proof_positions = application_collection_source_proof(slot, sources)
     if not spans:
         return (
             plan,
@@ -592,7 +592,7 @@ def _materialize_application_collection_ownership(
     bound_parents = [
         replace(
             parent,
-            evidence_slot_ids=(slot.slot_id,) if position in bindings_by_parent else (),
+            evidence_slot_ids=(slot.slot_id,) if position in proof_positions else (),
             slot_evidence_bindings=tuple(bindings_by_parent.get(position, ())),
         )
         for position, parent in enumerate(result.parent_chunks)

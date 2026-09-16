@@ -2854,10 +2854,13 @@ def _application_bullet_spans(
     return tuple(values) if len(values) >= 2 else ()
 
 
-def application_collection_source_spans(
+def application_collection_source_proof(
     slot: Any,
     sources: Sequence[tuple[str, str | None, str | None, int | None]],
-) -> tuple[tuple[int, str, str, int, int], ...]:
+) -> tuple[
+    tuple[tuple[int, str, str, int, int], ...],
+    tuple[int, ...],
+]:
     """Prove one complete application collection across captured parents.
 
     Each returned tuple is ``(source_position, item_key, surface, start, end)``.
@@ -2872,8 +2875,10 @@ def application_collection_source_spans(
         or not application_collection_request_supported(slot)
         or str(getattr(slot, "obligation_kind", "")) != "record_field"
     ):
-        return ()
-    proofs: list[tuple[tuple[int, str, str, int, int], ...]] = []
+        return (), ()
+    proofs: list[
+        tuple[tuple[tuple[int, str, str, int, int], ...], tuple[int, ...]]
+    ] = []
     for group in _application_source_groups(sources):
         section = _application_section_lines(group, category)
         if section is None:
@@ -2910,10 +2915,26 @@ def application_collection_source_spans(
                     boundary_index=boundary_index,
                 )
         if proof:
-            proofs.append(proof)
+            proof_positions = tuple(
+                dict.fromkeys(
+                    line[0]
+                    for line in lines[heading_index : boundary_index + 1]
+                )
+            )
+            proofs.append((proof, proof_positions))
     if len(proofs) != 1:
-        return ()
+        return (), ()
     return proofs[0]
+
+
+def application_collection_source_spans(
+    slot: Any,
+    sources: Sequence[tuple[str, str | None, str | None, int | None]],
+) -> tuple[tuple[int, str, str, int, int], ...]:
+    """Return item spans from the shared complete-collection proof."""
+
+    spans, _proof_positions = application_collection_source_proof(slot, sources)
+    return spans
 
 
 def _source_constraints(

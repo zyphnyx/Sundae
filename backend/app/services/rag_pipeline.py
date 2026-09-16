@@ -5157,6 +5157,11 @@ def annotate_result_with_slot_plan(
         result.parent_chunks,
         plan.required_slots,
     )
+    application_slot_ids = {
+        slot.slot_id
+        for slot in plan.required_slots
+        if application_collection_category(slot) is not None
+    }
     if result.slot_acquisition_trace is None:
         for parent in candidate_parents:
             # Legacy parent evidence_slot_ids are diagnostic only. Every
@@ -5166,13 +5171,17 @@ def annotate_result_with_slot_plan(
                 plan.required_slots,
                 allow_parent_compatibility=False,
             )
-            if _authoritative_parent_bindings(bound_parent):
+            preserves_application_proof = bool(
+                application_slot_ids.intersection(bound_parent.evidence_slot_ids)
+            )
+            if _authoritative_parent_bindings(bound_parent) or preserves_application_proof:
                 parent_chunks.append(bound_parent)
     else:
         parent_chunks = [
             parent
             for parent in candidate_parents
             if _authoritative_parent_bindings(parent)
+            or application_slot_ids.intersection(parent.evidence_slot_ids)
         ]
 
     # A named exact collection cannot choose arbitrarily between conflicting
@@ -5223,6 +5232,7 @@ def annotate_result_with_slot_plan(
             parent
             for parent in parent_chunks
             if parent.id in complete_parent_ids
+            or application_slot_ids.intersection(parent.evidence_slot_ids)
         ]
 
     states: list[SlotEvidenceState] = []
