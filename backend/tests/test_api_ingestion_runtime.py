@@ -54,6 +54,11 @@ async def test_external_api_lifespan_owns_no_ingestion_consumer_or_parser():
         ),
         patch.object(main_module, "init_supabase", new_callable=AsyncMock),
         patch.object(main_module, "close_supabase", new_callable=AsyncMock),
+        patch.object(
+            main_module,
+            "_warmup_ollama",
+            new_callable=AsyncMock,
+        ) as planner_warmup,
         patch.object(main_module, "_warmup_models", new_callable=AsyncMock),
         patch(
             "app.services.document_ingestion.get_document_ingestion_service",
@@ -70,6 +75,7 @@ async def test_external_api_lifespan_owns_no_ingestion_consumer_or_parser():
     service.start.assert_not_awaited()
     service.stop.assert_not_awaited()
     parser_builder.assert_not_called()
+    planner_warmup.assert_awaited_once_with()
 
 
 @pytest.mark.asyncio
@@ -91,6 +97,11 @@ async def test_embedded_runtime_remains_an_explicit_rollback_path():
         ),
         patch.object(main_module, "init_supabase", new_callable=AsyncMock),
         patch.object(main_module, "close_supabase", new_callable=AsyncMock),
+        patch.object(
+            main_module,
+            "_warmup_ollama",
+            new_callable=AsyncMock,
+        ) as planner_warmup,
         patch.object(main_module, "_warmup_models", new_callable=AsyncMock),
         patch(
             "app.services.document_ingestion.get_document_ingestion_service",
@@ -103,6 +114,38 @@ async def test_embedded_runtime_remains_an_explicit_rollback_path():
     service_getter.assert_called_once_with()
     service.start.assert_awaited_once_with()
     service.stop.assert_awaited_once_with()
+    planner_warmup.assert_awaited_once_with()
+
+
+@pytest.mark.asyncio
+async def test_planner_warmup_uses_planner_model_and_cold_start_budget():
+    response = MagicMock()
+    response.raise_for_status = MagicMock()
+    client = AsyncMock()
+    client.post.return_value = response
+    client.__aenter__ = AsyncMock(return_value=client)
+    client.__aexit__ = AsyncMock(return_value=False)
+    settings = SimpleNamespace(
+        query_transform_model="planner-model",
+        llm_model="answer-model",
+        query_transform_timeout_seconds=12.0,
+        ollama_base_url="http://ollama",
+    )
+
+    with (
+        patch.object(main_module, "get_settings", return_value=settings),
+        patch.object(main_module.httpx, "AsyncClient", return_value=client) as factory,
+    ):
+        ready = await main_module._warmup_ollama()
+
+    assert ready is True
+    factory.assert_called_once_with(timeout=30.0)
+    payload = client.post.await_args.kwargs["json"]
+    assert client.post.await_args.args == ("http://ollama/api/chat",)
+    assert payload["model"] == "planner-model"
+    assert payload["think"] is False
+    assert payload["keep_alive"] == "4h"
+    response.raise_for_status.assert_called_once_with()
 
 
 def test_worker_poll_configuration_rejects_an_inverted_range():

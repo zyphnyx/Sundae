@@ -59,8 +59,50 @@ async def _validate_startup_config() -> None:
         )
 
 
+async def _warmup_ollama() -> bool:
+    """Load the planner model before chat traffic can reach the API."""
+
+    settings = get_settings()
+    planner_model = settings.query_transform_model or settings.llm_model
+    # The local 9B model takes about 16 seconds to load cold on the supported
+    # workstation. The normal 12-second planning deadline is intentionally for
+    # an already-ready runtime, so startup owns the longer readiness window.
+    timeout_seconds = max(30.0, float(settings.query_transform_timeout_seconds) * 2)
+    try:
+        logger.info("[Warmup] Loading Ollama planner model: %s", planner_model)
+        async with httpx.AsyncClient(timeout=timeout_seconds) as client:
+            response = await client.post(
+                f"{settings.ollama_base_url}/api/chat",
+                json={
+                    "model": planner_model,
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": 'Return JSON only: {"ready":true}',
+                        }
+                    ],
+                    "stream": False,
+                    "think": False,
+                    "format": "json",
+                    "options": {"temperature": 0, "num_predict": 16},
+                    "keep_alive": "4h",
+                },
+            )
+            response.raise_for_status()
+        logger.info("[Warmup] Ollama planner model ready.")
+        return True
+    except Exception as exc:
+        logger.warning(
+            "[Warmup] Ollama planner unavailable after %.1fs; chat planning "
+            "will remain unavailable until the runtime recovers: %s",
+            timeout_seconds,
+            exc,
+        )
+        return False
+
+
 async def _warmup_models() -> None:
-    """Preload AI models + warm up Ollama so first request is fast."""
+    """Preload local retrieval models after chat planning is ready."""
     loop = asyncio.get_running_loop()
 
     # 1. Load Embedding model (BGE-M3) in background thread
@@ -80,26 +122,6 @@ async def _warmup_models() -> None:
         logger.info("[Warmup] Reranker model ready.")
     except Exception as exc:
         logger.error("[Warmup] Reranker model failed to load (non-fatal): %s", exc)
-
-    # 3. Warm up Ollama — fire-and-forget, don't block startup
-    settings = get_settings()
-    try:
-        logger.info("[Warmup] Sending Ollama warmup (non-blocking): %s", settings.llm_model)
-        async with httpx.AsyncClient(timeout=10) as client:
-            await client.post(
-                f"{settings.ollama_base_url}/api/generate",
-                json={
-                    "model": settings.llm_model,
-                    "prompt": "hi /no_think",
-                    "stream": False,
-                    "options": {"num_predict": 1},
-                    "keep_alive": "30m",
-                },
-            )
-        logger.info("[Warmup] Ollama model ready.")
-    except Exception as exc:
-        logger.warning("[Warmup] Ollama not available at startup (non-fatal): %s", exc)
-
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -123,7 +145,12 @@ async def lifespan(app: FastAPI):
         logger.info(
             "Document ingestion runtime is external; FastAPI owns no consumer."
         )
-    # Preload models in background so they don't block server start
+    # The semantic planner is mandatory for every chat turn. Warm it before
+    # accepting traffic so a cold Ollama model cannot turn the first requests
+    # into transient HTTP 503 responses.
+    await _warmup_ollama()
+    # Retrieval models can continue loading in the background; the first
+    # retrieval call already synchronizes their process-local initialization.
     _warmup_task = asyncio.create_task(_warmup_models())
     _warmup_task.add_done_callback(
         lambda t: logger.error("[Warmup] Unhandled exception: %s", t.exception())
