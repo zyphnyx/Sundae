@@ -251,7 +251,7 @@ async def ask_question(
         supabase=get_supabase() if session_id else None,
     )
     query_plan = await _build_live_query_plan(
-        user_query,
+        user_query=user_query,
         organization_id=organization_id,
         bot_id=bot_id,
         previous_query=previous_query,
@@ -468,7 +468,7 @@ async def _ask_question_stream_legacy(
         supabase=get_supabase() if session_id else None,
     )
     query_plan = await _build_live_query_plan(
-        user_query,
+        user_query=user_query,
         organization_id=organization_id,
         bot_id=bot_id,
         previous_query=previous_query,
@@ -741,7 +741,7 @@ async def ask_question_stream(
         supabase=get_supabase() if session_id else None,
     )
     query_plan = await _build_live_query_plan(
-        user_query,
+        user_query=user_query,
         organization_id=organization_id,
         bot_id=bot_id,
         previous_query=previous_query,

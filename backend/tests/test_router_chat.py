@@ -62,9 +62,9 @@ def setup_dependency_overrides():
 def use_legacy_plan_fixture_for_router_unit_tests(monkeypatch):
     """These tests isolate delivery; semantic planning has its own suite."""
 
-    async def planner(user_query, **kwargs):
+    async def planner(**kwargs):
         return build_query_plan(
-            user_query,
+            kwargs["user_query"],
             previous_query=kwargs.get("previous_query"),
         )
 
