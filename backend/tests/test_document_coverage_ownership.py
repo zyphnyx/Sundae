@@ -117,7 +117,7 @@ class _FakeStreamingClient:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("streaming", [False, True])
-async def test_summary_generation_requires_every_materialized_topic(streaming):
+async def test_summary_generation_uses_one_grounded_obligation_for_bounded_selection(streaming):
     planned = await _retrieve_coverage(
         "Summarize this document.",
         "# Storage\nKeep lenses dry; never immerse them.\n"
@@ -137,7 +137,7 @@ async def test_summary_generation_requires_every_materialized_topic(streaming):
                 query_intent="DOCUMENT_SUMMARY",
                 evidence_slot_plan=planned.plan.evidence_slot_plan,
             )]
-            assert output == [NO_EVIDENCE_MESSAGE]
+            assert output and "Keep lenses dry" in output[0]
         else:
             output = await generate_response(
                 "Summarize this document.",
@@ -146,7 +146,7 @@ async def test_summary_generation_requires_every_materialized_topic(streaming):
                 query_intent="DOCUMENT_SUMMARY",
                 evidence_slot_plan=planned.plan.evidence_slot_plan,
             )
-            assert output == NO_EVIDENCE_MESSAGE
+            assert "Keep lenses dry" in output
 
     complete_client = _FakeStreamingClient(selected) if streaming else _mock_ollama_client(selected)
     with patch("app.services.llm_generator.get_settings", return_value=settings), \
@@ -205,7 +205,7 @@ async def test_outline_materializes_one_required_exact_heading_slot_per_topic():
 
 
 @pytest.mark.asyncio
-async def test_summary_materializes_bounded_substantive_slot_for_every_topic():
+async def test_summary_materializes_all_topics_under_one_summary_obligation():
     source = (
         "# Storage\nKeep lenses dry; never immerse them.\n"
         "# Cleaning\nUse a soft cloth only."
@@ -214,20 +214,15 @@ async def test_summary_materializes_bounded_substantive_slot_for_every_topic():
     planned = await _retrieve_coverage("Summarize this document.", source)
 
     slots = planned.plan.evidence_slot_plan.required_slots
-    assert [slot.render_label for slot in slots] == ["Storage", "Cleaning"]
-    assert all(slot.obligation_kind == "summary_collection" for slot in slots)
-    assert all(
-        constraint.value != "this document"
-        for slot in slots
-        for constraint in slot.source_constraints
-    )
+    assert len(slots) == 1
+    assert slots[0].obligation_kind == "summary_collection"
     bindings = planned.rag_result.parent_chunks[0].slot_evidence_bindings
     assert [binding.raw_surface for binding in bindings] == [
         "Keep lenses dry; never immerse them.",
         "Use a soft cloth only.",
     ]
     assert all(source[binding.start_offset : binding.end_offset] == binding.raw_surface for binding in bindings)
-    assert {binding.slot_id for binding in bindings} == {slot.slot_id for slot in slots}
+    assert {binding.slot_id for binding in bindings} == {slots[0].slot_id}
     assert planned.rag_result.slot_acquisition_trace.all_required_acquired is True
 
     finalized = finalize_generated_answer(
@@ -240,7 +235,7 @@ async def test_summary_materializes_bounded_substantive_slot_for_every_topic():
 
 
 @pytest.mark.asyncio
-async def test_nonstream_summary_generation_rejects_selection_missing_a_topic():
+async def test_nonstream_summary_generation_accepts_a_grounded_bounded_selection():
     planned = await _retrieve_coverage(
         "Summarize this document.",
         "# Storage\nKeep lenses dry; never immerse them.\n"
@@ -271,8 +266,8 @@ async def test_nonstream_summary_generation_rejects_selection_missing_a_topic():
             structured_acquisition_trace=trace,
         )
 
-    assert answer == NO_EVIDENCE_MESSAGE
-    assert "canonical_answer_draft" not in trace
+    assert "Keep lenses dry" in answer
+    assert "canonical_answer_draft" in trace
     user_prompt = client.post.call_args.kwargs["json"]["messages"][1]["content"]
     assert all(
         slot.slot_id in user_prompt
@@ -329,7 +324,7 @@ async def test_stream_summary_generation_requires_and_returns_every_topic():
 
 
 @pytest.mark.asyncio
-async def test_stream_summary_generation_rejects_selection_missing_a_topic():
+async def test_stream_summary_generation_accepts_a_grounded_bounded_selection():
     planned = await _retrieve_coverage(
         "Summarize this document.",
         "# Storage\nKeep lenses dry; never immerse them.\n"
@@ -361,7 +356,7 @@ async def test_stream_summary_generation_rejects_selection_missing_a_topic():
             )
         ]
 
-    assert tokens == [NO_EVIDENCE_MESSAGE]
+    assert tokens and "Keep lenses dry" in tokens[0]
 
 
 @pytest.mark.asyncio
@@ -504,7 +499,7 @@ async def test_real_summary_coverage_retains_required_topics_across_parents(monk
         "cleaning",
     ]
     slots = planned.plan.evidence_slot_plan.required_slots
-    assert [slot.render_label for slot in slots] == ["Storage", "Cleaning"]
+    assert len(slots) == 1
     assert {
         binding.slot_id
         for parent in planned.rag_result.parent_chunks
@@ -523,7 +518,7 @@ async def test_real_summary_coverage_retains_required_topics_across_parents(monk
 
 
 @pytest.mark.asyncio
-async def test_reconstructed_summary_claim_restores_every_required_topic():
+async def test_reconstructed_summary_claim_keeps_the_selected_grounded_point():
     planned = await _retrieve_coverage(
         "Summarize this document.",
         "# Storage\nKeep lenses dry; never immerse them.\n"
@@ -537,13 +532,13 @@ async def test_reconstructed_summary_claim_restores_every_required_topic():
 
     assert reconstructed.parent_chunks
     assert "never immerse" in reconstructed.answer
-    assert "soft cloth only" in reconstructed.answer
+    assert "soft cloth only" not in reconstructed.answer
     assert reconstructed.claim_answer is not None
     assert reconstructed.claim_answer.missing_slot_ids == ()
 
 
 @pytest.mark.asyncio
-async def test_supplied_summary_draft_missing_one_topic_is_rejected():
+async def test_supplied_summary_draft_may_contain_a_grounded_bounded_subset():
     planned = await _retrieve_coverage(
         "Summarize this document.",
         "# Storage\nKeep lenses dry; never immerse them.\n"
@@ -560,26 +555,31 @@ async def test_supplied_summary_draft_missing_one_topic_is_rejected():
         claims=complete.canonical_draft.claims[:1],
     )
 
-    rejected = finalize_generated_answer(
+    accepted = finalize_generated_answer(
         "Keep lenses dry; never immerse them. [1]",
         planned,
         canonical_draft=truncated,
     )
 
-    assert rejected.parent_chunks == ()
-    assert rejected.canonical_draft is None
-    assert "soft cloth only" not in rejected.answer
+    assert accepted.parent_chunks
+    assert accepted.canonical_draft is not None
+    assert "soft cloth only" not in accepted.answer
 
 
 @pytest.mark.asyncio
-async def test_summary_fails_closed_when_a_trailing_topic_has_no_substantive_span():
+async def test_summary_keeps_supported_points_when_a_trailing_heading_has_no_body():
     planned = await _retrieve_coverage(
         "Summarize this document.",
         "# Storage\nKeep lenses dry.\n# Cleaning",
     )
 
-    assert planned.rag_result.parent_chunks == []
-    assert planned.rag_result.decision == "document_summary_topic_unavailable"
+    assert planned.rag_result.parent_chunks
+    assert planned.rag_result.decision == "document_coverage"
+    assert [
+        binding.raw_surface
+        for parent in planned.rag_result.parent_chunks
+        for binding in parent.slot_evidence_bindings
+    ] == ["Keep lenses dry."]
 
 
 @pytest.mark.asyncio
@@ -621,7 +621,7 @@ async def test_coverage_fails_closed_when_document_identity_is_missing():
 
 
 @pytest.mark.asyncio
-async def test_coverage_topic_count_over_slot_budget_fails_closed():
+async def test_document_summary_is_not_limited_by_query_obligation_slot_budget():
     source = "\n".join(
         f"# Topic {index}\nTopic {index} requires review."
         for index in range(1, 10)
@@ -629,9 +629,43 @@ async def test_coverage_topic_count_over_slot_budget_fails_closed():
 
     planned = await _retrieve_coverage("Summarize this document.", source)
 
-    assert planned.plan.evidence_slot_plan.overflowed is True
-    assert planned.rag_result.parent_chunks == []
-    assert planned.rag_result.decision == "document_coverage_slot_overflow"
+    assert planned.plan.evidence_slot_plan.overflowed is False
+    assert planned.rag_result.parent_chunks
+    assert planned.rag_result.decision == "document_coverage"
+    assert len(planned.plan.evidence_slot_plan.required_slots) == 1
+    assert {
+        binding.structural_scope_surface
+        for parent in planned.rag_result.parent_chunks
+        for binding in parent.slot_evidence_bindings
+    } == {f"# Topic {index}" for index in range(1, 10)}
+
+    client = _mock_ollama_client('{"selected":["S1U1","S1U2","S1U3"]}')
+    settings = MagicMock(
+        llm_model="test-model",
+        ollama_base_url="http://localhost:11434",
+    )
+    trace = {}
+    with patch(
+        "app.services.llm_generator.get_settings",
+        return_value=settings,
+    ), patch(
+        "app.services.llm_generator.httpx.AsyncClient",
+        return_value=client,
+    ):
+        answer = await generate_response(
+            user_query=planned.plan.standalone_query,
+            retrieved_contexts=planned.rag_result.surviving_texts,
+            retrieved_sources=planned.rag_result.parent_chunks,
+            query_intent=planned.plan.effective_intent,
+            answer_contract=planned.plan.answer_contract,
+            answer_spec=planned.plan.answer_spec,
+            evidence_slot_plan=planned.plan.evidence_slot_plan,
+            structured_acquisition_trace=trace,
+        )
+
+    assert answer != NO_EVIDENCE_MESSAGE
+    assert all(f"Topic {index} requires review." in answer for index in range(1, 4))
+    assert "canonical_answer_draft" in trace
 
 
 @pytest.mark.asyncio

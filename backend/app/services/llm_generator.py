@@ -889,7 +889,6 @@ def _required_summary_catalog_groups(
     )
     if (
         slot_plan is None
-        or slot_plan.decomposition_reason != "summary_facets"
         or len(required_slots) != len(slot_plan.required_slots)
         or not required_slots
     ):
@@ -900,6 +899,71 @@ def _required_summary_catalog_groups(
         return catalog_text, catalog, {}
     if retrieved_sources is None or len(retrieved_sources) != len(retrieved_contexts):
         return None
+
+    # Retrieval/binding already established exact, offset-backed ownership.
+    # Re-segmenting parent text here creates a second interpretation boundary:
+    # a valid bound span can disappear merely because whole-parent summary
+    # segmentation chooses a different line window. Build the selectable
+    # catalog from those authoritative spans instead, after re-validating the
+    # offsets against the captured parent text. This also prevents reconstructed
+    # or supplied bindings from injecting a surface that is absent from source.
+    required_ids = {slot.slot_id for slot in required_slots}
+    bound_by_slot: dict[str, list[tuple[int, str]]] = {
+        slot.slot_id: [] for slot in required_slots
+    }
+    seen_bound_units: set[tuple[int, str]] = set()
+    for source_index, (context, source) in enumerate(
+        zip(retrieved_contexts, retrieved_sources),
+        start=1,
+    ):
+        for binding in source.slot_evidence_bindings:
+            if (
+                binding.slot_id not in required_ids
+                or binding.binding_kind == "parent_chunk_compatibility"
+                or binding.start_offset is None
+                or binding.end_offset is None
+                or binding.start_offset < 0
+                or binding.end_offset <= binding.start_offset
+                or binding.end_offset > len(context)
+                or context[binding.start_offset:binding.end_offset]
+                != binding.raw_surface
+                or (
+                    binding.source_index is not None
+                    and binding.source_index != source_index
+                )
+            ):
+                continue
+            surface = binding.effective_surface
+            unit_key = _compact_relevance_text(surface)
+            identity = (source_index, unit_key)
+            if not unit_key or identity in seen_bound_units:
+                continue
+            seen_bound_units.add(identity)
+            bound_by_slot[binding.slot_id].append((source_index, surface))
+
+    if any(not bound_by_slot[slot.slot_id] for slot in required_slots):
+        return None
+
+    authoritative_catalog: dict[str, tuple[int, str]] = {}
+    source_unit_counts: dict[int, int] = {}
+    depth = 0
+    while len(authoritative_catalog) < _SUMMARY_CATALOG_MAX_UNITS:
+        added = False
+        for slot in required_slots:
+            candidates = bound_by_slot[slot.slot_id]
+            if depth >= len(candidates):
+                continue
+            source_index, surface = candidates[depth]
+            source_unit_counts[source_index] = source_unit_counts.get(source_index, 0) + 1
+            evidence_id = f"S{source_index}U{source_unit_counts[source_index]}"
+            authoritative_catalog[evidence_id] = (source_index, surface)
+            added = True
+            if len(authoritative_catalog) >= _SUMMARY_CATALOG_MAX_UNITS:
+                break
+        if not added:
+            break
+        depth += 1
+    catalog = authoritative_catalog
 
     def groups_for(
         candidate_catalog: dict[str, tuple[int, str]],
