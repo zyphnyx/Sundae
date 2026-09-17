@@ -174,10 +174,17 @@ async def test_stream_history_snapshot_precedes_current_user_persistence(monkeyp
     async def generation(**_):
         yield chat.FALLBACK_MESSAGE
 
+    async def semantic_builder(user_query, **kwargs):
+        return build_query_plan(
+            user_query,
+            previous_query=kwargs.get("previous_query"),
+        )
+
     monkeypatch.setattr(chat, "get_supabase", lambda: db)
     monkeypatch.setattr(chat, "verify_organization", AsyncMock())
     monkeypatch.setattr(chat, "_validate_bot", AsyncMock(return_value={}))
     monkeypatch.setattr(chat, "plan_and_retrieve", planner)
+    monkeypatch.setattr(chat, "_build_live_query_plan", semantic_builder)
     monkeypatch.setattr(chat, "generate_response_stream", generation)
     request = chat.ChatRequest(user_query="แล้วหมวดถัดไปล่ะ", organization_id="org", bot_id="bot", platform_user_id="user", session_id="session")
     response = await chat.ask_question_stream(request, SimpleNamespace(id="user"))

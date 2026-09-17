@@ -71,6 +71,11 @@ async def test_channels_withhold_rejected_boundary_answer(monkeypatch, channel, 
         assert not messages[0]["metadata"].get("sources")
 
     module = widget if channel == "widget" else webhook_line if channel == "line" else chat
+    async def preplan(*_args, **_kwargs):
+        return plan
+    monkeypatch.setattr(chat, "_build_live_query_plan", preplan)
+    monkeypatch.setattr(widget, "build_semantic_query_plan", preplan)
+    monkeypatch.setattr(webhook_line, "build_semantic_query_plan", preplan)
     monkeypatch.setattr(module, "get_supabase", lambda: db)
     monkeypatch.setattr(module, "load_previous_user_query", AsyncMock(return_value=None))
     monkeypatch.setattr(module, "plan_and_retrieve", AsyncMock(return_value=planned))
@@ -177,6 +182,11 @@ async def test_application_policy_is_identical_across_delivery_channels(
         getattr(db, method).return_value = db
     db.execute = AsyncMock(return_value=SimpleNamespace(data=[]))
     module = widget if channel == "widget" else webhook_line if channel == "line" else chat
+    async def preplan(*_args, **_kwargs):
+        return plan
+    monkeypatch.setattr(chat, "_build_live_query_plan", preplan)
+    monkeypatch.setattr(widget, "build_semantic_query_plan", preplan)
+    monkeypatch.setattr(webhook_line, "build_semantic_query_plan", preplan)
     monkeypatch.setattr(module, "get_supabase", lambda: db)
     monkeypatch.setattr(module, "load_previous_user_query", AsyncMock(return_value=None))
     monkeypatch.setattr(module, "plan_and_retrieve", AsyncMock(return_value=planned))

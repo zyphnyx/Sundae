@@ -34,11 +34,12 @@ from app.services.bot_access import get_group_accessible_bot_ids
 from app.services.llm_generator import FALLBACK_MESSAGE, NO_EVIDENCE_MESSAGE, generate_response
 from app.services.grounded_answer import execute_grounded_turn
 from app.services.query_orchestrator import (
-    build_query_plan,
+    build_semantic_query_plan,
     load_previous_user_query,
     plan_and_retrieve,
 )
 from app.services.query_transformer import transform_query
+from app.services.semantic_query_planner import SemanticPlannerError
 from app.services.rag_pipeline import retrieve_and_rerank
 from app.services.citation_utils import (
     build_citation_footer,
@@ -506,6 +507,19 @@ async def _process_line_message(
     answer_rejection_reason: str | None = None
     answer_acceptance: dict[str, object] | None = None
 
+    if session.get("status") == "human_takeover":
+        # Human-routed messages must be available to staff immediately and do
+        # not need semantic planning, retrieval, or an AI reply.
+        await _save_message(
+            session_id,
+            organization_id,
+            "user",
+            user_text,
+            {"routing": "human_takeover"},
+        )
+        logger.info("[LINE] Session %s is human_takeover — skipping AI", session_id)
+        return
+
     previous_query = await load_previous_user_query(
         session_id=session_id,
         organization_id=organization_id,
@@ -513,7 +527,36 @@ async def _process_line_message(
         platform_user_id=line_user_id,
         supabase=get_supabase(),
     )
-    query_plan = build_query_plan(user_text, previous_query=previous_query)
+    try:
+        query_plan = await build_semantic_query_plan(
+            user_text,
+            organization_id=organization_id,
+            bot_id=bot_id,
+            previous_query=previous_query,
+            supabase=get_supabase(),
+        )
+    except SemanticPlannerError as exc:
+        logger.warning("[LINE] Semantic query planning failed: %s", exc)
+        retry_answer = (
+            "ขออภัยค่ะ ระบบวางแผนคำตอบไม่สำเร็จในขณะนี้ "
+            "กรุณาลองใหม่อีกครั้ง"
+        )
+        await _save_message(
+            session_id,
+            organization_id,
+            "user",
+            user_text,
+            {"query_plan_version": "semantic-v1", "planner_error": str(exc)},
+        )
+        await _save_message(
+            session_id,
+            organization_id,
+            "assistant",
+            retry_answer,
+            {"answer_rejection_reason": "semantic_planner_unavailable"},
+        )
+        await reply_message(reply_token, retry_answer, access_token)
+        return
     await _save_message(
         session_id,
         organization_id,
@@ -521,10 +564,6 @@ async def _process_line_message(
         user_text,
         query_plan.user_message_metadata,
     )
-
-    if session.get("status") == "human_takeover":
-        logger.info("[LINE] Session %s is human_takeover — skipping AI", session_id)
-        return
 
     try:
         turn = await execute_grounded_turn(

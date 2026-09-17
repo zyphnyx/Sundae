@@ -46,11 +46,12 @@ from app.services.llm_generator import (
     generate_response_stream,
 )
 from app.services.query_orchestrator import (
-    build_query_plan,
+    build_semantic_query_plan,
     load_previous_user_query,
     plan_and_retrieve,
 )
 from app.services.query_transformer import transform_query
+from app.services.semantic_query_planner import SemanticPlannerError
 from app.services.rag_pipeline import retrieve_and_rerank
 from app.utils.async_stream import iter_with_heartbeat
 
@@ -319,7 +320,20 @@ async def widget_chat(
         bot_id=bot_id,
         supabase=supabase,
     )
-    query_plan = build_query_plan(user_text, previous_query=previous_query)
+    try:
+        query_plan = await build_semantic_query_plan(
+            user_text,
+            organization_id=organization_id,
+            bot_id=bot_id,
+            previous_query=previous_query,
+            supabase=supabase,
+        )
+    except SemanticPlannerError as exc:
+        logger.warning("[Widget] Semantic query planning failed: %s", exc)
+        raise HTTPException(
+            status_code=503,
+            detail="Question planning is temporarily unavailable. Please try again.",
+        ) from exc
 
     # ── Save user message ────────────────────────────────────────
     try:
@@ -374,32 +388,35 @@ async def widget_chat(
         # clients without replacement-event support from displaying rejected
         # model output.
         full_answer = []
-        try:
-            async for token in iter_with_heartbeat(
-                generate_response_stream(
-                    user_query=planned.plan.standalone_query,
-                    retrieved_contexts=surviving_texts,
-                    retrieved_sources=planned.rag_result.parent_chunks,
-                    query_intent=planned.plan.effective_intent,
-                    answer_contract=planned.plan.answer_contract,
-                    answer_spec=getattr(planned.plan, "answer_spec", None),
-                    evidence_slot_plan=getattr(
-                        planned.plan,
-                        "evidence_slot_plan",
-                        None,
-                    ),
-                    context_max_chars=(
-                        planned.rag_result.context_budget_chars or None
-                    ),
-                    structured_acquisition_trace=generation_trace,
-                )
-            ):
-                if token is not None:
-                    full_answer.append(token)
-                yield ": keepalive\n\n"
-        except Exception as stream_exc:
-            logger.error("[Widget] LLM streaming failed: %s", stream_exc)
-            full_answer = [FALLBACK_MESSAGE]
+        if planned.plan.direct_answer is not None:
+            full_answer = [planned.plan.direct_answer]
+        else:
+            try:
+                async for token in iter_with_heartbeat(
+                    generate_response_stream(
+                        user_query=planned.plan.standalone_query,
+                        retrieved_contexts=surviving_texts,
+                        retrieved_sources=planned.rag_result.parent_chunks,
+                        query_intent=planned.plan.effective_intent,
+                        answer_contract=planned.plan.answer_contract,
+                        answer_spec=getattr(planned.plan, "answer_spec", None),
+                        evidence_slot_plan=getattr(
+                            planned.plan,
+                            "evidence_slot_plan",
+                            None,
+                        ),
+                        context_max_chars=(
+                            planned.rag_result.context_budget_chars or None
+                        ),
+                        structured_acquisition_trace=generation_trace,
+                    )
+                ):
+                    if token is not None:
+                        full_answer.append(token)
+                    yield ": keepalive\n\n"
+            except Exception as stream_exc:
+                logger.error("[Widget] LLM streaming failed: %s", stream_exc)
+                full_answer = [FALLBACK_MESSAGE]
 
         # Save assistant message
         finalized = finalize_generated_answer(

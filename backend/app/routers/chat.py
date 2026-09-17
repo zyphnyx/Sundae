@@ -53,16 +53,28 @@ from app.services.llm_generator import (
 )
 from app.services.query_transformer import transform_query
 from app.services.query_orchestrator import (
-    build_query_plan,
+    build_semantic_query_plan,
     load_previous_user_query,
     plan_and_retrieve,
 )
+from app.services.semantic_query_planner import SemanticPlannerError
 from app.services.rag_pipeline import retrieve_and_rerank
 from app.utils.async_stream import iter_with_heartbeat
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/chat", tags=["Chat"])
+
+
+async def _build_live_query_plan(**kwargs):
+    try:
+        return await build_semantic_query_plan(**kwargs)
+    except SemanticPlannerError as exc:
+        logger.warning("Semantic query planning failed: %s", exc)
+        raise HTTPException(
+            status_code=503,
+            detail="Question planning is temporarily unavailable. Please try again.",
+        ) from exc
 
 
 # ── Request / Response Models ────────────────────────────────────
@@ -231,6 +243,20 @@ async def ask_question(
     bot = await _validate_bot(bot_id, organization_id, platform_source, user_id=user.id)
     bot_system_prompt = bot.get("system_prompt") or None
 
+    previous_query = await load_previous_user_query(
+        session_id=session_id,
+        organization_id=organization_id,
+        bot_id=bot_id,
+        platform_user_id=platform_user_id,
+        supabase=get_supabase() if session_id else None,
+    )
+    query_plan = await _build_live_query_plan(
+        user_query,
+        organization_id=organization_id,
+        bot_id=bot_id,
+        previous_query=previous_query,
+    )
+
     try:
         # ── Steps 1-3: Shared query policy + retrieval ──────────
         turn = await execute_grounded_turn(
@@ -239,6 +265,8 @@ async def ask_question(
             bot_id=bot_id,
             session_id=session_id,
             platform_user_id=platform_user_id,
+            query_plan=query_plan,
+            load_history=False,
             supabase=get_supabase() if session_id else None,
             retrieval_top_k=10,
             rerank_top_k=5,
@@ -432,12 +460,28 @@ async def _ask_question_stream_legacy(
     bot = await _validate_bot(bot_id, organization_id, platform_source, user_id=user.id)
     bot_system_prompt = bot.get("system_prompt") or None
 
+    previous_query = await load_previous_user_query(
+        session_id=session_id,
+        organization_id=organization_id,
+        bot_id=bot_id,
+        platform_user_id=platform_user_id,
+        supabase=get_supabase() if session_id else None,
+    )
+    query_plan = await _build_live_query_plan(
+        user_query,
+        organization_id=organization_id,
+        bot_id=bot_id,
+        previous_query=previous_query,
+    )
+
     # Steps 1-3 run before streaming starts
     t0 = time.time()
 
     try:
         planned = await plan_and_retrieve(
             user_query=user_query,
+            query_plan=query_plan,
+            load_history=False,
             organization_id=organization_id,
             bot_id=bot_id,
             session_id=session_id,
@@ -525,25 +569,29 @@ async def _ask_question_stream_legacy(
         # consumers that do not implement replacement events.
         full_answer = []
         try:
-            async for token in iter_with_heartbeat(
-                generate_response_stream(
-                    **planned_generation_kwargs(
-                        planned,
-                        system_prompt=bot_system_prompt,
-                        generation_trace=generation_trace,
-                    )
-                )
-            ):
-                if token is not None:
-                    full_answer.append(token)
-                # Timer-driven heartbeats also cover model load and reasoning
-                # periods where Ollama has not emitted visible content yet.
-                yield ": keepalive\n\n"
-        except Exception as stream_exc:
-            logger.error("LLM streaming failed: %s", stream_exc)
-            full_answer = [FALLBACK_MESSAGE]
+            if planned.plan.direct_answer is not None:
+                full_answer = [planned.plan.direct_answer]
+            else:
+                try:
+                    async for token in iter_with_heartbeat(
+                        generate_response_stream(
+                            **planned_generation_kwargs(
+                                planned,
+                                system_prompt=bot_system_prompt,
+                                generation_trace=generation_trace,
+                            )
+                        )
+                    ):
+                        if token is not None:
+                            full_answer.append(token)
+                        # Timer-driven heartbeats also cover model load and reasoning
+                        # periods where Ollama has not emitted visible content yet.
+                        yield ": keepalive\n\n"
+                except Exception as stream_exc:
+                    logger.error("LLM streaming failed: %s", stream_exc)
+                    full_answer = [FALLBACK_MESSAGE]
         finally:
-            # Save assistant message in finally — runs even if client disconnects
+            # Persist only the finalized answer; no raw streamed token is emitted.
             finalized = finalize_generated_answer(
                 "".join(full_answer).strip() or FALLBACK_MESSAGE,
                 planned,
@@ -692,7 +740,12 @@ async def ask_question_stream(
         platform_user_id=platform_user_id,
         supabase=get_supabase() if session_id else None,
     )
-    query_plan = build_query_plan(user_query, previous_query=previous_query)
+    query_plan = await _build_live_query_plan(
+        user_query,
+        organization_id=organization_id,
+        bot_id=bot_id,
+        previous_query=previous_query,
+    )
 
     if session_id:
         try:
@@ -881,22 +934,25 @@ async def ask_question_stream(
 
         full_answer: list[str] = []
         generation_started_at = perf_counter()
-        try:
-            async for token in iter_with_heartbeat(
-                generate_response_stream(
-                    **planned_generation_kwargs(
-                        planned,
-                        system_prompt=bot_system_prompt,
-                        generation_trace=generation_trace,
+        if planned.plan.direct_answer is not None:
+            full_answer = [planned.plan.direct_answer]
+        else:
+            try:
+                async for token in iter_with_heartbeat(
+                    generate_response_stream(
+                        **planned_generation_kwargs(
+                            planned,
+                            system_prompt=bot_system_prompt,
+                            generation_trace=generation_trace,
+                        )
                     )
-                )
-            ):
-                if token is not None:
-                    full_answer.append(token)
-                yield ": keepalive\n\n"
-        except Exception as exc:
-            logger.error("LLM streaming failed: %s", exc)
-            full_answer = [FALLBACK_MESSAGE]
+                ):
+                    if token is not None:
+                        full_answer.append(token)
+                    yield ": keepalive\n\n"
+            except Exception as exc:
+                logger.error("LLM streaming failed: %s", exc)
+                full_answer = [FALLBACK_MESSAGE]
         generation_seconds = perf_counter() - generation_started_at
 
         yield _sse_frame(

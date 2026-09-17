@@ -22,6 +22,7 @@ from app.services.llm_generator import NO_EVIDENCE_MESSAGE
 from app.services.query_orchestrator import build_query_plan
 from app.services.vector_search import RetrievedParentChunk
 from app.core.auth import require_approved, CurrentUser
+from app.routers import chat as chat_router
 
 
 # ── Helpers ──────────────────────────────────────────────────────
@@ -55,6 +56,19 @@ def setup_dependency_overrides():
             del app.dependency_overrides[require_approved]
     else:
         app.dependency_overrides[require_approved] = old_override
+
+
+@pytest.fixture(autouse=True)
+def use_legacy_plan_fixture_for_router_unit_tests(monkeypatch):
+    """These tests isolate delivery; semantic planning has its own suite."""
+
+    async def planner(user_query, **kwargs):
+        return build_query_plan(
+            user_query,
+            previous_query=kwargs.get("previous_query"),
+        )
+
+    monkeypatch.setattr(chat_router, "_build_live_query_plan", planner)
 
 
 

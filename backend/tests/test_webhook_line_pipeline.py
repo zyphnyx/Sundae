@@ -38,7 +38,9 @@ async def test_line_history_is_resolved_before_persistence_and_shared_execution(
             parent_chunks=(),
         )
     )
+    semantic_builder = AsyncMock(return_value=resolved)
     monkeypatch.setattr(webhook_line, "load_previous_user_query", load_history)
+    monkeypatch.setattr(webhook_line, "build_semantic_query_plan", semantic_builder)
     monkeypatch.setattr(webhook_line, "get_supabase", lambda: supabase)
     monkeypatch.setattr(webhook_line, "_save_message", save_message)
     monkeypatch.setattr(webhook_line, "reply_message", reply)
@@ -64,6 +66,7 @@ async def test_line_history_is_resolved_before_persistence_and_shared_execution(
         platform_user_id="line-user",
         supabase=supabase,
     )
+    assert semantic_builder.await_args.kwargs["previous_query"] == previous
     assert save_message.await_args_list[0].args[3] == (
         "แล้วหัวข้อถัดไปล่ะ ขอข้อความครบเหมือนเดิม"
     )
@@ -81,3 +84,40 @@ async def test_line_history_is_resolved_before_persistence_and_shared_execution(
         "คัดข้อความหัวข้อ 2 จากคู่มือความปลอดภัย [1]",
         "access-token",
     )
+
+
+@pytest.mark.asyncio
+async def test_line_human_takeover_persists_without_semantic_planning(
+    monkeypatch,
+) -> None:
+    from app.routers import webhook_line
+
+    save_message = AsyncMock()
+    planner = AsyncMock(side_effect=AssertionError("planner must not run"))
+    reply = AsyncMock(side_effect=AssertionError("AI must not reply"))
+    monkeypatch.setattr(webhook_line, "_save_message", save_message)
+    monkeypatch.setattr(webhook_line, "build_semantic_query_plan", planner)
+    monkeypatch.setattr(webhook_line, "reply_message", reply)
+
+    await webhook_line._process_line_message(
+        "ขอส่งข้อมูลเพิ่มให้เจ้าหน้าที่",
+        "reply-token",
+        "line-user",
+        {
+            "id": "session-1",
+            "organization_id": "org-1",
+            "bot_id": "bot-1",
+            "status": "human_takeover",
+        },
+        "access-token",
+    )
+
+    save_message.assert_awaited_once_with(
+        "session-1",
+        "org-1",
+        "user",
+        "ขอส่งข้อมูลเพิ่มให้เจ้าหน้าที่",
+        {"routing": "human_takeover"},
+    )
+    planner.assert_not_awaited()
+    reply.assert_not_awaited()
