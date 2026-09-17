@@ -456,6 +456,9 @@ async def test_channel_generation_handoff_preserves_plan_sources_and_trace(monke
     )
     monkeypatch.setattr(chat, "verify_organization", AsyncMock())
     monkeypatch.setattr(chat, "_validate_bot", AsyncMock(return_value={"system_prompt": "Use the supplied evidence."}))
+    async def preplan(*_args, **_kwargs):
+        return planned.plan
+    monkeypatch.setattr(chat, "_build_live_query_plan", preplan)
     monkeypatch.setattr(chat, "plan_and_retrieve", AsyncMock(return_value=planned))
     monkeypatch.setattr(chat, "generate_response_stream", stream)
     response = await getattr(chat, route_name)(

@@ -20,6 +20,7 @@ from typing import Any, Iterable, Mapping, Sequence
 from app.services.answer_spec import (
     AnswerSpecification,
     AnswerShape,
+    RequestedField,
     explicit_record_blocks,
     explicit_named_collection,
     source_scope_ranges,
@@ -27,7 +28,7 @@ from app.services.answer_spec import (
     supported_named_collection_request,
 )
 from app.utils.document_structure import LocatorPlan
-from app.utils.query_intent import ComparisonPlan, QueryClassification
+from app.utils.query_intent import ComparisonPlan, QueryClassification, QueryIntent
 from app.utils.text_normalization import (
     extract_normalized_identifiers,
     normalize_identifier_spacing,
@@ -363,6 +364,8 @@ class EvidenceSlotPlan:
                 "coordinated_locator_requirements",
                 "policy_obligations",
                 "column_relation",
+                "semantic_specification",
+                "semantic_comparison",
             }
         )
 
@@ -392,6 +395,81 @@ class EvidenceSlotPlan:
             "constraints": [item.to_dict() for item in self.constraints],
             "slots": [slot.to_dict() for slot in self.slots],
         }
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, Any]) -> "EvidenceSlotPlan":
+        def source_constraint(item: Mapping[str, Any]) -> SourceConstraint:
+            return SourceConstraint(
+                kind=str(item.get("kind") or ""),
+                request_text=str(item.get("request_text") or ""),
+                value=str(item.get("value") or ""),
+                excluded=bool(item.get("excluded", False)),
+            )
+
+        slots: list[EvidenceSlot] = []
+        for raw in payload.get("slots", ()):
+            if not isinstance(raw, Mapping):
+                continue
+            slots.append(EvidenceSlot(
+                slot_id=str(raw.get("slot_id") or ""),
+                subject=(str(raw["subject"]) if raw.get("subject") is not None else None),
+                property=str(raw.get("property") or "answer"),
+                request_text=str(raw.get("request_text") or ""),
+                retrieval_query=str(raw.get("retrieval_query") or ""),
+                requirement=SlotRequirement(str(raw.get("requirement") or "required")),
+                ordinal=int(raw.get("ordinal", len(slots))),
+                entity_key=(str(raw["entity_key"]) if raw.get("entity_key") is not None else None),
+                locator_constraints=tuple(
+                    LocatorConstraint(
+                        kind=(str(item["kind"]) if item.get("kind") is not None else None),
+                        ordinal=(str(item["ordinal"]) if item.get("ordinal") is not None else None),
+                        name=(str(item["name"]) if item.get("name") is not None else None),
+                        request_text=str(item.get("request_text") or ""),
+                    )
+                    for item in raw.get("locator_constraints", ())
+                    if isinstance(item, Mapping)
+                ),
+                source_constraints=tuple(
+                    source_constraint(item)
+                    for item in raw.get("source_constraints", ())
+                    if isinstance(item, Mapping)
+                ),
+                expected_cardinality=str(raw.get("expected_cardinality") or "one"),
+                obligation_kind=str(raw.get("obligation_kind") or "scalar"),
+                invariants=tuple(
+                    SlotInvariant.from_dict(item)
+                    for item in raw.get("invariants", ())
+                    if isinstance(item, Mapping)
+                ),
+                render_label=(str(raw["render_label"]) if raw.get("render_label") is not None else None),
+            ))
+        return cls(
+            slots=tuple(slots),
+            operation=str(payload.get("operation") or "extract"),
+            completeness_policy=str(payload.get("completeness_policy") or "all_required"),
+            decomposition_reason=str(
+                payload.get("decomposition_reason")
+                if payload.get("decomposition_reason") is not None
+                else "persisted"
+            ),
+            max_subqueries=int(payload.get("max_subqueries", MAX_SLOT_SUBQUERIES)),
+            constraints=tuple(
+                source_constraint(item)
+                for item in payload.get("constraints", ())
+                if isinstance(item, Mapping)
+            ),
+            expected_result_count=(
+                int(payload["expected_result_count"])
+                if payload.get("expected_result_count") is not None
+                else None
+            ),
+            overflowed=bool(payload.get("overflowed", False)),
+            slot_evidence_bindings=tuple(
+                SlotEvidenceBinding.from_dict(item)
+                for item in payload.get("slot_evidence_bindings", ())
+                if isinstance(item, Mapping)
+            ),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -3337,9 +3415,10 @@ def _new_slot(
     obligation_kind: str = "scalar",
     render_label: str | None = None,
     invariant_text: str | None = None,
+    derive_text_invariants: bool = True,
 ) -> EvidenceSlot:
-    full_invariant_text = invariant_text or request_text
-    focused_value_text = request_text
+    full_invariant_text = (invariant_text or request_text) if derive_text_invariants else ""
+    focused_value_text = request_text if derive_text_invariants else ""
     if property_name in {"answer", "extract", "comparison", "summary"}:
         focused_value_text = full_invariant_text
     elif property_name == "time" and _ELAPSED_TIME_CUE_RE.search(full_invariant_text):
@@ -4897,6 +4976,124 @@ def merge_slot_ids(*groups: Iterable[str]) -> tuple[str, ...]:
             for value in group
             if value
         )
+    )
+
+
+def build_semantic_evidence_slot_plan(
+    *,
+    request_text: str,
+    retrieval_query: str,
+    answer_spec: AnswerSpecification,
+    classification: QueryClassification,
+    locator_plan: LocatorPlan,
+) -> EvidenceSlotPlan:
+    """Compile an already-validated semantic specification into obligations.
+
+    Unlike ``build_evidence_slot_plan`` this function never infers intent,
+    answer shape, fields, filters, or scope from the user's wording. Exact
+    structural locators remain deterministic because they are source identity,
+    not language interpretation.
+    """
+
+    constraints: list[SourceConstraint] = [
+        SourceConstraint(
+            kind=f"scope.{key}",
+            request_text=value,
+            value=value,
+        )
+        for key, value in answer_spec.scope.items()
+        if str(value).strip()
+    ]
+    constraints.extend(
+        SourceConstraint(
+            kind=f"{item.kind}.{item.key}",
+            request_text=item.description,
+            value=item.value,
+        )
+        for item in (*answer_spec.qualifiers, *answer_spec.relations)
+        if item.value.strip()
+    )
+    constraints.extend(
+        SourceConstraint(
+            kind="filter.semantic",
+            request_text=value,
+            value=value,
+            excluded=value.casefold().startswith(("exclude:", "except:")),
+        )
+        for value in answer_spec.filters
+        if value.strip()
+    )
+    locator_constraints = _locator_constraints(locator_plan)
+
+    if classification.intent is QueryIntent.COMPARISON:
+        comparison_plan = classification.comparison_plan or ComparisonPlan()
+        slots = _comparison_slots(
+            request_text,
+            comparison_plan,
+            locators=locator_constraints,
+            constraints=constraints,
+            requested_properties=tuple(
+                field.description for field in answer_spec.requested_fields
+            ),
+        )
+        return EvidenceSlotPlan(
+            slots=tuple(slots),
+            operation=answer_spec.operation,
+            decomposition_reason="semantic_comparison",
+            constraints=tuple(constraints),
+            overflowed=len(slots) > MAX_EVIDENCE_SLOTS,
+        )
+
+    fields = answer_spec.requested_fields or (
+        RequestedField(
+            key="answer",
+            description=request_text,
+            required=True,
+        ),
+    )
+    obligation_kind = (
+        "summary_collection"
+        if answer_spec.answer_shape is AnswerShape.SUMMARY
+        else "record_field"
+        if answer_spec.answer_shape in {AnswerShape.RECORD, AnswerShape.RECORDS}
+        else "structural_locator"
+        if locator_constraints
+        else "scalar"
+    )
+    subject = (
+        answer_spec.scope.get("entity")
+        or answer_spec.scope.get("subject")
+        or answer_spec.scope.get("topic")
+    )
+    slots = tuple(
+        _new_slot(
+            subject=subject,
+            property_name=field.key,
+            request_text=field.description or request_text,
+            retrieval_query=retrieval_query,
+            ordinal=index,
+            requirement=(
+                SlotRequirement.REQUIRED
+                if field.required
+                else SlotRequirement.OPTIONAL
+            ),
+            entity_key=subject,
+            locators=locator_constraints,
+            constraints=constraints,
+            expected_cardinality=answer_spec.cardinality,
+            obligation_kind=obligation_kind,
+            render_label=field.description or field.key,
+            invariant_text=request_text,
+            derive_text_invariants=False,
+        )
+        for index, field in enumerate(fields[:MAX_EVIDENCE_SLOTS])
+    )
+    return EvidenceSlotPlan(
+        slots=slots,
+        operation=answer_spec.operation,
+        decomposition_reason="semantic_specification",
+        constraints=tuple(constraints),
+        overflowed=len(fields) > MAX_EVIDENCE_SLOTS,
     )
 
 

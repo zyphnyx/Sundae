@@ -223,10 +223,64 @@ class AnswerSpecification:
             "allow_partial": self.allow_partial,
             "unsupported_qualifier_policy": self.unsupported_qualifier_policy,
             "max_records": self.max_records,
+            "confidence": self.confidence,
+            "planner_reason": self.planner_reason,
+            "render_style": self.render_style,
         }
 
     def to_json(self) -> str:
         return json.dumps(self.to_dict(), ensure_ascii=False, sort_keys=True)
+
+
+def answer_spec_from_dict(payload: Mapping[str, Any]) -> AnswerSpecification:
+    """Rebuild persisted planner state without reinterpreting user prose."""
+
+    def constraints(name: str) -> tuple[SemanticConstraint, ...]:
+        values = payload.get(name, ())
+        if not isinstance(values, Sequence) or isinstance(values, (str, bytes)):
+            return ()
+        result: list[SemanticConstraint] = []
+        for value in values:
+            if not isinstance(value, Mapping):
+                continue
+            result.append(SemanticConstraint(
+                kind=str(value.get("kind") or ""),
+                key=str(value.get("key") or ""),
+                value=str(value.get("value") or ""),
+                description=str(value.get("description") or value.get("value") or ""),
+                aliases=tuple(str(item) for item in value.get("aliases", ()) if str(item)),
+                required=bool(value.get("required", True)),
+            ))
+        return tuple(result)
+
+    raw_fields = payload.get("requested_fields", ())
+    fields = tuple(
+        RequestedField(
+            key=str(item.get("key") or ""),
+            description=str(item.get("description") or ""),
+            required=bool(item.get("required", False)),
+            value_type=str(item.get("value_type") or "string"),
+        )
+        for item in raw_fields
+        if isinstance(item, Mapping) and str(item.get("key") or "")
+    )
+    return AnswerSpecification(
+        answer_shape=AnswerShape(str(payload.get("answer_shape") or "scalar")),
+        operation=str(payload.get("operation") or "extract"),
+        cardinality=str(payload.get("cardinality") or "one"),
+        record_type=(str(payload["record_type"]) if payload.get("record_type") else None),
+        requested_fields=fields,
+        scope={str(key): str(value) for key, value in dict(payload.get("scope") or {}).items()},
+        qualifiers=constraints("qualifiers"),
+        relations=constraints("relations"),
+        filters=tuple(str(value) for value in payload.get("filters", ()) if str(value)),
+        allow_partial=bool(payload.get("allow_partial", False)),
+        unsupported_qualifier_policy=str(payload.get("unsupported_qualifier_policy") or "partial"),
+        max_records=int(payload.get("max_records", 20)),
+        confidence=float(payload.get("confidence", 0.0)),
+        planner_reason=str(payload.get("planner_reason") or "persisted"),
+        render_style=str(payload.get("render_style") or "generic"),
+    )
 
 
 LITERAL_ANSWER_OPERATIONS = frozenset({"extract", "show", "list", "direct_structure"})

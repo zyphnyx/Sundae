@@ -129,6 +129,7 @@ class GroundedAnswerStrategy(str, Enum):
     DETERMINISTIC_COMPARISON = "deterministic_comparison"
     DETERMINISTIC_CLARIFICATION = "deterministic_clarification"
     DETERMINISTIC_TABLE_PROJECTION = "deterministic_table_projection"
+    SYSTEM_METADATA = "system_metadata"
     EVIDENCE_ENTITY_OVERVIEW = "evidence_entity_overview"
     EVIDENCE_ENTITY_LIST = "evidence_entity_list"
     VALIDATED_MODEL = "validated_model"

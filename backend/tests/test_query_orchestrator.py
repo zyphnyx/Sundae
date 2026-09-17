@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -657,12 +658,19 @@ class _FakeQuery:
                 and self.filters.get("platform_user_id") == "user-1"
             )
             return SimpleNamespace(data=[{"id": "session-1"}] if allowed else [])
+        if self.filters.get("role") == "assistant":
+            return SimpleNamespace(
+                data=[self.client.assistant_row]
+                if self.client.assistant_row is not None
+                else []
+            )
         return SimpleNamespace(data=[self.client.message_row])
 
 
 class _FakeSupabase:
-    def __init__(self, message_row=None):
+    def __init__(self, message_row=None, assistant_row=None):
         self.calls = []
+        self.assistant_row = assistant_row
         self.message_row = message_row or {
             "content": "หมวดที่ 5 กล่าวถึงอะไร",
             "metadata": {},
@@ -694,11 +702,16 @@ async def test_history_loader_requires_exact_org_bot_session_and_user_scope(wron
     assert denied is None
     assert allowed == "หมวดที่ 5 กล่าวถึงอะไร"
     message_calls = [call for call in client.calls if call[0] == "chat_messages"]
-    assert len(message_calls) == 1
+    assert len(message_calls) == 2
     assert message_calls[0][1] == {
         "session_id": "session-1",
         "organization_id": "org-1",
         "role": "user",
+    }
+    assert message_calls[1][1] == {
+        "session_id": "session-1",
+        "organization_id": "org-1",
+        "role": "assistant",
     }
 
 
@@ -721,3 +734,34 @@ async def test_history_loader_prefers_persisted_standalone_query_metadata():
     )
 
     assert previous_query == "หมวดที่ 6 กล่าวถึงอะไร"
+
+
+@pytest.mark.asyncio
+async def test_history_loader_includes_latest_persisted_clarification():
+    client = _FakeSupabase(
+        message_row={
+            "content": "สมัครต้องมีอะไรบ้าง",
+            "metadata": {},
+            "created_at": "2026-09-17T01:00:00+00:00",
+        },
+        assistant_row={
+            "content": "ต้องการทราบคุณสมบัติ เอกสาร หรือขั้นตอนการสมัครครับ?",
+            "metadata": {"answer_contract": "CLARIFY"},
+            "created_at": "2026-09-17T01:00:01+00:00",
+        },
+    )
+
+    context = await load_previous_user_query(
+        session_id="session-1",
+        organization_id="org-1",
+        bot_id="bot-1",
+        platform_user_id="user-1",
+        supabase=client,
+    )
+
+    assert json.loads(context) == {
+        "previous_user_query": "สมัครต้องมีอะไรบ้าง",
+        "assistant_clarification": (
+            "ต้องการทราบคุณสมบัติ เอกสาร หรือขั้นตอนการสมัครครับ?"
+        ),
+    }

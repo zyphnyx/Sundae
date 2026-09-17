@@ -207,6 +207,18 @@ def finalize_generated_answer(
     quality reports from presenting unused evidence as an answer citation.
     """
 
+    direct_answer = getattr(planned.plan, "direct_answer", None)
+    if direct_answer:
+        return FinalizedGeneratedAnswer(
+            answer=direct_answer,
+            parent_chunks=(),
+            strategy=(
+                GroundedAnswerStrategy.DETERMINISTIC_CLARIFICATION
+                if planned.plan.answer_contract is AnswerContract.CLARIFY
+                else GroundedAnswerStrategy.SYSTEM_METADATA
+            ),
+        )
+
     if planned.plan.answer_contract is AnswerContract.CLARIFY:
         return FinalizedGeneratedAnswer(
             answer=build_clarification_response(
@@ -326,15 +338,18 @@ def finalize_generated_answer(
         and finalization.claim_answer.accepted
         and not finalization.claim_answer.missing_slot_ids
     ):
+        no_content_answer = getattr(planned.plan, "no_content_answer", None)
         return FinalizedGeneratedAnswer(
             answer=(
-                NO_EVIDENCE_MESSAGE
+                no_content_answer or NO_EVIDENCE_MESSAGE
                 if answer == NO_EVIDENCE_MESSAGE
                 else INSUFFICIENT_EVIDENCE_MESSAGE
             ),
             parent_chunks=(),
             strategy=(
-                GroundedAnswerStrategy.NO_EVIDENCE
+                GroundedAnswerStrategy.SYSTEM_METADATA
+                if no_content_answer and answer == NO_EVIDENCE_MESSAGE
+                else GroundedAnswerStrategy.NO_EVIDENCE
                 if answer == NO_EVIDENCE_MESSAGE
                 else GroundedAnswerStrategy.INSUFFICIENT_EVIDENCE
             ),
@@ -418,7 +433,10 @@ def finalize_generated_answer(
                 rejection_message = INSUFFICIENT_EVIDENCE_MESSAGE
                 strategy = GroundedAnswerStrategy.INSUFFICIENT_EVIDENCE
             else:
-                rejection_message = NO_EVIDENCE_MESSAGE
+                rejection_message = (
+                    getattr(planned.plan, "no_content_answer", None)
+                    or NO_EVIDENCE_MESSAGE
+                )
         return FinalizedGeneratedAnswer(
             answer=rejection_message,
             parent_chunks=(),
@@ -537,7 +555,9 @@ async def execute_grounded_turn(
     # own generation-policy contract, not a transport refactor.
     if not getattr(generator_kwargs.get("evidence_slot_plan"), "slots", ()):
         generator_kwargs.pop("evidence_slot_plan", None)
-    if planned.plan.answer_contract is AnswerContract.CLARIFY:
+    if getattr(planned.plan, "direct_answer", None):
+        raw_answer = planned.plan.direct_answer
+    elif planned.plan.answer_contract is AnswerContract.CLARIFY:
         raw_answer = build_clarification_response(
             planned.plan.standalone_query,
             locator_plan=planned.locator_plan,

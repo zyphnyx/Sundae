@@ -9,6 +9,7 @@ turn a short user follow-up into a standalone retrieval question.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import inspect
 import re
@@ -23,7 +24,11 @@ from app.core.database import get_supabase
 from app.services.ai_models import get_embedding_service
 from app.services.answer_spec import (
     AnswerSpecification,
+    AnswerShape,
     ApplicationRequestKind,
+    RequestedField,
+    SemanticConstraint,
+    answer_spec_from_dict,
     application_category_reply,
     build_answer_spec,
     classify_application_request,
@@ -38,6 +43,7 @@ from app.services.evidence_slots import (
     application_collection_category,
     application_collection_source_proof,
     build_evidence_slot_plan,
+    build_semantic_evidence_slot_plan,
 )
 from app.services.citation_utils import extract_summary_source_units
 from app.services.locator_navigation import (
@@ -73,12 +79,21 @@ from app.utils.query_intent import (
     QueryIntent,
     QueryLocator,
     classify_query,
+    extract_query_locators,
 )
 from app.utils.document_structure import (
     LocatorPlan,
     LocatorResolutionStatus,
     build_locator_plan,
     canonical_structural_heading,
+)
+from app.services.semantic_query_planner import (
+    SEMANTIC_PLAN_VERSION,
+    AuthorizedDocument,
+    SemanticDecision,
+    SemanticPlanFn,
+    SemanticPlannerError,
+    plan_semantic_query,
 )
 from app.utils.overview_evidence import extract_overview_topics, overview_topic_key
 
@@ -105,6 +120,13 @@ class QueryPlan:
     answer_spec: AnswerSpecification | None = None
     locator_plan: LocatorPlan = field(default_factory=LocatorPlan)
     evidence_slot_plan: EvidenceSlotPlan = field(default_factory=EvidenceSlotPlan)
+    plan_version: str = "legacy-rules-v1"
+    evidence_domains: tuple[str, ...] = ("document_content",)
+    resolved_documents: tuple[AuthorizedDocument, ...] = ()
+    retrieval_query: str | None = None
+    clarification_reason: str | None = None
+    direct_answer: str | None = None
+    no_content_answer: str | None = None
 
     @property
     def intent(self) -> QueryIntent:
@@ -143,14 +165,28 @@ class QueryPlan:
         """Persist the resolved turn so later follow-ups can chain safely."""
 
         metadata = {
+            "query_plan_version": self.plan_version,
             "query_intent": self.intent.value,
             "effective_query_intent": self.effective_intent.value,
             "standalone_query": self.standalone_query,
             "answer_contract": self.answer_contract.value,
+            "answer_subject": self.answer_subject,
+            "comparison_terms": list(self.comparison_terms or ()),
+            "evidence_domains": list(self.evidence_domains),
+            "resolved_document_ids": [
+                document.id for document in self.resolved_documents
+            ],
+            "resolved_documents": [
+                document.to_dict() for document in self.resolved_documents
+            ],
+            "retrieval_query": self.retrieval_query,
+            "clarification_reason": self.clarification_reason,
+            "direct_answer": self.direct_answer,
+            "no_content_answer": self.no_content_answer,
         }
         if self.answer_spec is not None:
             metadata["answer_spec"] = self.answer_spec.to_dict()
-        if self.evidence_slot_plan.slots:
+        if self.evidence_slot_plan.slots or self.plan_version == SEMANTIC_PLAN_VERSION:
             metadata["evidence_slot_plan"] = self.evidence_slot_plan.to_dict()
         return metadata
 
@@ -861,6 +897,511 @@ def build_query_plan(
     )
 
 
+async def load_authorized_documents(
+    *,
+    organization_id: str,
+    bot_id: str,
+    supabase: AsyncClient | None = None,
+) -> tuple[AuthorizedDocument, ...]:
+    """Load the complete bot-linked inventory within the authorized tenant."""
+
+    client = supabase or get_supabase()
+    page_size = 200
+    start = 0
+    documents: list[AuthorizedDocument] = []
+    while True:
+        response = await (
+            client.table("documents")
+            .select("id, name, status, active_ingestion_run_id")
+            .eq("organization_id", organization_id)
+            .contains("bot_ids", [bot_id])
+            .order("name")
+            .range(start, start + page_size - 1)
+        ).execute()
+        rows = response.data or []
+        for row in rows:
+            document_id = str(row.get("id") or "").strip()
+            if not document_id:
+                continue
+            documents.append(
+                AuthorizedDocument(
+                    id=document_id,
+                    name=str(row.get("name") or "Untitled document").strip(),
+                    status=str(row.get("status") or "unknown").strip().casefold(),
+                    active_ingestion_run_id=(
+                        str(row["active_ingestion_run_id"])
+                        if row.get("active_ingestion_run_id")
+                        else None
+                    ),
+                )
+            )
+        if len(rows) < page_size:
+            break
+        start += page_size
+        if start >= 2000:
+            raise SemanticPlannerError("document_inventory_too_large")
+    return tuple(documents)
+
+
+def _semantic_classification(decision: SemanticDecision) -> QueryClassification:
+    intent_map = {
+        "fact_qa": QueryIntent.FACT_QA,
+        "document_metadata": QueryIntent.FACT_QA,
+        "document_overview": QueryIntent.DOCUMENT_SUMMARY,
+        "document_outline": QueryIntent.DOCUMENT_OUTLINE,
+        "section_lookup": QueryIntent.SECTION_LOOKUP,
+        "comparison": QueryIntent.COMPARISON,
+        "clarify": QueryIntent.FACT_QA,
+        "refuse": QueryIntent.FACT_QA,
+    }
+    contract = (
+        AnswerContract.CLARIFY
+        if decision.intent == "clarify"
+        else AnswerContract.REFUSE
+        if decision.intent == "refuse"
+        else AnswerContract.DIRECT
+    )
+    comparison_plan = (
+        ComparisonPlan.from_terms(decision.comparison_terms)
+        if decision.intent == "comparison"
+        else None
+    )
+    return QueryClassification(
+        intent=intent_map[decision.intent],
+        confidence=decision.confidence,
+        reason=f"{SEMANTIC_PLAN_VERSION}:{decision.intent}",
+        # Structural locator extraction is deterministic and does not infer
+        # semantic intent. The model-owned decision above remains the only
+        # live owner of question meaning.
+        locators=extract_query_locators(decision.standalone_query),
+        comparison_terms=(
+            comparison_plan.terms
+            if comparison_plan is not None and comparison_plan.is_valid
+            else None
+        ),
+        comparison_plan=comparison_plan,
+        answer_contract=contract,
+        answer_subject=decision.subject,
+    )
+
+
+def _semantic_answer_spec(decision: SemanticDecision) -> AnswerSpecification:
+    shape = AnswerShape(decision.answer_shape)
+    qualifiers = tuple(
+        SemanticConstraint(
+            kind=item.kind,
+            key=item.key,
+            value=item.value,
+            description=item.description,
+        )
+        for item in decision.qualifiers
+    )
+    relations = tuple(
+        SemanticConstraint(
+            kind=item.kind,
+            key=item.key,
+            value=item.value,
+            description=item.description,
+        )
+        for item in decision.relations
+    )
+    filters = list(decision.filters)
+    filters.extend(
+        f"exclude:{item.value}"
+        for item in (*decision.qualifiers, *decision.relations)
+        if item.excluded
+    )
+    scope = dict(decision.scope)
+    if decision.subject and "subject" not in scope:
+        scope["subject"] = decision.subject
+    return AnswerSpecification(
+        answer_shape=shape,
+        operation=decision.operation,
+        cardinality=decision.cardinality,
+        requested_fields=tuple(
+            RequestedField(
+                key=item.key,
+                description=item.description,
+                required=item.required,
+            )
+            for item in decision.requested_fields
+        ),
+        scope=scope,
+        qualifiers=qualifiers,
+        relations=relations,
+        filters=tuple(filters),
+        allow_partial=decision.allow_partial,
+        unsupported_qualifier_policy="refusal",
+        confidence=decision.confidence,
+        planner_reason=f"{SEMANTIC_PLAN_VERSION}:{decision.intent}",
+        render_style=(
+            "application_collection"
+            if decision.scope.get("application_category")
+            in {"documents", "eligibility", "procedure"}
+            else "semantic"
+        ),
+    )
+
+
+def _thai(text: str) -> bool:
+    return bool(re.search(r"[\u0e00-\u0e7f]", text or ""))
+
+
+def _document_inventory_answer(
+    query: str,
+    documents: tuple[AuthorizedDocument, ...],
+) -> str:
+    thai = _thai(query)
+    if not documents:
+        return (
+            "บอทนี้ยังไม่ได้ผูกเอกสารครับ"
+            if thai else "This bot does not have any linked documents yet."
+        )
+    lines = []
+    for document in documents:
+        status = "พร้อมใช้งาน" if document.ready else document.status
+        lines.append(f"- {document.name} ({status})")
+    heading = (
+        "เอกสารที่ผูกกับบอทนี้มีดังนี้:"
+        if thai else "This bot has the following linked documents:"
+    )
+    return f"{heading}\n" + "\n".join(lines)
+
+
+def _clarification_answer(
+    query: str,
+    reason: str | None,
+    documents: tuple[AuthorizedDocument, ...],
+) -> str:
+    thai = _thai(query)
+    if reason == "multiple_documents" and documents:
+        choices = "\n".join(f"- {item.name}" for item in documents)
+        prompt = (
+            "หมายถึงเอกสารฉบับใดครับ?"
+            if thai else "Which document do you mean?"
+        )
+        return f"{prompt}\n{choices}"
+    if reason == "application_category":
+        return (
+            "ต้องการทราบคุณสมบัติผู้สมัคร เอกสารที่ต้องเตรียม หรือขั้นตอนการสมัครครับ?"
+            if thai
+            else "Do you want the eligibility requirements, required documents, or application steps?"
+        )
+    return (
+        "กรุณาระบุข้อมูลที่ต้องการเพิ่มเติมครับ"
+        if thai else "Please clarify what information you need."
+    )
+
+
+def _unavailable_document_answer(
+    query: str,
+    documents: tuple[AuthorizedDocument, ...],
+) -> str:
+    thai = _thai(query)
+    if not documents:
+        return (
+            "บอทนี้ยังไม่มีเอกสารที่พร้อมใช้ตอบคำถามครับ"
+            if thai else "This bot has no documents ready for answering yet."
+        )
+    names = ", ".join(document.name for document in documents)
+    return (
+        f"พบเอกสาร {names} แต่เนื้อหายังไม่พร้อมสำหรับตอบคำถามครับ"
+        if thai
+        else f"I found {names}, but its content is not ready for answering yet."
+    )
+
+
+def _content_evidence_unavailable_answer(
+    query: str,
+    documents: tuple[AuthorizedDocument, ...],
+) -> str:
+    names = ", ".join(document.name for document in documents)
+    if _thai(query):
+        return (
+            f"เอกสารคือ {names} แต่ยังไม่มีหลักฐานจากเนื้อหาที่เพียงพอ"
+            "สำหรับตอบคำถามนี้ครับ"
+        )
+    return (
+        f"The document is {names}, but its content does not provide enough "
+        "evidence to answer this question."
+    )
+
+
+def _filter_semantic_document_scope(
+    plan: QueryPlan,
+    rag_result: RerankedResult,
+) -> tuple[RerankedResult, bool]:
+    """Keep semantic evidence inside the server-resolved ready documents."""
+
+    if plan.plan_version != SEMANTIC_PLAN_VERSION:
+        return rag_result, False
+    allowed_document_ids = {
+        document.id for document in plan.resolved_documents if document.ready
+    }
+    selected_pairs = [
+        (parent, source_text)
+        for parent, source_text in zip(
+            rag_result.parent_chunks,
+            rag_result.surviving_texts,
+        )
+        if parent.document_id in allowed_document_ids
+    ]
+    unchanged = (
+        len(selected_pairs) == len(rag_result.parent_chunks)
+        and len(rag_result.parent_chunks) == len(rag_result.surviving_texts)
+    )
+    if unchanged:
+        return rag_result, False
+    return (
+        replace(
+            rag_result,
+            parent_chunks=[item[0] for item in selected_pairs],
+            surviving_texts=[item[1] for item in selected_pairs],
+            evidence_count=len(selected_pairs),
+            decision=(
+                rag_result.decision
+                if selected_pairs
+                else "resolved_document_scope_empty"
+            ),
+        ),
+        True,
+    )
+
+
+async def build_semantic_query_plan(
+    user_query: str,
+    *,
+    organization_id: str,
+    bot_id: str,
+    previous_query: str | None = None,
+    supabase: AsyncClient | None = None,
+    semantic_plan_fn: SemanticPlanFn | None = None,
+    authorized_documents: tuple[AuthorizedDocument, ...] | None = None,
+) -> QueryPlan:
+    """Build the single semantic plan used by every live chat channel."""
+
+    try:
+        documents = (
+            authorized_documents
+            if authorized_documents is not None
+            else await load_authorized_documents(
+                organization_id=organization_id,
+                bot_id=bot_id,
+                supabase=supabase,
+            )
+        )
+    except SemanticPlannerError:
+        raise
+    except Exception as exc:
+        raise SemanticPlannerError("document_inventory_unavailable") from exc
+    planner = semantic_plan_fn or plan_semantic_query
+    decision = await planner(
+        user_query=user_query,
+        previous_query=previous_query,
+        authorized_documents=documents,
+    )
+    # The planner proposes semantic scope, while the server owns inventory
+    # facts. A one-document inventory cannot be ambiguous for the reason
+    # "multiple_documents"; normalize that contradiction without inspecting
+    # the user's wording.
+    if (
+        decision.intent == "clarify"
+        and decision.clarification_reason == "multiple_documents"
+        and len(documents) <= 1
+        and decision.evidence_domains == ("document_metadata",)
+    ):
+        decision = replace(
+            decision,
+            intent="document_metadata",
+            clarification_reason=None,
+        )
+    elif (
+        decision.intent == "document_metadata"
+        and decision.cardinality == "one"
+        and len(decision.document_ids) > 1
+    ):
+        # A single requested metadata record cannot resolve to several
+        # authorized documents. Cardinality and inventory are validated server
+        # facts, so fail into a deterministic choice prompt.
+        decision = replace(
+            decision,
+            intent="clarify",
+            clarification_reason="multiple_documents",
+        )
+    elif (
+        decision.intent == "clarify"
+        and decision.clarification_reason == "ambiguous_reference"
+        and previous_query
+        and decision.standalone_query.strip().casefold()
+        != user_query.strip().casefold()
+    ):
+        # The model has already resolved the implicit reference into a
+        # standalone subject. Asking for the same referent again would
+        # contradict its own normalized query.
+        decision = replace(
+            decision,
+            intent="fact_qa",
+            clarification_reason=None,
+        )
+    classification = _semantic_classification(decision)
+    answer_spec = _semantic_answer_spec(decision)
+    locator_plan = build_locator_plan(decision.standalone_query)
+
+    selected_ids = set(decision.document_ids)
+    if decision.intent == "clarify" or (
+        decision.intent == "document_metadata"
+        and decision.cardinality == "many"
+    ):
+        selected_ids.clear()
+    resolved_documents = tuple(
+        document for document in documents
+        if not selected_ids or document.id in selected_ids
+    )
+    ready_documents = tuple(document for document in resolved_documents if document.ready)
+
+    direct_answer = None
+    no_content_answer = None
+    if decision.intent == "clarify":
+        direct_answer = _clarification_answer(
+            user_query,
+            decision.clarification_reason,
+            resolved_documents,
+        )
+    elif decision.intent == "document_metadata" and decision.evidence_domains == ("document_metadata",):
+        direct_answer = _document_inventory_answer(user_query, resolved_documents)
+    elif "document_content" in decision.evidence_domains and not ready_documents:
+        direct_answer = _unavailable_document_answer(user_query, resolved_documents)
+    elif "document_metadata" in decision.evidence_domains:
+        no_content_answer = _content_evidence_unavailable_answer(
+            user_query,
+            resolved_documents,
+        )
+
+    evidence_slot_plan = (
+        EvidenceSlotPlan()
+        if direct_answer is not None or "document_content" not in decision.evidence_domains
+        else build_semantic_evidence_slot_plan(
+            request_text=decision.standalone_query,
+            retrieval_query=decision.retrieval_query,
+            answer_spec=answer_spec,
+            classification=classification,
+            locator_plan=locator_plan,
+        )
+    )
+    history_used = bool(previous_query and decision.standalone_query != user_query)
+    return QueryPlan(
+        original_query=user_query,
+        standalone_query=decision.standalone_query,
+        classification=classification,
+        effective_classification=classification,
+        previous_query=previous_query if history_used else None,
+        history_used=history_used,
+        unresolved_follow_up=False,
+        answer_spec=answer_spec,
+        locator_plan=locator_plan,
+        evidence_slot_plan=evidence_slot_plan,
+        plan_version=SEMANTIC_PLAN_VERSION,
+        evidence_domains=decision.evidence_domains,
+        resolved_documents=resolved_documents,
+        retrieval_query=decision.retrieval_query,
+        clarification_reason=decision.clarification_reason,
+        direct_answer=direct_answer,
+        no_content_answer=no_content_answer,
+    )
+
+
+def query_plan_from_metadata(
+    *,
+    original_query: str,
+    metadata: dict[str, Any],
+) -> QueryPlan:
+    """Reconstruct a persisted plan without another semantic model call."""
+
+    version = str(metadata.get("query_plan_version") or "legacy-rules-v1")
+    standalone = str(metadata.get("standalone_query") or original_query)
+    if version != SEMANTIC_PLAN_VERSION:
+        return build_query_plan(standalone)
+
+    try:
+        intent = QueryIntent(str(metadata.get("effective_query_intent") or "FACT_QA"))
+        contract = AnswerContract(str(metadata.get("answer_contract") or "DIRECT"))
+        comparison_terms = tuple(
+            str(value) for value in metadata.get("comparison_terms", ()) if str(value)
+        )
+        comparison_plan = (
+            ComparisonPlan.from_terms(comparison_terms)
+            if comparison_terms
+            else None
+        )
+        classification = QueryClassification(
+            intent=intent,
+            confidence=1.0,
+            reason=f"{SEMANTIC_PLAN_VERSION}:persisted",
+            locators=extract_query_locators(standalone),
+            comparison_terms=comparison_terms or None,
+            comparison_plan=comparison_plan,
+            answer_contract=contract,
+            answer_subject=(
+                str(metadata["answer_subject"])
+                if metadata.get("answer_subject") is not None
+                else None
+            ),
+        )
+        raw_spec = metadata.get("answer_spec") or {}
+        raw_slots = metadata.get("evidence_slot_plan") or {}
+        documents = tuple(
+            AuthorizedDocument(
+                id=str(item.get("id") or ""),
+                name=str(item.get("name") or "Untitled document"),
+                status=str(item.get("status") or "unknown"),
+                active_ingestion_run_id=(
+                    str(item["active_ingestion_run_id"])
+                    if item.get("active_ingestion_run_id")
+                    else None
+                ),
+            )
+            for item in metadata.get("resolved_documents", ())
+            if isinstance(item, dict) and item.get("id")
+        )
+        return QueryPlan(
+            original_query=original_query,
+            standalone_query=standalone,
+            classification=classification,
+            effective_classification=classification,
+            answer_spec=answer_spec_from_dict(raw_spec),
+            locator_plan=build_locator_plan(standalone),
+            evidence_slot_plan=EvidenceSlotPlan.from_dict(raw_slots),
+            plan_version=version,
+            evidence_domains=tuple(
+                str(value) for value in metadata.get("evidence_domains", ())
+                if str(value)
+            ),
+            resolved_documents=documents,
+            retrieval_query=(
+                str(metadata["retrieval_query"])
+                if metadata.get("retrieval_query") is not None
+                else standalone
+            ),
+            clarification_reason=(
+                str(metadata["clarification_reason"])
+                if metadata.get("clarification_reason") is not None
+                else None
+            ),
+            direct_answer=(
+                str(metadata["direct_answer"])
+                if metadata.get("direct_answer") is not None
+                else None
+            ),
+            no_content_answer=(
+                str(metadata["no_content_answer"])
+                if metadata.get("no_content_answer") is not None
+                else None
+            ),
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise SemanticPlannerError("invalid_persisted_semantic_plan") from exc
+
+
 async def load_previous_user_query(
     *,
     session_id: str | None,
@@ -869,7 +1410,12 @@ async def load_previous_user_query(
     platform_user_id: str | None = None,
     supabase: AsyncClient | None = None,
 ) -> str | None:
-    """Load the latest user turn from an exactly scoped, authorized session."""
+    """Load authorized planning context before the current turn is persisted.
+
+    The latest user request is always included. When the next assistant message
+    is a persisted CLARIFY response, include it as interpretation context too;
+    assistant prose is never passed to retrieval as evidence.
+    """
 
     if not session_id:
         return None
@@ -901,13 +1447,49 @@ async def load_previous_user_query(
             return None
         row = message_response.data[0]
         metadata = row.get("metadata")
+        previous_user_query = ""
         if isinstance(metadata, dict):
             standalone_query = metadata.get("standalone_query")
             if isinstance(standalone_query, str) and standalone_query.strip():
-                return standalone_query.strip()
+                previous_user_query = standalone_query.strip()
+        if not previous_user_query:
+            previous_user_query = str(row.get("content") or "").strip()
+        if not previous_user_query:
+            return None
 
-        content = str(row.get("content") or "").strip()
-        return content or None
+        clarification_response = await (
+            client.table("chat_messages")
+            .select("content, metadata, created_at")
+            .eq("session_id", session_id)
+            .eq("organization_id", organization_id)
+            .eq("role", "assistant")
+            .order("created_at", desc=True)
+            .limit(1)
+        ).execute()
+        if clarification_response.data:
+            assistant_row = clarification_response.data[0]
+            assistant_metadata = assistant_row.get("metadata")
+            assistant_created = str(assistant_row.get("created_at") or "")
+            user_created = str(row.get("created_at") or "")
+            is_later = bool(
+                assistant_created
+                and user_created
+                and assistant_created > user_created
+            )
+            is_clarification = (
+                isinstance(assistant_metadata, dict)
+                and assistant_metadata.get("answer_contract") == "CLARIFY"
+            )
+            assistant_content = str(assistant_row.get("content") or "").strip()
+            if is_later and is_clarification and assistant_content:
+                return json.dumps(
+                    {
+                        "previous_user_query": previous_user_query,
+                        "assistant_clarification": assistant_content,
+                    },
+                    ensure_ascii=False,
+                )
+        return previous_user_query
     except Exception as exc:
         # History improves a follow-up but must never make a standalone query
         # unavailable. The classifier will safely fall back to FACT_QA.
@@ -935,6 +1517,7 @@ async def plan_and_retrieve(
     retrieval_top_k: int = 10,
     rerank_top_k: int = 5,
     transform_fn: TransformFn | None = None,
+    semantic_plan_fn: SemanticPlanFn | None = None,
     embedding_service_factory: Callable[[], Any] | None = None,
     retrieve_fn: RetrieveFn | None = None,
     locator_resolver_fn: LocatorResolverFn | None = None,
@@ -984,7 +1567,18 @@ async def plan_and_retrieve(
             )
             history_seconds = perf_counter() - history_started_at
         classification_started_at = perf_counter()
-        plan = build_query_plan(user_query, previous_query=previous_query)
+        plan = (
+            await build_semantic_query_plan(
+                user_query,
+                organization_id=organization_id,
+                bot_id=bot_id,
+                previous_query=previous_query,
+                supabase=supabase,
+                semantic_plan_fn=semantic_plan_fn,
+            )
+            if semantic_plan_fn is not None
+            else build_query_plan(user_query, previous_query=previous_query)
+        )
         classification_seconds = perf_counter() - classification_started_at
     transform_impl = transform_fn or transform_query
     embedding_factory = embedding_service_factory or get_embedding_service
@@ -1007,6 +1601,27 @@ async def plan_and_retrieve(
         if context_budget_chars is None
         else max(0, int(context_budget_chars))
     )
+
+    if plan.direct_answer is not None:
+        transformed = fallback_transformed_query(
+            plan.retrieval_query or plan.standalone_query,
+            "server_owned_direct_answer",
+        )
+        return PlannedRetrieval(
+            plan=plan,
+            transformed_query=transformed,
+            query_embedding=[],
+            rag_result=RerankedResult(
+                parent_chunks=[],
+                surviving_texts=[],
+                decision="server_owned_direct_answer",
+                retrieval_count=0,
+                evidence_count=0,
+            ),
+            timings=current_timings(),
+            locator_plan=plan.locator_plan,
+            rollout_trace=rollout_trace,
+        )
 
     if plan.answer_contract in {AnswerContract.REFUSE, AnswerContract.CLARIFY}:
         decision = (
@@ -1214,7 +1829,7 @@ async def plan_and_retrieve(
     retrieval_input_query = (
         _query_without_locator_mentions(plan.standalone_query, locator_plan)
         if structural_recovery_pending
-        else plan.standalone_query
+        else (plan.retrieval_query or plan.standalone_query)
     )
 
     if skip_primary_embedding:
@@ -1223,6 +1838,18 @@ async def plan_and_retrieve(
             f"intent_{plan.effective_intent.value.lower()}",
         )
         query_embedding: list[float] = []
+    elif plan.plan_version == SEMANTIC_PLAN_VERSION:
+        transformed = fallback_transformed_query(
+            retrieval_input_query,
+            "semantic_planner_query",
+        )
+        query_embedding = []
+        await _emit_status(status_callback, "embedding_query")
+        embedding_started_at = perf_counter()
+        query_embedding = await embedding_factory().embed_query(
+            transformed.canonical_query
+        )
+        embedding_seconds = perf_counter() - embedding_started_at
     else:
         await _emit_status(status_callback, "rewriting")
         transform_started_at = perf_counter()
@@ -1268,6 +1895,7 @@ async def plan_and_retrieve(
         evidence_slot_plan=plan.evidence_slot_plan,
     )
     retrieval_seconds = perf_counter() - retrieval_started_at
+    rag_result, _ = _filter_semantic_document_scope(plan, rag_result)
     plan, rag_result, coverage_failure_decision = (
         _materialize_document_coverage_ownership(plan, rag_result)
     )
@@ -1442,6 +2070,20 @@ async def plan_and_retrieve(
         rag_result = candidate_result
     else:
         rag_result = legacy_result
+
+    # Structural navigation and rollout selection happen after the first
+    # retrieval filter and can add parents. Reassert the authorized document
+    # selection at the final evidence boundary, then rebuild slot ownership so
+    # stale bindings cannot reference a removed source.
+    rag_result, semantic_scope_changed = _filter_semantic_document_scope(
+        plan,
+        rag_result,
+    )
+    if semantic_scope_changed:
+        rag_result = annotate_result_with_slot_plan(
+            replace(rag_result, slot_acquisition_trace=None),
+            plan.evidence_slot_plan,
+        )
 
     logger.info(
         "Query policy selected observed=%s effective=%s history_used=%s "
