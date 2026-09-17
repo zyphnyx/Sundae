@@ -1,0 +1,80 @@
+{
+  "acceptance_version": "semantic-v1-acceptance-20260917",
+  "scope": "semantic_planner_only",
+  "model": "qwen3.5:9b",
+  "timeout_seconds": 12.0,
+  "case_count": 2,
+  "passed": 2,
+  "failed": 0,
+  "results": [
+    {
+      "id": "SC-02R",
+      "passed": true,
+      "elapsed_seconds": 9.759,
+      "failures": [],
+      "decision": {
+        "intent": "fact_qa",
+        "operation": "list",
+        "answer_shape": "records",
+        "cardinality": "many",
+        "evidence_domains": [
+          "document_content"
+        ],
+        "standalone_query": "Show every mandatory onboarding record; leave out anything labelled optional",
+        "retrieval_query": "mandatory onboarding records required documents exclude optional",
+        "subject": "onboarding_records",
+        "requested_fields": [
+          "record_type",
+          "status"
+        ],
+        "scope": {},
+        "qualifiers": [
+          "Exclude records labelled as optional"
+        ],
+        "relations": [],
+        "filters": [
+          "mandatory"
+        ],
+        "document_ids": [
+          "hr-doc-1"
+        ],
+        "clarification_reason": null,
+        "allow_partial": false,
+        "confidence": 0.95
+      }
+    },
+    {
+      "id": "SC-05R",
+      "passed": true,
+      "elapsed_seconds": 9.276,
+      "failures": [],
+      "decision": {
+        "intent": "document_overview",
+        "operation": "explain",
+        "answer_shape": "summary",
+        "cardinality": "many",
+        "evidence_domains": [
+          "document_content"
+        ],
+        "standalone_query": "เอกสารแต่ละประเภทใช้ไฟล์รูปแบบใดและต้องส่งอย่างละกี่ชุด",
+        "retrieval_query": "file format required number of copies each document type application submission",
+        "subject": "application_document_requirements",
+        "requested_fields": [
+          "document_type",
+          "file_format",
+          "quantity"
+        ],
+        "scope": {},
+        "qualifiers": [],
+        "relations": [],
+        "filters": [],
+        "document_ids": [
+          "grants-doc-1"
+        ],
+        "clarification_reason": null,
+        "allow_partial": false,
+        "confidence": 0.95
+      }
+    }
+  ]
+}
