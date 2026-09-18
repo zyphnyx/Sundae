@@ -322,11 +322,14 @@ def activate_live_baseline(
                     "production_model": artifact.run.production_identity.get("model"),
                     "activation_status": "EXECUTED" if external_result.status.value == "available" else "FAILED",
                     "saas_login_performed": False,
+                    "evaluation_partition": "live",
                 }
             )
     else:
         external_result = evaluator.run(pairs, profile="live", execute=False)
-        external_result.metadata.update({"activation_status": "READY_NOT_RUN"})
+        external_result.metadata.update(
+            {"activation_status": "READY_NOT_RUN", "evaluation_partition": "live"}
+        )
     calibration_variants = _calibration_variants(artifact)
     calibration_result = None
     calibration: list[CalibrationRecord] = []
@@ -338,6 +341,12 @@ def activate_live_baseline(
             execute=True,
             model=model,
         )
+        calibration_result.metadata.update(
+            {
+                "evaluation_partition": "calibration",
+                "calibration_case_count": len(calibration_pairs),
+            }
+        )
         calibration = _calibration_records(calibration_variants, calibration_result, evaluator_identity)
     disagreements = _disagreements(artifact, external_result) if external_result is not None else []
     if external_result is not None:
@@ -348,6 +357,9 @@ def activate_live_baseline(
                 "case_count": metric.metadata.get("case_count"),
                 "numeric_case_count": metric.metadata.get("numeric_case_count"),
                 "missing_case_count": metric.metadata.get("missing_case_count"),
+                "error_case_count": metric.metadata.get("error_case_count"),
+                "raw_metric_row_count": metric.metadata.get("raw_metric_row_count"),
+                "duplicate_metric_row_count": metric.metadata.get("duplicate_metric_row_count"),
             }
             for metric in external_result.metrics
         }
@@ -387,6 +399,26 @@ def activate_live_baseline(
                 else None
             ),
             "calibration_call_count": calibration_result.call_count if calibration_result is not None else None,
+            "live_case_count": len(pairs),
+            "live_case_ids": [case.case_id for case, _actual in pairs],
+            "live_metric_accounting": (
+                external_result.metadata.get("metric_accounting")
+                if external_result is not None
+                else None
+            ),
+            "calibration_metric_accounting": (
+                calibration_result.metadata.get("metric_accounting")
+                if calibration_result is not None
+                else None
+            ),
+            "calibration_raw_output": (
+                calibration_result.raw_output if calibration_result is not None else None
+            ),
+            "evaluation_partitions": {
+                "live": len(pairs),
+                "calibration": len(calibration_variants),
+                "mixed_in_one_run": False,
+            },
             "deepeval_total_call_count": (
                 (external_result.call_count or 0) + (calibration_result.call_count or 0)
                 if external_result is not None and calibration_result is not None

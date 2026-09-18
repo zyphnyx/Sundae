@@ -987,7 +987,7 @@ class TestRerankerPath:
         mock_hybrid.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_summary_refuses_when_context_budget_would_drop_a_section(self):
+    async def test_summary_returns_salient_subset_when_context_budget_overflows_topics(self):
         from app.services.rag_pipeline import retrieve_and_rerank
 
         document_id = "structured-long-document"
@@ -1018,8 +1018,8 @@ class TestRerankerPath:
                 query_intent="DOCUMENT_SUMMARY",
             )
 
-        assert result.parent_chunks == []
-        assert result.decision == "document_section_coverage_exceeded"
+        assert len(result.parent_chunks) == 10
+        assert result.decision == "document_coverage_salient_subset"
         mock_hybrid.assert_not_awaited()
 
     @pytest.mark.asyncio
@@ -1051,8 +1051,8 @@ class TestRerankerPath:
                 query_intent="DOCUMENT_SUMMARY",
             )
 
-        assert result.parent_chunks == []
-        assert result.decision == "document_section_coverage_exceeded"
+        assert len(result.parent_chunks) == 10
+        assert result.decision == "document_coverage_salient_subset"
 
 
 # ═══════════════════════════════════════════════════════════════════

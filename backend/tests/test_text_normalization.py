@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from time import perf_counter
+
 import pytest
 
 from app.utils.text_normalization import (
+    MAX_IDENTIFIER_STRUCTURAL_LINE_LENGTH,
     extract_normalized_identifiers,
     identifier_keys_share_record,
     normalize_extracted_text,
@@ -141,3 +144,51 @@ def test_same_numeric_suffix_does_not_merge_unrelated_latin_codes():
 def test_bilingual_keys_can_share_one_record_but_unrelated_codes_cannot():
     assert identifier_keys_share_record("ศท.014", "GE014") is True
     assert identifier_keys_share_record("CS101", "IT101") is False
+
+
+@pytest.mark.parametrize("marker", ["# ", "> ", "- ", "* ", "| "])
+def test_identifier_sections_preserve_supported_marker_prefixes(marker: str):
+    text = f"{marker}GE013 First\n{marker}GE014 Second"
+
+    assert split_identifier_sections(text) == [
+        f"{marker}GE013 First",
+        f"{marker}GE014 Second",
+    ]
+
+
+def test_marker_only_line_is_content_and_does_not_backtrack():
+    marker_line = "-" * 200
+    text = f"{marker_line}\nGE013 First course\nGE014 Second course"
+
+    assert split_identifier_sections(text) == [
+        f"{marker_line}\nGE013 First course",
+        "GE014 Second course",
+    ]
+
+
+def test_thousands_of_near_match_lines_complete_with_content_preserved():
+    text = "\n".join("-" * 64 for _ in range(2_000))
+
+    started = perf_counter()
+    sections = split_identifier_sections(text)
+    elapsed = perf_counter() - started
+
+    assert sections == [text]
+    assert elapsed < 2.0
+
+
+def test_oversized_identifier_line_skips_structural_recognition_but_keeps_text():
+    text = "-" * (MAX_IDENTIFIER_STRUCTURAL_LINE_LENGTH + 1) + " GE014 title"
+
+    assert split_identifier_sections(text) == [text]
+
+
+def test_repeated_punctuation_scaling_remains_bounded():
+    runtimes = []
+    for length in (32, 64, 128, 256):
+        text = "-" * length
+        started = perf_counter()
+        assert split_identifier_sections(text) == [text]
+        runtimes.append(perf_counter() - started)
+
+    assert max(runtimes) < 1.0

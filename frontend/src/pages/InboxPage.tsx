@@ -14,6 +14,7 @@ import { useAuthStore } from "../store/authStore";
 import { useOrgStore } from "../store/orgStore";
 import { useT } from "../i18n";
 import DocumentViewer from "../components/DocumentViewer";
+import "./InboxPage.css";
 
 // ── Types ───────────────────────────────────────────────────────
 
@@ -374,32 +375,53 @@ export default function InboxPage() {
             s.platform_source.toLowerCase().includes(searchQuery.toLowerCase());
         return matchesPlatform && matchesSearch;
     });
+    const selectedParticipantName = selectedSession?.user_name?.trim()
+        || selectedSession?.platform_user_id?.trim()
+        || t("inbox.customerLabel");
+    const selectedParticipantInitial = selectedParticipantName.charAt(0).toUpperCase();
 
     return (
-        <div className="flex h-[calc(100vh-8rem)] bg-white rounded-2xl border border-steel-100 overflow-hidden animate-fade-in">
+        <main className="inbox-page">
+            <header className="inbox-page__header">
+                <div className="inbox-page__intro">
+                    <h1>{t("inbox.title")}</h1>
+                    <p>{t("inbox.desc")}</p>
+                </div>
+                <p className="inbox-page__summary" aria-live="polite">
+                    <span aria-hidden="true" />
+                    {totalSessions}
+                </p>
+            </header>
+            <div className="inbox-workspace">
             {/* ── Left Panel: Session List ────────────────── */}
-            <div className="w-80 border-r border-steel-100 flex flex-col shrink-0">
-                <div className="p-4 border-b border-steel-100">
-                    <h2 className="text-sm font-bold text-steel-800 mb-3">Inbox</h2>
-                    <div className="relative mb-2">
+            <aside className="inbox-queue" aria-label={t("inbox.title")}>
+                <div className="inbox-queue__head">
+                    <div className="inbox-queue__title-row">
+                        <h2>{t("inbox.title")}</h2>
+                        <span>{totalSessions}</span>
+                    </div>
+                    <div className="inbox-search">
+                        <label className="inbox-visually-hidden" htmlFor="inbox-session-search">{t("inbox.searchPlaceholder")}</label>
                         <span className="absolute left-3 top-1/2 -translate-y-1/2 text-steel-400">
                             <SearchIcon />
                         </span>
                         <input
+                            id="inbox-session-search"
                             type="text"
                             placeholder={t("inbox.searchPlaceholder")}
                             value={searchQuery}
                             onChange={(e) => setSearchQuery(e.target.value)}
-                            className="w-full pl-9 pr-3 py-2 bg-steel-50 border border-steel-200 rounded-xl text-xs placeholder:text-steel-400 focus:outline-none focus:border-brand-400 transition-all"
+                            className="inbox-search__input"
                         />
                     </div>
                     {/* Platform filter tabs */}
-                    <div className="flex gap-1">
+                    <div className="inbox-filter-tabs" aria-label={t("inbox.title")}>
                         {(["all", "line", "web"] as const).map((f) => (
                             <button
                                 key={f}
                                 onClick={() => setPlatformFilter(f)}
-                                className={`flex-1 py-1.5 text-[10px] font-semibold rounded-lg transition-colors cursor-pointer ${
+                                aria-pressed={platformFilter === f}
+                                className={`inbox-filter-tab ${
                                     platformFilter === f
                                         ? "bg-brand-400 text-steel-900"
                                         : "bg-steel-100 text-steel-500 hover:bg-steel-200"
@@ -411,16 +433,16 @@ export default function InboxPage() {
                     </div>
                 </div>
 
-                <div className="flex-1 overflow-y-auto">
+                <div className="inbox-queue__list">
                     {loading ? (
-                        <div className="flex items-center justify-center py-12 text-steel-400">
+                        <div className="inbox-queue__state" aria-live="polite">
                             <svg className="w-5 h-5 animate-spin" viewBox="0 0 24 24" fill="none">
                                 <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
                                 <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
                             </svg>
                         </div>
                     ) : filtered.length === 0 ? (
-                        <div className="p-6 text-center text-xs text-steel-400">
+                        <div className="inbox-queue__empty">
                             {searchQuery ? t("inbox.noResults") : t("inbox.empty")}
                         </div>
                     ) : (
@@ -431,22 +453,23 @@ export default function InboxPage() {
                                 <button
                                     key={session.id}
                                     onClick={() => selectSession(session)}
-                                    className={`w-full text-left px-4 py-3 border-b border-steel-50 hover:bg-steel-50 transition-colors cursor-pointer ${isSelected ? "bg-brand-50 border-l-2 border-l-brand-400" : ""
+                                    aria-current={isSelected ? "true" : undefined}
+                                    className={`inbox-session ${isSelected ? "inbox-session--selected" : ""
                                         }`}
                                 >
-                                    <div className="flex items-center justify-between mb-1">
+                                    <div className="inbox-session__top">
                                         <div className="flex items-center gap-2">
                                             <PlatformBadge source={session.platform_source} />
                                             <span className="text-xs font-medium text-steel-800 truncate max-w-[140px]">
                                                 {session.user_name || "Anonymous"}
                                             </span>
                                         </div>
-                                        <span className="text-[10px] text-steel-400">
+                                        <span className="inbox-session__time">
                                             {timeAgo(session.last_message_at, { justNow: t("common.justNow"), minutesAgo: t("common.minutesAgo"), hoursAgo: t("common.hoursAgo"), daysAgo: t("common.daysAgo") })}
                                         </span>
                                     </div>
-                                    <div className="flex items-center gap-2">
-                                        <span className={`inline-flex items-center gap-1 text-[10px] font-medium px-2 py-0.5 rounded-full ${sc.className}`}>
+                                    <div className="inbox-session__meta">
+                                        <span className={`inbox-status ${sc.className}`}>
                                             <span className={`w-1 h-1 rounded-full ${sc.dot}`} />
                                             {t(sc.labelKey)}
                                         </span>
@@ -457,11 +480,11 @@ export default function InboxPage() {
                     )}
                     {/* Load More — shown when more sessions exist beyond current page */}
                     {sessions.length < totalSessions && (
-                        <div className="p-3 border-t border-steel-100">
+                        <div className="inbox-queue__more">
                             <button
                                 onClick={loadMoreSessions}
                                 disabled={loadingMore}
-                                className="w-full py-2 text-xs text-brand-600 hover:text-brand-700 font-medium rounded-xl hover:bg-brand-50 transition-colors cursor-pointer disabled:opacity-50"
+                                className="inbox-load-more"
                             >
                                 {loadingMore
                                     ? t("common.loading")
@@ -470,45 +493,45 @@ export default function InboxPage() {
                         </div>
                     )}
                 </div>
-            </div>
+            </aside>
 
             {/* ── Right Panel: Chat View ──────────────────── */}
-            <div className="flex-1 flex flex-col min-w-0">
+            <section className="inbox-conversation" aria-live="polite">
                 {!selectedSession ? (
-                    <div className="flex items-center justify-center h-full text-steel-400">
-                        <div className="text-center">
-                            <div className="w-12 h-12 mb-3 rounded-xl bg-steel-100 mx-auto flex items-center justify-center">
+                    <div className="inbox-empty-desk">
+                        <div>
+                            <div className="inbox-empty-desk__icon">
                                 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" className="w-6 h-6 text-steel-400"><path strokeLinecap="round" strokeLinejoin="round" d="M8.625 12a.375.375 0 1 1-.75 0 .375.375 0 0 1 .75 0Zm0 0H8.25m4.125 0a.375.375 0 1 1-.75 0 .375.375 0 0 1 .75 0Zm0 0H12m4.125 0a.375.375 0 1 1-.75 0 .375.375 0 0 1 .75 0Zm0 0h-.375M21 12c0 4.556-4.03 8.25-9 8.25a9.764 9.764 0 0 1-2.555-.337A5.972 5.972 0 0 1 5.41 20.97a5.969 5.969 0 0 1-.474-.065 4.48 4.48 0 0 0 .978-2.025c.09-.457-.133-.901-.467-1.226C3.93 16.178 3 14.189 3 12c0-4.556 4.03-8.25 9-8.25s9 3.694 9 8.25Z" /></svg>
                             </div>
-                            <p className="text-sm">{t("inbox.selectSession")}</p>
+                            <p>{t("inbox.selectSession")}</p>
                         </div>
                     </div>
                 ) : (
                     <>
                         {/* Header */}
-                        <div className="px-6 py-3.5 border-b border-steel-100 flex items-center justify-between bg-white">
-                            <div className="flex items-center gap-3">
+                        <div className="inbox-conversation__header">
+                            <div className="inbox-conversation__identity">
                                 <PlatformBadge source={selectedSession.platform_source} />
-                                <div>
-                                    <p className="text-sm font-bold text-steel-800">
-                                        {selectedSession.user_name || "Anonymous"}
+                                <div className="inbox-conversation__identity-copy">
+                                    <p>
+                                        {selectedParticipantName}
                                     </p>
-                                    <p className="text-[10px] text-steel-400 capitalize">
+                                    <p>
                                         {selectedSession.platform_source} · {selectedSession.id.slice(0, 8)}
                                     </p>
                                 </div>
-                                <span className={`inline-flex items-center gap-1 text-[10px] font-medium px-2.5 py-1 rounded-full ${statusConfig(selectedSession.status).className}`}>
+                                <span className={`inbox-status ${statusConfig(selectedSession.status).className}`}>
                                     <span className={`w-1.5 h-1.5 rounded-full ${statusConfig(selectedSession.status).dot}`} />
                                     {t(statusConfig(selectedSession.status).labelKey)}
                                 </span>
                             </div>
 
                             {/* Action Buttons */}
-                            <div className="flex items-center gap-2">
+                            <div className="inbox-actions">
                                 {selectedSession.status === "active" && (
                                     <button
                                         onClick={() => handleStatusChange("human_takeover")}
-                                        className="px-3 py-1.5 bg-amber-50 text-amber-700 text-xs font-medium rounded-lg hover:bg-amber-100 transition-colors cursor-pointer"
+                                        className="inbox-action inbox-action--takeover"
                                     >
                                         {t("inbox.takeover")}
                                     </button>
@@ -516,7 +539,7 @@ export default function InboxPage() {
                                 {selectedSession.status === "human_takeover" && (
                                     <button
                                         onClick={() => handleStatusChange("active")}
-                                        className="px-3 py-1.5 bg-emerald-50 text-emerald-700 text-xs font-medium rounded-lg hover:bg-emerald-100 transition-colors cursor-pointer"
+                                        className="inbox-action inbox-action--return"
                                     >
                                         {t("inbox.returnToAI")}
                                     </button>
@@ -524,7 +547,7 @@ export default function InboxPage() {
                                 {selectedSession.status !== "resolved" && selectedSession.status !== "helped" && (
                                     <button
                                         onClick={() => handleStatusChange("helped")}
-                                        className="px-3 py-1.5 bg-blue-50 text-blue-700 text-xs font-medium rounded-lg hover:bg-blue-100 transition-colors cursor-pointer"
+                                        className="inbox-action inbox-action--helped"
                                     >
                                         {t("inbox.markHelped")}
                                     </button>
@@ -532,7 +555,7 @@ export default function InboxPage() {
                                 {selectedSession.status === "helped" && (
                                     <button
                                         onClick={() => handleStatusChange("active")}
-                                        className="px-3 py-1.5 bg-emerald-50 text-emerald-700 text-xs font-medium rounded-lg hover:bg-emerald-100 transition-colors cursor-pointer"
+                                        className="inbox-action inbox-action--return"
                                     >
                                         {t("inbox.needMoreHelp")}
                                     </button>
@@ -540,7 +563,7 @@ export default function InboxPage() {
                                 {selectedSession.status === "resolved" && (
                                     <button
                                         onClick={() => handleStatusChange("active")}
-                                        className="px-3 py-1.5 bg-emerald-50 text-emerald-700 text-xs font-medium rounded-lg hover:bg-emerald-100 transition-colors cursor-pointer"
+                                        className="inbox-action inbox-action--return"
                                     >
                                         {t("inbox.reopen")}
                                     </button>
@@ -549,18 +572,18 @@ export default function InboxPage() {
                         </div>
 
                         {/* Messages */}
-                        <div className="flex-1 overflow-y-auto px-6 py-4">
+                        <div className="inbox-thread">
                             {loadingMessages ? (
-                                <div className="flex items-center justify-center py-12 text-steel-400">
+                                <div className="inbox-thread__state">
                                     <svg className="w-5 h-5 animate-spin" viewBox="0 0 24 24" fill="none">
                                         <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
                                         <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
                                     </svg>
                                 </div>
                             ) : messages.length === 0 ? (
-                                <div className="text-center py-12 text-xs text-steel-400">{t("inbox.noMessages")}</div>
+                                <div className="inbox-thread__empty">{t("inbox.noMessages")}</div>
                             ) : (
-                                <div className="space-y-4">
+                                <div className="inbox-message-stack">
                                     {messages.map((msg, msgIdx) => {
                                         // Hide user_read and admin_seen system messages
                                         if (msg.role === "system" && (msg.content === "user_read" || msg.content === "admin_seen")) {
@@ -570,8 +593,8 @@ export default function InboxPage() {
                                         // System messages — centered banner
                                         if (msg.role === "system") {
                                             return (
-                                                <div key={msg.id} className="flex justify-center">
-                                                    <div className="bg-amber-50 text-amber-700 text-[11px] font-medium px-4 py-1.5 rounded-full border border-amber-200">
+                                                <div key={msg.id} className="inbox-system-message">
+                                                    <div>
                                                         {msg.content}
                                                     </div>
                                                 </div>
@@ -590,20 +613,20 @@ export default function InboxPage() {
                                         return (
                                         <div
                                             key={msg.id}
-                                            className={`flex items-end gap-2 ${isRight ? "justify-end" : "justify-start"}`}
+                                            className={`inbox-message ${isRight ? "inbox-message--right" : "inbox-message--left"}`}
                                         >
                                             {/* Left avatar (assistant or user) */}
                                             {!isRight && (
-                                                <div className={`w-7 h-7 rounded-lg flex items-center justify-center text-[10px] font-bold shrink-0 ${
+                                                <div className={`inbox-message__avatar ${
                                                     msg.role === "assistant"
                                                         ? "bg-brand-400 text-steel-900"
                                                         : "bg-steel-200 text-steel-600"
                                                 }`}>
-                                                    {msg.role === "assistant" ? "S" : "U"}
+                                                        {msg.role === "assistant" ? "S" : selectedParticipantInitial}
                                                 </div>
                                             )}
                                             <div
-                                                className={`max-w-[70%] px-4 py-2.5 text-[13px] leading-relaxed whitespace-pre-wrap ${
+                                                className={`inbox-message__bubble ${
                                                     isAdmin
                                                         ? "bg-blue-500 text-white rounded-2xl rounded-br-md"
                                                         : msg.role === "assistant"
@@ -612,16 +635,16 @@ export default function InboxPage() {
                                                 }`}
                                             >
                                                 {!isRight && (
-                                                    <p className="text-[9px] font-semibold text-steel-400 mb-1">
-                                                        {msg.role === "assistant" ? t("inbox.aiLabel") : t("inbox.customerLabel")}
+                                                    <p className="inbox-message__role">
+                                                        {msg.role === "assistant" ? t("inbox.aiLabel") : selectedParticipantName}
                                                     </p>
                                                 )}
                                                 {renderWithCitations(msg.content, msg.metadata?.sources)}
                                                 {/* Source References */}
                                                 {msg.role === "assistant" && msg.metadata?.sources && msg.metadata.sources.length > 0 && (
-                                                    <div className="mt-2 pt-2 border-t border-steel-200/50">
-                                                        <p className="text-[9px] font-medium text-steel-400 mb-1">{t("inbox.sourcesLabel")}</p>
-                                                        <div className="flex flex-wrap gap-1">
+                                                    <div className="inbox-message__sources">
+                                                        <p>{t("inbox.sourcesLabel")}</p>
+                                                        <div>
                                                             {msg.metadata.sources.map((src, i) => {
                                                                 const docLabel = src.document_name ?? `${src.document_id.slice(0, 8)}…`;
                                                                 const pageLabel = src.page_start != null
@@ -630,25 +653,26 @@ export default function InboxPage() {
                                                                         : `${t("inbox.page")} ${src.page_start}–${src.page_end}`
                                                                     : null;
                                                                 return (
-                                                                    <span
+                                                                    <button
+                                                                        type="button"
                                                                         key={i}
-                                                                        className="inline-flex items-center gap-1 text-[9px] font-medium bg-white/60 text-steel-500 pl-1 pr-2 py-0.5 rounded-full border border-steel-200 cursor-pointer hover:bg-steel-100 transition-colors"
+                                                                        className="inbox-source"
                                                                         title={`${docLabel}${pageLabel ? ` — ${pageLabel}` : ""} (${(src.score * 100).toFixed(0)}%)`}
                                                                         onClick={() => setViewerState({ documentId: src.document_id, pageStart: src.page_start })}
                                                                     >
-                                                                        <span className="inline-flex items-center justify-center bg-brand-400 text-steel-900 font-bold text-[8px] w-3 h-3 rounded-full shrink-0 mr-1">{i + 1}</span>
-                                                                        <span className="truncate max-w-[100px]">{docLabel}</span>
-                                                                        {pageLabel && <span className="text-steel-400">{pageLabel}</span>}
-                                                                    </span>
+                                                                        <span className="inbox-source__number">{i + 1}</span>
+                                                                        <span className="inbox-source__label">{docLabel}</span>
+                                                                        {pageLabel && <span className="inbox-source__page">{pageLabel}</span>}
+                                                                    </button>
                                                                 );
                                                             })}
                                                         </div>
                                                     </div>
                                                 )}
-                                                <p className={`text-[9px] mt-1.5 flex items-center gap-1 ${isAdmin ? "text-white/70" : "opacity-60"}`}>
+                                                <p className={`inbox-message__time ${isAdmin ? "inbox-message__time--admin" : ""}`}>
                                                     {new Date(msg.created_at).toLocaleTimeString("th-TH", { hour: "2-digit", minute: "2-digit" })}
                                                     {isAdmin && (
-                                                        <span className={`font-medium ${hasUserRead ? "text-white" : ""}`}>
+                                                        <span className={`inbox-message__delivery ${hasUserRead ? "inbox-message__delivery--read" : ""}`}>
                                                             {hasUserRead ? (
                                                                 <>
                                                                     <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor" className="w-3 h-3 inline">
@@ -665,7 +689,7 @@ export default function InboxPage() {
                                             </div>
                                             {/* Right avatar (AI or admin) */}
                                             {isRight && (
-                                                <div className={`w-7 h-7 rounded-lg flex items-center justify-center text-[10px] font-bold shrink-0 ${
+                                                <div className={`inbox-message__avatar ${
                                                     isAdmin ? "bg-blue-600 text-white" : "bg-brand-400 text-steel-900"
                                                 }`}>
                                                     {isAdmin ? "A" : "S"}
@@ -681,8 +705,8 @@ export default function InboxPage() {
 
                         {/* ── Admin Reply Composer ─────────────────── */}
                         {selectedSession.status === "human_takeover" && (
-                            <div className="px-6 py-3 border-t border-steel-100 bg-white">
-                                <div className="flex items-end gap-3 bg-white rounded-xl border-2 border-blue-300 focus-within:ring-2 focus-within:ring-blue-100 transition-all px-3 py-2">
+                            <div className="inbox-composer">
+                                <div className="inbox-composer__field">
                                     <textarea
                                         ref={replyInputRef}
                                         value={replyText}
@@ -696,26 +720,26 @@ export default function InboxPage() {
                                         placeholder={t("inbox.replyPlaceholder")}
                                         disabled={sendingReply}
                                         rows={1}
-                                        className="flex-1 bg-transparent text-sm text-steel-800 placeholder:text-steel-400 resize-none outline-none max-h-[120px] py-1 leading-relaxed disabled:opacity-50"
+                                        className="inbox-composer__input"
                                     />
                                     <button
                                         onClick={handleSendReply}
                                         disabled={sendingReply || !replyText.trim()}
-                                        className="w-8 h-8 bg-blue-500 text-white rounded-lg flex items-center justify-center hover:bg-blue-600 disabled:bg-steel-200 disabled:text-steel-400 transition-all cursor-pointer disabled:cursor-not-allowed shrink-0"
+                                        className="inbox-composer__send"
                                     >
                                         <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="w-4 h-4">
                                             <path d="M3.105 2.288a.75.75 0 0 0-.826.95l1.414 4.926A1.5 1.5 0 0 0 5.135 9.25h6.115a.75.75 0 0 1 0 1.5H5.135a1.5 1.5 0 0 0-1.442 1.086l-1.414 4.926a.75.75 0 0 0 .826.95 28.897 28.897 0 0 0 15.293-7.155.75.75 0 0 0 0-1.114A28.897 28.897 0 0 0 3.105 2.288Z" />
                                         </svg>
                                     </button>
                                 </div>
-                                <p className="text-[10px] text-steel-400 mt-1.5 text-center">
+                                <p className="inbox-composer__hint">
                                     {t("inbox.replyHint")}
                                 </p>
                             </div>
                         )}
                     </>
                 )}
-            </div>
+            </section>
             {viewerState && (
                 <DocumentViewer
                     documentId={viewerState.documentId}
@@ -724,6 +748,7 @@ export default function InboxPage() {
                     onClose={() => setViewerState(null)}
                 />
             )}
-        </div>
+            </div>
+        </main>
     );
 }

@@ -287,17 +287,17 @@ def test_custom_prompt_cannot_remove_immutable_response_format(
         assert "แยกหลักฐานของแต่ละฝ่ายเป็นคนละหัวข้อ" in prompt
 
 
-def test_custom_summary_prompt_keeps_json_only_summary_contract():
+def test_custom_summary_prompt_keeps_natural_summary_contract():
     custom_prompt = "ตอบเป็นความเรียงโดยไม่ต้องมีรูปแบบ"
 
     prompt = _prompt_for_intent(QueryIntent.DOCUMENT_SUMMARY, custom_prompt)
 
     assert custom_prompt in prompt
-    assert "[รูปแบบผลลัพธ์บังคับ]" in prompt
-    assert '"selected"' in prompt
-    assert "3-5 Evidence ID" in prompt
-    assert "ห้ามมี Markdown หรือคำอธิบาย" in prompt
-    assert prompt.find("[รูปแบบผลลัพธ์บังคับ]") > prompt.find(custom_prompt)
+    assert "[กฎรูปแบบคำตอบที่ห้ามละเมิด]" in prompt
+    assert "ขึ้นต้นด้วยหัวข้อสรุปที่ลงท้ายด้วยโคลอน ':'" in prompt
+    assert "สรุป 3-6 ข้อ" in prompt
+    assert "ทุกข้อต้องใส่อ้างอิง [1], [2]" in prompt
+    assert prompt.find("[กฎรูปแบบคำตอบที่ห้ามละเมิด]") > prompt.find(custom_prompt)
 
 
 def test_structural_summary_selection_fails_closed_without_span_coverage():
@@ -1013,7 +1013,12 @@ class TestGenerateResponse:
         )
         mock_response = MagicMock()
         mock_response.json.return_value = {
-            "message": {"content": '{"selected":["S1U1"]}'}
+            "message": {
+                "content": (
+                    "สรุปสาระสำคัญ:\n"
+                    "- บริษัทได้จดทะเบียนเพิ่มทุนแล้วและได้รับอนุมัติตามกฎหมาย [1]"
+                )
+            }
         }
         mock_response.raise_for_status = MagicMock()
 
@@ -1446,10 +1451,14 @@ async def test_entity_list_stream_focuses_column_and_renders_source_owned_rows()
 
 @pytest.mark.asyncio
 async def test_document_summary_stream_is_not_hijacked_by_identifier_lookup():
+    expected = (
+        "สรุปสาระสำคัญ:\n"
+        "- หลักสูตรมุ่งพัฒนาสุนทรียภาพและสุขภาวะเพื่อชีวิต [1]"
+    )
     fake_client = _FakeStreamingClient(
         [
             {
-                "message": {"content": '{"selected":["S1U1"]}'},
+                "message": {"content": expected},
                 "done": True,
             }
         ]
@@ -1491,7 +1500,12 @@ async def test_document_summary_sync_is_not_hijacked_by_identifier_lookup():
     )
     response = MagicMock()
     response.json.return_value = {
-        "message": {"content": '{"selected":["S1U1"]}'}
+        "message": {
+            "content": (
+                "สรุปสาระสำคัญ:\n"
+                "- หลักสูตรมุ่งพัฒนาสุนทรียภาพและสุขภาวะเพื่อชีวิต [1]"
+            )
+        }
     }
     response.raise_for_status = MagicMock()
     client = AsyncMock()
@@ -1792,13 +1806,15 @@ async def test_explicit_summary_intent_calls_ollama_with_bounded_format():
         llm_model="test-model",
         ollama_base_url="http://localhost:11434",
     )
+    expected = (
+        "สรุปสาระสำคัญ:\n"
+        "- บริษัทให้บริการโทรคมนาคมและบริการดิจิทัล [1]\n"
+        "- ข้อบังคับกำหนดการดำเนินงานของบริษัท [2]"
+    )
     response = MagicMock()
     response.json.return_value = {
         "message": {
-            "content": json.dumps(
-                {"selected": ["S1U1", "S2U1"]},
-                ensure_ascii=False,
-            )
+            "content": expected,
         }
     }
     response.raise_for_status = MagicMock()
@@ -1824,20 +1840,13 @@ async def test_explicit_summary_intent_calls_ollama_with_bounded_format():
             system_prompt="ตอบอย่างกระชับ",
         )
 
-    assert result == (
-        "สรุปสาระสำคัญ:\n"
-        "- บริษัทให้บริการโทรคมนาคมและบริการดิจิทัล [1]\n"
-        "- ข้อบังคับกำหนดการดำเนินงานของบริษัท [2]"
-    )
+    assert result == expected
     payload = client.post.call_args.kwargs["json"]
-    assert "3-5" in payload["messages"][0]["content"]
-    assert "ห้ามตอบเป็นรายชื่อหมวด" in payload["messages"][0]["content"]
+    assert "สรุปสาระสำคัญของเอกสารองค์กร" in payload["messages"][0]["content"]
     assert "ตอบอย่างกระชับ" in payload["messages"][0]["content"]
-    assert "แยกแต่ละข้อความอ้างอิงเป็นคนละบรรทัด" not in payload["messages"][0]["content"]
-    assert payload["options"]["num_predict"] == 384
+    assert payload["options"]["num_predict"] == 1024
     assert payload["options"]["temperature"] == 0.0
-    assert payload["format"] == "json"
-    assert "S1U1" in payload["messages"][1]["content"]
+    assert "format" not in payload
 
 
 @pytest.mark.asyncio
@@ -1846,13 +1855,16 @@ async def test_fact_qa_summarize_uses_server_owned_source_units():
         llm_model="test-model",
         ollama_base_url="http://localhost:11434",
     )
+    expected_result = (
+        "Main rules in the incident records section:\n"
+        "- The retention period for incident records is 18 months [1]\n"
+        "- A severity-one incident must be acknowledged within 30 minutes [1]\n"
+        "- The incident owner must publish a review within 5 business days [1]"
+    )
     response = MagicMock()
     response.json.return_value = {
         "message": {
-            "content": json.dumps(
-                {"selected": ["S1U1", "S1U2", "S1U3"]},
-                ensure_ascii=False,
-            )
+            "content": expected_result,
         }
     }
     response.raise_for_status = MagicMock()
@@ -1883,10 +1895,8 @@ async def test_fact_qa_summarize_uses_server_owned_source_units():
     assert "18 months" in result
     assert "30 minutes" in result
     assert "5 business days" in result
-    assert "summarize" not in result.casefold()
     payload = client.post.call_args.kwargs["json"]
-    assert payload["format"] == "json"
-    assert "Evidence ID" in payload["messages"][0]["content"]
+    assert "format" not in payload
 
 
 def test_entity_catalog_keeps_compound_property_units_after_subject_split():
@@ -1917,7 +1927,7 @@ async def test_explicit_summary_stream_calls_ollama():
     fake_client = _FakeStreamingClient(
         [
             {
-                "message": {"content": '{"selected":["S1U1"]}'},
+                "message": {"content": expected},
                 "done": True,
             }
         ]
@@ -1947,9 +1957,9 @@ async def test_explicit_summary_stream_calls_ollama():
         ]
 
     assert tokens == [expected]
-    assert "3-5" in fake_client.stream_payload["messages"][0]["content"]
-    assert fake_client.stream_payload["options"]["num_predict"] == 384
-    assert fake_client.stream_payload["format"] == "json"
+    assert "สรุปสาระสำคัญของเอกสารองค์กร" in fake_client.stream_payload["messages"][0]["content"]
+    assert fake_client.stream_payload["options"]["num_predict"] == 1024
+    assert "format" not in fake_client.stream_payload
 
 
 @pytest.mark.asyncio

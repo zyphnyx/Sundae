@@ -24,7 +24,7 @@ from __future__ import annotations
 import logging
 import re
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status as http_status
@@ -192,6 +192,93 @@ async def _maybe_insert_read_receipt(
 
 
 # ── Endpoints ────────────────────────────────────────────────────
+
+
+async def _dashboard_rows(query_factory):
+    """Read every page; dashboard totals must not inherit the inbox page limit."""
+    rows = []
+    offset = 0
+    while True:
+        result = await query_factory().range(offset, offset + 499).execute()
+        page = result.data or []
+        rows.extend(page)
+        if len(page) < 500:
+            return rows
+        offset += len(page)
+
+
+def _waiting_summary(messages):
+    """First unanswered customer message/handoff per session, after last staff reply."""
+    pending = {}
+    handed_off = set()
+    for message in sorted(messages, key=lambda m: (datetime.fromisoformat(m["created_at"].replace("Z", "+00:00")), m["id"])):
+        session = message["session_id"]
+        if message["role"] == "system" and (message.get("metadata") or {}).get("handoff_cancelled_by"):
+            pending.pop(session, None)
+            handed_off.discard(session)
+        elif message["role"] == "admin":
+            pending.pop(session, None)
+            handed_off.add(session)
+        elif (
+            message["role"] == "system"
+            and (message.get("metadata") or {}).get("handoff_requested_by")
+        ):
+            if session not in handed_off:
+                pending[session] = message["created_at"]
+            else:
+                pending.setdefault(session, message["created_at"])
+            handed_off.add(session)
+        elif message["role"] == "assistant" and session not in handed_off:
+            pending.pop(session, None)
+        elif message["role"] == "user":
+            pending.setdefault(session, message["created_at"])
+    return pending
+
+
+@router.get("/dashboard")
+async def dashboard_summary(
+    organization_id: str,
+    user: CurrentUser = Depends(require_approved),
+) -> dict:
+    """Org-admin analytics, in Thailand calendar days, without chat content."""
+    await _require_inbox_manager(user, organization_id)
+    db = get_supabase()
+    now = datetime.now(timezone.utc)
+    calendar_zone = timezone(timedelta(hours=7))
+    today = now.astimezone(calendar_zone).date()
+    start = datetime.combine(today - timedelta(days=29), datetime.min.time(), calendar_zone)
+    recent = await _dashboard_rows(lambda: db.table("chat_sessions")
+        .select("id,started_at").eq("organization_id", organization_id)
+        .gte("started_at", start.isoformat()).lte("started_at", now.isoformat()).order("id"))
+    counts = {(today - timedelta(days=i)).isoformat(): 0 for i in range(29, -1, -1)}
+    for session in recent:
+        day = datetime.fromisoformat(session["started_at"].replace("Z", "+00:00")).astimezone(calendar_zone).date().isoformat()
+        if day in counts:
+            counts[day] += 1
+    takeover = await _dashboard_rows(lambda: db.table("chat_sessions")
+        .select("id").eq("organization_id", organization_id).eq("status", "human_takeover").order("id"))
+    messages = []
+    ids = [session["id"] for session in takeover]
+    for offset in range(0, len(ids), 100):
+        batch = ids[offset:offset + 100]
+        messages.extend(await _dashboard_rows(lambda: db.table("chat_messages")
+            .select("id,session_id,role,metadata,created_at").eq("organization_id", organization_id)
+            .in_("session_id", batch).order("created_at").order("id")))
+    pending = _waiting_summary(messages)
+    # Legacy handoffs may have no timestamped request. Count them, but do not
+    # fabricate a wait from the session creation or last activity timestamp.
+    replied = {m["session_id"] for m in messages if m["role"] == "admin"}
+    unknown = set(ids) - set(pending) - replied
+    oldest = min(pending, key=lambda key: datetime.fromisoformat(pending[key].replace("Z", "+00:00"))) if pending else None
+    return {
+        "days": [{"date": day, "count": count} for day, count in counts.items()],
+        "today_count": counts[today.isoformat()],
+        "waiting_count": len(pending) + len(unknown),
+        "unknown_wait_count": len(unknown),
+        "oldest_waiting_since": pending[oldest] if oldest else None,
+        "timezone": "Asia/Bangkok",
+        "updated_at": now.isoformat(),
+    }
 
 
 @router.get("/sessions", response_model=PagedSessionsResponse)
@@ -402,6 +489,14 @@ async def update_session_status(
 
         if not result.data:
             raise HTTPException(status_code=404, detail="Session not found.")
+
+        handoff = body.status == "human_takeover"
+        await supabase.table("chat_messages").insert({
+            "id": str(uuid.uuid4()), "session_id": session_id,
+            "organization_id": organization_id, "role": "system",
+            "content": "Staff handoff requested" if handoff else "Staff handoff ended",
+            "metadata": {"handoff_requested_by" if handoff else "handoff_cancelled_by": user.id},
+        }).execute()
 
         logger.info("Session %s status → %s", session_id, body.status)
 

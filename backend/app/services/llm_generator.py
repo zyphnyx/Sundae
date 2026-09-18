@@ -137,20 +137,31 @@ DIRECT_RESPONSE_FORMAT_RULES = (
     "- ห้ามแสดงข้อความดิบทั้งย่อหน้า ลายเซ็น เลขหน้า header footer หรือ metadata เอกสาร\n"
 )
 
+SUMMARY_RESPONSE_FORMAT_RULES = (
+    "[กฎรูปแบบคำตอบที่ห้ามละเมิด]\n"
+    "- ขึ้นต้นด้วยหัวข้อสรุปที่ลงท้ายด้วยโคลอน ':' (เช่น 'สรุปสาระสำคัญ:')\n"
+    "- ตอบเป็นข้อๆ โดยขึ้นต้นแต่ละข้อด้วย '- '\n"
+    "- สรุป 3-6 ข้อ แต่ละข้อต้องยาวไม่เกิน 420 ตัวอักษร และเป็นประโยคที่สมบูรณ์\n"
+    "- ทุกข้อต้องใส่อ้างอิง [1], [2] ในบรรทัดเดียวกันตามหมายเลข [เอกสารอ้างอิง X] ที่ใช้\n"
+    "- ห้ามใส่คำเกริ่นนำ (เช่น 'จากเอกสาร...') และห้ามนำ metadata เช่น เลขหน้า ลายเซ็น มาแสดง\n"
+)
+
 SECTION_RESPONSE_FORMAT_RULES = (
     "[กฎรูปแบบคำตอบที่ห้ามละเมิด]\n"
+    "- ขึ้นต้นด้วยหัวข้อที่ลงท้ายด้วยโคลอน ':' (เช่น 'สาระสำคัญของส่วนที่ระบุ:')\n"
     "- ตอบเฉพาะส่วนที่ถามไม่เกิน 5 bullet โดยขึ้นต้นแต่ละข้อด้วย '- '\n"
     "- แต่ละ bullet ต้องยาวไม่เกิน 320 ตัวอักษรและมี citation ในบรรทัดเดียวกัน\n"
-    "- ห้ามแสดงข้อความดิบทั้งหน้า ลายเซ็น เลขหน้า header footer หรือ metadata เอกสาร\n"
+    "- ห้ามใส่คำเกริ่นนำ (เช่น 'จากเอกสาร...') และห้ามแสดงข้อความดิบทั้งหน้า ลายเซ็น เลขหน้า header footer หรือ metadata เอกสาร\n"
 )
 
 BOUNDED_SUMMARY_RESPONSE_FORMAT_RULES = (
     "[กฎรูปแบบคำตอบที่ห้ามละเมิด]\n"
-    "- สรุปสาระสำคัญให้ครอบคลุมขอบเขตที่ถาม โดยรวมข้อที่เกี่ยวข้องกันได้\n"
-    "- ตอบไม่เกิน 12 bullet โดยขึ้นต้นแต่ละข้อด้วย '- '\n"
-    "- แต่ละ bullet ต้องยาวไม่เกิน 420 ตัวอักษรและมี citation ในบรรทัดเดียวกัน\n"
-    "- ห้ามละสาระสำคัญเพียงเพราะหลักฐานมีมากกว่า 5 รายการ\n"
-    "- ห้ามแสดงลายเซ็น เลขหน้า header footer หรือ metadata เอกสาร\n"
+    "- ขึ้นต้นด้วยหัวข้อสรุปที่ลงท้ายด้วยโคลอน ':' (เช่น 'สรุปสาระสำคัญ:')\n"
+    "- ตอบเป็นข้อๆ โดยขึ้นต้นแต่ละข้อด้วย '- '\n"
+    "- สรุปสาระสำคัญให้ครอบคลุมขอบเขตที่ถาม โดยรวมข้อที่เกี่ยวข้องกันได้ ไม่เกิน 12 ข้อ\n"
+    "- แต่ละข้อต้องยาวไม่เกิน 420 ตัวอักษร และเป็นประโยคที่สมบูรณ์\n"
+    "- ทุกข้อต้องใส่อ้างอิง [1], [2] ในบรรทัดเดียวกันตามหมายเลข [เอกสารอ้างอิง X] ที่ใช้\n"
+    "- ห้ามใส่คำเกริ่นนำ (เช่น 'จากเอกสาร...') และห้ามนำ metadata เช่น เลขหน้า ลายเซ็น มาแสดง\n"
 )
 
 COMPARISON_RESPONSE_FORMAT_RULES = (
@@ -200,21 +211,13 @@ SYSTEM_PROMPT_TOPICS = (
 SYSTEM_PROMPT = SYSTEM_PROMPT_DIRECT
 
 SYSTEM_PROMPT_SUMMARY = (
-    "คุณคือ SUNDAE ผู้ช่วยเลือกหลักฐานสำคัญเพื่อสรุปเอกสารองค์กร\n"
-    "ข้อความจริงจะถูกแสดงโดยระบบจาก Evidence ID ที่คุณเลือก จึงห้ามเขียนสรุปเอง\n"
-    "\n"
-    "[รูปแบบผลลัพธ์บังคับ]\n"
-    '{"selected":["S1U1","S2U3","S4U1"]}\n'
-    "\n"
-    "- ตอบ JSON object เพียงหนึ่ง object เท่านั้น ห้ามมี Markdown หรือคำอธิบาย\n"
-    "- เลือก 3-5 Evidence ID ที่สื่อสารใจความสำคัญที่สุด หากหลักฐานมีไม่ถึง 3 ให้เลือกเท่าที่มี\n"
-    "- กระจายการเลือกให้ครอบคลุมวัตถุประสงค์ ขอบเขต และสาระหลักจากหลายส่วน\n"
-    "- ห้ามเลือกสองข้อความที่มีใจความซ้ำกัน ให้แต่ละ ID เพิ่มสาระใหม่\n"
-    "- ห้ามตอบเป็นรายชื่อหมวด หัวข้อ สารบัญ หรือเลือกข้อความที่เป็นเพียงชื่อหมวด\n"
-    "- หลีกเลี่ยงข้อความ OCR ที่สะกดผิด อ่านไม่เป็นประโยค เป็นเศษประโยค หรือเป็น metadata เอกสาร\n"
-    "- ห้ามสร้าง แก้ไข รวม หรือตัดข้อความหลักฐาน และห้ามใช้ความรู้ภายนอก\n"
-    "- ใช้ได้เฉพาะ Evidence ID ที่ปรากฏในข้อความผู้ใช้เท่านั้น\n"
-)
+    "คุณคือ SUNDAE ผู้ช่วย AI สรุปสาระสำคัญของเอกสารองค์กรภาษาไทยอย่างเป็นธรรมชาติและกระชับ\n"
+    + GROUNDING_RULES
+    + "- เรียบเรียงภาษาไทยให้สละสลวย เชื่อมโยงประเด็นที่เกี่ยวข้องกันอย่างลื่นไหล หลีกเลี่ยงเศษประโยค OCR\n"
+    "- รักษาตัวเลข จำนวนเงิน รหัส วันที่ เงื่อนไข ข้อยกเว้น และระดับความบังคับ (ต้อง/ห้าม/ควร) ให้ตรงกับเอกสาร 100%\n"
+    "- สังเคราะห์ข้อมูลข้ามส่วนได้ โดยระบุ citation แหล่งที่มาต่อท้าย เช่น [1] หรือ [1], [2]\n"
+    "- หากข้อมูลใน Context ไม่เพียงพอ ให้ตอบว่า 'ไม่พบข้อมูลในเอกสาร'\n"
+) + SUMMARY_RESPONSE_FORMAT_RULES
 
 SYSTEM_PROMPT_ENTITY_OVERVIEW = (
     "You select source-owned evidence for an entity overview.\n"
@@ -253,27 +256,22 @@ SYSTEM_PROMPT_STRUCTURED_RECORDS = (
 SYSTEM_PROMPT_ENTITY_LIST = SYSTEM_PROMPT_STRUCTURED_RECORDS
 
 SYSTEM_PROMPT_SECTION = (
-    "คุณคือ SUNDAE ผู้ช่วย AI อธิบายส่วนที่ผู้ใช้ระบุจากเอกสารองค์กร\n"
+    "คุณคือ SUNDAE ผู้ช่วย AI อธิบายเนื้อหาเฉพาะส่วนหรือข้อกำหนดที่ระบุจากเอกสารองค์กร\n"
     + GROUNDING_RULES
     + "- ตอบเฉพาะ locator ที่ระบุในคำถาม\n"
-    "- เลือกเฉพาะประโยคสมบูรณ์จากส่วนดังกล่าวแบบคำต่อคำ\n"
-    "- Context ข้างเคียงมีไว้ต่อประโยคหรือเนื้อหาที่ข้าม chunk เท่านั้น "
-    "ห้ามนำหัวข้อถัดไปมาปะปน\n"
+    "- อธิบายสาระสำคัญตามมาตรา ข้อ หรือหัวข้อที่ระบุในคำถามโดยใช้ข้อมูลจาก [Context] เท่านั้น\n"
+    "- เรียบเรียงเนื้อความให้ชัดเจน ถูกต้อง และสละสลวย โดยคงตัวเลข สิทธิ์ หน้าที่ และข้อยกเว้นตามต้นฉบับอย่างเคร่งครัด\n"
+    "- ใส่ Citation [1], [2] กำกับท้ายข้อความเสมอ\n"
 ) + SECTION_RESPONSE_FORMAT_RULES
 
 SYSTEM_PROMPT_BOUNDED_SUMMARY = (
-    "คุณคือ SUNDAE ผู้ช่วยเลือกหลักฐานสำคัญสำหรับคำตอบจากขอบเขตเอกสารที่ระบุ\n"
-    "ข้อความจริงและ citation จะแสดงโดยระบบจาก Evidence ID ที่คุณเลือก "
-    "จึงห้ามเขียน แก้ไข หรือสรุปข้อความเอง\n\n"
-    "[รูปแบบผลลัพธ์บังคับ]\n"
-    '{"selected":["S1U1","S2U3"]}\n\n'
-    "- ตอบ JSON object เพียงหนึ่ง object เท่านั้น ห้ามมี Markdown หรือคำอธิบาย\n"
-    "- เลือกทุก Evidence ID ที่จำเป็นต่อการสรุปสาระสำคัญที่แตกต่างกันในขอบเขตทั้งหมด\n"
-    "- ต้องเลือกหนึ่ง ID จากทุก 'ช่วงหลักฐาน B...' หรือกลุ่ม locator L... ที่ปรากฏ "
-    "เพื่อให้ครอบคลุมขอบเขตตั้งแต่ต้นถึงท้าย\n"
-    "- ไม่ต้องจำกัดไว้ที่ 5 รายการ แต่หลีกเลี่ยงข้อความซ้ำและ document metadata\n"
-    "- ใช้เฉพาะ Evidence ID ที่ให้มาเท่านั้น\n"
-)
+    "คุณคือ SUNDAE ผู้ช่วย AI สรุปสาระสำคัญของเอกสารองค์กรภาษาไทยตามขอบเขตที่ระบุอย่างเป็นธรรมชาติและกระชับ\n"
+    + GROUNDING_RULES
+    + "- เรียบเรียงภาษาไทยให้สละสลวย เชื่อมโยงประเด็นที่เกี่ยวข้องกันอย่างลื่นไหล หลีกเลี่ยงเศษประโยค OCR\n"
+    "- รักษาตัวเลข จำนวนเงิน รหัส วันที่ เงื่อนไข ข้อยกเว้น และระดับความบังคับ (ต้อง/ห้าม/ควร) ให้ตรงกับเอกสาร 100%\n"
+    "- สังเคราะห์ข้อมูลข้ามส่วนได้ โดยระบุ citation แหล่งที่มาต่อท้าย เช่น [1] หรือ [1], [2]\n"
+    "- หากข้อมูลใน Context ไม่เพียงพอ ให้ตอบว่า 'ไม่พบข้อมูลในเอกสาร'\n"
+) + BOUNDED_SUMMARY_RESPONSE_FORMAT_RULES
 
 _STRUCTURAL_SYNTHESIS_OPERATION_RULES = {
     "summarize": (
@@ -419,25 +417,24 @@ def _prompt_for_intent(
     structural_evidence_selector: bool = False,
     structural_synthesis_operation: str | None = None,
 ) -> str:
+    if intent is QueryIntent.DOCUMENT_SUMMARY:
+        summary_rules = SYSTEM_PROMPT_SUMMARY
+        if custom_prompt:
+            return custom_prompt + "\n\n[กฎเฉพาะรูปแบบคำถาม]\n" + summary_rules
+        return summary_rules
+
     intent_rules = (
         _structural_synthesis_prompt(structural_synthesis_operation)
         if structural_synthesis_operation
         else SYSTEM_PROMPT_BOUNDED_SUMMARY
         if structural_evidence_selector
         else {
-            QueryIntent.DOCUMENT_SUMMARY: SYSTEM_PROMPT_SUMMARY,
             QueryIntent.SECTION_LOOKUP: SYSTEM_PROMPT_SECTION,
             QueryIntent.COMPARISON: SYSTEM_PROMPT_COMPARISON,
         }.get(intent)
     )
     if custom_prompt:
-        if intent is QueryIntent.DOCUMENT_SUMMARY:
-            # The ordinary answer rules demand prose plus inline citations,
-            # which conflicts with the document-summary JSON-only contract.
-            return custom_prompt + "\n\n[กฎเฉพาะรูปแบบคำถาม]\n" + SYSTEM_PROMPT_SUMMARY
         if structural_evidence_selector or structural_synthesis_operation:
-            # Server-side rendering supplies citations and exact source text;
-            # structural model output remains subject to server validation.
             return (
                 custom_prompt
                 + "\n\n[กฎเฉพาะรูปแบบคำถาม]\n"
@@ -4197,11 +4194,8 @@ async def generate_response(
         and (
             bool(canonical_scope_sources)
             or (
-                intent is QueryIntent.SECTION_LOOKUP
-                or (
-                    intent is QueryIntent.COMPARISON
-                    and bool(extract_query_locators(user_query))
-                )
+                intent in {QueryIntent.SECTION_LOOKUP, QueryIntent.COMPARISON}
+                and bool(extract_query_locators(user_query))
             )
         )
     )
@@ -4209,15 +4203,11 @@ async def generate_response(
         structural_selection_mode
         and spec.operation.casefold() in {"summarize", "compare", "analyze"}
     )
-    # Summary requests without a bounded locator still need a typed,
-    # source-owned handoff.  Let the model select catalog IDs, then render
-    # the exact source units server-side; free-prose summaries otherwise lose
-    # slot ownership even when every requested fact is in the context.
-    source_owned_summary_mode = (
-        spec.operation.casefold() == "summarize"
-        and intent is not QueryIntent.DOCUMENT_SUMMARY
-        and not structural_selection_mode
+    is_summary_mode = (
+        intent is QueryIntent.DOCUMENT_SUMMARY
+        or (spec.operation.casefold() == "summarize" and not structural_selection_mode)
     )
+    source_owned_summary_mode = False
     if (
         is_literal_answer_spec(spec)
         and canonical_scope_sources
@@ -4350,40 +4340,6 @@ async def generate_response(
             user_query,
             entity_catalog_text,
         )
-    elif intent is QueryIntent.DOCUMENT_SUMMARY or source_owned_summary_mode:
-        summary_catalog_text, summary_catalog = _build_summary_evidence_catalog(
-            retrieved_contexts,
-        )
-        grouped_summary = _required_summary_catalog_groups(
-            summary_catalog,
-            retrieved_contexts,
-            slot_plan=evidence_slot_plan,
-            retrieved_sources=retrieved_sources,
-        )
-        if grouped_summary is None:
-            logger.info("Required summary topic has no catalog-owned source unit.")
-            return NO_EVIDENCE_MESSAGE
-        (
-            summary_catalog_text,
-            summary_catalog,
-            summary_required_groups,
-        ) = grouped_summary
-        if not summary_catalog:
-            logger.info("No complete substantive units survived for document summary.")
-            return NO_EVIDENCE_MESSAGE
-        user_message = _build_summary_user_message(
-            user_query,
-            summary_catalog_text,
-        )
-        if summary_required_groups:
-            user_message += (
-                "\n\n[Coverage requirement]\n"
-                "Select at least one Evidence ID from every required topic: "
-                + "; ".join(
-                    f"{slot_id} = {', '.join(evidence_ids)}"
-                    for slot_id, evidence_ids in summary_required_groups.items()
-                )
-            )
     elif structural_selection_mode:
         if canonical_scope_sources:
             (
@@ -4521,8 +4477,8 @@ async def generate_response(
         if record_mode
         else 192
         if contract is AnswerContract.ENTITY_OVERVIEW
-        else 384
-        if intent is QueryIntent.DOCUMENT_SUMMARY or source_owned_summary_mode
+        else 1024
+        if is_summary_mode
         else 768
         if intent is QueryIntent.COMPARISON
         else 1024
@@ -4547,9 +4503,8 @@ async def generate_response(
         "options": {
             "temperature": (
                 0.0
-                if intent is QueryIntent.DOCUMENT_SUMMARY
+                if is_summary_mode
                 or spec.operation.casefold() == "summarize"
-                or source_owned_summary_mode
                 or contract is AnswerContract.ENTITY_OVERVIEW
                 or record_mode
                 else temperature
@@ -4565,9 +4520,7 @@ async def generate_response(
             operation=spec.operation.casefold(),
         )
     elif (
-        intent is QueryIntent.DOCUMENT_SUMMARY
-        or source_owned_summary_mode
-        or structural_selection_mode
+        structural_selection_mode
         or contract is AnswerContract.ENTITY_OVERVIEW
         or record_mode
     ):
@@ -4672,28 +4625,14 @@ async def generate_response(
                     structured_acquisition_trace["canonical_answer_draft"] = (
                         draft.to_dict()
                     )
-        elif intent is QueryIntent.DOCUMENT_SUMMARY or source_owned_summary_mode:
-            rendered_summary = _render_summary_selection(
-                assistant_message,
-                summary_catalog,
-                user_query=user_query,
-                max_items=None if summary_required_groups else 5,
-                required_id_groups=summary_required_groups or None,
-            )
-            if rendered_summary is None:
-                logger.warning(
-                    "Ollama returned no valid summary evidence IDs (model=%s)",
-                    target_model,
-                )
-                return NO_EVIDENCE_MESSAGE
-            assistant_message = rendered_summary
+        elif is_summary_mode:
             if structured_acquisition_trace is not None:
-                draft = _build_source_selection_draft(
+                draft = _build_validated_cited_draft(
                     assistant_message,
-                    summary_catalog,
+                    retrieved_contexts,
                     slot_plan=evidence_slot_plan,
                     retrieved_sources=retrieved_sources,
-                    provenance_mode="summary_catalog_selection",
+                    provenance_mode="server_validated_document_summary_synthesis",
                 )
                 if draft is not None:
                     structured_acquisition_trace["canonical_answer_draft"] = (
@@ -4923,11 +4862,11 @@ async def generate_response_stream(
         structural_selection_mode
         and spec.operation.casefold() in {"summarize", "compare", "analyze"}
     )
-    source_owned_summary_mode = (
-        spec.operation.casefold() == "summarize"
-        and intent is not QueryIntent.DOCUMENT_SUMMARY
-        and not structural_selection_mode
+    is_summary_mode = (
+        intent is QueryIntent.DOCUMENT_SUMMARY
+        or (spec.operation.casefold() == "summarize" and not structural_selection_mode)
     )
+    source_owned_summary_mode = False
     if (
         is_literal_answer_spec(spec)
         and canonical_scope_sources
@@ -5094,42 +5033,6 @@ async def generate_response_stream(
             user_query,
             entity_catalog_text,
         )
-    elif intent is QueryIntent.DOCUMENT_SUMMARY or source_owned_summary_mode:
-        summary_catalog_text, summary_catalog = _build_summary_evidence_catalog(
-            retrieved_contexts,
-        )
-        grouped_summary = _required_summary_catalog_groups(
-            summary_catalog,
-            retrieved_contexts,
-            slot_plan=evidence_slot_plan,
-            retrieved_sources=retrieved_sources,
-        )
-        if grouped_summary is None:
-            logger.info("Required summary topic has no catalog-owned source unit.")
-            yield NO_EVIDENCE_MESSAGE
-            return
-        (
-            summary_catalog_text,
-            summary_catalog,
-            summary_required_groups,
-        ) = grouped_summary
-        if not summary_catalog:
-            logger.info("No complete substantive units survived for document summary.")
-            yield NO_EVIDENCE_MESSAGE
-            return
-        user_message = _build_summary_user_message(
-            user_query,
-            summary_catalog_text,
-        )
-        if summary_required_groups:
-            user_message += (
-                "\n\n[Coverage requirement]\n"
-                "Select at least one Evidence ID from every required topic: "
-                + "; ".join(
-                    f"{slot_id} = {', '.join(evidence_ids)}"
-                    for slot_id, evidence_ids in summary_required_groups.items()
-                )
-            )
     elif structural_selection_mode:
         if canonical_scope_sources:
             (
@@ -5182,8 +5085,8 @@ async def generate_response_stream(
         if record_mode
         else 192
         if contract is AnswerContract.ENTITY_OVERVIEW
-        else 384
-        if intent is QueryIntent.DOCUMENT_SUMMARY or source_owned_summary_mode
+        else 1024
+        if is_summary_mode
         else 768
         if intent is QueryIntent.COMPARISON
         else 1024
@@ -5205,9 +5108,8 @@ async def generate_response_stream(
         "options": {
             "temperature": (
                 0.0
-                if intent is QueryIntent.DOCUMENT_SUMMARY
+                if is_summary_mode
                 or spec.operation.casefold() == "summarize"
-                or source_owned_summary_mode
                 or contract is AnswerContract.ENTITY_OVERVIEW
                 or record_mode
                 else temperature
@@ -5223,9 +5125,7 @@ async def generate_response_stream(
             operation=spec.operation.casefold(),
         )
     elif (
-        intent is QueryIntent.DOCUMENT_SUMMARY
-        or source_owned_summary_mode
-        or structural_selection_mode
+        structural_selection_mode
         or contract is AnswerContract.ENTITY_OVERVIEW
         or record_mode
     ):
@@ -5251,11 +5151,9 @@ async def generate_response_stream(
                         data = json.loads(line)
                         token = data.get("message", {}).get("content", "")
                         if (
-                            intent is QueryIntent.DOCUMENT_SUMMARY
-                            or source_owned_summary_mode
-                            or structural_selection_mode
-                            or contract is AnswerContract.ENTITY_OVERVIEW
+                            contract is AnswerContract.ENTITY_OVERVIEW
                             or record_mode
+                            or structural_selection_mode
                         ):
                             summary_parts.append(token)
                             if data.get("done", False):
@@ -5337,35 +5235,25 @@ async def generate_response_stream(
             yield rendered_entity or NO_EVIDENCE_MESSAGE
             return
 
-        if intent is QueryIntent.DOCUMENT_SUMMARY or source_owned_summary_mode:
-            rendered_summary = _render_summary_selection(
-                "".join(summary_parts),
-                summary_catalog,
-                user_query=user_query,
-                max_items=None if summary_required_groups else 5,
-                required_id_groups=summary_required_groups or None,
-            )
-            if rendered_summary is None:
+        if is_summary_mode:
+            if structured_acquisition_trace is not None:
+                draft = _build_validated_cited_draft(
+                    "".join(ordinary_parts),
+                    retrieved_contexts,
+                    slot_plan=evidence_slot_plan,
+                    retrieved_sources=retrieved_sources,
+                    provenance_mode="server_validated_document_summary_synthesis",
+                )
+                if draft is not None:
+                    structured_acquisition_trace["canonical_answer_draft"] = (
+                        draft.to_dict()
+                    )
+            if not emitted_visible_content:
                 logger.warning(
-                    "Ollama stream returned no valid summary evidence IDs "
-                    "(model=%s)",
+                    "Ollama stream completed without visible content for model=%s",
                     target_model,
                 )
-                yield NO_EVIDENCE_MESSAGE
-            else:
-                if structured_acquisition_trace is not None:
-                    draft = _build_source_selection_draft(
-                        rendered_summary,
-                        summary_catalog,
-                        slot_plan=evidence_slot_plan,
-                        retrieved_sources=retrieved_sources,
-                        provenance_mode="summary_catalog_selection",
-                    )
-                    if draft is not None:
-                        structured_acquisition_trace["canonical_answer_draft"] = (
-                            draft.to_dict()
-                        )
-                yield rendered_summary
+                yield FALLBACK_MESSAGE
             return
 
         if structural_selection_mode:

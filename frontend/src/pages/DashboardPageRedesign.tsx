@@ -22,6 +22,8 @@ import { useT, useLocaleStore } from "../i18n";
 import { useAuthStore } from "../store/authStore";
 import { useOrgStore } from "../store/orgStore";
 import "./DashboardPage.css";
+import DashboardBusinessOverview from "./DashboardBusinessOverview";
+import type { DashboardSummary, LineState } from "./DashboardBusinessOverview";
 
 interface HealthServices {
     backend: boolean;
@@ -57,11 +59,6 @@ interface MetricsPoint {
     gpu: number;
     net_in: number;
     net_out: number;
-}
-
-interface SessionLike {
-    started_at?: string;
-    status?: string;
 }
 
 type RefreshState = "idle" | "loading" | "success" | "error";
@@ -279,15 +276,6 @@ function SpinnerIcon({ className }: IconProps) {
             <path d="M21 12a9 9 0 1 1-6.2-8.6" />
         </IconFrame>
     );
-}
-
-function getSessionArray(value: unknown): SessionLike[] {
-    if (Array.isArray(value)) return value as SessionLike[];
-    if (value && typeof value === "object" && "sessions" in value) {
-        const sessions = (value as { sessions?: unknown }).sessions;
-        if (Array.isArray(sessions)) return sessions as SessionLike[];
-    }
-    return [];
 }
 
 function usageTone(value: number): Tone {
@@ -630,19 +618,27 @@ function ServerMetrics({ copy, locale }: { copy: DashboardCopy; locale: "th" | "
 }
 
 export default function DashboardPageRedesign() {
+    const orgId = useOrgStore(state => state.activeOrgId);
+    const role = useOrgStore(state => state.activeOrgRole);
+    const user = useAuthStore(state => state.user);
+    return <DashboardContent key={`${user?.id}:${user?.role}:${orgId}:${role}`} />;
+}
+
+function DashboardContent() {
     const t = useT();
     const locale = useLocaleStore((state) => state.locale);
     const copy = DASHBOARD_COPY[locale];
     const user = useAuthStore((state) => state.user);
     const navigate = useNavigate();
     const activeOrgId = useOrgStore((state) => state.activeOrgId);
+    const canManageOrg = useOrgStore(state => state.activeOrgRole === "admin");
     const activeOrg = useOrgStore((state) => {
         const id = state.activeOrgId;
         return state.orgs.find((organization) => organization.id === id);
     });
 
-    // Server resource overview: platform staff viewing the primary org only.
-    const showServerMetrics =
+    // All operational diagnostics belong to platform staff in the primary org.
+    const showTechnicalHealth =
         (user?.role === "admin" || user?.role === "support") &&
         activeOrg?.slug === MAIN_ORG_SLUG;
 
@@ -652,6 +648,9 @@ export default function DashboardPageRedesign() {
     const [takeoverCount, setTakeoverCount] = useState<number | null>(null);
     const [services, setServices] = useState<HealthServices | null>(null);
     const [lineEnabled, setLineEnabled] = useState<boolean | null>(null);
+    const [lineState, setLineState] = useState<LineState>("loading");
+    const [summary, setSummary] = useState<DashboardSummary | null>(null);
+    const [summaryFailed, setSummaryFailed] = useState(false);
     const [refreshState, setRefreshState] = useState<RefreshState>("idle");
     const [lastDashboardUpdate, setLastDashboardUpdate] = useState<Date | null>(null);
     const refreshFeedbackRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -666,8 +665,9 @@ export default function DashboardPageRedesign() {
         if (refreshFeedbackRef.current) clearTimeout(refreshFeedbackRef.current);
         if (showFeedback) setRefreshState("loading");
 
-        const tasks: Promise<boolean>[] = [
-            apiClient
+        const tasks: Promise<boolean>[] = [];
+        if (showTechnicalHealth) {
+            tasks.push(apiClient
                 .get<{ services: HealthServices }>("/health")
                 .then((response) => {
                     setServices(response.data.services);
@@ -676,20 +676,27 @@ export default function DashboardPageRedesign() {
                 .catch(() => {
                     setServices({ backend: false, ollama: false, supabase: false });
                     return false;
-                }),
-        ];
+                }));
+        }
 
-        if (organizationId) {
+        if (canManageOrg && organizationId) {
             tasks.push(
                 orgApi.getLineConfig(organizationId)
                     .then((response) => {
                         setLineEnabled(response.data.is_line_enabled && response.data.has_credentials);
+                        setLineState(!response.data.has_credentials ? "setup" : response.data.is_line_enabled ? "enabled" : "disabled");
                         return true;
                     })
                     .catch(() => {
-                        setLineEnabled(false);
+                        setLineEnabled(null);
+                        setLineState("error");
                         return false;
                     }),
+            );
+        }
+
+        if (organizationId) {
+            tasks.push(
                 documentsApi.list(organizationId)
                     .then((response) => {
                         setDocCount(response.data.length);
@@ -702,19 +709,24 @@ export default function DashboardPageRedesign() {
                         return true;
                     })
                     .catch(() => false),
-                inboxApi.listSessions(organizationId)
+            );
+        }
+        if (canManageOrg && organizationId) {
+            tasks.push(
+                inboxApi.dashboard(organizationId)
                     .then((response) => {
-                        const sessions = getSessionArray(response.data);
-                        const today = new Date().toDateString();
-                        setSessionTodayCount(sessions.filter((session) => {
-                            if (!session.started_at) return false;
-                            const startedAt = new Date(session.started_at);
-                            return !Number.isNaN(startedAt.getTime()) && startedAt.toDateString() === today;
-                        }).length);
-                        setTakeoverCount(sessions.filter((session) => session.status === "human_takeover").length);
+                        setSummary(response.data);
+                        setSummaryFailed(false);
+                        setSessionTodayCount(response.data.today_count);
+                        setTakeoverCount(response.data.waiting_count);
                         return true;
                     })
-                    .catch(() => false),
+                    .catch(() => {
+                        setSummaryFailed(true);
+                        setSessionTodayCount(null);
+                        setTakeoverCount(null);
+                        return false;
+                    }),
             );
         }
 
@@ -725,12 +737,14 @@ export default function DashboardPageRedesign() {
             setRefreshState(outcomes.every(Boolean) ? "success" : "error");
             refreshFeedbackRef.current = setTimeout(() => setRefreshState("idle"), 1800);
         }
-    }, [organizationId]);
+    }, [organizationId, showTechnicalHealth, canManageOrg]);
 
     useEffect(() => {
         const initialLoad = setTimeout(() => void loadDashboardData(false), 0);
+        const refreshInterval = setInterval(() => void loadDashboardData(false), 60000);
         return () => {
             clearTimeout(initialLoad);
+            clearInterval(refreshInterval);
             if (refreshFeedbackRef.current) clearTimeout(refreshFeedbackRef.current);
         };
     }, [loadDashboardData]);
@@ -831,7 +845,7 @@ export default function DashboardPageRedesign() {
             <header className="dashboard-page-header">
                 <div className="dashboard-page-header__copy">
                     <h1>{activeOrg?.name ?? "Dashboard"}</h1>
-                    <p>{copy.pageDescription}</p>
+                    <p>{showTechnicalHealth ? copy.pageDescription : locale === "th" ? "ภาพรวมบทสนทนา งานรอตอบ และการเชื่อมต่อขององค์กร" : "Your organization’s conversations, waiting queue, and connections"}</p>
                 </div>
                 <div className="dashboard-page-header__controls">
                     <span className="dashboard-live-note" data-state="live">
@@ -857,7 +871,7 @@ export default function DashboardPageRedesign() {
                 </div>
             </header>
 
-            <section className="dashboard-health-layout" aria-labelledby="system-health-title">
+            {showTechnicalHealth && <section className="dashboard-health-layout" aria-labelledby="system-health-title">
                 <div className="dashboard-health-summary" data-state={systemState}>
                     <div className="dashboard-health-summary__headline">
                         <div>
@@ -935,7 +949,7 @@ export default function DashboardPageRedesign() {
                         </button>
                     )}
                 </aside>
-            </section>
+            </section>}
 
             <section className="dashboard-kpi-strip" aria-label={t("dashboard.overview")}>
                 {summaryMetrics.map((metric) => (
@@ -947,8 +961,10 @@ export default function DashboardPageRedesign() {
                 ))}
             </section>
 
-            <div className={`dashboard-main-grid${showServerMetrics ? "" : " dashboard-main-grid--solo"}`}>
-                {showServerMetrics && <ServerMetrics copy={copy} locale={locale} />}
+            {canManageOrg && <DashboardBusinessOverview data={summary} failed={summaryFailed} line={lineState} locale={locale} />}
+
+            <div className={`dashboard-main-grid${showTechnicalHealth ? "" : " dashboard-main-grid--solo"}`}>
+                {showTechnicalHealth && <ServerMetrics copy={copy} locale={locale} />}
 
                 <aside className="dashboard-panel dashboard-quick-actions" aria-labelledby="quick-actions-title">
                     <div className="dashboard-panel__header">

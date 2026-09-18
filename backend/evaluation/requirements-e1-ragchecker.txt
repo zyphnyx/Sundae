@@ -1,0 +1,4 @@
+# E1 legacy RAGChecker comparator environment (Python 3.12).
+# Kept separate because refchecker/litellm conflicts with the modern E1 tree.
+ragchecker==0.1.9
+ollama==0.6.2

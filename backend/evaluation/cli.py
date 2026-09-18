@@ -97,12 +97,17 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({
             "artifact": artifact.run.metadata.get("artifact_path"),
             "status": artifact.outcome.status,
+            "execution_valid": artifact.aggregate_metrics.get("execution_valid"),
+            "execution_status": artifact.aggregate_metrics.get("execution_status"),
             "total_cases": artifact.aggregate_metrics.get("total_cases"),
             "case_pass_count": artifact.aggregate_metrics.get("case_pass_count"),
             "case_fail_count": artifact.aggregate_metrics.get("case_fail_count"),
+            "scored_case_count": artifact.aggregate_metrics.get("scored_case_count"),
             "capture_error_count": artifact.aggregate_metrics.get("capture_error_count"),
             "coverage_gaps": [item.model_dump(mode="json") for item in artifact.coverage_gaps],
         }, ensure_ascii=False, indent=2))
+        if artifact.aggregate_metrics.get("execution_valid") is not True:
+            return 2
         status = artifact.outcome.status.value if hasattr(artifact.outcome.status, "value") else str(artifact.outcome.status)
         return 1 if status == "fail" else 0
     if args.command == "activate-live":

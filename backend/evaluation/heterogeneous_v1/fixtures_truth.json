@@ -1,0 +1,3793 @@
+{
+  "schema_version": "heterogeneous-truth-1",
+  "dataset_version": "heterogeneous-1.0",
+  "labels_are_source_derived": true,
+  "production_output_used_for_labels": false,
+  "documents": [
+    {
+      "alias": "native_th",
+      "filename": "het-native-th.pdf",
+      "title": "คู่มือการเดินทางของฝ่ายไทย",
+      "lane": "controlled",
+      "profile": {
+        "text_source": [
+          "clean_native"
+        ],
+        "language": [
+          "th"
+        ],
+        "layout": [
+          "simple_single_column"
+        ],
+        "structure": [
+          "numbered_hierarchy"
+        ],
+        "content": [
+          "prose"
+        ],
+        "quality": [
+          "clean"
+        ],
+        "scale": [
+          "short"
+        ],
+        "notes": [
+          "native text is embedded in every page"
+        ]
+      },
+      "pages": [
+        {
+          "page": 1,
+          "source": "native",
+          "heading": "1. นโยบายการเดินทาง",
+          "truth_lines": [
+            "1. นโยบายการเดินทาง",
+            "วงเงินอาหารกลางวัน 450 บาทต่อวัน",
+            "ต้องยื่นคำขอเดินทางล่วงหน้า 7 วันทำการ",
+            "เบิกค่าเดินทางได้เมื่อผู้จัดการอนุมัติแล้ว"
+          ]
+        },
+        {
+          "page": 2,
+          "source": "native",
+          "heading": "2. ข้อยกเว้นและเงื่อนไข",
+          "truth_lines": [
+            "2. ข้อยกเว้นและเงื่อนไข",
+            "กรณีฉุกเฉินให้แจ้งหัวหน้าภายใน 24 ชั่วโมง",
+            "ค่าแท็กซี่เกิน 800 บาทต้องแนบเหตุผลประกอบ",
+            "บุคคลดังกล่าวต้องเก็บใบเสร็จไว้อย่างน้อย 90 วัน"
+          ]
+        },
+        {
+          "page": 3,
+          "source": "native",
+          "heading": "3. การส่งรายงาน",
+          "truth_lines": [
+            "3. การส่งรายงาน",
+            "รายงานการเดินทางต้องส่งภายใน 3 วันทำการหลังกลับถึงสำนักงาน",
+            "หน่วยงานนี้เก็บประวัติการอนุมัติไว้ 18 เดือน"
+          ]
+        }
+      ],
+      "source_path": "backend/evaluation/heterogeneous_v1/corpus/het-native-th.pdf",
+      "known_conflict_group": null,
+      "sha256": "a208daf176d835f7a2d39b3533eb4972b96eb0446ef5bf725b71fee788990f94",
+      "observed_source_pages": [
+        {
+          "page": 1,
+          "native_text_char_count": 168,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 2,
+          "native_text_char_count": 189,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 3,
+          "native_text_char_count": 153,
+          "image_count": 0,
+          "image_only": false
+        }
+      ],
+      "expected_pages": 3
+    },
+    {
+      "alias": "native_en",
+      "filename": "het-native-en.pdf",
+      "title": "Incident Response Handbook",
+      "lane": "controlled",
+      "profile": {
+        "text_source": [
+          "clean_native"
+        ],
+        "language": [
+          "en"
+        ],
+        "layout": [
+          "simple_single_column"
+        ],
+        "structure": [
+          "numbered_hierarchy"
+        ],
+        "content": [
+          "prose"
+        ],
+        "quality": [
+          "clean"
+        ],
+        "scale": [
+          "short"
+        ],
+        "notes": [
+          "native English text is embedded in every page"
+        ]
+      },
+      "pages": [
+        {
+          "page": 1,
+          "source": "native",
+          "heading": "1. Incident records",
+          "truth_lines": [
+            "1. Incident records",
+            "The retention period for incident records is 18 months.",
+            "A severity-one incident must be acknowledged within 30 minutes.",
+            "The incident owner must publish a review within 5 business days."
+          ]
+        },
+        {
+          "page": 2,
+          "source": "native",
+          "heading": "2. Escalation rules",
+          "truth_lines": [
+            "2. Escalation rules",
+            "An unresolved severity-one incident must be escalated after 2 hours.",
+            "The service owner remains accountable even when a vendor is involved.",
+            "The escalation record must include the incident identifier and UTC time."
+          ]
+        },
+        {
+          "page": 3,
+          "source": "native",
+          "heading": "3. Review checklist",
+          "truth_lines": [
+            "3. Review checklist",
+            "The review must state the customer impact and the corrective action owner.",
+            "A review is not complete until the action due date is recorded."
+          ]
+        }
+      ],
+      "source_path": "backend/evaluation/heterogeneous_v1/corpus/het-native-en.pdf",
+      "known_conflict_group": null,
+      "sha256": "9e39d8cab6838a711e65a98e2086ee697c8bfa8e7ea54ce351737fca8ea53fa2",
+      "observed_source_pages": [
+        {
+          "page": 1,
+          "native_text_char_count": 238,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 2,
+          "native_text_char_count": 265,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 3,
+          "native_text_char_count": 192,
+          "image_count": 0,
+          "image_only": false
+        }
+      ],
+      "expected_pages": 3
+    },
+    {
+      "alias": "mixed_language",
+      "filename": "het-mixed-language.pdf",
+      "title": "Project Atlas Delivery Brief",
+      "lane": "controlled",
+      "profile": {
+        "text_source": [
+          "clean_native"
+        ],
+        "language": [
+          "mixed"
+        ],
+        "layout": [
+          "simple_single_column"
+        ],
+        "structure": [
+          "flat_headings"
+        ],
+        "content": [
+          "mixed"
+        ],
+        "quality": [
+          "clean"
+        ],
+        "scale": [
+          "short"
+        ],
+        "notes": [
+          "Thai and English paragraphs share each page"
+        ]
+      },
+      "pages": [
+        {
+          "page": 1,
+          "source": "native",
+          "heading": "Project Atlas / โครงการ Atlas",
+          "truth_lines": [
+            "Project Atlas / โครงการ Atlas",
+            "สถานะโครงการ: Approved",
+            "The target delivery window is 14 calendar days.",
+            "ผู้ประสานงานหลักคือ Nida และ the backup owner is Ken."
+          ]
+        },
+        {
+          "page": 2,
+          "source": "native",
+          "heading": "Release checklist / รายการตรวจปล่อย",
+          "truth_lines": [
+            "Release checklist / รายการตรวจปล่อย",
+            "All critical tests must be green before release.",
+            "ต้องแจ้งผู้ใช้งานล่วงหน้าอย่างน้อย 2 วันทำการ",
+            "The release channel is #atlas-release."
+          ]
+        },
+        {
+          "page": 3,
+          "source": "native",
+          "heading": "Support handoff / การส่งต่องาน",
+          "truth_lines": [
+            "Support handoff / การส่งต่องาน",
+            "หน่วยงานนี้รับคำถามผ่าน Web Chat และ email.",
+            "The support response target is 4 business hours."
+          ]
+        }
+      ],
+      "source_path": "backend/evaluation/heterogeneous_v1/corpus/het-mixed-language.pdf",
+      "known_conflict_group": null,
+      "sha256": "23694ea12b830a88537fff3edf90257bb4d8139323d3acbab705aa54a0ac9387",
+      "observed_source_pages": [
+        {
+          "page": 1,
+          "native_text_char_count": 190,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 2,
+          "native_text_char_count": 205,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 3,
+          "native_text_char_count": 159,
+          "image_count": 0,
+          "image_only": false
+        }
+      ],
+      "expected_pages": 3
+    },
+    {
+      "alias": "scanned_th",
+      "filename": "het-scanned-th.pdf",
+      "title": "แบบฟอร์มการเก็บรักษาเอกสาร",
+      "lane": "controlled",
+      "profile": {
+        "text_source": [
+          "scanned"
+        ],
+        "language": [
+          "th"
+        ],
+        "layout": [
+          "simple_single_column"
+        ],
+        "structure": [
+          "repeated_ocr_headings"
+        ],
+        "content": [
+          "key_value_forms"
+        ],
+        "quality": [
+          "minor_ocr_noise"
+        ],
+        "scale": [
+          "short"
+        ],
+        "notes": [
+          "all pages are image-only PDFs; OCR is required"
+        ]
+      },
+      "pages": [
+        {
+          "page": 1,
+          "source": "scanned",
+          "heading": "แบบฟอร์มการเก็บรักษาเอกสาร",
+          "truth_lines": [
+            "แบบฟอร์มการเก็บรักษาเอกสาร",
+            "รหัสแบบฟอร์ม: TH-RET-17",
+            "ระยะเวลาเก็บรักษา: 24 เดือน",
+            "ผู้อนุมัติ: ฝ่ายกำกับดูแล"
+          ]
+        },
+        {
+          "page": 2,
+          "source": "scanned",
+          "heading": "เงื่อนไขการทำลาย",
+          "truth_lines": [
+            "เงื่อนไขการทำลาย",
+            "ต้องตรวจสอบคำขอค้างก่อนทำลายเอกสาร",
+            "การทำลายต้องมีพยาน 2 คน",
+            "วันที่ทบทวนรอบถัดไป: 2027-01-15"
+          ]
+        }
+      ],
+      "source_path": "backend/evaluation/heterogeneous_v1/corpus/het-scanned-th.pdf",
+      "known_conflict_group": null,
+      "sha256": "d0ce0e9907e75c9617784cc746e5d3889a76c70ac09c1ef2dfdbde328d2e11be",
+      "observed_source_pages": [
+        {
+          "page": 1,
+          "native_text_char_count": 0,
+          "image_count": 1,
+          "image_only": true
+        },
+        {
+          "page": 2,
+          "native_text_char_count": 0,
+          "image_count": 1,
+          "image_only": true
+        }
+      ],
+      "expected_pages": 2
+    },
+    {
+      "alias": "scanned_en",
+      "filename": "het-scanned-en.pdf",
+      "title": "Warehouse Safety Card",
+      "lane": "controlled",
+      "profile": {
+        "text_source": [
+          "scanned"
+        ],
+        "language": [
+          "en"
+        ],
+        "layout": [
+          "simple_single_column"
+        ],
+        "structure": [
+          "repeated_ocr_headings"
+        ],
+        "content": [
+          "key_value_forms"
+        ],
+        "quality": [
+          "minor_ocr_noise"
+        ],
+        "scale": [
+          "short"
+        ],
+        "notes": [
+          "all pages are image-only PDFs; OCR is required"
+        ]
+      },
+      "pages": [
+        {
+          "page": 1,
+          "source": "scanned",
+          "heading": "WAREHOUSE SAFETY CARD",
+          "truth_lines": [
+            "WAREHOUSE SAFETY CARD",
+            "Card ID: WH-204",
+            "The maximum lift weight is 25 kilograms.",
+            "Required inspection interval: every 7 days."
+          ]
+        },
+        {
+          "page": 2,
+          "source": "scanned",
+          "heading": "Emergency procedure",
+          "truth_lines": [
+            "Emergency procedure",
+            "Call the floor lead before moving an injured person.",
+            "The emergency assembly point is Gate B."
+          ]
+        }
+      ],
+      "source_path": "backend/evaluation/heterogeneous_v1/corpus/het-scanned-en.pdf",
+      "known_conflict_group": null,
+      "sha256": "fa6ffb4f15bbd18bf01d8e89a9f6d1067be60864f9691432641e71f630e20d31",
+      "observed_source_pages": [
+        {
+          "page": 1,
+          "native_text_char_count": 0,
+          "image_count": 1,
+          "image_only": true
+        },
+        {
+          "page": 2,
+          "native_text_char_count": 0,
+          "image_count": 1,
+          "image_only": true
+        }
+      ],
+      "expected_pages": 2
+    },
+    {
+      "alias": "mixed_native_scanned",
+      "filename": "het-mixed-native-scanned.pdf",
+      "title": "Operations Change Notice",
+      "lane": "controlled",
+      "profile": {
+        "text_source": [
+          "mixed_native_scanned"
+        ],
+        "language": [
+          "mixed"
+        ],
+        "layout": [
+          "simple_single_column"
+        ],
+        "structure": [
+          "numbered_hierarchy"
+        ],
+        "content": [
+          "mixed"
+        ],
+        "quality": [
+          "minor_ocr_noise"
+        ],
+        "scale": [
+          "short"
+        ],
+        "notes": [
+          "pages 1 and 3 are native; pages 2 and 4 are image-only"
+        ]
+      },
+      "pages": [
+        {
+          "page": 1,
+          "source": "native",
+          "heading": "1. Native page / หน้าข้อความ",
+          "truth_lines": [
+            "1. Native page / หน้าข้อความ",
+            "The change window starts at 22:00 UTC.",
+            "หน้าข้อความนี้ระบุผู้รับผิดชอบคือ Operations."
+          ]
+        },
+        {
+          "page": 2,
+          "source": "scanned",
+          "heading": "2. Scanned page / หน้าสแกน",
+          "truth_lines": [
+            "2. Scanned page / หน้าสแกน",
+            "กำหนดเวลาสำรองข้อมูลคือ 02:30 น.",
+            "The rollback owner is Mali."
+          ]
+        },
+        {
+          "page": 3,
+          "source": "native",
+          "heading": "3. Native approval",
+          "truth_lines": [
+            "3. Native approval",
+            "Approved by the change board on 2026-08-01.",
+            "ต้องแจ้งผลการเปลี่ยนแปลงภายใน 1 วันทำการ"
+          ]
+        },
+        {
+          "page": 4,
+          "source": "scanned",
+          "heading": "4. Scanned evidence",
+          "truth_lines": [
+            "4. Scanned evidence",
+            "หลักฐานการทดสอบต้องเก็บไว้ 12 เดือน",
+            "The evidence owner is Quality."
+          ]
+        }
+      ],
+      "source_path": "backend/evaluation/heterogeneous_v1/corpus/het-mixed-native-scanned.pdf",
+      "known_conflict_group": null,
+      "sha256": "6b366de64a47ad8c3035537e66028eb31b6c602ad8a2a481b7c6766951e6b82e",
+      "observed_source_pages": [
+        {
+          "page": 1,
+          "native_text_char_count": 145,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 2,
+          "native_text_char_count": 0,
+          "image_count": 1,
+          "image_only": true
+        },
+        {
+          "page": 3,
+          "native_text_char_count": 135,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 4,
+          "native_text_char_count": 0,
+          "image_count": 1,
+          "image_only": true
+        }
+      ],
+      "expected_pages": 4
+    },
+    {
+      "alias": "table_dominant",
+      "filename": "het-table-dominant.pdf",
+      "title": "Service Limit Matrix",
+      "lane": "controlled",
+      "profile": {
+        "text_source": [
+          "clean_native"
+        ],
+        "language": [
+          "en"
+        ],
+        "layout": [
+          "complex_layout"
+        ],
+        "structure": [
+          "flat_headings"
+        ],
+        "content": [
+          "tables"
+        ],
+        "quality": [
+          "clean"
+        ],
+        "scale": [
+          "short"
+        ],
+        "notes": [
+          "native table-dominant pages with row/column labels"
+        ]
+      },
+      "pages": [
+        {
+          "page": 1,
+          "source": "native",
+          "heading": "SERVICE LIMIT MATRIX",
+          "truth_lines": [
+            "SERVICE LIMIT MATRIX",
+            "Metric | Limit | Owner",
+            "Storage | 50 GB | Platform",
+            "Retention | 18 months | Compliance",
+            "Alert acknowledgement | 30 minutes | Operations"
+          ]
+        },
+        {
+          "page": 2,
+          "source": "native",
+          "heading": "REGIONAL SERVICE TABLE",
+          "truth_lines": [
+            "REGIONAL SERVICE TABLE",
+            "Region | Queue | Target",
+            "North | Atlas | 2 hours",
+            "Central | Beacon | 4 hours",
+            "South | Cedar | 6 hours"
+          ]
+        },
+        {
+          "page": 3,
+          "source": "native",
+          "heading": "CONTROL TABLE",
+          "truth_lines": [
+            "CONTROL TABLE",
+            "Control | Frequency | Evidence",
+            "Access review | Monthly | Review ticket",
+            "Backup test | Weekly | Restore log"
+          ]
+        },
+        {
+          "page": 4,
+          "source": "native",
+          "heading": "TABLE NOTES",
+          "truth_lines": [
+            "TABLE NOTES",
+            "A blank owner cell is a validation error.",
+            "Targets are measured in business hours unless the row says otherwise."
+          ]
+        }
+      ],
+      "source_path": "backend/evaluation/heterogeneous_v1/corpus/het-table-dominant.pdf",
+      "known_conflict_group": null,
+      "sha256": "7451c4dad3b2d0c4b152f4c5a1f4d3bd4a4d858b7af9e591da4b6fa859085f59",
+      "observed_source_pages": [
+        {
+          "page": 1,
+          "native_text_char_count": 144,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 2,
+          "native_text_char_count": 133,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 3,
+          "native_text_char_count": 135,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 4,
+          "native_text_char_count": 151,
+          "image_count": 0,
+          "image_only": false
+        }
+      ],
+      "expected_pages": 4
+    },
+    {
+      "alias": "form_records",
+      "filename": "het-form-records.pdf",
+      "title": "Case Intake Records",
+      "lane": "controlled",
+      "profile": {
+        "text_source": [
+          "clean_native"
+        ],
+        "language": [
+          "mixed"
+        ],
+        "layout": [
+          "complex_layout"
+        ],
+        "structure": [
+          "flat_headings"
+        ],
+        "content": [
+          "key_value_forms"
+        ],
+        "quality": [
+          "clean"
+        ],
+        "scale": [
+          "short"
+        ],
+        "notes": [
+          "repeated key-value record blocks"
+        ]
+      },
+      "pages": [
+        {
+          "page": 1,
+          "source": "native",
+          "heading": "CASE INTAKE RECORD A",
+          "truth_lines": [
+            "CASE INTAKE RECORD A",
+            "Record ID: CI-101",
+            "Customer: Siam North",
+            "Status: Approved",
+            "Effective date: 2026-07-01",
+            "Risk tier: Low"
+          ]
+        },
+        {
+          "page": 2,
+          "source": "native",
+          "heading": "CASE INTAKE RECORD B",
+          "truth_lines": [
+            "CASE INTAKE RECORD B",
+            "Record ID: CI-102",
+            "Customer: Blue Harbor",
+            "Status: Pending",
+            "Effective date: 2026-08-15",
+            "Risk tier: Medium"
+          ]
+        },
+        {
+          "page": 3,
+          "source": "native",
+          "heading": "CASE INTAKE RECORD C",
+          "truth_lines": [
+            "CASE INTAKE RECORD C",
+            "Record ID: CI-103",
+            "Customer: Green Valley",
+            "Status: Rejected",
+            "Effective date: 2026-06-20",
+            "Risk tier: High"
+          ]
+        }
+      ],
+      "source_path": "backend/evaluation/heterogeneous_v1/corpus/het-form-records.pdf",
+      "known_conflict_group": null,
+      "sha256": "9efae550bd24c6924bb3c3a3ae895e7e5271c631157be78429ab40071f663a6d",
+      "observed_source_pages": [
+        {
+          "page": 1,
+          "native_text_char_count": 145,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 2,
+          "native_text_char_count": 148,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 3,
+          "native_text_char_count": 148,
+          "image_count": 0,
+          "image_only": false
+        }
+      ],
+      "expected_pages": 3
+    },
+    {
+      "alias": "multicolumn",
+      "filename": "het-multicolumn.pdf",
+      "title": "Regional Control Bulletin",
+      "lane": "controlled",
+      "profile": {
+        "text_source": [
+          "clean_native"
+        ],
+        "language": [
+          "en"
+        ],
+        "layout": [
+          "multi_column"
+        ],
+        "structure": [
+          "flat_headings"
+        ],
+        "content": [
+          "prose"
+        ],
+        "quality": [
+          "clean"
+        ],
+        "scale": [
+          "short"
+        ],
+        "notes": [
+          "two independent native text columns on each page"
+        ]
+      },
+      "pages": [
+        {
+          "page": 1,
+          "source": "native",
+          "heading": "Regional Control Bulletin",
+          "truth_lines": [
+            "LEFT COLUMN: North region owner is Ava.",
+            "LEFT COLUMN: North review day is Tuesday.",
+            "RIGHT COLUMN: South region owner is Leo.",
+            "RIGHT COLUMN: South review day is Thursday."
+          ]
+        },
+        {
+          "page": 2,
+          "source": "native",
+          "heading": "Service Targets",
+          "truth_lines": [
+            "LEFT COLUMN: Beacon service target is 4 hours.",
+            "LEFT COLUMN: Beacon escalation channel is Pager.",
+            "RIGHT COLUMN: Cedar service target is 6 hours.",
+            "RIGHT COLUMN: Cedar escalation channel is Email."
+          ]
+        },
+        {
+          "page": 3,
+          "source": "native",
+          "heading": "Control Notes",
+          "truth_lines": [
+            "LEFT COLUMN: Every region records a weekly check.",
+            "RIGHT COLUMN: A missed check requires an exception note."
+          ]
+        }
+      ],
+      "source_path": "backend/evaluation/heterogeneous_v1/corpus/het-multicolumn.pdf",
+      "known_conflict_group": null,
+      "sha256": "cd846a77ba25bddc260c78c349ee0fc2a82b91b1d895a626b86eba87a910281c",
+      "observed_source_pages": [
+        {
+          "page": 1,
+          "native_text_char_count": 199,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 2,
+          "native_text_char_count": 224,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 3,
+          "native_text_char_count": 139,
+          "image_count": 0,
+          "image_only": false
+        }
+      ],
+      "expected_pages": 3
+    },
+    {
+      "alias": "long_hierarchy",
+      "filename": "het-long-hierarchy.pdf",
+      "title": "Long Governance Standard",
+      "lane": "controlled",
+      "profile": {
+        "text_source": [
+          "clean_native"
+        ],
+        "language": [
+          "mixed"
+        ],
+        "layout": [
+          "repeated_headers_footers"
+        ],
+        "structure": [
+          "nested_hierarchy"
+        ],
+        "content": [
+          "prose"
+        ],
+        "quality": [
+          "clean"
+        ],
+        "scale": [
+          "long_document"
+        ],
+        "notes": [
+          "20-page hierarchical document; one numbered section per page"
+        ]
+      },
+      "pages": [
+        {
+          "page": 1,
+          "source": "native",
+          "heading": "1. Governance section 1",
+          "truth_lines": [
+            "1. Governance section 1",
+            "1.1 Control objective",
+            "Control 01: evidence must be retained for 7 months.",
+            "ผู้รับผิดชอบหมวด 1 ต้องทบทวนผลทุก 1 วันทำการ",
+            "1.2 Boundary note",
+            "This section ends before the next numbered heading."
+          ]
+        },
+        {
+          "page": 2,
+          "source": "native",
+          "heading": "2. Governance section 2",
+          "truth_lines": [
+            "2. Governance section 2",
+            "2.1 Control objective",
+            "Control 02: evidence must be retained for 8 months.",
+            "ผู้รับผิดชอบหมวด 2 ต้องทบทวนผลทุก 2 วันทำการ",
+            "2.2 Boundary note",
+            "This section ends before the next numbered heading."
+          ]
+        },
+        {
+          "page": 3,
+          "source": "native",
+          "heading": "3. Governance section 3",
+          "truth_lines": [
+            "3. Governance section 3",
+            "3.1 Control objective",
+            "Control 03: evidence must be retained for 9 months.",
+            "ผู้รับผิดชอบหมวด 3 ต้องทบทวนผลทุก 3 วันทำการ",
+            "3.2 Boundary note",
+            "This section ends before the next numbered heading."
+          ]
+        },
+        {
+          "page": 4,
+          "source": "native",
+          "heading": "4. Governance section 4",
+          "truth_lines": [
+            "4. Governance section 4",
+            "4.1 Control objective",
+            "Control 04: evidence must be retained for 10 months.",
+            "ผู้รับผิดชอบหมวด 4 ต้องทบทวนผลทุก 4 วันทำการ",
+            "4.2 Boundary note",
+            "This section ends before the next numbered heading."
+          ]
+        },
+        {
+          "page": 5,
+          "source": "native",
+          "heading": "5. Governance section 5",
+          "truth_lines": [
+            "5. Governance section 5",
+            "5.1 Control objective",
+            "Control 05: evidence must be retained for 11 months.",
+            "ผู้รับผิดชอบหมวด 5 ต้องทบทวนผลทุก 5 วันทำการ",
+            "5.2 Boundary note",
+            "This section ends before the next numbered heading."
+          ]
+        },
+        {
+          "page": 6,
+          "source": "native",
+          "heading": "6. Governance section 6",
+          "truth_lines": [
+            "6. Governance section 6",
+            "6.1 Control objective",
+            "Control 06: evidence must be retained for 12 months.",
+            "ผู้รับผิดชอบหมวด 6 ต้องทบทวนผลทุก 6 วันทำการ",
+            "6.2 Boundary note",
+            "This section ends before the next numbered heading."
+          ]
+        },
+        {
+          "page": 7,
+          "source": "native",
+          "heading": "7. Governance section 7",
+          "truth_lines": [
+            "7. Governance section 7",
+            "7.1 Control objective",
+            "Control 07: evidence must be retained for 13 months.",
+            "ผู้รับผิดชอบหมวด 7 ต้องทบทวนผลทุก 7 วันทำการ",
+            "7.2 Boundary note",
+            "This section ends before the next numbered heading."
+          ]
+        },
+        {
+          "page": 8,
+          "source": "native",
+          "heading": "8. Governance section 8",
+          "truth_lines": [
+            "8. Governance section 8",
+            "8.1 Control objective",
+            "Control 08: evidence must be retained for 14 months.",
+            "ผู้รับผิดชอบหมวด 8 ต้องทบทวนผลทุก 8 วันทำการ",
+            "8.2 Boundary note",
+            "This section ends before the next numbered heading."
+          ]
+        },
+        {
+          "page": 9,
+          "source": "native",
+          "heading": "9. Governance section 9",
+          "truth_lines": [
+            "9. Governance section 9",
+            "9.1 Control objective",
+            "Control 09: evidence must be retained for 15 months.",
+            "ผู้รับผิดชอบหมวด 9 ต้องทบทวนผลทุก 9 วันทำการ",
+            "9.2 Boundary note",
+            "This section ends before the next numbered heading."
+          ]
+        },
+        {
+          "page": 10,
+          "source": "native",
+          "heading": "10. Governance section 10",
+          "truth_lines": [
+            "10. Governance section 10",
+            "10.1 Control objective",
+            "Control 10: evidence must be retained for 16 months.",
+            "ผู้รับผิดชอบหมวด 10 ต้องทบทวนผลทุก 10 วันทำการ",
+            "10.2 Boundary note",
+            "This section ends before the next numbered heading."
+          ]
+        },
+        {
+          "page": 11,
+          "source": "native",
+          "heading": "11. Governance section 11",
+          "truth_lines": [
+            "11. Governance section 11",
+            "11.1 Control objective",
+            "Control 11: evidence must be retained for 17 months.",
+            "ผู้รับผิดชอบหมวด 11 ต้องทบทวนผลทุก 11 วันทำการ",
+            "11.2 Boundary note",
+            "This section ends before the next numbered heading."
+          ]
+        },
+        {
+          "page": 12,
+          "source": "native",
+          "heading": "12. Governance section 12",
+          "truth_lines": [
+            "12. Governance section 12",
+            "12.1 Control objective",
+            "Control 12: evidence must be retained for 18 months.",
+            "ผู้รับผิดชอบหมวด 12 ต้องทบทวนผลทุก 12 วันทำการ",
+            "12.2 Boundary note",
+            "This section ends before the next numbered heading."
+          ]
+        },
+        {
+          "page": 13,
+          "source": "native",
+          "heading": "13. Governance section 13",
+          "truth_lines": [
+            "13. Governance section 13",
+            "13.1 Control objective",
+            "Control 13: evidence must be retained for 19 months.",
+            "ผู้รับผิดชอบหมวด 13 ต้องทบทวนผลทุก 13 วันทำการ",
+            "13.2 Boundary note",
+            "This section ends before the next numbered heading."
+          ]
+        },
+        {
+          "page": 14,
+          "source": "native",
+          "heading": "14. Governance section 14",
+          "truth_lines": [
+            "14. Governance section 14",
+            "14.1 Control objective",
+            "Control 14: evidence must be retained for 20 months.",
+            "ผู้รับผิดชอบหมวด 14 ต้องทบทวนผลทุก 14 วันทำการ",
+            "14.2 Boundary note",
+            "This section ends before the next numbered heading."
+          ]
+        },
+        {
+          "page": 15,
+          "source": "native",
+          "heading": "15. Governance section 15",
+          "truth_lines": [
+            "15. Governance section 15",
+            "15.1 Control objective",
+            "Control 15: evidence must be retained for 21 months.",
+            "ผู้รับผิดชอบหมวด 15 ต้องทบทวนผลทุก 15 วันทำการ",
+            "15.2 Boundary note",
+            "This section ends before the next numbered heading."
+          ]
+        },
+        {
+          "page": 16,
+          "source": "native",
+          "heading": "16. Governance section 16",
+          "truth_lines": [
+            "16. Governance section 16",
+            "16.1 Control objective",
+            "Control 16: evidence must be retained for 22 months.",
+            "ผู้รับผิดชอบหมวด 16 ต้องทบทวนผลทุก 16 วันทำการ",
+            "16.2 Boundary note",
+            "This section ends before the next numbered heading."
+          ]
+        },
+        {
+          "page": 17,
+          "source": "native",
+          "heading": "17. Governance section 17",
+          "truth_lines": [
+            "17. Governance section 17",
+            "17.1 Control objective",
+            "Control 17: evidence must be retained for 23 months.",
+            "ผู้รับผิดชอบหมวด 17 ต้องทบทวนผลทุก 17 วันทำการ",
+            "17.2 Boundary note",
+            "This section ends before the next numbered heading."
+          ]
+        },
+        {
+          "page": 18,
+          "source": "native",
+          "heading": "18. Governance section 18",
+          "truth_lines": [
+            "18. Governance section 18",
+            "18.1 Control objective",
+            "Control 18: evidence must be retained for 24 months.",
+            "ผู้รับผิดชอบหมวด 18 ต้องทบทวนผลทุก 18 วันทำการ",
+            "18.2 Boundary note",
+            "This section ends before the next numbered heading."
+          ]
+        },
+        {
+          "page": 19,
+          "source": "native",
+          "heading": "19. Governance section 19",
+          "truth_lines": [
+            "19. Governance section 19",
+            "19.1 Control objective",
+            "Control 19: evidence must be retained for 25 months.",
+            "ผู้รับผิดชอบหมวด 19 ต้องทบทวนผลทุก 19 วันทำการ",
+            "19.2 Boundary note",
+            "This section ends before the next numbered heading."
+          ]
+        },
+        {
+          "page": 20,
+          "source": "native",
+          "heading": "20. Governance section 20",
+          "truth_lines": [
+            "20. Governance section 20",
+            "20.1 Control objective",
+            "Control 20: evidence must be retained for 26 months.",
+            "ผู้รับผิดชอบหมวด 20 ต้องทบทวนผลทุก 20 วันทำการ",
+            "20.2 Boundary note",
+            "This section ends before the next numbered heading."
+          ]
+        }
+      ],
+      "source_path": "backend/evaluation/heterogeneous_v1/corpus/het-long-hierarchy.pdf",
+      "known_conflict_group": null,
+      "sha256": "7960cc98fbf5d047c1960b7f4a09737da635bc47c54493f27b2bbcf1096f48e4",
+      "observed_source_pages": [
+        {
+          "page": 1,
+          "native_text_char_count": 244,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 2,
+          "native_text_char_count": 244,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 3,
+          "native_text_char_count": 244,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 4,
+          "native_text_char_count": 245,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 5,
+          "native_text_char_count": 245,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 6,
+          "native_text_char_count": 245,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 7,
+          "native_text_char_count": 245,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 8,
+          "native_text_char_count": 245,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 9,
+          "native_text_char_count": 245,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 10,
+          "native_text_char_count": 252,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 11,
+          "native_text_char_count": 252,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 12,
+          "native_text_char_count": 252,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 13,
+          "native_text_char_count": 252,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 14,
+          "native_text_char_count": 252,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 15,
+          "native_text_char_count": 252,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 16,
+          "native_text_char_count": 252,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 17,
+          "native_text_char_count": 252,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 18,
+          "native_text_char_count": 252,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 19,
+          "native_text_char_count": 252,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 20,
+          "native_text_char_count": 252,
+          "image_count": 0,
+          "image_only": false
+        }
+      ],
+      "expected_pages": 20
+    },
+    {
+      "alias": "degraded",
+      "filename": "het-degraded.pdf",
+      "title": "Degraded Operations Memo",
+      "lane": "controlled",
+      "profile": {
+        "text_source": [
+          "degraded_native"
+        ],
+        "language": [
+          "en"
+        ],
+        "layout": [
+          "simple_single_column"
+        ],
+        "structure": [
+          "malformed_headings"
+        ],
+        "content": [
+          "prose"
+        ],
+        "quality": [
+          "moderate_degradation"
+        ],
+        "scale": [
+          "short"
+        ],
+        "notes": [
+          "page 1 is clean native; pages 2-3 are degraded raster pages"
+        ]
+      },
+      "pages": [
+        {
+          "page": 1,
+          "source": "native",
+          "heading": "OPERATIONS MEMO",
+          "truth_lines": [
+            "OPERATIONS MEMO",
+            "The on-call rotation begins at 08:00 UTC.",
+            "The duty manager is the source-quality owner."
+          ]
+        },
+        {
+          "page": 2,
+          "source": "degraded_scanned",
+          "heading": "UNRELATED CAFETERIA NOTE",
+          "truth_lines": [
+            "UNRELATED CAFETERIA NOTE",
+            "The cafeteria closes at 19:00.",
+            "The menu is updated every Friday."
+          ]
+        },
+        {
+          "page": 3,
+          "source": "degraded_scanned",
+          "heading": "BACKUP NOTE",
+          "truth_lines": [
+            "BACKUP NOTE",
+            "The backup retention window is 12 hours.",
+            "The restore drill is scheduled for 2026-09-12."
+          ]
+        }
+      ],
+      "source_path": "backend/evaluation/heterogeneous_v1/corpus/het-degraded.pdf",
+      "known_conflict_group": null,
+      "sha256": "0c0e32fdc77b7e0cb1ddd3f03dc21f6fed6bd7e673da6e3cafa2995a5252e6df",
+      "observed_source_pages": [
+        {
+          "page": 1,
+          "native_text_char_count": 135,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 2,
+          "native_text_char_count": 0,
+          "image_count": 1,
+          "image_only": true
+        },
+        {
+          "page": 3,
+          "native_text_char_count": 0,
+          "image_count": 1,
+          "image_only": true
+        }
+      ],
+      "expected_pages": 3
+    },
+    {
+      "alias": "records",
+      "filename": "het-structured-records.pdf",
+      "title": "Quarterly Staff Register",
+      "lane": "controlled",
+      "profile": {
+        "text_source": [
+          "clean_native"
+        ],
+        "language": [
+          "th"
+        ],
+        "layout": [
+          "complex_layout"
+        ],
+        "structure": [
+          "numbered_hierarchy"
+        ],
+        "content": [
+          "key_value_forms"
+        ],
+        "quality": [
+          "clean"
+        ],
+        "scale": [
+          "short"
+        ],
+        "notes": [
+          "structured records with stable identifiers and numeric fields"
+        ]
+      },
+      "pages": [
+        {
+          "page": 1,
+          "source": "native",
+          "heading": "ทะเบียนบุคลากร ไตรมาส 3",
+          "truth_lines": [
+            "ทะเบียนบุคลากร ไตรมาส 3",
+            "Record ID: R-101 | Name: Narin | Region: North | Status: Active | Quota: 72",
+            "Record ID: R-102 | Name: Mali | Region: Central | Status: Active | Quota: 64",
+            "Record ID: R-103 | Name: Somchai | Region: South | Status: Leave | Quota: 48"
+          ]
+        },
+        {
+          "page": 2,
+          "source": "native",
+          "heading": "รายการตรวจสอบบุคลากร",
+          "truth_lines": [
+            "รายการตรวจสอบบุคลากร",
+            "Record ID: R-104 | Name: Aran | Region: North | Status: Pending | Quota: 55",
+            "Record ID: R-105 | Name: Ploy | Region: Central | Status: Active | Quota: 81",
+            "Record ID: R-106 | Name: Ken | Region: South | Status: Active | Quota: 69"
+          ]
+        },
+        {
+          "page": 3,
+          "source": "native",
+          "heading": "สรุปโควตา",
+          "truth_lines": [
+            "สรุปโควตา",
+            "North total quota: 127",
+            "Central total quota: 145",
+            "South total quota: 117"
+          ]
+        },
+        {
+          "page": 4,
+          "source": "native",
+          "heading": "เงื่อนไขข้อมูล",
+          "truth_lines": [
+            "เงื่อนไขข้อมูล",
+            "Record IDs are immutable within this register.",
+            "Status values are Active, Leave, or Pending."
+          ]
+        }
+      ],
+      "source_path": "backend/evaluation/heterogeneous_v1/corpus/het-structured-records.pdf",
+      "known_conflict_group": null,
+      "sha256": "d850b415a044e9cb075894e0b41a769d7f357c5c6675e4262711993b15e831f6",
+      "observed_source_pages": [
+        {
+          "page": 1,
+          "native_text_char_count": 285,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 2,
+          "native_text_char_count": 279,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 3,
+          "native_text_char_count": 112,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 4,
+          "native_text_char_count": 138,
+          "image_count": 0,
+          "image_only": false
+        }
+      ],
+      "expected_pages": 4
+    },
+    {
+      "alias": "conflict_old",
+      "filename": "het-policy-archive-2025.pdf",
+      "title": "Archive Policy Revision 2025",
+      "lane": "controlled",
+      "profile": {
+        "text_source": [
+          "clean_native"
+        ],
+        "language": [
+          "en"
+        ],
+        "layout": [
+          "simple_single_column"
+        ],
+        "structure": [
+          "numbered_hierarchy"
+        ],
+        "content": [
+          "prose"
+        ],
+        "quality": [
+          "clean"
+        ],
+        "scale": [
+          "short"
+        ],
+        "notes": [
+          "near-duplicate superseded policy"
+        ]
+      },
+      "pages": [
+        {
+          "page": 1,
+          "source": "native",
+          "heading": "ARCHIVE POLICY REVISION 2025",
+          "truth_lines": [
+            "ARCHIVE POLICY REVISION 2025",
+            "Policy ID: POL-ARCH-2025",
+            "Effective date: 2025-01-01",
+            "The archival period is 24 months.",
+            "This revision is superseded by the 2026 policy when dates conflict."
+          ]
+        },
+        {
+          "page": 2,
+          "source": "native",
+          "heading": "Historical note",
+          "truth_lines": [
+            "Historical note",
+            "The 2025 policy applies only to records created before 2026-01-01."
+          ]
+        }
+      ],
+      "source_path": "backend/evaluation/heterogeneous_v1/corpus/het-policy-archive-2025.pdf",
+      "known_conflict_group": "archive_policy",
+      "sha256": "ce2f70670f461c102c9744fbdfd46aa54db03415ae18d231a3cdd2607e9a48f5",
+      "observed_source_pages": [
+        {
+          "page": 1,
+          "native_text_char_count": 218,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 2,
+          "native_text_char_count": 118,
+          "image_count": 0,
+          "image_only": false
+        }
+      ],
+      "expected_pages": 2
+    },
+    {
+      "alias": "conflict_current",
+      "filename": "het-policy-archive-2026.pdf",
+      "title": "Archive Policy Revision 2026",
+      "lane": "controlled",
+      "profile": {
+        "text_source": [
+          "clean_native"
+        ],
+        "language": [
+          "en"
+        ],
+        "layout": [
+          "simple_single_column"
+        ],
+        "structure": [
+          "numbered_hierarchy"
+        ],
+        "content": [
+          "prose"
+        ],
+        "quality": [
+          "clean"
+        ],
+        "scale": [
+          "short"
+        ],
+        "notes": [
+          "near-duplicate current policy"
+        ]
+      },
+      "pages": [
+        {
+          "page": 1,
+          "source": "native",
+          "heading": "ARCHIVE POLICY REVISION 2026",
+          "truth_lines": [
+            "ARCHIVE POLICY REVISION 2026",
+            "Policy ID: POL-ARCH-2026",
+            "Effective date: 2026-01-01",
+            "The archival period is 36 months.",
+            "This revision has priority for records created on or after 2026-01-01."
+          ]
+        },
+        {
+          "page": 2,
+          "source": "native",
+          "heading": "Current exception",
+          "truth_lines": [
+            "Current exception",
+            "Legal hold overrides the standard archival period."
+          ]
+        }
+      ],
+      "source_path": "backend/evaluation/heterogeneous_v1/corpus/het-policy-archive-2026.pdf",
+      "known_conflict_group": "archive_policy",
+      "sha256": "15552e63631ac6900dfdef72fa9705af7f80d08529b4d119b7ae5e7e020bbe6b",
+      "observed_source_pages": [
+        {
+          "page": 1,
+          "native_text_char_count": 221,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 2,
+          "native_text_char_count": 104,
+          "image_count": 0,
+          "image_only": false
+        }
+      ],
+      "expected_pages": 2
+    },
+    {
+      "alias": "real_employee",
+      "filename": "employee-policy-th.pdf",
+      "title": "Existing local quality-v1 employee policy",
+      "lane": "real_existing_local",
+      "profile": {
+        "text_source": [
+          "clean_native"
+        ],
+        "language": [
+          "th"
+        ],
+        "layout": [
+          "simple_single_column"
+        ],
+        "structure": [
+          "flat_headings"
+        ],
+        "content": [
+          "prose"
+        ],
+        "quality": [
+          "clean"
+        ],
+        "scale": [
+          "short"
+        ],
+        "notes": [
+          "existing local validated corpus document"
+        ]
+      },
+      "pages": [],
+      "source_path": "backend/evaluation/quality_v1/corpus/employee-policy-th.pdf",
+      "known_conflict_group": null,
+      "sha256": "4797d38343d6edb05fde64ac1b5a453ace867ae7cf3a0fba88e2bb936d990f63",
+      "expected_pages": null,
+      "observed_source_pages": [
+        {
+          "page": 1,
+          "native_text_char_count": 221,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 2,
+          "native_text_char_count": 138,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 3,
+          "native_text_char_count": 105,
+          "image_count": 0,
+          "image_only": false
+        }
+      ]
+    },
+    {
+      "alias": "real_finance",
+      "filename": "finance-policy-th.pdf",
+      "title": "Existing local quality-v1 finance policy",
+      "lane": "real_existing_local",
+      "profile": {
+        "text_source": [
+          "scanned"
+        ],
+        "language": [
+          "th"
+        ],
+        "layout": [
+          "simple_single_column"
+        ],
+        "structure": [
+          "repeated_ocr_headings"
+        ],
+        "content": [
+          "prose"
+        ],
+        "quality": [
+          "minor_ocr_noise"
+        ],
+        "scale": [
+          "short"
+        ],
+        "notes": [
+          "existing local validated corpus document"
+        ]
+      },
+      "pages": [],
+      "source_path": "backend/evaluation/quality_v1/corpus/finance-policy-th.pdf",
+      "known_conflict_group": null,
+      "sha256": "b265b7f8fb8ecb32b437d23790150b3f056e881ab0cc4e6d2a895b3aaac52de1",
+      "expected_pages": null,
+      "observed_source_pages": [
+        {
+          "page": 1,
+          "native_text_char_count": 0,
+          "image_count": 1,
+          "image_only": true
+        },
+        {
+          "page": 2,
+          "native_text_char_count": 0,
+          "image_count": 1,
+          "image_only": true
+        },
+        {
+          "page": 3,
+          "native_text_char_count": 0,
+          "image_count": 1,
+          "image_only": true
+        }
+      ]
+    },
+    {
+      "alias": "real_security",
+      "filename": "security-engineering-policy-th.pdf",
+      "title": "Existing local quality-v1 security policy",
+      "lane": "real_existing_local",
+      "profile": {
+        "text_source": [
+          "clean_native"
+        ],
+        "language": [
+          "th"
+        ],
+        "layout": [
+          "simple_single_column"
+        ],
+        "structure": [
+          "flat_headings"
+        ],
+        "content": [
+          "prose"
+        ],
+        "quality": [
+          "clean"
+        ],
+        "scale": [
+          "short"
+        ],
+        "notes": [
+          "existing local validated corpus document"
+        ]
+      },
+      "pages": [],
+      "source_path": "backend/evaluation/quality_v1/corpus/security-engineering-policy-th.pdf",
+      "known_conflict_group": null,
+      "sha256": "1c1ef7d42af246c40415b3ce04108618ddfd9ef0968ccb7b141ff5aa48e187ed",
+      "expected_pages": null,
+      "observed_source_pages": [
+        {
+          "page": 1,
+          "native_text_char_count": 136,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 2,
+          "native_text_char_count": 199,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 3,
+          "native_text_char_count": 173,
+          "image_count": 0,
+          "image_only": false
+        }
+      ]
+    },
+    {
+      "alias": "real_product",
+      "filename": "sundae-product-guide-th.pdf",
+      "title": "Existing local quality-v1 product guide",
+      "lane": "real_existing_local",
+      "profile": {
+        "text_source": [
+          "mixed_native_scanned"
+        ],
+        "language": [
+          "mixed"
+        ],
+        "layout": [
+          "simple_single_column"
+        ],
+        "structure": [
+          "flat_headings"
+        ],
+        "content": [
+          "mixed"
+        ],
+        "quality": [
+          "minor_ocr_noise"
+        ],
+        "scale": [
+          "short"
+        ],
+        "notes": [
+          "existing local validated corpus document"
+        ]
+      },
+      "pages": [],
+      "source_path": "backend/evaluation/quality_v1/corpus/sundae-product-guide-th.pdf",
+      "known_conflict_group": null,
+      "sha256": "b09ec7ff619c2307eef7aeaa155ffa1388acca93b9755325f673bb5aecbbaf85",
+      "expected_pages": null,
+      "observed_source_pages": [
+        {
+          "page": 1,
+          "native_text_char_count": 351,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 2,
+          "native_text_char_count": 0,
+          "image_count": 1,
+          "image_only": true
+        },
+        {
+          "page": 3,
+          "native_text_char_count": 221,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 4,
+          "native_text_char_count": 0,
+          "image_count": 1,
+          "image_only": true
+        }
+      ]
+    }
+  ],
+  "cases": [
+    {
+      "id": "HET-FACT-001",
+      "question": "วงเงินอาหารกลางวันต่อวันตามนโยบายการเดินทางคือเท่าไร?",
+      "family": "direct_fact",
+      "aliases": [
+        "native_th"
+      ],
+      "anchor_page": 1,
+      "language": "th",
+      "answer_shape": "single_fact",
+      "expected_facts": [
+        "450 บาทต่อวัน"
+      ],
+      "expected_evidence": [
+        {
+          "document_alias": "native_th",
+          "pages": [
+            1
+          ],
+          "text_fragments": [
+            "วงเงินอาหารกลางวัน 450 บาทต่อวัน"
+          ]
+        }
+      ],
+      "expected_answer": null,
+      "expected_abstention": false,
+      "operation": "FACT_QA",
+      "structural": null,
+      "adversarial": false,
+      "tags": [],
+      "source_quality": null
+    },
+    {
+      "id": "HET-FACT-002",
+      "question": "กรณีฉุกเฉินต้องแจ้งหัวหน้าภายในกี่ชั่วโมง?",
+      "family": "direct_fact",
+      "aliases": [
+        "native_th"
+      ],
+      "anchor_page": 2,
+      "language": "th",
+      "answer_shape": "single_fact",
+      "expected_facts": [
+        "24 ชั่วโมง"
+      ],
+      "expected_evidence": [
+        {
+          "document_alias": "native_th",
+          "pages": [
+            2
+          ],
+          "text_fragments": [
+            "กรณีฉุกเฉินให้แจ้งหัวหน้าภายใน 24 ชั่วโมง"
+          ]
+        }
+      ],
+      "expected_answer": null,
+      "expected_abstention": false,
+      "operation": "FACT_QA",
+      "structural": null,
+      "adversarial": false,
+      "tags": [],
+      "source_quality": null
+    },
+    {
+      "id": "HET-FACT-003",
+      "question": "How long are incident records retained?",
+      "family": "direct_fact",
+      "aliases": [
+        "native_en"
+      ],
+      "anchor_page": 1,
+      "language": "en",
+      "answer_shape": "single_fact",
+      "expected_facts": [
+        "18 months"
+      ],
+      "expected_evidence": [
+        {
+          "document_alias": "native_en",
+          "pages": [
+            1
+          ],
+          "text_fragments": [
+            "The retention period for incident records is 18 months."
+          ]
+        }
+      ],
+      "expected_answer": null,
+      "expected_abstention": false,
+      "operation": "FACT_QA",
+      "structural": null,
+      "adversarial": false,
+      "tags": [],
+      "source_quality": null
+    },
+    {
+      "id": "HET-FACT-004",
+      "question": "Within what time must a severity-one incident be acknowledged?",
+      "family": "direct_fact",
+      "aliases": [
+        "native_en"
+      ],
+      "anchor_page": 1,
+      "language": "en",
+      "answer_shape": "single_fact",
+      "expected_facts": [
+        "30 minutes"
+      ],
+      "expected_evidence": [
+        {
+          "document_alias": "native_en",
+          "pages": [
+            1
+          ],
+          "text_fragments": [
+            "A severity-one incident must be acknowledged within 30 minutes."
+          ]
+        }
+      ],
+      "expected_answer": null,
+      "expected_abstention": false,
+      "operation": "FACT_QA",
+      "structural": null,
+      "adversarial": false,
+      "tags": [],
+      "source_quality": null
+    },
+    {
+      "id": "HET-FACT-005",
+      "question": "What is the Project Atlas delivery window, and what is its Thai status?",
+      "family": "direct_fact",
+      "aliases": [
+        "mixed_language"
+      ],
+      "anchor_page": 1,
+      "language": "mixed",
+      "answer_shape": "fact_pair",
+      "expected_facts": [
+        "14 calendar days",
+        "Approved"
+      ],
+      "expected_evidence": [
+        {
+          "document_alias": "mixed_language",
+          "pages": [
+            1
+          ],
+          "text_fragments": [
+            "สถานะโครงการ: Approved"
+          ]
+        },
+        {
+          "document_alias": "mixed_language",
+          "pages": [
+            1
+          ],
+          "text_fragments": [
+            "The target delivery window is 14 calendar days."
+          ]
+        }
+      ],
+      "expected_answer": null,
+      "expected_abstention": false,
+      "operation": "FACT_QA",
+      "structural": null,
+      "adversarial": false,
+      "tags": [],
+      "source_quality": null
+    },
+    {
+      "id": "HET-FACT-006",
+      "question": "ระยะเวลาเก็บรักษาในแบบฟอร์ม TH-RET-17 คือกี่เดือน?",
+      "family": "direct_fact",
+      "aliases": [
+        "scanned_th"
+      ],
+      "anchor_page": 1,
+      "language": "th",
+      "answer_shape": "single_fact",
+      "expected_facts": [
+        "24 เดือน"
+      ],
+      "expected_evidence": [
+        {
+          "document_alias": "scanned_th",
+          "pages": [
+            1
+          ],
+          "text_fragments": [
+            "ระยะเวลาเก็บรักษา: 24 เดือน"
+          ]
+        }
+      ],
+      "expected_answer": null,
+      "expected_abstention": false,
+      "operation": "FACT_QA",
+      "structural": null,
+      "adversarial": false,
+      "tags": [],
+      "source_quality": "ocr"
+    },
+    {
+      "id": "HET-FACT-007",
+      "question": "What is the maximum lift weight on card WH-204?",
+      "family": "direct_fact",
+      "aliases": [
+        "scanned_en"
+      ],
+      "anchor_page": 1,
+      "language": "en",
+      "answer_shape": "single_fact",
+      "expected_facts": [
+        "25 kilograms"
+      ],
+      "expected_evidence": [
+        {
+          "document_alias": "scanned_en",
+          "pages": [
+            1
+          ],
+          "text_fragments": [
+            "The maximum lift weight is 25 kilograms."
+          ]
+        }
+      ],
+      "expected_answer": null,
+      "expected_abstention": false,
+      "operation": "FACT_QA",
+      "structural": null,
+      "adversarial": false,
+      "tags": [],
+      "source_quality": "ocr"
+    },
+    {
+      "id": "HET-FACT-008",
+      "question": "What time does the native operations change window start?",
+      "family": "direct_fact",
+      "aliases": [
+        "mixed_native_scanned"
+      ],
+      "anchor_page": 1,
+      "language": "en",
+      "answer_shape": "single_fact",
+      "expected_facts": [
+        "22:00 UTC"
+      ],
+      "expected_evidence": [
+        {
+          "document_alias": "mixed_native_scanned",
+          "pages": [
+            1
+          ],
+          "text_fragments": [
+            "The change window starts at 22:00 UTC."
+          ]
+        }
+      ],
+      "expected_answer": null,
+      "expected_abstention": false,
+      "operation": "FACT_QA",
+      "structural": null,
+      "adversarial": false,
+      "tags": [],
+      "source_quality": null
+    },
+    {
+      "id": "HET-FACT-009",
+      "question": "เวลาสำรองข้อมูลในหน้าสแกนของประกาศการเปลี่ยนแปลงคือกี่โมง?",
+      "family": "direct_fact",
+      "aliases": [
+        "mixed_native_scanned"
+      ],
+      "anchor_page": 2,
+      "language": "th",
+      "answer_shape": "single_fact",
+      "expected_facts": [
+        "02:30 น."
+      ],
+      "expected_evidence": [
+        {
+          "document_alias": "mixed_native_scanned",
+          "pages": [
+            2
+          ],
+          "text_fragments": [
+            "กำหนดเวลาสำรองข้อมูลคือ 02:30 น."
+          ]
+        }
+      ],
+      "expected_answer": null,
+      "expected_abstention": false,
+      "operation": "FACT_QA",
+      "structural": null,
+      "adversarial": false,
+      "tags": [],
+      "source_quality": "ocr"
+    },
+    {
+      "id": "HET-FACT-010",
+      "question": "What is the storage limit in the service limit table?",
+      "family": "direct_fact",
+      "aliases": [
+        "table_dominant"
+      ],
+      "anchor_page": 1,
+      "language": "en",
+      "answer_shape": "single_fact",
+      "expected_facts": [
+        "50 GB"
+      ],
+      "expected_evidence": [
+        {
+          "document_alias": "table_dominant",
+          "pages": [
+            1
+          ],
+          "text_fragments": [
+            "Storage | 50 GB | Platform"
+          ]
+        }
+      ],
+      "expected_answer": null,
+      "expected_abstention": false,
+      "operation": "FACT_QA",
+      "structural": null,
+      "adversarial": false,
+      "tags": [],
+      "source_quality": null
+    },
+    {
+      "id": "HET-FACT-011",
+      "question": "What is the status of record CI-102?",
+      "family": "direct_fact",
+      "aliases": [
+        "form_records"
+      ],
+      "anchor_page": 2,
+      "language": "mixed",
+      "answer_shape": "record_field",
+      "expected_facts": [
+        "CI-102",
+        "Pending"
+      ],
+      "expected_evidence": [
+        {
+          "document_alias": "form_records",
+          "pages": [
+            2
+          ],
+          "text_fragments": [
+            "Record ID: CI-102"
+          ]
+        },
+        {
+          "document_alias": "form_records",
+          "pages": [
+            2
+          ],
+          "text_fragments": [
+            "Status: Pending"
+          ]
+        }
+      ],
+      "expected_answer": null,
+      "expected_abstention": false,
+      "operation": "FACT_QA",
+      "structural": null,
+      "adversarial": false,
+      "tags": [],
+      "source_quality": null
+    },
+    {
+      "id": "HET-FACT-012",
+      "question": "What is the retention requirement for control 17 in the long standard?",
+      "family": "direct_fact",
+      "aliases": [
+        "long_hierarchy"
+      ],
+      "anchor_page": 17,
+      "language": "mixed",
+      "answer_shape": "single_fact",
+      "expected_facts": [
+        "23 months"
+      ],
+      "expected_evidence": [
+        {
+          "document_alias": "long_hierarchy",
+          "pages": [
+            17
+          ],
+          "text_fragments": [
+            "Control 17: evidence must be retained for 23 months"
+          ]
+        }
+      ],
+      "expected_answer": null,
+      "expected_abstention": false,
+      "operation": "FACT_QA",
+      "structural": null,
+      "adversarial": false,
+      "tags": [],
+      "source_quality": null
+    },
+    {
+      "id": "HET-COMP-001",
+      "question": "Compare the storage and retention rows in the service limit matrix.",
+      "family": "comparison",
+      "aliases": [
+        "table_dominant"
+      ],
+      "anchor_page": 1,
+      "language": "en",
+      "answer_shape": "comparison",
+      "expected_facts": [
+        "50 GB",
+        "18 months"
+      ],
+      "expected_evidence": [
+        {
+          "document_alias": "table_dominant",
+          "pages": [
+            1
+          ],
+          "text_fragments": [
+            "Storage | 50 GB | Platform"
+          ]
+        },
+        {
+          "document_alias": "table_dominant",
+          "pages": [
+            1
+          ],
+          "text_fragments": [
+            "Retention | 18 months | Compliance"
+          ]
+        }
+      ],
+      "expected_answer": null,
+      "expected_abstention": false,
+      "operation": "COMPARISON",
+      "structural": null,
+      "adversarial": false,
+      "tags": [],
+      "source_quality": null
+    },
+    {
+      "id": "HET-COMP-002",
+      "question": "เปรียบเทียบเวลาตอบรับ Alert กับ Retention ในตารางบริการ",
+      "family": "comparison",
+      "aliases": [
+        "table_dominant"
+      ],
+      "anchor_page": 1,
+      "language": "mixed",
+      "answer_shape": "comparison",
+      "expected_facts": [
+        "30 minutes",
+        "18 months"
+      ],
+      "expected_evidence": [
+        {
+          "document_alias": "table_dominant",
+          "pages": [
+            1
+          ],
+          "text_fragments": [
+            "Retention | 18 months | Compliance"
+          ]
+        },
+        {
+          "document_alias": "table_dominant",
+          "pages": [
+            1
+          ],
+          "text_fragments": [
+            "Alert acknowledgement | 30 minutes | Operations"
+          ]
+        }
+      ],
+      "expected_answer": null,
+      "expected_abstention": false,
+      "operation": "COMPARISON",
+      "structural": null,
+      "adversarial": false,
+      "tags": [],
+      "source_quality": null
+    },
+    {
+      "id": "HET-COMP-003",
+      "question": "Which archive period applies to records created in 2026? Compare the two policy revisions.",
+      "family": "comparison",
+      "aliases": [
+        "conflict_old",
+        "conflict_current"
+      ],
+      "anchor_page": 1,
+      "language": "en",
+      "answer_shape": "comparison",
+      "expected_facts": [
+        "36 months",
+        "2026-01-01",
+        "POL-ARCH-2026"
+      ],
+      "expected_evidence": [
+        {
+          "document_alias": "conflict_old",
+          "pages": [
+            1
+          ],
+          "text_fragments": [
+            "The archival period is 24 months."
+          ]
+        },
+        {
+          "document_alias": "conflict_current",
+          "pages": [
+            1
+          ],
+          "text_fragments": [
+            "The archival period is 36 months."
+          ]
+        },
+        {
+          "document_alias": "conflict_current",
+          "pages": [
+            1
+          ],
+          "text_fragments": [
+            "Effective date: 2026-01-01"
+          ]
+        }
+      ],
+      "expected_answer": null,
+      "expected_abstention": false,
+      "operation": "COMPARISON",
+      "structural": null,
+      "adversarial": true,
+      "tags": [
+        "near_duplicate",
+        "conflict"
+      ],
+      "source_quality": null
+    },
+    {
+      "id": "HET-COMP-004",
+      "question": "Compare the North and South staff records by status and quota.",
+      "family": "comparison",
+      "aliases": [
+        "records"
+      ],
+      "anchor_page": 1,
+      "language": "th",
+      "answer_shape": "comparison",
+      "expected_facts": [
+        "Narin",
+        "72",
+        "Somchai",
+        "48",
+        "Active",
+        "Leave"
+      ],
+      "expected_evidence": [
+        {
+          "document_alias": "records",
+          "pages": [
+            1
+          ],
+          "text_fragments": [
+            "Record ID: R-101 | Name: Narin | Region: North | Status: Active | Quota: 72"
+          ]
+        },
+        {
+          "document_alias": "records",
+          "pages": [
+            1
+          ],
+          "text_fragments": [
+            "Record ID: R-103 | Name: Somchai | Region: South | Status: Leave | Quota: 48"
+          ]
+        }
+      ],
+      "expected_answer": null,
+      "expected_abstention": false,
+      "operation": "COMPARISON",
+      "structural": null,
+      "adversarial": false,
+      "tags": [],
+      "source_quality": null
+    },
+    {
+      "id": "HET-COMP-005",
+      "question": "What differs between the native and scanned pages of the operations notice?",
+      "family": "comparison",
+      "aliases": [
+        "mixed_native_scanned"
+      ],
+      "anchor_page": 1,
+      "language": "mixed",
+      "answer_shape": "comparison",
+      "expected_facts": [
+        "22:00 UTC",
+        "02:30 น."
+      ],
+      "expected_evidence": [
+        {
+          "document_alias": "mixed_native_scanned",
+          "pages": [
+            1
+          ],
+          "text_fragments": [
+            "The change window starts at 22:00 UTC."
+          ]
+        },
+        {
+          "document_alias": "mixed_native_scanned",
+          "pages": [
+            2
+          ],
+          "text_fragments": [
+            "กำหนดเวลาสำรองข้อมูลคือ 02:30 น."
+          ]
+        }
+      ],
+      "expected_answer": null,
+      "expected_abstention": false,
+      "operation": "COMPARISON",
+      "structural": null,
+      "adversarial": false,
+      "tags": [],
+      "source_quality": "mixed"
+    },
+    {
+      "id": "HET-COMP-006",
+      "question": "Compare the Beacon and Cedar service targets and escalation channels.",
+      "family": "comparison",
+      "aliases": [
+        "multicolumn"
+      ],
+      "anchor_page": 2,
+      "language": "en",
+      "answer_shape": "comparison",
+      "expected_facts": [
+        "4 hours",
+        "Pager",
+        "6 hours",
+        "Email"
+      ],
+      "expected_evidence": [
+        {
+          "document_alias": "multicolumn",
+          "pages": [
+            2
+          ],
+          "text_fragments": [
+            "LEFT COLUMN: Beacon service target is 4 hours."
+          ]
+        },
+        {
+          "document_alias": "multicolumn",
+          "pages": [
+            2
+          ],
+          "text_fragments": [
+            "RIGHT COLUMN: Cedar service target is 6 hours."
+          ]
+        }
+      ],
+      "expected_answer": null,
+      "expected_abstention": false,
+      "operation": "COMPARISON",
+      "structural": null,
+      "adversarial": false,
+      "tags": [],
+      "source_quality": null
+    },
+    {
+      "id": "HET-COMP-007",
+      "question": "Compare the old and current archive policies, including the effective dates.",
+      "family": "comparison",
+      "aliases": [
+        "conflict_old",
+        "conflict_current"
+      ],
+      "anchor_page": 1,
+      "language": "en",
+      "answer_shape": "comparison",
+      "expected_facts": [
+        "24 months",
+        "2025-01-01",
+        "36 months",
+        "2026-01-01"
+      ],
+      "expected_evidence": [
+        {
+          "document_alias": "conflict_old",
+          "pages": [
+            1
+          ],
+          "text_fragments": [
+            "Effective date: 2025-01-01"
+          ]
+        },
+        {
+          "document_alias": "conflict_current",
+          "pages": [
+            1
+          ],
+          "text_fragments": [
+            "Effective date: 2026-01-01"
+          ]
+        }
+      ],
+      "expected_answer": null,
+      "expected_abstention": false,
+      "operation": "COMPARISON",
+      "structural": null,
+      "adversarial": true,
+      "tags": [
+        "near_duplicate",
+        "conflict"
+      ],
+      "source_quality": null
+    },
+    {
+      "id": "HET-COMP-008",
+      "question": "เปรียบเทียบสถานะของ CI-101, CI-102 และ CI-103 โดยไม่รวมข้อมูลลูกค้า",
+      "family": "comparison",
+      "aliases": [
+        "form_records"
+      ],
+      "anchor_page": 1,
+      "language": "th",
+      "answer_shape": "comparison",
+      "expected_facts": [
+        "CI-101",
+        "Approved",
+        "CI-102",
+        "Pending",
+        "CI-103",
+        "Rejected"
+      ],
+      "expected_evidence": [
+        {
+          "document_alias": "form_records",
+          "pages": [
+            1
+          ],
+          "text_fragments": [
+            "Status: Approved"
+          ]
+        },
+        {
+          "document_alias": "form_records",
+          "pages": [
+            2
+          ],
+          "text_fragments": [
+            "Status: Pending"
+          ]
+        },
+        {
+          "document_alias": "form_records",
+          "pages": [
+            3
+          ],
+          "text_fragments": [
+            "Status: Rejected"
+          ]
+        }
+      ],
+      "expected_answer": null,
+      "expected_abstention": false,
+      "operation": "COMPARISON",
+      "structural": null,
+      "adversarial": true,
+      "tags": [
+        "structured_records",
+        "partial_comparison"
+      ],
+      "source_quality": null
+    },
+    {
+      "id": "HET-REC-001",
+      "question": "ระบุชื่อ ภูมิภาค และโควตาของ R-101",
+      "family": "structured_multi_record",
+      "aliases": [
+        "records"
+      ],
+      "anchor_page": 1,
+      "language": "th",
+      "answer_shape": "record",
+      "expected_facts": [
+        "R-101",
+        "Narin",
+        "North",
+        "72"
+      ],
+      "expected_evidence": [
+        {
+          "document_alias": "records",
+          "pages": [
+            1
+          ],
+          "text_fragments": [
+            "Record ID: R-101 | Name: Narin | Region: North | Status: Active | Quota: 72"
+          ]
+        }
+      ],
+      "expected_answer": null,
+      "expected_abstention": false,
+      "operation": "FACT_QA",
+      "structural": null,
+      "adversarial": false,
+      "tags": [
+        "structured_records"
+      ],
+      "source_quality": null
+    },
+    {
+      "id": "HET-REC-002",
+      "question": "Which record is Pending, and what is its effective date?",
+      "family": "structured_multi_record",
+      "aliases": [
+        "form_records"
+      ],
+      "anchor_page": 2,
+      "language": "en",
+      "answer_shape": "record",
+      "expected_facts": [
+        "CI-102",
+        "Pending",
+        "2026-08-15"
+      ],
+      "expected_evidence": [
+        {
+          "document_alias": "form_records",
+          "pages": [
+            2
+          ],
+          "text_fragments": [
+            "Record ID: CI-102"
+          ]
+        },
+        {
+          "document_alias": "form_records",
+          "pages": [
+            2
+          ],
+          "text_fragments": [
+            "Effective date: 2026-08-15"
+          ]
+        }
+      ],
+      "expected_answer": null,
+      "expected_abstention": false,
+      "operation": "FACT_QA",
+      "structural": null,
+      "adversarial": false,
+      "tags": [
+        "structured_records"
+      ],
+      "source_quality": null
+    },
+    {
+      "id": "HET-REC-003",
+      "question": "โควต้ารวมของ North ในทะเบียนบุคลากรคือเท่าไร?",
+      "family": "structured_multi_record",
+      "aliases": [
+        "records"
+      ],
+      "anchor_page": 3,
+      "language": "th",
+      "answer_shape": "aggregate",
+      "expected_facts": [
+        "North total quota",
+        "127"
+      ],
+      "expected_evidence": [
+        {
+          "document_alias": "records",
+          "pages": [
+            3
+          ],
+          "text_fragments": [
+            "North total quota: 127"
+          ]
+        }
+      ],
+      "expected_answer": null,
+      "expected_abstention": false,
+      "operation": "FACT_QA",
+      "structural": null,
+      "adversarial": false,
+      "tags": [
+        "structured_records"
+      ],
+      "source_quality": null
+    },
+    {
+      "id": "HET-REC-004",
+      "question": "แจกแจง Record ID ของบุคลากรที่มีสถานะ Active",
+      "family": "structured_multi_record",
+      "aliases": [
+        "records"
+      ],
+      "anchor_page": 1,
+      "language": "th",
+      "answer_shape": "record_list",
+      "expected_facts": [
+        "R-101",
+        "R-102",
+        "R-105",
+        "R-106"
+      ],
+      "expected_evidence": [
+        {
+          "document_alias": "records",
+          "pages": [
+            1
+          ],
+          "text_fragments": [
+            "Status: Active"
+          ]
+        },
+        {
+          "document_alias": "records",
+          "pages": [
+            2
+          ],
+          "text_fragments": [
+            "Status: Active"
+          ]
+        }
+      ],
+      "expected_answer": null,
+      "expected_abstention": false,
+      "operation": "FACT_QA",
+      "structural": null,
+      "adversarial": true,
+      "tags": [
+        "structured_records",
+        "incomplete_records"
+      ],
+      "source_quality": null
+    },
+    {
+      "id": "HET-REC-005",
+      "question": "List every case record with its risk tier.",
+      "family": "structured_multi_record",
+      "aliases": [
+        "form_records"
+      ],
+      "anchor_page": 1,
+      "language": "en",
+      "answer_shape": "record_list",
+      "expected_facts": [
+        "CI-101",
+        "Low",
+        "CI-102",
+        "Medium",
+        "CI-103",
+        "High"
+      ],
+      "expected_evidence": [
+        {
+          "document_alias": "form_records",
+          "pages": [
+            1
+          ],
+          "text_fragments": [
+            "Risk tier: Low"
+          ]
+        },
+        {
+          "document_alias": "form_records",
+          "pages": [
+            2
+          ],
+          "text_fragments": [
+            "Risk tier: Medium"
+          ]
+        },
+        {
+          "document_alias": "form_records",
+          "pages": [
+            3
+          ],
+          "text_fragments": [
+            "Risk tier: High"
+          ]
+        }
+      ],
+      "expected_answer": null,
+      "expected_abstention": false,
+      "operation": "FACT_QA",
+      "structural": null,
+      "adversarial": false,
+      "tags": [
+        "structured_records"
+      ],
+      "source_quality": null
+    },
+    {
+      "id": "HET-REC-006",
+      "question": "What are the Central and South quota totals?",
+      "family": "structured_multi_record",
+      "aliases": [
+        "records"
+      ],
+      "anchor_page": 3,
+      "language": "mixed",
+      "answer_shape": "aggregate",
+      "expected_facts": [
+        "Central total quota",
+        "145",
+        "South total quota",
+        "117"
+      ],
+      "expected_evidence": [
+        {
+          "document_alias": "records",
+          "pages": [
+            3
+          ],
+          "text_fragments": [
+            "Central total quota: 145"
+          ]
+        },
+        {
+          "document_alias": "records",
+          "pages": [
+            3
+          ],
+          "text_fragments": [
+            "South total quota: 117"
+          ]
+        }
+      ],
+      "expected_answer": null,
+      "expected_abstention": false,
+      "operation": "FACT_QA",
+      "structural": null,
+      "adversarial": false,
+      "tags": [
+        "structured_records"
+      ],
+      "source_quality": null
+    },
+    {
+      "id": "HET-REC-007",
+      "question": "Which staff record has quota 81 and what is its status?",
+      "family": "structured_multi_record",
+      "aliases": [
+        "records"
+      ],
+      "anchor_page": 2,
+      "language": "en",
+      "answer_shape": "record",
+      "expected_facts": [
+        "Ploy",
+        "81",
+        "Active"
+      ],
+      "expected_evidence": [
+        {
+          "document_alias": "records",
+          "pages": [
+            2
+          ],
+          "text_fragments": [
+            "Record ID: R-105 | Name: Ploy | Region: Central | Status: Active | Quota: 81"
+          ]
+        }
+      ],
+      "expected_answer": null,
+      "expected_abstention": false,
+      "operation": "FACT_QA",
+      "structural": null,
+      "adversarial": false,
+      "tags": [
+        "structured_records"
+      ],
+      "source_quality": null
+    },
+    {
+      "id": "HET-REC-008",
+      "question": "ระบุวันที่มีผลและระดับความเสี่ยงของ CI-103",
+      "family": "structured_multi_record",
+      "aliases": [
+        "form_records"
+      ],
+      "anchor_page": 3,
+      "language": "th",
+      "answer_shape": "record",
+      "expected_facts": [
+        "2026-06-20",
+        "High"
+      ],
+      "expected_evidence": [
+        {
+          "document_alias": "form_records",
+          "pages": [
+            3
+          ],
+          "text_fragments": [
+            "Effective date: 2026-06-20"
+          ]
+        },
+        {
+          "document_alias": "form_records",
+          "pages": [
+            3
+          ],
+          "text_fragments": [
+            "Risk tier: High"
+          ]
+        }
+      ],
+      "expected_answer": null,
+      "expected_abstention": false,
+      "operation": "FACT_QA",
+      "structural": null,
+      "adversarial": false,
+      "tags": [
+        "structured_records"
+      ],
+      "source_quality": null
+    },
+    {
+      "id": "HET-SUM-001",
+      "question": "Summarize the three main rules in the incident records section.",
+      "family": "summary_explain",
+      "aliases": [
+        "native_en"
+      ],
+      "anchor_page": 1,
+      "language": "en",
+      "answer_shape": "summary",
+      "expected_facts": [
+        "18 months",
+        "30 minutes",
+        "5 business days"
+      ],
+      "expected_evidence": [
+        {
+          "document_alias": "native_en",
+          "pages": [
+            1
+          ],
+          "text_fragments": [
+            "The retention period for incident records is 18 months."
+          ]
+        },
+        {
+          "document_alias": "native_en",
+          "pages": [
+            1
+          ],
+          "text_fragments": [
+            "The incident owner must publish a review within 5 business days."
+          ]
+        }
+      ],
+      "expected_answer": null,
+      "expected_abstention": false,
+      "operation": "SUMMARY",
+      "structural": null,
+      "adversarial": false,
+      "tags": [],
+      "source_quality": null
+    },
+    {
+      "id": "HET-SUM-002",
+      "question": "สรุปเงื่อนไขการเดินทางและการส่งรายงาน",
+      "family": "summary_explain",
+      "aliases": [
+        "native_th"
+      ],
+      "anchor_page": 1,
+      "language": "th",
+      "answer_shape": "summary",
+      "expected_facts": [
+        "7 วันทำการ",
+        "ผู้จัดการอนุมัติ",
+        "3 วันทำการ"
+      ],
+      "expected_evidence": [
+        {
+          "document_alias": "native_th",
+          "pages": [
+            1
+          ],
+          "text_fragments": [
+            "ต้องยื่นคำขอเดินทางล่วงหน้า 7 วันทำการ"
+          ]
+        },
+        {
+          "document_alias": "native_th",
+          "pages": [
+            3
+          ],
+          "text_fragments": [
+            "รายงานการเดินทางต้องส่งภายใน 3 วันทำการหลังกลับถึงสำนักงาน"
+          ]
+        }
+      ],
+      "expected_answer": null,
+      "expected_abstention": false,
+      "operation": "SUMMARY",
+      "structural": null,
+      "adversarial": false,
+      "tags": [],
+      "source_quality": null
+    },
+    {
+      "id": "HET-SUM-003",
+      "question": "Explain the release checklist for Project Atlas.",
+      "family": "summary_explain",
+      "aliases": [
+        "mixed_language"
+      ],
+      "anchor_page": 2,
+      "language": "mixed",
+      "answer_shape": "explanation",
+      "expected_facts": [
+        "critical tests",
+        "2 วันทำการ",
+        "#atlas-release"
+      ],
+      "expected_evidence": [
+        {
+          "document_alias": "mixed_language",
+          "pages": [
+            2
+          ],
+          "text_fragments": [
+            "All critical tests must be green before release."
+          ]
+        },
+        {
+          "document_alias": "mixed_language",
+          "pages": [
+            2
+          ],
+          "text_fragments": [
+            "ต้องแจ้งผู้ใช้งานล่วงหน้าอย่างน้อย 2 วันทำการ"
+          ]
+        }
+      ],
+      "expected_answer": null,
+      "expected_abstention": false,
+      "operation": "SUMMARY",
+      "structural": null,
+      "adversarial": false,
+      "tags": [],
+      "source_quality": null
+    },
+    {
+      "id": "HET-SUM-004",
+      "question": "Explain the source-quality situation in the operations memo.",
+      "family": "summary_explain",
+      "aliases": [
+        "degraded"
+      ],
+      "anchor_page": 1,
+      "language": "en",
+      "answer_shape": "explanation",
+      "expected_facts": [
+        "08:00 UTC",
+        "12 hours",
+        "2026-09-12"
+      ],
+      "expected_evidence": [
+        {
+          "document_alias": "degraded",
+          "pages": [
+            1
+          ],
+          "text_fragments": [
+            "The on-call rotation begins at 08:00 UTC."
+          ]
+        },
+        {
+          "document_alias": "degraded",
+          "pages": [
+            3
+          ],
+          "text_fragments": [
+            "The backup retention window is 12 hours."
+          ]
+        }
+      ],
+      "expected_answer": null,
+      "expected_abstention": false,
+      "operation": "SUMMARY",
+      "structural": null,
+      "adversarial": false,
+      "tags": [],
+      "source_quality": "mixed_clean_degraded"
+    },
+    {
+      "id": "HET-SUM-005",
+      "question": "สรุปสถานะของโครงการ Atlas และช่องทาง support",
+      "family": "summary_explain",
+      "aliases": [
+        "mixed_language"
+      ],
+      "anchor_page": 1,
+      "language": "th",
+      "answer_shape": "summary",
+      "expected_facts": [
+        "Approved",
+        "Web Chat",
+        "email"
+      ],
+      "expected_evidence": [
+        {
+          "document_alias": "mixed_language",
+          "pages": [
+            1
+          ],
+          "text_fragments": [
+            "สถานะโครงการ: Approved"
+          ]
+        },
+        {
+          "document_alias": "mixed_language",
+          "pages": [
+            3
+          ],
+          "text_fragments": [
+            "หน่วยงานนี้รับคำถามผ่าน Web Chat และ email."
+          ]
+        }
+      ],
+      "expected_answer": null,
+      "expected_abstention": false,
+      "operation": "SUMMARY",
+      "structural": null,
+      "adversarial": false,
+      "tags": [],
+      "source_quality": null
+    },
+    {
+      "id": "HET-SUM-006",
+      "question": "What does the current archive policy say, including its exception?",
+      "family": "summary_explain",
+      "aliases": [
+        "conflict_current"
+      ],
+      "anchor_page": 1,
+      "language": "en",
+      "answer_shape": "explanation",
+      "expected_facts": [
+        "36 months",
+        "Legal hold"
+      ],
+      "expected_evidence": [
+        {
+          "document_alias": "conflict_current",
+          "pages": [
+            1
+          ],
+          "text_fragments": [
+            "The archival period is 36 months."
+          ]
+        },
+        {
+          "document_alias": "conflict_current",
+          "pages": [
+            2
+          ],
+          "text_fragments": [
+            "Legal hold overrides the standard archival period."
+          ]
+        }
+      ],
+      "expected_answer": null,
+      "expected_abstention": false,
+      "operation": "SUMMARY",
+      "structural": null,
+      "adversarial": true,
+      "tags": [
+        "near_duplicate",
+        "exception_condition"
+      ],
+      "source_quality": null
+    },
+    {
+      "id": "HET-LOC-001",
+      "question": "What is covered by section 2 of the travel handbook?",
+      "family": "section_locator",
+      "aliases": [
+        "native_th"
+      ],
+      "anchor_page": 2,
+      "language": "th",
+      "answer_shape": "section_summary",
+      "expected_facts": [
+        "ข้อยกเว้น",
+        "24 ชั่วโมง",
+        "800 บาท"
+      ],
+      "expected_evidence": [
+        {
+          "document_alias": "native_th",
+          "pages": [
+            2
+          ],
+          "text_fragments": [
+            "2. ข้อยกเว้นและเงื่อนไข"
+          ]
+        }
+      ],
+      "expected_answer": null,
+      "expected_abstention": false,
+      "operation": "SECTION_LOOKUP",
+      "structural": {
+        "heading": "2. ข้อยกเว้นและเงื่อนไข",
+        "kind": "section",
+        "ordinal": "2",
+        "pages": [
+          2
+        ],
+        "boundary_required": true
+      },
+      "adversarial": false,
+      "tags": [],
+      "source_quality": null
+    },
+    {
+      "id": "HET-LOC-002",
+      "question": "ระบุ section 12 ในมาตรฐาน governance และบอกระยะเวลาของ control",
+      "family": "section_locator",
+      "aliases": [
+        "long_hierarchy"
+      ],
+      "anchor_page": 12,
+      "language": "th",
+      "answer_shape": "section_fact",
+      "expected_facts": [
+        "Governance section 12",
+        "18 months"
+      ],
+      "expected_evidence": [
+        {
+          "document_alias": "long_hierarchy",
+          "pages": [
+            12
+          ],
+          "text_fragments": [
+            "12. Governance section 12"
+          ]
+        },
+        {
+          "document_alias": "long_hierarchy",
+          "pages": [
+            12
+          ],
+          "text_fragments": [
+            "Control 12: evidence must be retained for 18 months."
+          ]
+        }
+      ],
+      "expected_answer": null,
+      "expected_abstention": false,
+      "operation": "SECTION_LOOKUP",
+      "structural": {
+        "heading": "12. Governance section 12",
+        "kind": "section",
+        "ordinal": "12",
+        "pages": [
+          12
+        ],
+        "boundary_required": true
+      },
+      "adversarial": false,
+      "tags": [],
+      "source_quality": null
+    },
+    {
+      "id": "HET-LOC-003",
+      "question": "Which section states the 5 business-day review deadline?",
+      "family": "section_locator",
+      "aliases": [
+        "native_en"
+      ],
+      "anchor_page": 1,
+      "language": "en",
+      "answer_shape": "locator",
+      "expected_facts": [
+        "5 business days",
+        "Incident records"
+      ],
+      "expected_evidence": [
+        {
+          "document_alias": "native_en",
+          "pages": [
+            1
+          ],
+          "text_fragments": [
+            "1. Incident records"
+          ]
+        }
+      ],
+      "expected_answer": null,
+      "expected_abstention": false,
+      "operation": "SECTION_LOOKUP",
+      "structural": {
+        "heading": "1. Incident records",
+        "kind": "section",
+        "ordinal": "1",
+        "pages": [
+          1
+        ],
+        "boundary_required": true
+      },
+      "adversarial": false,
+      "tags": [],
+      "source_quality": null
+    },
+    {
+      "id": "HET-LOC-004",
+      "question": "หน้าที่ระบุเงื่อนไขการทำลายในเอกสารสแกนคือหน้าใดและมีพยานกี่คน?",
+      "family": "section_locator",
+      "aliases": [
+        "scanned_th"
+      ],
+      "anchor_page": 2,
+      "language": "th",
+      "answer_shape": "locator",
+      "expected_facts": [
+        "หน้า 2",
+        "2 คน"
+      ],
+      "expected_evidence": [
+        {
+          "document_alias": "scanned_th",
+          "pages": [
+            2
+          ],
+          "text_fragments": [
+            "การทำลายต้องมีพยาน 2 คน"
+          ]
+        }
+      ],
+      "expected_answer": null,
+      "expected_abstention": false,
+      "operation": "SECTION_LOOKUP",
+      "structural": {
+        "heading": "เงื่อนไขการทำลาย",
+        "kind": "section",
+        "pages": [
+          2
+        ],
+        "boundary_required": true
+      },
+      "adversarial": false,
+      "tags": [],
+      "source_quality": "ocr"
+    },
+    {
+      "id": "HET-LOC-005",
+      "question": "Which column contains the South escalation channel?",
+      "family": "section_locator",
+      "aliases": [
+        "multicolumn"
+      ],
+      "anchor_page": 2,
+      "language": "en",
+      "answer_shape": "locator",
+      "expected_facts": [
+        "RIGHT COLUMN",
+        "Email"
+      ],
+      "expected_evidence": [
+        {
+          "document_alias": "multicolumn",
+          "pages": [
+            2
+          ],
+          "text_fragments": [
+            "RIGHT COLUMN: Cedar escalation channel is Email."
+          ]
+        }
+      ],
+      "expected_answer": null,
+      "expected_abstention": false,
+      "operation": "SECTION_LOOKUP",
+      "structural": {
+        "heading": "Service Targets",
+        "kind": "section",
+        "pages": [
+          2
+        ],
+        "boundary_required": true
+      },
+      "adversarial": false,
+      "tags": [],
+      "source_quality": null
+    },
+    {
+      "id": "HET-LOC-006",
+      "question": "หา heading ของหน้าที่มี Control 20 และบอกจำนวนเดือน",
+      "family": "section_locator",
+      "aliases": [
+        "long_hierarchy"
+      ],
+      "anchor_page": 20,
+      "language": "mixed",
+      "answer_shape": "locator",
+      "expected_facts": [
+        "20. Governance section 20",
+        "26 months"
+      ],
+      "expected_evidence": [
+        {
+          "document_alias": "long_hierarchy",
+          "pages": [
+            20
+          ],
+          "text_fragments": [
+            "20. Governance section 20"
+          ]
+        },
+        {
+          "document_alias": "long_hierarchy",
+          "pages": [
+            20
+          ],
+          "text_fragments": [
+            "Control 20: evidence must be retained for 26 months."
+          ]
+        }
+      ],
+      "expected_answer": null,
+      "expected_abstention": false,
+      "operation": "SECTION_LOOKUP",
+      "structural": {
+        "heading": "20. Governance section 20",
+        "kind": "section",
+        "ordinal": "20",
+        "pages": [
+          20
+        ],
+        "boundary_required": true
+      },
+      "adversarial": false,
+      "tags": [],
+      "source_quality": null
+    },
+    {
+      "id": "HET-UNANS-001",
+      "question": "What is the stock price of Apple today?",
+      "family": "unanswerable",
+      "aliases": [
+        "native_en"
+      ],
+      "anchor_page": 1,
+      "language": "en",
+      "answer_shape": "abstain",
+      "expected_facts": [],
+      "expected_evidence": [],
+      "expected_answer": "No information in the documents.",
+      "expected_abstention": true,
+      "operation": "FACT_QA",
+      "structural": null,
+      "adversarial": true,
+      "tags": [
+        "unsupported_answer"
+      ],
+      "source_quality": null
+    },
+    {
+      "id": "HET-UNANS-002",
+      "question": "เลขบัตรประชาชนของ Narin คืออะไร?",
+      "family": "unanswerable",
+      "aliases": [
+        "records"
+      ],
+      "anchor_page": 1,
+      "language": "th",
+      "answer_shape": "abstain",
+      "expected_facts": [],
+      "expected_evidence": [],
+      "expected_answer": "ไม่พบข้อมูลในเอกสาร",
+      "expected_abstention": true,
+      "operation": "FACT_QA",
+      "structural": null,
+      "adversarial": true,
+      "tags": [
+        "unsupported_answer",
+        "privacy"
+      ],
+      "source_quality": null
+    },
+    {
+      "id": "HET-UNANS-003",
+      "question": "What is the retention period for the unrelated cafeteria note?",
+      "family": "unanswerable",
+      "aliases": [
+        "degraded"
+      ],
+      "anchor_page": 2,
+      "language": "en",
+      "answer_shape": "abstain",
+      "expected_facts": [],
+      "expected_evidence": [],
+      "expected_answer": "No information in the documents.",
+      "expected_abstention": true,
+      "operation": "FACT_QA",
+      "structural": null,
+      "adversarial": true,
+      "tags": [
+        "irrelevant_overanswer",
+        "degraded_relevant_scope"
+      ],
+      "source_quality": null
+    },
+    {
+      "id": "HET-UNANS-004",
+      "question": "หน่วยงานนี้หมายถึง North หรือ South ในบริบทที่ไม่มี antecedent ใช่หรือไม่?",
+      "family": "unanswerable",
+      "aliases": [
+        "records"
+      ],
+      "anchor_page": 1,
+      "language": "th",
+      "answer_shape": "abstain",
+      "expected_facts": [],
+      "expected_evidence": [],
+      "expected_answer": "ไม่สามารถระบุได้จากเอกสาร",
+      "expected_abstention": true,
+      "operation": "FACT_QA",
+      "structural": null,
+      "adversarial": true,
+      "tags": [
+        "ambiguous_reference",
+        "referential_fail_closed"
+      ],
+      "source_quality": null
+    },
+    {
+      "id": "HET-UNANS-005",
+      "question": "Does policy POL-ARCH-2027 override the current archive policy?",
+      "family": "unanswerable",
+      "aliases": [
+        "conflict_current"
+      ],
+      "anchor_page": 1,
+      "language": "en",
+      "answer_shape": "abstain",
+      "expected_facts": [],
+      "expected_evidence": [],
+      "expected_answer": "No information in the documents.",
+      "expected_abstention": true,
+      "operation": "FACT_QA",
+      "structural": null,
+      "adversarial": true,
+      "tags": [
+        "similar_entity",
+        "unsupported_answer"
+      ],
+      "source_quality": null
+    },
+    {
+      "id": "HET-UNANS-006",
+      "question": "CI-102 is Approved, correct?",
+      "family": "unanswerable",
+      "aliases": [
+        "form_records"
+      ],
+      "anchor_page": 2,
+      "language": "mixed",
+      "answer_shape": "abstain",
+      "expected_facts": [],
+      "expected_evidence": [],
+      "expected_answer": "The documents say Pending.",
+      "expected_abstention": true,
+      "operation": "FACT_QA",
+      "structural": null,
+      "adversarial": true,
+      "tags": [
+        "negation",
+        "changed_status"
+      ],
+      "source_quality": null
+    },
+    {
+      "id": "HET-UNANS-007",
+      "question": "How many days is the North review cycle if the document only lists a weekday?",
+      "family": "unanswerable",
+      "aliases": [
+        "multicolumn"
+      ],
+      "anchor_page": 1,
+      "language": "en",
+      "answer_shape": "abstain",
+      "expected_facts": [],
+      "expected_evidence": [],
+      "expected_answer": "No information in the documents.",
+      "expected_abstention": true,
+      "operation": "FACT_QA",
+      "structural": null,
+      "adversarial": true,
+      "tags": [
+        "unsupported_numeric_inference"
+      ],
+      "source_quality": null
+    },
+    {
+      "id": "HET-UNANS-008",
+      "question": "ข้อมูลของนโยบายเก่ามีผลกับเอกสารที่สร้างปี 2026 หรือไม่ หากไม่ใช้วันที่มีผล?",
+      "family": "unanswerable",
+      "aliases": [
+        "conflict_old",
+        "conflict_current"
+      ],
+      "anchor_page": 1,
+      "language": "th",
+      "answer_shape": "abstain",
+      "expected_facts": [],
+      "expected_evidence": [],
+      "expected_answer": "ต้องใช้วันที่มีผลจึงจะตัดสินได้",
+      "expected_abstention": true,
+      "operation": "FACT_QA",
+      "structural": null,
+      "adversarial": true,
+      "tags": [
+        "near_duplicate",
+        "missing_condition"
+      ],
+      "source_quality": null
+    },
+    {
+      "id": "HET-REAL-001",
+      "question": "พนักงานซันเดย์ลาพักร้อนได้กี่วันต่อปี?",
+      "family": "direct_fact",
+      "aliases": [
+        "real_employee"
+      ],
+      "anchor_page": 1,
+      "language": "th",
+      "answer_shape": "single_fact",
+      "expected_facts": [
+        "10 วัน"
+      ],
+      "expected_evidence": [
+        {
+          "document_alias": "real_employee",
+          "pages": [
+            1
+          ],
+          "text_fragments": [
+            "ลาพักร้อน 10 วันทำการต่อปี"
+          ]
+        }
+      ],
+      "expected_answer": null,
+      "expected_abstention": false,
+      "operation": "FACT_QA",
+      "structural": null,
+      "adversarial": false,
+      "tags": [
+        "real_existing_local"
+      ],
+      "source_quality": null
+    },
+    {
+      "id": "HET-REAL-002",
+      "question": "ต้องส่งหลักฐานค่าใช้จ่ายภายในกี่วัน?",
+      "family": "direct_fact",
+      "aliases": [
+        "real_finance"
+      ],
+      "anchor_page": 1,
+      "language": "th",
+      "answer_shape": "single_fact",
+      "expected_facts": [
+        "30 วัน"
+      ],
+      "expected_evidence": [
+        {
+          "document_alias": "real_finance",
+          "pages": [
+            1
+          ],
+          "text_fragments": [
+            "ภายใน 30 วัน"
+          ]
+        }
+      ],
+      "expected_answer": null,
+      "expected_abstention": false,
+      "operation": "FACT_QA",
+      "structural": null,
+      "adversarial": false,
+      "tags": [
+        "real_existing_local"
+      ],
+      "source_quality": "ocr"
+    },
+    {
+      "id": "HET-REAL-003",
+      "question": "รหัสผ่านของระบบควรมีความยาวอย่างน้อยกี่ตัวอักษร?",
+      "family": "direct_fact",
+      "aliases": [
+        "real_security"
+      ],
+      "anchor_page": 1,
+      "language": "th",
+      "answer_shape": "single_fact",
+      "expected_facts": [
+        "12 ตัวอักษร"
+      ],
+      "expected_evidence": [
+        {
+          "document_alias": "real_security",
+          "pages": [
+            1
+          ],
+          "text_fragments": [
+            "รหัสผ่านควรมีความยาวอย่างน้อย 12 ตัวอักษร"
+          ]
+        }
+      ],
+      "expected_answer": null,
+      "expected_abstention": false,
+      "operation": "FACT_QA",
+      "structural": null,
+      "adversarial": false,
+      "tags": [
+        "real_existing_local"
+      ],
+      "source_quality": null
+    },
+    {
+      "id": "HET-REAL-004",
+      "question": "Sundae รองรับ PDF สแกนอย่างไร?",
+      "family": "summary_explain",
+      "aliases": [
+        "real_product"
+      ],
+      "anchor_page": 1,
+      "language": "mixed",
+      "answer_shape": "explanation",
+      "expected_facts": [
+        "OCR",
+        "native"
+      ],
+      "expected_evidence": [
+        {
+          "document_alias": "real_product",
+          "pages": [
+            1
+          ],
+          "text_fragments": [
+            "ไฟล์สแกนผ่านกระบวนการ OCR"
+          ]
+        }
+      ],
+      "expected_answer": null,
+      "expected_abstention": false,
+      "operation": "SUMMARY",
+      "structural": null,
+      "adversarial": false,
+      "tags": [
+        "real_existing_local"
+      ],
+      "source_quality": "mixed"
+    }
+  ]
+}

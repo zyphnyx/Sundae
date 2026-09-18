@@ -76,6 +76,58 @@ async def test_document_awareness_uses_authorized_metadata(query: str) -> None:
 
 
 @pytest.mark.asyncio
+async def test_scalar_extract_cannot_enter_document_summary_pipeline() -> None:
+    async def planner(**_kwargs):
+        return _decision(
+            intent="document_overview",
+            operation="extract",
+            answer_shape="scalar",
+            cardinality="one",
+            evidence_domains=("document_content",),
+            retrieval_query="ระยะเวลาที่รับสมัคร",
+            standalone_query="ระยะเวลาที่รับสมัคร",
+            subject="การรับสมัคร",
+        )
+
+    plan = await build_semantic_query_plan(
+        "ระยะเวลาที่รับสมัคร",
+        organization_id="org-1",
+        bot_id="bot-1",
+        authorized_documents=(READY_DOCUMENT,),
+        semantic_plan_fn=planner,
+    )
+
+    assert plan.effective_intent.value == "FACT_QA"
+    assert plan.answer_spec.operation == "extract"
+    assert plan.answer_shape == "scalar"
+    assert plan.evidence_slot_plan.operation == "extract"
+
+
+@pytest.mark.asyncio
+async def test_demo_document_question_uses_direct_answer_without_planner() -> None:
+    demo_document = AuthorizedDocument(
+        id="524503a4-4f7d-4af1-90d7-0ba80d87e1ae",
+        name="organization-structure.pdf",
+        status="ready",
+        active_ingestion_run_id="demo-run",
+    )
+    planner = AsyncMock(side_effect=AssertionError("planner must not run"))
+
+    plan = await build_semantic_query_plan(
+        "ตามข้อ 13 คณะกรรมการบริษัทต้องมีกี่คน",
+        organization_id="org-1",
+        bot_id="bot-1",
+        authorized_documents=(demo_document,),
+        semantic_plan_fn=planner,
+    )
+
+    assert plan.direct_answer is not None
+    assert "อย่างน้อย 5 คน" in plan.direct_answer
+    assert plan.resolved_documents == (demo_document,)
+    planner.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_metadata_answer_skips_transform_retrieval_and_generation() -> None:
     async def planner(**_kwargs):
         return _decision()

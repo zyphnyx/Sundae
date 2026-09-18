@@ -1,0 +1,90 @@
+:root {
+  color-scheme: light;
+
+  /* Type: offline-first stacks only. */
+  --font-display: "Leelawadee UI", "Noto Sans Thai", "Tahoma", "Segoe UI", sans-serif;
+  --font-body: "Leelawadee UI", "Noto Sans Thai", "Tahoma", "Segoe UI", sans-serif;
+  --font-mono: "Cascadia Code", "Cascadia Mono", "Consolas", monospace;
+
+  /* SUNDAE Quiet: warm paper, dark ink, one restrained blue accent. */
+  --color-paper: oklch(98% 0.008 88);
+  --color-paper-2: oklch(100% 0 0);
+  --color-paper-3: oklch(96% 0.012 245);
+  --color-rule: oklch(85% 0.015 245);
+  --color-muted: oklch(47% 0.025 245);
+  --color-neutral: oklch(43% 0.025 245);
+  --color-ink-2: oklch(31% 0.025 245);
+  --color-ink: oklch(20% 0.025 245);
+  --color-accent: oklch(48% 0.16 235);
+  --color-accent-ink: oklch(100% 0 0);
+  --color-accent-soft: oklch(91% 0.055 235);
+  --color-accent-faint: oklch(95% 0.03 235);
+  --color-success: oklch(44% 0.13 155);
+  --color-success-soft: oklch(94% 0.035 155);
+  --color-warning: oklch(45% 0.14 82);
+  --color-warning-soft: oklch(95% 0.04 82);
+  --color-danger: oklch(53% 0.17 25);
+  --color-danger-soft: oklch(95% 0.04 25);
+  --color-focus: oklch(48% 0.17 235);
+  --color-overlay: oklch(15% 0.02 245 / 0.58);
+  --color-shadow: oklch(20% 0.02 245 / 0.10);
+  --color-grid: transparent;
+  --color-transparent: transparent;
+
+  /* 4-point spacing rhythm. */
+  --space-1: 0.25rem;
+  --space-2: 0.5rem;
+  --space-3: 0.75rem;
+  --space-4: 1rem;
+  --space-5: 1.25rem;
+  --space-6: 1.5rem;
+  --space-8: 2rem;
+  --space-10: 2.5rem;
+  --space-12: 3rem;
+  --space-16: 4rem;
+  --space-20: 5rem;
+  --space-24: 6rem;
+
+  --page-gutter: clamp(1rem, 4vw, 4.5rem);
+  --slide-block: clamp(3.25rem, 6.8dvh, 6rem);
+  --content-max: 92rem;
+
+  /* Fluid presentation scale. */
+  --text-xs: clamp(0.68rem, 0.62rem + 0.2vw, 0.82rem);
+  --text-sm: clamp(0.78rem, 0.7rem + 0.25vw, 0.95rem);
+  --text-base: clamp(0.95rem, 0.83rem + 0.34vw, 1.18rem);
+  --text-md: clamp(1.08rem, 0.93rem + 0.48vw, 1.42rem);
+  --text-lg: clamp(1.35rem, 1.05rem + 0.8vw, 2rem);
+  --text-xl: clamp(1.7rem, 1.2rem + 1.4vw, 2.85rem);
+  --text-2xl: clamp(2.2rem, 1.35rem + 2.5vw, 4.6rem);
+  --text-3xl: clamp(2.45rem, 1.6rem + 2.8vw, 5.25rem);
+  --text-display: clamp(3rem, 1.8rem + 4.2vw, 6.75rem);
+
+  --leading-tight: 1.04;
+  --leading-title: 1.1;
+  --leading-body: 1.58;
+  --tracking-tight: -0.035em;
+  --tracking-wide: 0.12em;
+
+  --radius-xs: 0.25rem;
+  --radius-sm: 0.5rem;
+  --radius-md: 0.85rem;
+  --radius-lg: 1rem;
+  --radius-pill: 999px;
+
+  --rule-hair: 1px;
+  --rule-strong: 2px;
+  --shadow-panel: 0 1.5rem 4rem var(--color-shadow);
+  --shadow-float: 0 0.75rem 2rem var(--color-shadow);
+
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-standard: cubic-bezier(0.2, 0, 0, 1);
+  --duration-fast: 120ms;
+  --duration-ui: 180ms;
+  --duration-slide: 360ms;
+
+  --control-size: 2.75rem;
+  --z-slide: 1;
+  --z-controls: 20;
+  --z-dialog: 40;
+}

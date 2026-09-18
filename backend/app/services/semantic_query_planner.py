@@ -130,6 +130,10 @@ Rules:
   plus its subject also require both metadata and content.
 - "เอกสารนี้เกี่ยวกับอะไร" and "What is this document about?" ask for a
   content overview: intent=document_overview and document_content.
+- A request for one fact or value, including a date, period, amount, deadline,
+  status or requirement, uses intent=fact_qa, operation=extract and
+  answer_shape=scalar. Do not classify it as document_overview merely because
+  the answer must be found inside a document.
 - Select document_ids only from the supplied inventory. Never invent an id.
 - If one ready document exists, a singular phrase such as 'this document' may
   resolve to it. If several could match and the user did not identify one,

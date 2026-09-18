@@ -1,0 +1,1097 @@
+<!-- Hallmark · pre-emit critique: P5 H5 E5 S5 R5 V5 -->
+<!doctype html>
+<html lang="th">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="oklch(98% 0.008 235)">
+  <meta name="color-scheme" content="light">
+  <title>Sundae · Development Progress</title>
+  <style>
+/* Hallmark · macrostructure: Map / Diagram · tone: technical · anchor hue: steel-blue · theme: SUNDAE Quiet · nav: N3 side-rail · footer: Ft1 mast-headed · enrichment: none
+ * contrast: pass (46–50) · slop: pass (51–55) · honest: pass (56) · chrome: pass (57)
+ * tokens: pass (58) · responsive: pass (59) · icons: pass (60) · mobile: pass (36, 59, 61–69)
+ */
+    :root {
+      --color-paper: oklch(98% 0.008 235);
+      --color-paper-2: oklch(95.5% 0.012 235);
+      --color-paper-3: oklch(92% 0.016 235);
+      --color-ink: oklch(20% 0.016 235);
+      --color-ink-soft: oklch(40% 0.018 235);
+      --color-muted: oklch(49% 0.018 235);
+      --color-rule: oklch(84% 0.014 235);
+      --color-accent: oklch(43% 0.12 245);
+      --color-accent-strong: oklch(34% 0.13 245);
+      --color-accent-ink: oklch(98% 0.008 235);
+      --color-accent-soft: oklch(90% 0.035 245);
+      --color-accent-pale: oklch(96% 0.014 245);
+      --color-signal: oklch(79% 0.15 92);
+      --color-signal-soft: oklch(93% 0.05 92);
+      --color-success: oklch(47% 0.12 155);
+      --color-success-soft: oklch(91% 0.04 155);
+      --color-alert: oklch(57% 0.13 70);
+      --color-alert-soft: oklch(93% 0.04 70);
+      --color-fail: oklch(51% 0.14 25);
+      --color-fail-soft: oklch(93% 0.045 25);
+      --color-shadow: oklch(20% 0.016 235 / 0.08);
+      --font-display: "Bricolage Grotesque", "Noto Sans Thai", "Leelawadee UI", ui-sans-serif, sans-serif;
+      --font-body: "IBM Plex Sans", "Noto Sans Thai", "Leelawadee UI", ui-sans-serif, sans-serif;
+      --font-mono: var(--font-body);
+      --text-xs: 0.68rem;
+      --text-sm: 0.82rem;
+      --text-base: 1rem;
+      --text-md: 1.2rem;
+      --text-lg: 1.52rem;
+      --text-xl: 1.95rem;
+      --text-2xl: 2.55rem;
+      --text-3xl: 3.35rem;
+      --text-display: clamp(2.35rem, 4.2vw + 0.5rem, 5rem);
+      --space-3xs: 0.125rem;
+      --space-2xs: 0.25rem;
+      --space-xs: 0.5rem;
+      --space-sm: 0.75rem;
+      --space-md: 1rem;
+      --space-lg: 1.5rem;
+      --space-xl: 2.5rem;
+      --space-2xl: 4rem;
+      --space-3xl: 6rem;
+      --radius-sm: 0.45rem;
+      --radius-md: 0.8rem;
+      --radius-lg: 1.25rem;
+      --radius-pill: 999px;
+      --shadow-whisper: 0 1px 2px var(--color-shadow);
+      --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+      --ease-in: cubic-bezier(0.7, 0, 0.84, 0);
+      --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
+      --dur-micro: 120ms;
+      --dur-short: 220ms;
+      --dur-long: 420ms;
+      --z-base: 1;
+      --z-raised: 10;
+      --z-sticky: 200;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+    html { overflow-x: clip; scroll-behavior: smooth; }
+    body {
+      min-width: 320px;
+      min-height: 100svh;
+      margin: 0;
+      overflow-x: clip;
+      background: var(--color-paper);
+      color: var(--color-ink);
+      font-family: var(--font-body);
+      font-size: var(--text-base);
+      line-height: 1.55;
+      -webkit-font-smoothing: antialiased;
+    }
+    button { color: inherit; font: inherit; }
+    button, [role="tab"] { cursor: pointer; }
+    button:focus-visible, [role="tab"]:focus-visible, a:focus-visible {
+      outline: 3px solid var(--color-accent);
+      outline-offset: 3px;
+    }
+    svg { display: block; max-width: 100%; }
+    p, h1, h2, h3, ol, ul, figure { margin: 0; }
+    h1, h2, h3 { min-width: 0; overflow-wrap: anywhere; }
+    .sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border: 0;
+    }
+
+    .app-shell { min-height: 100svh; }
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: var(--z-sticky);
+      display: grid;
+      grid-template-columns: minmax(12rem, 1fr) auto minmax(12rem, 1fr);
+      align-items: center;
+      min-height: 4.25rem;
+      padding: var(--space-sm) clamp(1rem, 3vw, 2.5rem);
+      background: var(--color-paper);
+      border-bottom: 1px solid var(--color-rule);
+    }
+    .brand-lockup { display: inline-flex; align-items: center; gap: var(--space-sm); min-width: 0; }
+    .brand-mark {
+      display: grid;
+      place-items: center;
+      width: 2rem;
+      height: 2rem;
+      flex: 0 0 auto;
+      background: var(--color-signal);
+      border-radius: var(--radius-sm);
+      color: var(--color-ink);
+      font-family: var(--font-display);
+      font-size: 1.25rem;
+      font-weight: 700;
+      line-height: 1;
+    }
+    .brand-copy { display: grid; min-width: 0; line-height: 1.1; }
+    .brand-name {
+      font-family: var(--font-display);
+      font-size: var(--text-sm);
+      font-weight: 700;
+      letter-spacing: 0.12em;
+      white-space: nowrap;
+    }
+    .brand-context {
+      color: var(--color-muted);
+      font-family: var(--font-mono);
+      font-size: 0.58rem;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      white-space: nowrap;
+    }
+    .mode-switch {
+      display: inline-flex;
+      gap: var(--space-2xs);
+      padding: var(--space-2xs);
+      background: var(--color-paper-2);
+      border: 1px solid var(--color-rule);
+      border-radius: var(--radius-pill);
+    }
+    .mode-button, .control-button {
+      min-height: 2.5rem;
+      border: 1px solid transparent;
+      background: transparent;
+      border-radius: var(--radius-pill);
+      color: var(--color-muted);
+      font-family: var(--font-mono);
+      font-size: var(--text-xs);
+      font-weight: 600;
+      letter-spacing: 0.02em;
+      white-space: nowrap;
+    }
+    .mode-button { padding: 0 var(--space-md); }
+    .mode-button[aria-selected="true"] {
+      background: var(--color-ink);
+      color: var(--color-paper);
+    }
+    .mode-button:hover, .mode-button:focus-visible, .control-button:hover { color: var(--color-ink); }
+    .mode-button[aria-selected="true"]:hover { color: var(--color-paper); }
+    .topbar-actions { display: flex; align-items: center; justify-content: flex-end; gap: var(--space-xs); min-width: 0; }
+    .control-button {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: var(--space-xs);
+      padding: 0 var(--space-sm);
+      border-color: var(--color-rule);
+      background: var(--color-paper);
+    }
+    .control-button:hover { border-color: var(--color-accent); }
+    .control-button:active { transform: translateY(1px); }
+    button:disabled { cursor: not-allowed; opacity: 0.55; }
+    .control-button svg { width: 1rem; height: 1rem; }
+    .deck-layout { display: grid; grid-template-columns: 8.5rem minmax(0, 1fr); min-height: calc(100svh - 4.25rem); }
+    .slide-rail {
+      position: sticky;
+      top: var(--rail-offset, 4.25rem);
+      align-self: start;
+      display: flex;
+      flex-direction: column;
+      gap: var(--space-2xs);
+      min-height: calc(100svh - var(--rail-offset, 4.25rem));
+      padding: var(--space-xl) var(--space-sm);
+      border-inline-end: 1px solid var(--color-rule);
+      background: var(--color-paper-2);
+    }
+    .rail-caption {
+      margin-block-end: var(--space-lg);
+      color: var(--color-muted);
+      font-family: var(--font-mono);
+      font-size: 0.58rem;
+      letter-spacing: 0.1em;
+      line-height: 1.4;
+      text-transform: uppercase;
+      writing-mode: vertical-rl;
+      transform: rotate(180deg);
+    }
+    .rail-button {
+      position: relative;
+      display: grid;
+      grid-template-columns: 1.65rem 1fr;
+      align-items: center;
+      gap: var(--space-xs);
+      width: 100%;
+      min-height: 2.75rem;
+      padding: var(--space-xs) var(--space-xs);
+      border: 0;
+      border-radius: var(--radius-sm);
+      background: transparent;
+      color: var(--color-muted);
+      text-align: start;
+      transition: background-color var(--dur-short) var(--ease-out), color var(--dur-short) var(--ease-out);
+    }
+    .rail-button::before {
+      content: "";
+      position: absolute;
+      inset-block: 0.45rem;
+      inset-inline-start: 0;
+      width: 2px;
+      border-radius: var(--radius-pill);
+      background: transparent;
+      transform: scaleY(0.6);
+      transition: background-color var(--dur-short) var(--ease-out), transform var(--dur-short) var(--ease-out);
+    }
+    .rail-button:hover { color: var(--color-ink); }
+    .rail-button.is-active { background: var(--color-accent-soft); color: var(--color-accent-strong); }
+    .rail-button.is-active::before { background: var(--color-accent); transform: scaleY(1); }
+    .rail-index { font-family: var(--font-mono); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
+    .rail-label { min-width: 0; font-size: 0.7rem; line-height: 1.25; }
+    .workspace { min-width: 0; padding: clamp(1rem, 3vw, 2.5rem); }
+    .presentation-view { display: block; }
+    .presentation-view[hidden], .script-view[hidden] { display: none; }
+    .slides-frame {
+      position: relative;
+      width: min(100%, 93rem);
+      margin-inline: auto;
+    }
+    .slides-frame::before {
+      content: "";
+      position: absolute;
+      inset: var(--space-md) calc(var(--space-md) * -1) calc(var(--space-md) * -1) var(--space-md);
+      z-index: -1;
+      border: 1px solid var(--color-rule);
+      border-radius: var(--radius-lg);
+      background: var(--color-paper-2);
+    }
+    .slide {
+      display: none;
+      position: relative;
+      width: 100%;
+      aspect-ratio: 16 / 9;
+      min-height: 35rem;
+      overflow: hidden;
+      padding: clamp(1.35rem, 3.4vw, 3.5rem);
+      background: var(--color-paper);
+      border: 1px solid var(--color-rule);
+      border-radius: var(--radius-lg);
+    }
+    .slide.is-active { display: grid; animation: slide-in var(--dur-short) var(--ease-out) both; }
+    @keyframes slide-in { from { opacity: 0; transform: translateY(0.35rem); } to { opacity: 1; transform: none; } }
+    .slide-meta {
+      display: flex;
+      align-items: center;
+      gap: var(--space-sm);
+      color: var(--color-muted);
+      font-family: var(--font-mono);
+      font-size: var(--text-xs);
+      letter-spacing: 0.07em;
+      line-height: 1.2;
+      text-transform: uppercase;
+    }
+    .slide-meta strong { color: var(--color-accent); font-weight: 600; }
+    .slide-title {
+      max-width: 15ch;
+      font-family: var(--font-display);
+      font-size: var(--text-display);
+      font-weight: 700;
+      letter-spacing: -0.04em;
+      line-height: 1.03;
+    }
+    .slide-title--wide { max-width: 24ch; }
+    .slide-title .accent { color: var(--color-accent); }
+    .slide-lede { max-width: 52ch; color: var(--color-ink-soft); font-size: clamp(0.95rem, 1.25vw, 1.18rem); line-height: 1.5; }
+    .mono-label {
+      color: var(--color-muted);
+      font-family: var(--font-mono);
+      font-size: var(--text-xs);
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+    }
+    .transition-note {
+      display: flex;
+      align-items: flex-start;
+      gap: var(--space-sm);
+      padding-block-start: var(--space-md);
+      border-block-start: 1px solid var(--color-rule);
+      color: var(--color-ink-soft);
+      font-size: var(--text-sm);
+    }
+    .transition-note strong { color: var(--color-accent); font-family: var(--font-mono); font-size: var(--text-xs); white-space: nowrap; }
+    .accent-rule { width: 3.5rem; height: 0.25rem; margin-block-start: var(--space-md); background: var(--color-signal); }
+    .step-chip {
+      display: inline-flex;
+      align-items: center;
+      min-height: 1.8rem;
+      padding-inline: var(--space-sm);
+      border: 1px solid var(--color-rule);
+      border-radius: var(--radius-pill);
+      background: var(--color-paper-2);
+      color: var(--color-ink-soft);
+      font-family: var(--font-mono);
+      font-size: 0.65rem;
+      white-space: nowrap;
+    }
+
+    /* Slide 1 — origin */
+    .slide--origin { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto 1fr auto; gap: clamp(1rem, 2vw, 2rem); }
+    .slide--origin .slide-head { grid-column: 1 / -1; display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(12rem, 0.85fr); gap: var(--space-xl); align-items: end; }
+    .slide--origin .slide-title { margin-block-start: var(--space-sm); }
+    .origin-comparison { grid-column: 1; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-md); align-items: stretch; min-width: 0; }
+    .origin-panel { display: grid; align-content: center; gap: var(--space-md); min-width: 0; padding: clamp(1rem, 2vw, 1.75rem); border: 1px solid var(--color-rule); border-radius: var(--radius-lg); background: var(--color-paper-2); }
+    .origin-panel--after { border-color: var(--color-accent); background: var(--color-accent-soft); }
+    .origin-panel__head { display: grid; gap: var(--space-2xs); }
+    .origin-panel__head strong { font-family: var(--font-display); font-size: var(--text-xl); line-height: 1.1; }
+    .origin-panel__caption { color: var(--color-ink-soft); font-size: var(--text-sm); }
+    .old-pipeline { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: var(--space-xs); align-items: center; }
+    .pipeline-node { position: relative; display: grid; place-items: center; min-height: 3.2rem; padding: var(--space-xs); border: 1px solid var(--color-rule); border-radius: var(--radius-sm); background: var(--color-paper-2); font-family: var(--font-mono); font-size: 0.68rem; text-align: center; }
+    .pipeline-node:not(:last-child)::after { content: "→"; position: absolute; inset-inline-end: -0.75rem; color: var(--color-accent); font-size: 1rem; }
+    .new-pipeline { display: grid; gap: var(--space-sm); }
+    .new-pipeline__route { display: grid; grid-template-columns: minmax(3rem, 0.55fr) auto minmax(8rem, 1.45fr); gap: var(--space-xs); align-items: center; }
+    .new-pipeline__node, .new-pipeline__result { display: grid; place-items: center; min-height: 2.8rem; padding: var(--space-xs) var(--space-sm); border: 1px solid var(--color-accent); border-radius: var(--radius-sm); background: var(--color-paper-2); color: var(--color-accent-strong); font-family: var(--font-mono); font-size: 0.68rem; text-align: center; }
+    .new-pipeline__node--source { background: var(--color-paper); }
+    .new-pipeline__arrow, .new-pipeline__down { color: var(--color-accent); font-family: var(--font-mono); text-align: center; }
+    .new-pipeline__result { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: var(--space-xs); border-color: var(--color-ink); background: var(--color-ink); color: var(--color-paper); font-family: var(--font-display); font-size: var(--text-sm); }
+    .new-pipeline__result span { color: var(--color-paper-3); font-family: var(--font-body); font-size: 0.68rem; }
+    .slide--origin .transition-note { grid-column: 1 / -1; }
+
+    /* Slide 2 — document processing */
+    .slide--processing { grid-template-columns: minmax(11rem, 0.7fr) minmax(0, 1.3fr); gap: clamp(1.25rem, 3vw, 3rem); align-items: center; }
+    .processing-copy { display: grid; align-content: center; gap: var(--space-lg); min-width: 0; }
+    .processing-copy .slide-title { max-width: 10ch; }
+    .processing-copy__note { display: grid; gap: var(--space-sm); padding-block-start: var(--space-md); border-block-start: 1px solid var(--color-rule); }
+    .processing-copy__note strong { font-family: var(--font-display); font-size: var(--text-md); }
+    .processing-map { display: grid; align-content: center; gap: var(--space-md); min-width: 0; }
+    .branch-source { position: relative; display: flex; justify-content: center; padding-block-end: var(--space-md); }
+    .branch-source::after { content: ""; position: absolute; inset-block-end: calc(var(--space-md) * -1); inset-inline-start: 50%; width: 1px; height: calc(var(--space-md) * 2); background: var(--color-accent); transform: translateX(-50%); }
+    .map-node { display: inline-grid; place-items: center; min-height: 2.8rem; padding-inline: var(--space-lg); border: 1px solid var(--color-rule); border-radius: var(--radius-md); background: var(--color-paper-2); font-family: var(--font-display); font-size: var(--text-md); font-weight: 700; text-align: center; }
+    .map-node--source { border-color: var(--color-accent); background: var(--color-accent-soft); color: var(--color-accent-strong); }
+    .map-node--canonical { min-width: min(100%, 22rem); border-color: var(--color-ink); background: var(--color-ink); color: var(--color-paper); }
+    .branch-lines { --branch-gap: var(--space-md); position: relative; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--branch-gap); }
+    .branch-lines::before, .branch-lines::after { content: ""; position: absolute; inset-inline: calc(16.6667% - var(--branch-gap) / 3); height: 1px; background: var(--color-accent); }
+    .branch-lines::before { inset-block-start: 0; }
+    .branch-lines::after { inset-block-end: 0; }
+    .branch-line { position: relative; display: grid; gap: var(--space-xs); justify-items: center; padding-block: var(--space-lg); }
+    .branch-line::before, .branch-line::after { content: ""; position: absolute; inset-inline-start: 50%; width: 1px; height: var(--space-lg); background: var(--color-accent); transform: translateX(-50%); }
+    .branch-line::before { inset-block-start: 0; }
+    .branch-line::after { inset-block-end: 0; }
+    .branch-line strong { font-family: var(--font-display); font-size: var(--text-md); }
+    .processing-down { display: grid; justify-items: center; gap: var(--space-xs); }
+    .processing-down::before { content: "↓"; color: var(--color-accent); font-family: var(--font-mono); font-size: 1.4rem; }
+    .processing-traits { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--space-xs); }
+    .trait { display: grid; gap: var(--space-2xs); min-width: 0; padding: var(--space-sm); border-block-start: 2px solid var(--color-accent); background: var(--color-paper-2); }
+    .trait strong { font-size: var(--text-sm); }
+    .trait span { color: var(--color-muted); font-size: 0.68rem; line-height: 1.3; }
+
+    /* Slide 3 — retrieval */
+    .slide--retrieval { grid-template-rows: auto 1fr auto; gap: var(--space-xl); }
+    .slide--retrieval .slide-head { display: flex; justify-content: space-between; align-items: end; gap: var(--space-xl); }
+    .slide--retrieval .slide-title { max-width: 16ch; }
+    .retrieval-head-note { max-width: 31ch; color: var(--color-ink-soft); }
+    .retrieval-map { display: grid; grid-template-columns: minmax(7rem, 0.8fr) minmax(11rem, 1.15fr) minmax(11rem, 1.2fr) minmax(10rem, 1fr) minmax(8rem, 0.85fr); gap: var(--space-sm); align-items: center; min-width: 0; }
+    .retrieval-step { position: relative; display: grid; gap: var(--space-xs); min-width: 0; }
+    .retrieval-step:not(:last-child)::after { content: "→"; position: absolute; inset-inline-end: -0.9rem; inset-block-start: 43%; color: var(--color-accent); font-family: var(--font-mono); }
+    .retrieval-node { display: grid; min-height: 4.6rem; align-content: center; justify-items: center; gap: var(--space-2xs); padding: var(--space-sm); border: 1px solid var(--color-rule); border-radius: var(--radius-md); background: var(--color-paper-2); text-align: center; }
+    .retrieval-node strong { font-family: var(--font-display); font-size: var(--text-md); line-height: 1.1; }
+    .retrieval-node span { color: var(--color-muted); font-size: 0.68rem; line-height: 1.25; }
+    .retrieval-step--parent .retrieval-node { border-color: var(--color-accent); background: var(--color-accent-soft); }
+    .child-stack { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--space-2xs); }
+    .child { min-width: 0; padding: var(--space-xs); border: 1px solid var(--color-rule); background: var(--color-paper); color: var(--color-ink-soft); font-family: var(--font-mono); font-size: 0.58rem; text-align: center; }
+    .hybrid-node { display: grid; gap: var(--space-xs); }
+    .hybrid-sources { display: flex; justify-content: center; gap: var(--space-2xs); }
+    .hybrid-sources span { padding: var(--space-2xs) var(--space-xs); border-radius: var(--radius-pill); background: var(--color-paper-3); color: var(--color-accent-strong); font-family: var(--font-mono); font-size: 0.58rem; white-space: nowrap; }
+    .retrieval-legend { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-sm); max-width: 24rem; }
+    .retrieval-legend div { display: grid; gap: var(--space-2xs); padding: var(--space-sm); border-inline-start: 2px solid var(--color-signal); background: var(--color-signal-soft); }
+    .retrieval-legend strong { font-family: var(--font-mono); font-size: var(--text-xs); }
+    .retrieval-legend span { color: var(--color-ink-soft); font-size: var(--text-sm); line-height: 1.35; }
+    .slide--retrieval__bottom { display: flex; justify-content: space-between; align-items: end; gap: var(--space-lg); }
+    .slide--retrieval .transition-note { display: flex; justify-content: space-between; gap: var(--space-lg); }
+
+    /* Slide 4 — structural RAG */
+    .slide--structure { grid-template-columns: minmax(0, 0.88fr) minmax(0, 1.12fr); gap: clamp(1.25rem, 3vw, 3.5rem); align-items: center; }
+    .structure-copy { display: grid; gap: var(--space-lg); min-width: 0; }
+    .structure-copy .slide-title { max-width: 12ch; }
+    .doc-outline { display: grid; gap: var(--space-xs); padding: var(--space-lg); border: 1px solid var(--color-rule); border-radius: var(--radius-md); background: var(--color-paper-2); }
+    .outline-row { display: flex; align-items: baseline; gap: var(--space-sm); min-width: 0; color: var(--color-ink-soft); font-size: var(--text-sm); }
+    .outline-row strong { min-width: 2.2rem; color: var(--color-accent); font-family: var(--font-mono); font-size: var(--text-xs); }
+    .outline-row--section { color: var(--color-ink); font-family: var(--font-display); font-size: var(--text-md); font-weight: 700; }
+    .outline-row--child { padding-inline-start: 1.5rem; }
+    .outline-row--active { padding-block: var(--space-xs); padding-inline: var(--space-sm); border-radius: var(--radius-sm); background: var(--color-signal-soft); color: var(--color-ink); }
+    .structure-map { display: grid; gap: var(--space-lg); min-width: 0; }
+    .question-card { position: relative; padding: var(--space-lg); border: 1px solid var(--color-ink); border-radius: var(--radius-md); background: var(--color-ink); color: var(--color-paper); }
+    .question-card .mono-label { color: var(--color-signal); }
+    .question-card p:last-child { margin-block-start: var(--space-sm); font-family: var(--font-display); font-size: clamp(1.05rem, 1.8vw, 1.55rem); line-height: 1.25; }
+    .question-card::after { content: "↓"; position: absolute; inset-block-end: -1.45rem; inset-inline-start: 50%; color: var(--color-accent); font-family: var(--font-mono); font-size: 1.35rem; }
+    .what-where { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-sm); padding-block-start: var(--space-md); }
+    .what-where-card { display: grid; gap: var(--space-xs); min-width: 0; padding: var(--space-lg); border: 1px solid var(--color-rule); border-radius: var(--radius-md); background: var(--color-paper-2); }
+    .what-where-card strong { color: var(--color-accent-strong); font-family: var(--font-display); font-size: var(--text-lg); }
+    .what-where-card span { color: var(--color-muted); font-family: var(--font-mono); font-size: var(--text-xs); }
+    .structure-fallback { display: grid; grid-template-columns: 1fr auto 1fr; gap: var(--space-sm); align-items: center; padding-block-start: var(--space-md); border-block-start: 1px solid var(--color-rule); color: var(--color-ink-soft); font-size: var(--text-sm); }
+    .structure-fallback strong { color: var(--color-accent); font-family: var(--font-mono); font-size: var(--text-xs); }
+    .structure-fallback span { color: var(--color-muted); text-align: center; }
+
+    /* Slide 5 — grounding */
+    .slide--grounding { grid-template-rows: auto 1fr auto; gap: var(--space-lg); }
+    .slide--grounding .slide-head { display: flex; justify-content: space-between; align-items: end; gap: var(--space-xl); }
+    .slide--grounding .slide-title { max-width: 15ch; }
+    .grounding-head-note { max-width: 27ch; color: var(--color-ink-soft); }
+    .grounding-flow { display: grid; grid-template-columns: minmax(7rem, 0.8fr) minmax(9rem, 1fr) minmax(12rem, 1.3fr) minmax(9rem, 0.9fr); gap: var(--space-md); align-items: center; min-width: 0; }
+    .grounding-stage { position: relative; display: grid; min-width: 0; min-height: 6rem; align-content: center; gap: var(--space-xs); padding: var(--space-md); border: 1px solid var(--color-rule); border-radius: var(--radius-md); background: var(--color-paper-2); }
+    .grounding-stage:not(:last-child)::after { content: "→"; position: absolute; inset-inline-end: -1.1rem; inset-block-start: 43%; color: var(--color-accent); font-family: var(--font-mono); font-size: 1.1rem; }
+    .grounding-stage strong { font-family: var(--font-display); font-size: var(--text-lg); line-height: 1.1; }
+    .grounding-stage span { color: var(--color-muted); font-size: 0.7rem; }
+    .evidence-lines { display: grid; gap: var(--space-2xs); }
+    .evidence-line { padding: var(--space-xs); border-inline-start: 2px solid var(--color-accent); background: var(--color-accent-pale); color: var(--color-ink-soft); font-family: var(--font-mono); font-size: 0.6rem; }
+    .validation-stage { border-color: var(--color-accent); background: var(--color-accent-soft); }
+    .validation-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-2xs); }
+    .validation-list span { display: flex; align-items: center; gap: var(--space-2xs); min-width: 0; color: var(--color-ink-soft); font-size: 0.66rem; }
+    .validation-list span::before { content: "✓"; color: var(--color-success); font-family: var(--font-mono); font-weight: 700; }
+    .grounding-callout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(12rem, 0.7fr); gap: var(--space-lg); align-items: center; padding: var(--space-md) var(--space-lg); border-block-start: 2px solid var(--color-signal); background: var(--color-signal-soft); }
+    .grounding-callout strong { font-family: var(--font-display); font-size: clamp(1.15rem, 2vw, 1.75rem); line-height: 1.15; }
+    .comparison-mini { display: flex; justify-content: flex-end; gap: var(--space-xs); flex-wrap: wrap; }
+    .comparison-mini span { padding: var(--space-xs) var(--space-sm); border: 1px solid var(--color-rule); background: var(--color-paper); color: var(--color-ink-soft); font-family: var(--font-mono); font-size: 0.64rem; white-space: nowrap; }
+
+    /* Slide 6 — methodology */
+    .slide--method { grid-template-rows: auto 1fr auto; gap: var(--space-lg); }
+    .slide--method .slide-head { display: block; }
+    .slide--method .slide-title { max-width: none; }
+    .method-flow { display: grid; grid-template-columns: minmax(0, 1fr); width: min(100%, 64rem); margin-inline: auto; }
+    .method-column { display: grid; align-content: center; gap: var(--space-md); min-width: 0; padding: clamp(1rem, 2vw, 1.75rem); border: 1px solid var(--color-rule); border-radius: var(--radius-md); background: var(--color-paper-2); }
+    .method-column--new { border-color: var(--color-accent); background: var(--color-accent-soft); }
+    .method-column h3 { font-family: var(--font-display); font-size: var(--text-xl); line-height: 1.1; }
+    .method-list { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: var(--space-sm); list-style: none; padding: 0; counter-reset: method-step; }
+    .method-list li { position: relative; display: grid; align-content: center; justify-items: center; min-height: 5.25rem; padding: var(--space-sm); border: 1px solid var(--color-rule); border-radius: var(--radius-sm); background: var(--color-paper-2); color: var(--color-ink-soft); font-size: var(--text-sm); text-align: center; counter-increment: method-step; }
+    .method-list li::before { content: "0" counter(method-step); color: var(--color-accent); font-family: var(--font-mono); font-size: var(--text-xs); }
+    .method-list li:not(:last-child)::after { content: "→"; position: absolute; inset-inline-end: calc(var(--space-sm) * -1); inset-block-start: 50%; z-index: 1; color: var(--color-accent); font-family: var(--font-mono); transform: translateY(-50%); }
+    .method-principle { display: grid; grid-template-columns: auto 1fr; gap: var(--space-md); align-items: center; padding: var(--space-md) var(--space-lg); border: 1px solid var(--color-accent); background: var(--color-ink); color: var(--color-paper); }
+    .method-principle strong { color: var(--color-signal); font-family: var(--font-mono); font-size: var(--text-xs); letter-spacing: 0.05em; white-space: nowrap; }
+    .method-principle span { font-family: var(--font-display); font-size: var(--text-md); }
+    .failing-layer { display: grid; gap: var(--space-xs); }
+    .failing-layer__track { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: var(--space-2xs); }
+    .failing-layer__track span { position: relative; padding-block: var(--space-xs); border-block-start: 2px solid var(--color-rule); color: var(--color-muted); font-family: var(--font-mono); font-size: 0.6rem; text-align: center; }
+    .failing-layer__track span:not(:last-child)::after { content: "→"; position: absolute; inset-inline-end: -0.35rem; inset-block-start: -0.6rem; color: var(--color-accent); }
+
+    /* Slide 7 — evaluation */
+    .slide--evaluation { grid-template-columns: minmax(0, 1.05fr) minmax(17rem, 0.95fr); gap: clamp(1rem, 2.5vw, 2.5rem); align-items: stretch; }
+    .evaluation-left, .evaluation-right { display: grid; align-content: center; gap: var(--space-lg); min-width: 0; }
+    .evaluation-left .slide-title { max-width: 14ch; }
+    .stage-label { display: flex; align-items: center; justify-content: space-between; gap: var(--space-md); }
+    .stage-label strong { font-family: var(--font-display); font-size: var(--text-lg); }
+    .stage-label span { color: var(--color-muted); font-family: var(--font-mono); font-size: var(--text-xs); }
+    .smoke-track { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: var(--space-xs); align-items: end; padding-block-start: var(--space-sm); }
+    .smoke-step { display: grid; gap: var(--space-xs); justify-items: center; min-width: 0; }
+    .smoke-step__bar { width: 100%; height: clamp(2.3rem, 7vw, 7.2rem); transform: scaleY(var(--bar)); transform-origin: bottom; border-radius: var(--radius-sm) var(--radius-sm) 0 0; background: var(--color-accent-soft); border-block-start: 3px solid var(--color-accent); }
+    .smoke-step:first-child .smoke-step__bar { border-color: var(--color-signal); background: var(--color-signal-soft); }
+    .smoke-step strong { color: var(--color-accent-strong); font-family: var(--font-mono); font-size: clamp(0.67rem, 1vw, 0.82rem); font-variant-numeric: tabular-nums; white-space: nowrap; }
+    .smoke-step span { color: var(--color-muted); font-size: 0.58rem; line-height: 1.2; text-align: center; }
+    .smoke-caption { color: var(--color-ink-soft); font-size: var(--text-sm); }
+    .evaluation-right { padding: clamp(1rem, 2.2vw, 2rem); border: 1px solid var(--color-accent); border-radius: var(--radius-lg); background: var(--color-accent-soft); }
+    .benchmark-top { display: flex; justify-content: space-between; gap: var(--space-md); align-items: baseline; }
+    .benchmark-top strong { font-family: var(--font-display); font-size: var(--text-xl); }
+    .benchmark-top span { color: var(--color-accent-strong); font-family: var(--font-mono); font-size: var(--text-xs); }
+    .benchmark-stats { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-md); padding-block: var(--space-md); border-block: 1px solid var(--color-accent); }
+    .benchmark-stat { display: grid; gap: var(--space-2xs); }
+    .benchmark-stat strong { font-family: var(--font-display); font-size: clamp(2rem, 4vw, 3.7rem); font-variant-numeric: tabular-nums; line-height: 0.95; }
+    .benchmark-stat span { color: var(--color-accent-strong); font-family: var(--font-mono); font-size: var(--text-xs); }
+    .coverage { display: grid; gap: var(--space-xs); }
+    .coverage__label { color: var(--color-accent-strong); font-family: var(--font-mono); font-size: var(--text-xs); }
+    .coverage__tags { display: flex; flex-wrap: wrap; gap: var(--space-xs); }
+    .coverage__tags span { padding: var(--space-2xs) var(--space-xs); border: 1px solid var(--color-accent); border-radius: var(--radius-pill); color: var(--color-accent-strong); font-size: 0.62rem; }
+    .gap-callout { display: grid; gap: var(--space-2xs); padding: var(--space-sm) var(--space-md); border-inline-start: 3px solid var(--color-signal); background: var(--color-signal-soft); }
+    .gap-callout strong { font-family: var(--font-display); font-size: var(--text-md); }
+    .gap-callout span { color: var(--color-ink-soft); font-size: var(--text-sm); }
+
+    /* Slide 8 — findings */
+    .slide--findings { grid-template-columns: minmax(0, 1.12fr) minmax(14rem, 0.88fr); grid-template-rows: auto 1fr auto; gap: var(--space-lg) clamp(1.25rem, 3vw, 3rem); }
+    .slide--findings .slide-head { grid-column: 1 / -1; display: flex; justify-content: space-between; align-items: end; gap: var(--space-xl); }
+    .slide--findings .slide-title { max-width: 14ch; }
+    .findings-head-note { max-width: 29ch; color: var(--color-ink-soft); }
+    .failure-chart { display: grid; align-content: center; gap: var(--space-md); min-width: 0; }
+    .failure-total { display: flex; align-items: baseline; gap: var(--space-sm); }
+    .failure-total strong { font-family: var(--font-display); font-size: clamp(2.5rem, 5vw, 5.2rem); font-variant-numeric: tabular-nums; line-height: 0.9; }
+    .failure-total span { color: var(--color-muted); font-family: var(--font-mono); font-size: var(--text-xs); letter-spacing: 0.08em; text-transform: uppercase; }
+    .bar-row { display: grid; grid-template-columns: 5.5rem minmax(0, 1fr) 2.2rem; gap: var(--space-sm); align-items: center; }
+    .bar-row__label { font-family: var(--font-mono); font-size: var(--text-sm); }
+    .bar-track { height: 1.25rem; background: var(--color-paper-3); }
+    .bar-fill { height: 100%; transform-origin: left; background: var(--color-accent); }
+    .bar-fill--retrieval { min-width: 0.45rem; background: var(--color-signal); }
+    .bar-row__value { color: var(--color-ink-soft); font-family: var(--font-mono); font-size: var(--text-md); font-variant-numeric: tabular-nums; text-align: end; }
+    .failure-breakdown { display: grid; align-content: center; gap: var(--space-sm); min-width: 0; }
+    .failure-breakdown h3 { font-family: var(--font-display); font-size: var(--text-lg); }
+    .breakdown-list { display: grid; gap: var(--space-xs); list-style: none; padding: 0; }
+    .breakdown-list li { display: grid; grid-template-columns: 2.6rem minmax(0, 1fr); gap: var(--space-sm); align-items: baseline; padding-block: var(--space-xs); border-block-end: 1px solid var(--color-rule); }
+    .breakdown-list strong { color: var(--color-accent-strong); font-family: var(--font-mono); font-size: var(--text-md); font-variant-numeric: tabular-nums; }
+    .breakdown-list span { color: var(--color-ink-soft); font-size: var(--text-sm); }
+    .insight-strip { display: grid; gap: var(--space-2xs); padding-block: var(--space-sm); border-block: 1px solid var(--color-rule); color: var(--color-ink-soft); font-size: 0.68rem; line-height: 1.3; }
+    .insight-strip span::before { content: "—"; margin-inline-end: var(--space-xs); color: var(--color-signal); font-family: var(--font-mono); }
+    .external-eval { display: grid; gap: var(--space-xs); padding-block-start: var(--space-sm); border-block-start: 1px solid var(--color-rule); }
+    .external-eval__row { display: grid; grid-template-columns: 5.5rem auto 1fr; gap: var(--space-xs); align-items: center; font-size: 0.7rem; }
+    .external-eval__row strong { font-family: var(--font-mono); font-size: 0.66rem; }
+    .eval-status { display: inline-flex; align-items: center; justify-content: center; width: 1.2rem; height: 1.2rem; border-radius: var(--radius-pill); background: var(--color-success-soft); color: var(--color-success); font-family: var(--font-mono); font-weight: 700; }
+    .eval-status--limited { background: var(--color-alert-soft); color: var(--color-alert); }
+    .external-eval__row span:last-child { color: var(--color-muted); }
+    .next-step { grid-column: 1 / -1; display: grid; grid-template-columns: auto minmax(0, 1fr); gap: var(--space-lg); align-items: center; padding: var(--space-md) var(--space-lg); border: 1px solid var(--color-ink); background: var(--color-ink); color: var(--color-paper); }
+    .next-step__label { color: var(--color-signal); font-family: var(--font-mono); font-size: var(--text-xs); white-space: nowrap; }
+    .next-step strong { font-family: var(--font-display); font-size: clamp(1.15rem, 2vw, 1.7rem); line-height: 1.15; }
+
+    .deck-footer { display: flex; justify-content: space-between; align-items: center; gap: var(--space-md); width: min(100%, 93rem); margin: var(--space-lg) auto 0; color: var(--color-muted); font-size: var(--text-sm); }
+    .deck-footer__statement { font-family: var(--font-display); font-size: var(--text-md); }
+    .deck-footer__meta { display: inline-flex; align-items: center; gap: var(--space-xs); font-family: var(--font-mono); font-size: var(--text-xs); white-space: nowrap; }
+    .deck-footer__controls { display: inline-flex; align-items: center; gap: var(--space-2xs); }
+    .deck-nav-button { width: 2.5rem; padding-inline: 0; }
+    .progress-track { display: inline-block; width: min(11rem, 22vw); height: 0.25rem; margin-inline-start: var(--space-xs); vertical-align: middle; background: var(--color-paper-3); }
+    .progress-fill { display: block; width: 100%; height: 100%; transform: scaleX(var(--progress-scale, 0.125)); transform-origin: left; background: var(--color-accent); }
+
+    /* Speaker script mode */
+    .script-view { width: min(100%, 72rem); margin-inline: auto; }
+    .script-header { display: grid; gap: var(--space-md); max-width: 50rem; padding-block: var(--space-lg) var(--space-2xl); }
+    .script-header h1 { max-width: 12ch; font-family: var(--font-display); font-size: clamp(2.5rem, 5vw, 5rem); letter-spacing: -0.04em; line-height: 1; }
+    .script-header p:last-child { max-width: 60ch; color: var(--color-ink-soft); font-size: var(--text-md); }
+    .script-layout { display: grid; grid-template-columns: 10rem minmax(0, 1fr); gap: clamp(1.25rem, 3vw, 3rem); align-items: start; }
+    .script-index { position: sticky; top: 6rem; display: grid; gap: var(--space-2xs); }
+    .script-index button { display: grid; grid-template-columns: 2rem 1fr; gap: var(--space-xs); align-items: center; min-height: 2.75rem; padding: var(--space-xs); border: 0; border-block-end: 1px solid var(--color-rule); background: transparent; color: var(--color-muted); text-align: start; }
+    .script-index button:hover { color: var(--color-accent); }
+    .script-index button strong { font-family: var(--font-mono); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
+    .script-index button span { min-width: 0; font-size: 0.68rem; line-height: 1.2; white-space: nowrap; }
+    .script-index button strong { white-space: nowrap; }
+    .script-list { display: grid; gap: var(--space-lg); }
+    .script-card { scroll-margin-top: 6rem; display: grid; gap: var(--space-md); padding: clamp(1.25rem, 3vw, 2.25rem); border: 1px solid var(--color-rule); border-radius: var(--radius-md); background: var(--color-paper-2); }
+    .script-card:target { border-color: var(--color-accent); }
+    .script-card__meta { display: flex; justify-content: space-between; gap: var(--space-md); color: var(--color-muted); font-family: var(--font-mono); font-size: var(--text-xs); }
+    .script-card__meta span:last-child { color: var(--color-accent); white-space: nowrap; }
+    .script-card h2 { font-family: var(--font-display); font-size: clamp(1.5rem, 3vw, 2.4rem); letter-spacing: -0.03em; line-height: 1.1; }
+    .script-card p { max-width: 68ch; color: var(--color-ink-soft); font-size: clamp(1rem, 1.3vw, 1.12rem); line-height: 1.7; }
+    .script-transition { padding-block-start: var(--space-sm); border-block-start: 1px solid var(--color-rule); color: var(--color-accent-strong); font-size: var(--text-sm); }
+    .script-transition strong { font-family: var(--font-mono); font-size: var(--text-xs); }
+
+    @media (min-width: 60rem) {
+      .workspace { padding-block-end: var(--space-lg); }
+    }
+    @media (max-width: 60rem) {
+      :root { --rail-offset: 7.2rem; }
+      .topbar { grid-template-columns: 1fr auto; }
+      .mode-switch { grid-column: 1 / -1; grid-row: 2; justify-self: center; margin-block-start: var(--space-xs); }
+      .topbar-actions { grid-column: 2; grid-row: 1; }
+      .deck-layout { display: block; }
+      .slide-rail { position: sticky; top: 4.25rem; z-index: var(--z-raised); display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)); gap: var(--space-2xs); min-height: auto; padding: var(--space-xs) clamp(0.5rem, 3vw, 1.5rem); border-block-end: 1px solid var(--color-rule); border-inline-end: 0; }
+      .rail-caption { display: none; }
+      .rail-button { display: grid; place-items: center; min-height: 2.75rem; padding: 0; }
+      .rail-button::before { inset-block: auto 0; inset-inline: 0.35rem; width: auto; height: 2px; transform: scaleX(0.35); }
+      .rail-button.is-active::before { transform: scaleX(1); }
+      .rail-label { display: none; }
+      .workspace { padding: var(--space-md); }
+      .slide { min-height: 40rem; aspect-ratio: auto; overflow: visible; }
+      .slide--origin, .slide--processing, .slide--structure, .slide--evaluation, .slide--findings { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto auto; }
+      .slide--origin .slide-head { grid-template-columns: 1fr; }
+      .slide--origin .slide-head, .slide--origin .transition-note, .slide--findings .slide-head, .next-step { grid-column: auto; }
+      .slide--retrieval .slide-head, .slide--grounding .slide-head, .slide--method .slide-head, .slide--findings .slide-head { display: grid; gap: var(--space-md); align-items: start; }
+      .retrieval-map, .grounding-flow { grid-template-columns: minmax(0, 1fr); }
+      .retrieval-step:not(:last-child)::after, .grounding-stage:not(:last-child)::after { content: "↓"; inset-inline: 0; inset-block: auto -1.15rem; text-align: center; }
+      .retrieval-step, .grounding-stage { max-width: 28rem; width: 100%; margin-inline: auto; }
+      .retrieval-legend { max-width: none; }
+      .branch-lines { --branch-gap: var(--space-xs); }
+      .method-list { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .method-list li:not(:last-child)::after { display: none; }
+      .slide--grounding { grid-template-rows: auto auto auto; }
+      .grounding-callout { grid-template-columns: 1fr; }
+      .comparison-mini { justify-content: flex-start; }
+      .script-layout { grid-template-columns: minmax(0, 1fr); }
+      .script-index { position: static; display: flex; overflow-x: auto; padding-block-end: var(--space-xs); }
+      .script-index button { flex: 0 0 auto; min-width: 5.5rem; border: 1px solid var(--color-rule); border-radius: var(--radius-sm); }
+    }
+    @media (max-width: 40rem) {
+      :root { --rail-offset: 7.3rem; }
+      .topbar { min-height: 7.3rem; padding-inline: var(--space-sm); }
+      .brand-context { display: none; }
+      .brand-name { font-size: 0.72rem; }
+      .topbar-actions .control-button span { display: none; }
+      .topbar-actions .control-button { width: 2.75rem; padding: 0; }
+      .mode-button { padding-inline: var(--space-sm); font-size: 0.6rem; }
+      .workspace { padding: var(--space-sm); }
+      .slide-rail { grid-template-columns: repeat(4, minmax(44px, 1fr)); }
+      .slide { min-height: 45rem; padding: var(--space-lg); border-radius: var(--radius-md); }
+      .slide-title { max-width: none; font-size: clamp(2.1rem, 11vw, 3.3rem); }
+      .slide-lede { font-size: 0.95rem; }
+      .slide--origin .slide-head { display: grid; }
+      .old-pipeline { grid-template-columns: 1fr; gap: var(--space-xs); }
+      .pipeline-node:not(:last-child)::after { content: "↓"; inset-inline-end: auto; inset-block-end: -1.1rem; inset-inline-start: 50%; }
+      .origin-comparison { grid-template-columns: minmax(0, 1fr); }
+      .new-pipeline__route { grid-template-columns: minmax(0, 1fr); }
+      .new-pipeline__arrow { transform: rotate(90deg); }
+      .new-pipeline__result { grid-template-columns: minmax(0, 1fr); text-align: center; }
+      .processing-traits, .what-where, .retrieval-legend, .benchmark-stats, .validation-list { grid-template-columns: minmax(0, 1fr); }
+      .branch-lines { grid-template-columns: minmax(0, 1fr); }
+      .branch-lines::before, .branch-lines::after { display: none; }
+      .branch-line { grid-template-columns: 5rem 1fr; justify-items: start; align-items: center; padding-block-start: 0; padding-inline-start: var(--space-lg); }
+      .branch-line::before { inset-block: 0; inset-inline-start: 0; width: 1.25rem; height: 1px; }
+      .branch-line::after { display: none; }
+      .branch-line strong { font-size: var(--text-md); }
+      .processing-copy .slide-title, .structure-copy .slide-title { max-width: none; }
+      .method-list { grid-template-columns: minmax(0, 1fr); }
+      .structure-fallback { grid-template-columns: 1fr; gap: var(--space-xs); }
+      .structure-fallback span { text-align: start; }
+      .bar-row { grid-template-columns: 4.5rem minmax(0, 1fr) 1.8rem; gap: var(--space-xs); }
+      .bar-row__label { font-size: 0.7rem; }
+      .failure-breakdown { align-content: start; }
+      .next-step { grid-template-columns: 1fr; gap: var(--space-xs); }
+      .deck-footer { align-items: flex-start; flex-direction: column; gap: var(--space-xs); }
+      .progress-track { width: 100%; }
+      .script-header { padding-block-end: var(--space-xl); }
+      .script-card__meta { align-items: flex-start; flex-direction: column; gap: var(--space-xs); }
+    }
+    @media (pointer: coarse) {
+      .rail-button, .mode-button, .control-button, .script-index button { min-height: 2.75rem; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { animation-duration: 150ms !important; animation-iteration-count: 1 !important; transition-duration: 150ms !important; scroll-behavior: auto !important; }
+      .slide.is-active { animation: none; }
+    }
+    @media (display-mode: fullscreen) {
+      .topbar { min-height: 3.5rem; }
+      .slide-rail { top: 3.5rem; }
+    }
+  </style>
+</head>
+<body>
+  <div class="app-shell" id="app-shell">
+    <header class="topbar">
+      <div class="brand-lockup" aria-label="Sundae development progress">
+        <span class="brand-mark" aria-hidden="true">S</span>
+        <span class="brand-copy">
+          <span class="brand-name">SUNDAE</span>
+          <span class="brand-context">development progress · 2026</span>
+        </span>
+      </div>
+
+      <div class="mode-switch" role="tablist" aria-label="เลือกโหมดการนำเสนอ">
+        <button class="mode-button" type="button" role="tab" aria-selected="true" aria-controls="presentation-view" data-mode="slides">Slides</button>
+        <button class="mode-button" type="button" role="tab" aria-selected="false" aria-controls="script-view" data-mode="script">Speaker Script</button>
+      </div>
+
+      <div class="topbar-actions">
+        <button class="control-button" type="button" data-action="fullscreen" aria-label="เปิดเต็มจอ" title="เต็มจอ (F)">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3H3v5M16 3h5v5M21 16v5h-5M3 16v5h5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span>เต็มจอ</span>
+        </button>
+      </div>
+    </header>
+
+    <div class="deck-layout">
+      <nav class="slide-rail" aria-label="เลือกสไลด์">
+        <span class="rail-caption">story / 08</span>
+        <button class="rail-button is-active" type="button" data-slide="0" aria-label="สไลด์ 1: ทำไม PDF RAG แบบเดิมถึงไม่พอ"><span class="rail-index">01</span><span class="rail-label">ปัญหาเริ่มต้น</span></button>
+        <button class="rail-button" type="button" data-slide="1" aria-label="สไลด์ 2: PDF ต่างกัน ระบบควรอ่านอย่างไร"><span class="rail-index">02</span><span class="rail-label">อ่าน PDF</span></button>
+        <button class="rail-button" type="button" data-slide="2" aria-label="สไลด์ 3: อ่านได้แล้ว จะหา Evidence ให้ตรงอย่างไร"><span class="rail-index">03</span><span class="rail-label">หา Evidence</span></button>
+        <button class="rail-button" type="button" data-slide="3" aria-label="สไลด์ 4: ทำไมบางคำถามต้องรู้โครงสร้าง"><span class="rail-index">04</span><span class="rail-label">โครงสร้าง</span></button>
+        <button class="rail-button" type="button" data-slide="4" aria-label="สไลด์ 5: เจอ Evidence แล้ว ทำไมยังตอบผิด"><span class="rail-index">05</span><span class="rail-label">ตรวจคำตอบ</span></button>
+        <button class="rail-button" type="button" data-slide="5" aria-label="สไลด์ 6: เราจะรู้ได้อย่างไรว่าระบบดีขึ้น"><span class="rail-index">06</span><span class="rail-label">วัดผล</span></button>
+        <button class="rail-button" type="button" data-slide="6" aria-label="สไลด์ 7: ทดสอบกว้างขึ้น แล้วเกิดอะไรขึ้น"><span class="rail-index">07</span><span class="rail-label">ผลทดสอบ</span></button>
+        <button class="rail-button" type="button" data-slide="7" aria-label="สไลด์ 8: ผลนี้บอกว่าเราควรแก้อะไรต่อ"><span class="rail-index">08</span><span class="rail-label">Next Step</span></button>
+      </nav>
+
+      <main class="workspace">
+        <section class="presentation-view" id="presentation-view" role="tabpanel" aria-label="Presentation slides">
+          <div class="slides-frame">
+            <div class="slides" id="slides">
+              <section class="slide slide--origin is-active" data-title="ทำไม PDF RAG แบบเดิมถึงไม่พอ?" aria-labelledby="slide-title-1">
+                <div class="slide-head">
+                  <div>
+                    <p class="slide-meta"><strong>01 / 08</strong><span>คำถามแรก</span></p>
+                    <h1 class="slide-title" id="slide-title-1">ทำไม PDF RAG แบบเดิมถึงไม่พอ?</h1>
+                    <div class="accent-rule" aria-hidden="true"></div>
+                  </div>
+                  <p class="slide-lede">เมื่อเอกสารจริงไม่ได้มีแค่ข้อความ ระบบต้องเข้าใจมากกว่า “สิ่งที่ดึงออกมาได้”</p>
+                </div>
+                <div class="origin-comparison" aria-label="เปรียบเทียบวิธีเดิมกับวิธีที่ปรับปรุงแล้ว">
+                  <article class="origin-panel origin-panel--before">
+                    <div class="origin-panel__head">
+                      <p class="mono-label">ก่อนหน้านี้</p>
+                      <strong>Basic PDF RAG</strong>
+                    </div>
+                    <p class="origin-panel__caption">ทุกไฟล์ถูกอ่านด้วยวิธีเดียวกัน</p>
+                    <ol class="old-pipeline" aria-label="Basic PDF RAG pipeline">
+                      <li class="pipeline-node">PDF</li>
+                      <li class="pipeline-node">Extract</li>
+                      <li class="pipeline-node">Chunk</li>
+                      <li class="pipeline-node">Search</li>
+                      <li class="pipeline-node">Answer</li>
+                    </ol>
+                  </article>
+                  <article class="origin-panel origin-panel--after">
+                    <div class="origin-panel__head">
+                      <p class="mono-label">หลังแก้แล้ว</p>
+                      <strong>Document-aware RAG</strong>
+                    </div>
+                    <p class="origin-panel__caption">ไม่รีบดึงข้อความ แต่เตรียมบริบทให้ RAG ก่อน</p>
+                    <div class="new-pipeline" aria-label="High-level shift to document-aware RAG">
+                      <div class="new-pipeline__route">
+                        <span class="new-pipeline__node new-pipeline__node--source">PDF</span>
+                        <span class="new-pipeline__arrow" aria-hidden="true">→</span>
+                        <span class="new-pipeline__node">เตรียมบริบท</span>
+                      </div>
+                      <div class="new-pipeline__down" aria-hidden="true">↓</div>
+                      <div class="new-pipeline__result"><strong>RAG พร้อมค้นและตอบ</strong><span>อ่านก่อน · ค้นทีหลัง</span></div>
+                    </div>
+                  </article>
+                </div>
+                <div class="transition-note"><strong>เพราะฉะนั้น</strong><span>ถ้า PDF แต่ละแบบต้องอ่านไม่เหมือนกัน ระบบก็ควรเลือกวิธีอ่านให้เหมาะกับเอกสาร</span></div>
+              </section>
+
+              <section class="slide slide--processing" data-title="PDF ต่างกัน ระบบควรอ่านอย่างไร?" aria-labelledby="slide-title-2">
+                <div class="processing-copy">
+                  <p class="slide-meta"><strong>02 / 08</strong><span>คำตอบแรก · Document Processing</span></p>
+                  <h2 class="slide-title" id="slide-title-2">PDF ต่างกัน ระบบควรอ่านอย่างไร?</h2>
+                  <p class="slide-lede">เลือกวิธีอ่านตามคุณภาพของเอกสาร แต่ทำให้ทุกทางจบที่ representation เดียวกัน</p>
+                  <div class="processing-copy__note"><strong>เป้าหมาย: Canonical Document</strong><span>เก็บข้อความ โครงสร้างหน้า และที่มาของข้อมูลไว้ด้วยกัน เพื่อให้ขั้นตอนถัดไปไม่ต้องเดาว่าไฟล์ถูกอ่านมาอย่างไร</span></div>
+                </div>
+                <div class="processing-map" aria-label="Adaptive document processing pipeline">
+                  <div class="branch-source"><div class="map-node map-node--source">PDF</div></div>
+                  <div class="branch-lines">
+                    <div class="branch-line"><strong>Native</strong></div>
+                    <div class="branch-line"><strong>Scanned</strong></div>
+                    <div class="branch-line"><strong>Mixed</strong></div>
+                  </div>
+                  <div class="processing-down"><div class="map-node">Document Processing</div></div>
+                  <div class="processing-down"><div class="map-node map-node--canonical">Canonical Page / Document</div></div>
+                  <div class="processing-traits">
+                    <div class="trait"><strong>Text Extraction</strong><span>ข้อความที่ใช้งานต่อได้</span></div>
+                    <div class="trait"><strong>OCR</strong><span>เมื่อ native recovery ไม่พอ</span></div>
+                    <div class="trait"><strong>Layout</strong><span>ตำแหน่งและลำดับบนหน้า</span></div>
+                    <div class="trait"><strong>Provenance</strong><span>ตามกลับไปยัง source</span></div>
+                  </div>
+                </div>
+              </section>
+
+              <section class="slide slide--retrieval" data-title="อ่านได้แล้ว จะหา Evidence ให้ตรงอย่างไร?" aria-labelledby="slide-title-3">
+                <div class="slide-head">
+                  <div>
+                    <p class="slide-meta"><strong>03 / 08</strong><span>คำถามถัดไป · Retrieval</span></p>
+                    <h2 class="slide-title" id="slide-title-3">อ่านได้แล้ว จะหา Evidence ให้ตรงอย่างไร?</h2>
+                  </div>
+                  <p class="retrieval-head-note">เมื่อเอกสารอ่านได้สม่ำเสมอ คำถามถัดไปคือ “จะหยิบ evidence ที่ใช่ และมี context พอได้อย่างไร”</p>
+                </div>
+                <div class="retrieval-map" aria-label="Parent child hybrid retrieval and reranker flow">
+                  <div class="retrieval-step"><div class="retrieval-node"><strong>Document</strong><span>canonical source</span></div></div>
+                  <div class="retrieval-step retrieval-step--parent"><div class="retrieval-node"><strong>Parent Chunk</strong><span>เก็บบริบท</span></div><div class="child-stack"><span class="child">child 01</span><span class="child">child 02</span><span class="child">child 03</span></div></div>
+                  <div class="retrieval-step"><div class="retrieval-node hybrid-node"><strong>Hybrid Search</strong><div class="hybrid-sources"><span>Dense</span><span>Keyword</span></div></div></div>
+                  <div class="retrieval-step"><div class="retrieval-node"><strong>BGE Reranker</strong><span>จัดอันดับใหม่</span></div></div>
+                  <div class="retrieval-step"><div class="retrieval-node"><strong>Relevant Evidence</strong><span>พร้อมส่งต่อ</span></div></div>
+                </div>
+                <div class="slide--retrieval__bottom">
+                  <div class="retrieval-legend"><div><strong>Child = ใช้ค้นหา</strong><span>เล็กและเฉพาะเจาะจง จึงเหมาะกับ precision</span></div><div><strong>Parent = ใช้เป็น context</strong><span>ใหญ่พอที่จะไม่ตัดเงื่อนไขรอบข้างทิ้ง</span></div></div>
+                  <div class="transition-note"><strong>หลักการ</strong><span>ค้นให้แม่นด้วยส่วนเล็ก แล้วตอบด้วยบริบทที่ใหญ่ขึ้น</span></div>
+                </div>
+              </section>
+
+              <section class="slide slide--structure" data-title="ทำไมบางคำถามต้องรู้โครงสร้าง?" aria-labelledby="slide-title-4">
+                <div class="structure-copy">
+                  <p class="slide-meta"><strong>04 / 08</strong><span>คำถามที่ต้องรู้ขอบเขต · Structural RAG</span></p>
+                  <h2 class="slide-title" id="slide-title-4">ทำไมบางคำถามต้องรู้โครงสร้าง?</h2>
+                  <p class="slide-lede">คำถามที่อ้างถึง chapter, clause หรือ heading ไม่ใช่แค่ nearest-text problem — ขอบเขตของเอกสารมีความหมาย</p>
+                  <div class="doc-outline" aria-label="ตัวอย่างโครงสร้างเอกสาร">
+                    <div class="outline-row outline-row--section"><strong>1.</strong><span>บทนำ</span></div>
+                    <div class="outline-row outline-row--section"><strong>2.</strong><span>สิทธิของพนักงาน</span></div>
+                    <div class="outline-row outline-row--child outline-row--active"><strong>2.1</strong><span>วันลา</span></div>
+                    <div class="outline-row outline-row--child"><strong>2.2</strong><span>สวัสดิการ</span></div>
+                    <div class="outline-row outline-row--section"><strong>3.</strong><span>ขั้นตอนการปฏิบัติงาน</span></div>
+                  </div>
+                </div>
+                <div class="structure-map">
+                  <div class="question-card"><p class="mono-label">Example question</p><p>“ในหัวข้อ 2.1 ระบุอะไรไว้บ้าง?”</p></div>
+                  <div class="what-where">
+                    <div class="what-where-card"><span>AnswerSpec</span><strong>WHAT</strong><span>สิ่งที่ผู้ใช้ต้องการรู้</span></div>
+                    <div class="what-where-card"><span>LocatorPlan</span><strong>WHERE</strong><span>บริเวณที่ควรไปหา evidence</span></div>
+                  </div>
+                  <div class="structure-fallback"><strong>Reliable structure</strong><span>→</span><span>Structural navigation</span></div>
+                  <div class="structure-fallback"><strong>No reliable structure</strong><span>→</span><span>Semantic / Hybrid retrieval</span></div>
+                </div>
+              </section>
+
+              <section class="slide slide--grounding" data-title="เจอ Evidence แล้ว ทำไมยังตอบผิด?" aria-labelledby="slide-title-5">
+                <div class="slide-head">
+                  <div>
+                    <p class="slide-meta"><strong>05 / 08</strong><span>คำตอบต้องผ่านการตรวจ · Grounding</span></p>
+                    <h2 class="slide-title" id="slide-title-5">เจอ Evidence แล้ว <span class="accent">ทำไมยังตอบผิด?</span></h2>
+                  </div>
+                  <p class="grounding-head-note">Retrieval ที่ถูกต้องยังอาจจบด้วยคำตอบที่หลุด scope, สลับคู่เปรียบเทียบ หรืออ้าง source ผิด</p>
+                </div>
+                <div class="grounding-flow" aria-label="Evidence to validated final answer flow">
+                  <div class="grounding-stage"><strong>Evidence</strong><div class="evidence-lines"><span class="evidence-line">page 04 · section 2.1</span><span class="evidence-line">source: employee-policy</span></div></div>
+                  <div class="grounding-stage"><strong>LLM Answer</strong><span>ร่างคำตอบจาก context</span></div>
+                  <div class="grounding-stage validation-stage"><strong>Validation</strong><div class="validation-list"><span>Grounded?</span><span>Citation correct?</span><span>Query scope?</span><span>Complete?</span><span>Source quality?</span></div></div>
+                  <div class="grounding-stage"><strong>Final Answer</strong><span>ตอบเท่าที่ evidence รองรับ</span></div>
+                </div>
+                <div class="grounding-callout"><strong>มี Citation ≠ คำตอบถูกเสมอ</strong><div class="comparison-mini"><span>A vs B</span><span>ชื่อ → ตำแหน่ง → Source</span></div></div>
+              </section>
+
+              <section class="slide slide--method" data-title="เราจะรู้ได้อย่างไรว่าระบบดีขึ้น?" aria-labelledby="slide-title-6">
+                <div class="slide-head">
+                  <div>
+                    <p class="slide-meta"><strong>06 / 08</strong><span>คำถามเรื่องการวัดผล · Evaluation Framework</span></p>
+                    <h2 class="slide-title" id="slide-title-6">เราจะรู้ได้อย่างไรว่าระบบดีขึ้น?</h2>
+                  </div>
+                </div>
+                <div class="method-flow">
+                  <article class="method-column method-column--new"><h3>แนวทางที่ใช้ตอนนี้</h3><ul class="method-list"><li>Run Evaluation</li><li>Find First Failing Layer</li><li>Find Generic Root Cause</li><li>System-wide Fix</li><li>Regression Validation</li></ul></article>
+                </div>
+                <div class="method-principle"><strong>Evaluation Framework</strong><span>Generic Invariant → System-wide Fix → Heterogeneous Validation</span></div>
+                <div class="failing-layer"><p class="mono-label">First Failing Layer</p><div class="failing-layer__track"><span>Extraction</span><span>Structure</span><span>Retrieval</span><span>Generation</span><span>Grounding</span><span>Evaluation</span></div></div>
+              </section>
+
+              <section class="slide slide--evaluation" data-title="ทดสอบกว้างขึ้น แล้วเกิดอะไรขึ้น?" aria-labelledby="slide-title-7">
+                <div class="evaluation-left">
+                  <div>
+                    <p class="slide-meta"><strong>07 / 08</strong><span>หลักฐานจากการทดสอบ</span></p>
+                    <h2 class="slide-title" id="slide-title-7">ทดสอบกว้างขึ้น แล้วเกิดอะไรขึ้น?</h2>
+                  </div>
+                  <div class="stage-label"><strong>Stage A — Live Smoke</strong><span>เช็คความคืบหน้าระหว่างทาง</span></div>
+                  <div class="smoke-track" aria-label="Live smoke progression from 1 out of 10 to 10 out of 10">
+                    <div class="smoke-step" style="--bar:0.22"><div class="smoke-step__bar"></div><strong>1/10</strong><span>เริ่มต้น</span></div>
+                    <div class="smoke-step" style="--bar:0.34"><div class="smoke-step__bar"></div><strong>3/10</strong><span>Grounding</span></div>
+                    <div class="smoke-step" style="--bar:0.5"><div class="smoke-step__bar"></div><strong>7/10</strong><span>Comparison</span></div>
+                    <div class="smoke-step" style="--bar:0.62"><div class="smoke-step__bar"></div><strong>8/10</strong><span>Scope</span></div>
+                    <div class="smoke-step" style="--bar:0.8"><div class="smoke-step__bar"></div><strong>9/10</strong><span>Citation</span></div>
+                    <div class="smoke-step" style="--bar:1"><div class="smoke-step__bar"></div><strong>10/10</strong><span>Source quality</span></div>
+                  </div>
+                  <p class="smoke-caption">Smoke test ช่วยให้ harden ระบบระหว่างทาง แต่ 10 คำถามยังไม่พอจะสรุป generalization</p>
+                </div>
+                <div class="evaluation-right">
+                  <div class="benchmark-top"><strong>Stage B — H1.1</strong><span>heterogeneous baseline</span></div>
+                  <div class="benchmark-stats"><div class="benchmark-stat"><strong>63</strong><span>cases</span></div><div class="benchmark-stat"><strong>19</strong><span>documents</span></div></div>
+                  <div class="coverage"><span class="coverage__label">Coverage</span><div class="coverage__tags"><span>Thai / English / Mixed</span><span>Native / Scanned / Mixed</span><span>Table / Multi-column</span><span>Long / Multi-document</span></div></div>
+                  <div class="benchmark-stats"><div class="benchmark-stat"><strong>14 / 63</strong><span>PASS</span></div><div class="benchmark-stat"><strong>22.22%</strong><span>pass rate</span></div></div>
+                  <div class="gap-callout"><strong>Generalization Gap Discovered</strong><span>10/10 ใน smoke set ยังไม่เท่ากับคุณภาพของระบบโดยรวม</span></div>
+                </div>
+              </section>
+
+              <section class="slide slide--findings" data-title="ผลนี้บอกว่าเราควรแก้อะไรต่อ?" aria-labelledby="slide-title-8">
+                <div class="slide-head">
+                  <div>
+                    <p class="slide-meta"><strong>08 / 08</strong><span>บทสรุปและ Next Step</span></p>
+                    <h2 class="slide-title" id="slide-title-8">ผลนี้บอกว่าเราควรแก้อะไรต่อ?</h2>
+                  </div>
+                  <p class="findings-head-note">H1.1 ทำให้เห็นว่า bottleneck ปัจจุบันอยู่ที่การใช้ evidence และการตัดสินใจตอน Generation มากกว่าการค้นหาอย่างเดียว</p>
+                </div>
+                <div class="failure-chart" aria-label="First failing layer: generation 48, retrieval 1">
+                  <div class="failure-total"><strong>49</strong><span>failures</span></div>
+                  <div class="bar-row"><span class="bar-row__label">Generation</span><div class="bar-track"><div class="bar-fill" style="width: 97.96%"></div></div><span class="bar-row__value">48</span></div>
+                  <div class="bar-row"><span class="bar-row__label">Retrieval</span><div class="bar-track"><div class="bar-fill bar-fill--retrieval" style="width: 2.04%"></div></div><span class="bar-row__value">1</span></div>
+                </div>
+                <div class="failure-breakdown">
+                  <h3>Failure breakdown</h3>
+                  <ul class="breakdown-list"><li><strong>39</strong><span>Answerable → Abstention</span></li><li><strong>5</strong><span>Unsupported Overanswer</span></li><li><strong>4</strong><span>Required Fact Omission</span></li><li><strong>1</strong><span>Retrieval Evidence Miss</span></li></ul>
+                  <div class="insight-strip"><span>Faithfulness สูง ≠ Answer Correct</span><span>Answer Relevancy สูง ≠ Grounded</span><span>External Metrics = Diagnostic, not Ground Truth</span></div>
+                  <div class="external-eval"><p class="mono-label">External Evaluation</p><div class="external-eval__row"><strong>Ragas</strong><span class="eval-status">✓</span><span>Full evaluation</span></div><div class="external-eval__row"><strong>RAGChecker</strong><span class="eval-status eval-status--limited">△</span><span>Diagnostic / limitation</span></div><div class="external-eval__row"><strong>DeepEval</strong><span class="eval-status eval-status--limited">△</span><span>Calibration limitation</span></div></div>
+                </div>
+                <div class="next-step"><span class="next-step__label">ต่อไป · H2</span><strong>เจาะปัญหา Generation และการใช้ Evidence ให้ถูกต้อง</strong></div>
+              </section>
+            </div>
+          </div>
+          <footer class="deck-footer">
+            <p class="deck-footer__statement">จากการอ่าน PDF ให้ตรง → สู่การใช้ Evidence ให้ถูกต้อง</p>
+            <div class="deck-footer__meta" aria-label="การควบคุมสไลด์">
+              <span class="deck-footer__controls">
+                <button class="control-button deck-nav-button" type="button" data-action="previous" aria-label="สไลด์ก่อนหน้า" title="Previous (←)">←</button>
+                <button class="control-button deck-nav-button" type="button" data-action="next" aria-label="สไลด์ถัดไป" title="Next (→)">→</button>
+              </span>
+              <span id="slide-counter">01 / 08</span><span aria-hidden="true"> · </span><span class="progress-track"><span class="progress-fill"></span></span>
+            </div>
+          </footer>
+        </section>
+
+        <section class="script-view" id="script-view" role="tabpanel" aria-label="Speaker Script" hidden>
+          <div class="script-header">
+            <p class="slide-meta"><strong>Speaker Script</strong><span>แยกจาก slide view</span></p>
+            <h1>สคริปต์สำหรับซ้อมพูด</h1>
+            <p>สคริปต์นี้เล่าเป็นเรื่องเดียวต่อเนื่องจากปัญหาการอ่าน PDF ไปจนถึง next step ใช้พูดประมาณ 8–10 นาที โดยไม่ต้องวางข้อความทั้งหมดกลับเข้าไปในสไลด์</p>
+          </div>
+          <div class="script-layout">
+            <nav class="script-index" aria-label="เลือกสคริปต์">
+              <button type="button" data-script-target="script-1"><strong>01</strong><span>ปัญหาเริ่มต้น</span></button>
+              <button type="button" data-script-target="script-2"><strong>02</strong><span>อ่าน PDF</span></button>
+              <button type="button" data-script-target="script-3"><strong>03</strong><span>หา Evidence</span></button>
+              <button type="button" data-script-target="script-4"><strong>04</strong><span>โครงสร้าง</span></button>
+              <button type="button" data-script-target="script-5"><strong>05</strong><span>ตรวจคำตอบ</span></button>
+              <button type="button" data-script-target="script-6"><strong>06</strong><span>วัดผล</span></button>
+              <button type="button" data-script-target="script-7"><strong>07</strong><span>ผลทดสอบ</span></button>
+              <button type="button" data-script-target="script-8"><strong>08</strong><span>Next Step</span></button>
+            </nav>
+            <div class="script-list">
+              <article class="script-card" id="script-1" tabindex="-1">
+                <div class="script-card__meta"><span>Slide 1</span><span>เวลา: ~50 วินาที</span></div>
+                <h2>ทำไม PDF RAG แบบเดิมถึงไม่พอ?</h2>
+                <p>ช่วงที่ผมเริ่มพัฒนา Sundae ระบบยังเป็น PDF RAG แบบพื้นฐานครับ รับไฟล์ PDF ดึงข้อความ แบ่งเป็น chunk ค้นส่วนที่เกี่ยวข้อง แล้วให้ LLM ช่วยตอบ ซึ่งก็คือ flow ฝั่งซ้าย</p>
+                <p>ตอนแรกวิธีนี้ใช้ได้กับ PDF ที่มี text อยู่แล้ว แต่พอเจอเอกสารจริงก็เริ่มมีปัญหา เพราะทุกไฟล์ถูกอ่านด้วยวิธีเดียวกัน ทั้งที่บางไฟล์เป็นสแกน บางไฟล์มีตารางหรือหลายคอลัมน์ และบางไฟล์ก็มีทั้งภาษาไทยกับอังกฤษ</p>
+                <p>สิ่งที่เปลี่ยนจึงอยู่ที่ฝั่งขวาครับ เราไม่รีบดึงข้อความแล้วส่งให้ RAG ทันที แต่เตรียมความเข้าใจของเอกสารก่อน</p>
+                <p>พูดง่าย ๆ คือ “อ่านก่อน แล้วค่อยค้นและตอบ” ส่วนรายละเอียดว่า PDF แต่ละแบบควรอ่านอย่างไร จะอยู่ในสไลด์ถัดไปครับ</p>
+                <div class="script-transition"><strong>ต่อไป:</strong> คำถามแรกที่ต้องตอบคือ ถ้า PDF แต่ละแบบไม่เหมือนกัน ระบบควรอ่านอย่างไร</div>
+              </article>
+
+              <article class="script-card" id="script-2" tabindex="-1">
+                <div class="script-card__meta"><span>Slide 2</span><span>เวลา: ~55 วินาที</span></div>
+                <h2>PDF ต่างกัน ระบบควรอ่านอย่างไร?</h2>
+                <p>สิ่งที่พบคือ PDF แต่ละไฟล์ไม่ได้เหมือนกันครับ บางไฟล์เลือกข้อความได้อยู่แล้ว บางไฟล์เป็นภาพสแกน และบางไฟล์ก็มีทั้งสองแบบอยู่ในไฟล์เดียวกัน ถ้าใช้วิธีเดียวกับทุกไฟล์ ก็ต้องมีบางแบบที่อ่านผิด</p>
+                <p>ระบบจึงเลือกวิธีอ่านตามคุณภาพของเอกสาร บางหน้าดึง text ได้ก็ใช้วิธีปกติ ถ้ายังมีจุดน่าสงสัยค่อยใช้วิธีช่วยหรือ OCR</p>
+                <p>แต่ไม่ว่าเอกสารจะเข้ามาทางไหน ผลลัพธ์ที่ส่งต่อให้ RAG ควรมีรูปแบบเดียวกัน เราเรียกเป้าหมายนี้ว่า canonical document คือมีทั้งข้อความ โครงสร้างหน้า และที่มาของข้อมูลอยู่ด้วยกัน</p>
+                <p>ส่วน provenance มีไว้ให้เราตามกลับได้ว่า evidence มาจากหน้าไหนและถูกอ่านมาอย่างไร เมื่อมี representation กลางแล้ว คำถามถัดไปก็คือ เราจะหา evidence ที่ตรงได้อย่างไร</p>
+                <div class="script-transition"><strong>ต่อไป:</strong> เมื่ออ่านเอกสารได้แล้ว คำถามถัดไปคือ จะหา evidence ให้ตรงได้อย่างไร</div>
+              </article>
+
+              <article class="script-card" id="script-3" tabindex="-1">
+                <div class="script-card__meta"><span>Slide 3</span><span>เวลา: ~1 นาที</span></div>
+                <h2>อ่านได้แล้ว จะหา Evidence ให้ตรงอย่างไร?</h2>
+                <p>พออ่านเอกสารได้แล้ว ปัญหาถัดไปคือ เราจะหยิบ evidence ที่ตรงกับคำถามได้อย่างไร</p>
+                <p>ถ้า chunk เล็กมาก เราค้นได้แม่น แต่บริบทอาจหายไป ถ้า chunk ใหญ่มาก บริบทครบขึ้น แต่ผลค้นหาก็อาจกว้างและ noisy</p>
+                <p>Parent–Child Chunking เข้ามาช่วยตรงนี้ครับ เราใช้ child ซึ่งเป็นส่วนเล็ก ๆ สำหรับค้นหา แล้วขยายกลับไปใช้ parent เป็น context ตอนตอบ เรียกง่าย ๆ ว่าใช้ส่วนเล็กหา แล้วใช้ส่วนใหญ่ช่วยตอบ</p>
+                <p>หลังจากนั้น Hybrid Search จะใช้ทั้ง semantic search และ keyword search แล้ว BGE Reranker จะช่วยจัดอันดับผลลัพธ์อีกครั้ง ดังนั้น retrieval ไม่ได้พึ่งวิธีเดียว แต่แบ่งหน้าที่กันให้ชัดเจน</p>
+                <div class="script-transition"><strong>ต่อไป:</strong> แต่การหา text ที่คล้ายกันยังไม่พอ คำถามบางแบบต้องรู้ด้วยว่า evidence อยู่ในโครงสร้างส่วนไหน</div>
+              </article>
+
+              <article class="script-card" id="script-4" tabindex="-1">
+                <div class="script-card__meta"><span>Slide 4</span><span>เวลา: ~1 นาที</span></div>
+                <h2>ทำไมบางคำถามต้องรู้โครงสร้าง?</h2>
+                <p>ลองดูคำถามนี้ครับ “ในหัวข้อ 2.1 ระบุอะไรไว้บ้าง” ผู้ใช้ไม่ได้ถามหา text ที่คล้าย ๆ กัน แต่กำลังชี้ไปที่หัวข้อ 2.1 โดยตรง</p>
+                <p>ถ้าใช้ semantic similarity อย่างเดียว ระบบอาจหยิบข้อความจากหัวข้ออื่นที่พูดเรื่องใกล้กันมาแทนได้ เราจึงเพิ่ม Structural RAG เพื่อให้ระบบเข้าใจขอบเขตของเอกสาร</p>
+                <p>แนวคิดนี้แยกเป็นสองคำถามง่าย ๆ ครับ AnswerSpec คือ WHAT ผู้ใช้อยากรู้ ส่วน LocatorPlan คือ WHERE ควรไปหา evidence</p>
+                <p>ถ้าโครงสร้างเอกสารน่าเชื่อถือ ก็ใช้ structural navigation แต่ถ้าโครงสร้างยังไม่ชัด ระบบก็ fallback ไปใช้ semantic หรือ hybrid retrieval ได้ จุดสำคัญคือเลือกวิธีให้เหมาะกับคำถาม ไม่ใช่ใช้วิธีเดียวกับทุกคำถาม</p>
+                <div class="script-transition"><strong>ต่อไป:</strong> เมื่อรู้ทั้งเนื้อหาและตำแหน่งแล้ว คำถามต่อไปคือ ทำไมคำตอบยังผิดได้</div>
+              </article>
+
+              <article class="script-card" id="script-5" tabindex="-1">
+                <div class="script-card__meta"><span>Slide 5</span><span>เวลา: ~1 นาที</span></div>
+                <h2>เจอ Evidence แล้ว ทำไมยังตอบผิด?</h2>
+                <p>ถึงจะหา evidence เจอแล้ว คำตอบสุดท้ายก็ยังผิดได้ครับ LLM อาจตอบเกินคำถาม สลับข้อมูลของ A กับ B ตัดข้อมูลบางรายการออก หรือใส่ citation ที่ไม่ได้รองรับคำตอบจริง ๆ</p>
+                <p>เพราะฉะนั้น เราต้องมีขั้นตรวจคำตอบแยกจาก retrieval เราดูว่า คำตอบยังอยู่บน evidence ไหม citation ถูกหรือเปล่า ตอบตรง scope ไหม ข้อมูลครบไหม และ source น่าเชื่อถือแค่ไหน</p>
+                <p>ตัวอย่างเช่น comparison ต้องไม่สลับว่าอะไรเป็นของ A หรือ B และ structured record ต้องคืนข้อมูลให้ครบในรูปแบบ ชื่อ → ตำแหน่ง → Source ครับ</p>
+                <p>ดังนั้นประโยคสำคัญของช่วงนี้คือ “มี Citation ไม่ได้แปลว่าคำตอบถูกเสมอ” Citation เป็นหลักฐาน แต่ยังไม่ใช่การรับประกันว่าคำตอบตรงคำถาม</p>
+                <div class="script-transition"><strong>ต่อไป:</strong> เมื่อคำตอบต้องผ่านหลายด่าน เราจะรู้ได้อย่างไรว่าระบบดีขึ้นจริง ไม่ใช่แค่เคสเดียวผ่าน</div>
+              </article>
+
+              <article class="script-card" id="script-6" tabindex="-1">
+                <div class="script-card__meta"><span>Slide 6</span><span>เวลา: ~1 นาที</span></div>
+                <h2>เราจะรู้ได้อย่างไรว่าระบบดีขึ้น?</h2>
+                <p>ก่อนหน้านี้ ถ้าเจอคำถามที่ตอบผิด เราก็มักแก้ code ให้คำถามนั้นผ่าน แล้วไปดูข้อถัดไปครับ วิธีนี้เห็นผลเร็ว แต่ยังไม่รู้ว่าระบบดีขึ้นจริง หรือแค่บังเอิญผ่านเคสเดียว</p>
+                <p>เราจึงสร้าง Evaluation Framework ขึ้นมา วิธีคิดคือไล่ดูทีละชั้น ตั้งแต่การอ่านเอกสาร โครงสร้าง retrieval generation ไปจนถึง grounding แล้วถามว่า จุดไหนผิดเป็นจุดแรก</p>
+                <p>ถ้าผิดที่ retrieval ก็ค่อยแก้ retrieval แต่ถ้า evidence มาถึงแล้วและผิดตอน generation การไปจูน search ต่อก็ไม่ช่วย เป้าหมายจึงเปลี่ยนจาก “ทำให้คำถามนี้ผ่าน” เป็น “เข้าใจว่าคำถามประเภทนี้ล้มเพราะอะไร” แล้วแก้ให้กระทบทั้งระบบ</p>
+                <div class="script-transition"><strong>ต่อไป:</strong> เมื่อมีวิธีวัดแล้ว เรามาดูว่าการทดสอบที่กว้างขึ้นให้ผลอย่างไร</div>
+              </article>
+
+              <article class="script-card" id="script-7" tabindex="-1">
+                <div class="script-card__meta"><span>Slide 7</span><span>เวลา: ~1 นาที 20 วินาที</span></div>
+                <h2>ทดสอบกว้างขึ้น แล้วเกิดอะไรขึ้น?</h2>
+                <p>Live smoke test มีประโยชน์ตอนพัฒนาระบบครับ เราเห็นคะแนนค่อย ๆ ดีขึ้นจาก 1/10 เป็น 3/10, 7/10, 8/10, 9/10 และสุดท้าย 10/10 ชุดนี้ช่วยให้เราเช็คและแก้ปัญหาได้เร็ว</p>
+                <p>แต่ 10 คำถามยังน้อยเกินไปที่จะบอกว่าระบบใช้ได้กับเอกสารจริงทั้งหมด เราจึงขยายการทดสอบเป็น H1.1 มี 63 cases จาก 19 documents และมีทั้งภาษาไทย อังกฤษ PDF แบบ native, scanned, mixed รวมถึงตาราง หลายคอลัมน์ และเอกสารยาว</p>
+                <p>ผลคือผ่าน 14 จาก 63 cases หรือ 22.22% ครับ ตัวเลขนี้ไม่ได้แปลว่า smoke test ไม่มีประโยชน์ แต่ smoke test ใช้ดูการ harden ระหว่างทาง ส่วนชุดใหญ่ใช้ดูว่าเรารองรับเอกสารที่หลากหลายได้แค่ไหน</p>
+                <p>ตรงนี้จึงทำให้เห็น Generalization Gap ชัดขึ้น คือ 10/10 ในชุดเล็ก ยังไม่เท่ากับคุณภาพของระบบโดยรวม และเราต้องดูต่อว่าเคสที่ไม่ผ่านล้มตรงไหน</p>
+                <div class="script-transition"><strong>ต่อไป:</strong> ผลนี้จะบอกว่า bottleneck ปัจจุบันอยู่ตรงไหน และควรแก้อะไรต่อ</div>
+              </article>
+
+              <article class="script-card" id="script-8" tabindex="-1">
+                <div class="script-card__meta"><span>Slide 8</span><span>เวลา: ~1 นาที 20 วินาที</span></div>
+                <h2>ผลนี้บอกว่าเราควรแก้อะไรต่อ?</h2>
+                <p>จาก 63 cases มี 49 cases ที่ไม่ผ่านครับ ถ้าดูว่าล้มครั้งแรกตรงไหน มี 48 cases ที่ล้มฝั่ง generation และมีเพียง 1 case ที่ล้มฝั่ง retrieval</p>
+                <p>นี่ไม่ได้แปลว่า retrieval ถูกต้องสมบูรณ์แล้วนะครับ แค่บอกว่าใน baseline นี้ ปัญหาที่เจอบ่อยที่สุดอยู่หลังจากค้น evidence มาแล้ว</p>
+                <p>กลุ่มที่ใหญ่ที่สุดคือ 39 cases ที่มี evidence พอ แต่ระบบเลือกไม่ตอบ หรือ answerable → abstention นอกจากนี้มี 5 เคสที่ตอบเกินหลักฐาน 4 เคสที่ตกหล่น fact สำคัญ และ 1 เคสที่ retrieval หา evidence ไม่เจอ</p>
+                <p>เราใช้ Ragas, RAGChecker และ DeepEval เป็นตัวช่วยวินิจฉัย แต่ไม่ได้ใช้แทนการตรวจ correctness ภายใน เพราะ Faithfulness สูงไม่ได้แปลว่าคำตอบถูก และ Answer Relevancy สูงก็ไม่ได้แปลว่าคำตอบ grounded</p>
+                <p>ดังนั้นขั้นต่อไปคือ H2 — Generation &amp; Evidence Utilization Hardening หรือทำให้ระบบใช้ evidence ที่มีอยู่ให้ถูกต้องขึ้น และลดการตอบเกินหลักฐานครับ</p>
+              </article>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <div class="sr-only" aria-live="polite" aria-atomic="true" id="slide-announcer"></div>
+
+  <script>
+    (() => {
+      const slides = Array.from(document.querySelectorAll('.slide'));
+      const railButtons = Array.from(document.querySelectorAll('[data-slide]'));
+      const modeButtons = Array.from(document.querySelectorAll('[data-mode]'));
+      const presentationView = document.getElementById('presentation-view');
+      const scriptView = document.getElementById('script-view');
+      const counter = document.getElementById('slide-counter');
+      const announcer = document.getElementById('slide-announcer');
+      const progress = document.querySelector('.progress-fill');
+      const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+      let current = 0;
+      let mode = 'slides';
+
+      function setSlide(index, options = {}) {
+        current = (index + slides.length) % slides.length;
+        slides.forEach((slide, slideIndex) => {
+          const active = slideIndex === current;
+          slide.classList.toggle('is-active', active);
+          slide.setAttribute('aria-hidden', String(!active));
+        });
+        railButtons.forEach((button, buttonIndex) => {
+          const active = buttonIndex === current;
+          button.classList.toggle('is-active', active);
+          button.setAttribute('aria-current', active ? 'step' : 'false');
+        });
+        const displayNumber = String(current + 1).padStart(2, '0');
+        counter.textContent = displayNumber + ' / ' + String(slides.length).padStart(2, '0');
+        progress.style.setProperty('--progress-scale', String((current + 1) / slides.length));
+        announcer.textContent = 'สไลด์ ' + (current + 1) + ' จาก ' + slides.length + ': ' + slides[current].dataset.title;
+        if (mode === 'script' && options.scrollScript !== false) {
+          const script = document.getElementById('script-' + (current + 1));
+          if (script) script.scrollIntoView({ behavior: reduceMotion.matches ? 'auto' : 'smooth', block: 'start' });
+        }
+      }
+
+      function setMode(nextMode) {
+        mode = nextMode;
+        const isSlides = mode === 'slides';
+        presentationView.hidden = !isSlides;
+        scriptView.hidden = isSlides;
+        modeButtons.forEach((button) => button.setAttribute('aria-selected', String(button.dataset.mode === mode)));
+        if (!isSlides) {
+          const script = document.getElementById('script-' + (current + 1));
+          if (script) script.scrollIntoView({ behavior: 'auto', block: 'start' });
+        }
+      }
+
+      function toggleFullscreen() {
+        if (!document.fullscreenElement) {
+          document.documentElement.requestFullscreen?.();
+        } else {
+          document.exitFullscreen?.();
+        }
+      }
+
+      railButtons.forEach((button) => button.addEventListener('click', () => setSlide(Number(button.dataset.slide))));
+      document.querySelector('[data-action="previous"]').addEventListener('click', () => setSlide(current - 1));
+      document.querySelector('[data-action="next"]').addEventListener('click', () => setSlide(current + 1));
+      document.querySelectorAll('[data-action="fullscreen"]').forEach((button) => button.addEventListener('click', toggleFullscreen));
+      modeButtons.forEach((button) => button.addEventListener('click', () => setMode(button.dataset.mode)));
+      document.querySelectorAll('[data-script-target]').forEach((button) => {
+        button.addEventListener('click', () => {
+          const target = document.getElementById(button.dataset.scriptTarget);
+          if (target) target.scrollIntoView({ behavior: reduceMotion.matches ? 'auto' : 'smooth', block: 'start' });
+        });
+      });
+      document.addEventListener('keydown', (event) => {
+        const tag = document.activeElement?.tagName;
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+        if (event.key === 'ArrowRight' || event.key === 'PageDown' || event.key === ' ') { event.preventDefault(); setSlide(current + 1); }
+        if (event.key === 'ArrowLeft' || event.key === 'PageUp') { event.preventDefault(); setSlide(current - 1); }
+        if (event.key === 'Home') { event.preventDefault(); setSlide(0); }
+        if (event.key === 'End') { event.preventDefault(); setSlide(slides.length - 1); }
+        if (event.key.toLowerCase() === 'f') { event.preventDefault(); toggleFullscreen(); }
+        if (event.key === '1') setMode('slides');
+        if (event.key === '2') setMode('script');
+      });
+      document.addEventListener('fullscreenchange', () => {
+        const full = Boolean(document.fullscreenElement);
+        document.querySelectorAll('[data-action="fullscreen"]').forEach((button) => {
+          button.setAttribute('aria-label', full ? 'ออกจากเต็มจอ' : 'เปิดเต็มจอ');
+          button.title = full ? 'ออกจากเต็มจอ (F)' : 'เต็มจอ (F)';
+        });
+      });
+
+      setSlide(0, { scrollScript: false });
+    })();
+  </script>
+</body>
+</html>

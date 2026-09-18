@@ -7,7 +7,7 @@ from app.services.answer_acceptance import (
     direct_answer_relevance_score,
     extract_query_focus_phrases,
 )
-from app.services.answer_spec import build_answer_spec
+from app.services.answer_spec import AnswerShape, build_answer_spec
 from app.utils.query_intent import QueryIntent, classify_query
 
 
@@ -310,3 +310,63 @@ def test_comparison_requires_an_actual_relation_not_excerpt_concatenation():
     assert passed.answer_coherent is True
     assert passed.query_satisfied is True
     assert passed.status is AnswerAcceptanceStatus.PASS
+
+
+def test_phase1_coherence_allows_multibullet_extract():
+    # 5 bullets passes for extract operation (previously failed when > 3)
+    five_bullets = "\n".join(
+        f"- ข้อกำหนดที่ {i} ให้ถือปฏิบัติตามระเบียบ [1]"
+        for i in range(1, 6)
+    )
+    assert assess_answer_coherence(five_bullets, operation="extract")
+
+    # 10 bullets passes default max
+    ten_bullets = "\n".join(
+        f"- ข้อกำหนดที่ {i} ให้ถือปฏิบัติตามระเบียบ [1]"
+        for i in range(1, 11)
+    )
+    assert assess_answer_coherence(ten_bullets, operation="extract")
+
+    # 11 bullets fails default max of 10
+    eleven_bullets = "\n".join(
+        f"- ข้อกำหนดที่ {i} ให้ถือปฏิบัติตามระเบียบ [1]"
+        for i in range(1, 12)
+    )
+    assert not assess_answer_coherence(eleven_bullets, operation="extract")
+
+    # When answer_spec specifies higher max_bullets, 11 bullets passes
+    class MockSpec:
+        max_bullets = 15
+    assert assess_answer_coherence(eleven_bullets, operation="extract", answer_spec=MockSpec())
+
+
+def test_phase1_acceptance_with_multibullet_spec():
+    # Verify that an 8-bullet answer passes acceptance when answer_spec has max_bullets=10
+    eight_bullets = "\n".join(
+        f"- ข้อกำหนดที่ {i} ให้ถือปฏิบัติตามระเบียบ [1]"
+        for i in range(1, 9)
+    )
+    class Spec:
+        operation = "extract"
+        max_bullets = 10
+        answer_shape = AnswerShape.SUMMARY
+        record_type = None
+        qualifiers = ()
+        relations = ()
+        filters = ()
+        allow_partial = False
+        requested_fields = ()
+
+    result = assess_answer_acceptance(
+        query_text="ข้อกำหนดมีอะไรบ้าง",
+        answer=eight_bullets,
+        source_texts=["ข้อกำหนดการทำงาน"],
+        grounded=True,
+        citation_valid=True,
+        scope_covered=True,
+        intent=QueryIntent.FACT_QA,
+        answer_spec=Spec(),
+    )
+    assert result.answer_coherent is True
+    assert result.status is AnswerAcceptanceStatus.PASS
+

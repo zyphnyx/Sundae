@@ -1,0 +1,40 @@
+%%{init: {"theme":"default","flowchart":{"htmlLabels":false,"curve":"basis"}}}%%
+flowchart TB
+
+    subgraph IN["ENTRY CHANNELS"]
+        direction TB
+        C1["POST /api/chat/ask/stream<br/>JWT"]
+        C2["POST /api/widget/chat<br/>public · SSE · rate-limited"]
+        C3["LINE webhook text<br/>HMAC verified"]
+    end
+
+    IN --> SP["Sanitize · validate bot (web-enabled, org-scoped)<br/>load previous user query (history)<br/>build query plan:<br/>intent FACT_QA · SECTION_LOOKUP · COMPARISON ·<br/>DOC_OUTLINE · FOLLOW_UP<br/>answer spec · locator plan (หมวดที่/ข้อ) · evidence slots ≤ 8"]
+
+    SP --> PREP["Retrieval rollout gate<br/>hash(org, bot) → legacy / candidate / shadow<br/>query transform: rules + optional LLM rewrite<br/>(2.5 s timeout · safety-validated fallback)<br/>embed query · BGE-M3"]
+
+    PREP --> RET{"Route by intent"}
+    RET -->|"locator mention"| L1["locator_resolver → locator_navigation<br/>structural evidence groups<br/>index cache 300 s"]
+    RET -->|"comparison / slots"| L2["per-operand subqueries<br/>operand must appear in evidence"]
+    RET -->|"doc outline / summary"| L3["overview chunks<br/>page/topic-diverse<br/>refuses partial coverage"]
+    RET -->|"default"| L4["hybrid search RPC<br/>dense cosine + lexical · parent-aware<br/>parent-dedup · top-K 20"]
+
+    L1 --> EG
+    L2 --> EG
+    L3 --> EG
+    L4 --> EG
+
+    EG["Evidence gate ≥ 0.3 · identifier/locator exact match<br/>→ BGE-reranker-v2-m3 ordering (fallback: gated parents)<br/>→ intent shaping + context budget ≤ 32k chars"]
+
+    EG --> GEN{"Generation"}
+    GEN -->|"REFUSE / CLARIFY /<br/>section / identifier"| D1["Deterministic fast path<br/>no LLM call"]
+    GEN -->|"default"| D2["Ollama qwen3.5:9b · stream<br/>temp ≈ 0 · buffered tokens<br/>SSE heartbeats + status frames"]
+
+    D1 --> ACC
+    D2 --> ACC
+
+    ACC{"Acceptance gate<br/>grounded_answer + answer_acceptance:<br/>citation [N] validation · grounding<br/>query scope · coherence · OCR quality"}
+    ACC -->|"rejected"| REJ["Fixed Thai refusal message<br/>+ one extractive recovery attempt"]
+    ACC -->|"pass / degraded"| OK["Answer + source chunks<br/>degraded → OCR warning prepended"]
+
+    REJ --> P2["Persist assistant row in chat_messages<br/>→ SSE frames: sources · token · complete"]
+    OK --> P2

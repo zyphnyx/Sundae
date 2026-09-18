@@ -955,6 +955,23 @@ body {
     }
 }
 
+.dashboard-business-grid { display: grid; gap: 1.25rem; margin-block: 1.25rem; }
+.dashboard-business-side { display: grid; gap: 1.25rem; }
+.dashboard-business-card, .dashboard-trend { padding: 1.25rem; min-width: 0; }
+.dashboard-business-card h2 { font-size: 1rem; font-weight: 650; }
+.dashboard-business-card p { margin-block: .65rem; font-size: .875rem; }
+.dashboard-business-count, .dashboard-trend-total { font-size: 2rem; font-weight: 650; }
+.dashboard-trend-total span { font-size: .875rem; font-weight: 400; }
+.dashboard-trend-chart { height: 240px; width: 100%; }
+.dashboard-period { display: flex; gap: .4rem; flex-wrap: wrap; }
+.dashboard-period [aria-pressed="true"] { background: var(--color-chart-cpu); color: white; }
+.dashboard-trend-table { width: 100%; text-align: start; font-size: .875rem; }
+.dashboard-trend-table th { text-align: start; }
+.dashboard-line-status { font-weight: 650; }
+.dashboard-line-status[data-state="setup"], .dashboard-line-status[data-state="disabled"] { color: #986600; }
+.dashboard-business-grid details summary { cursor: pointer; }
+@media (min-width: 64rem) { .dashboard-business-grid { grid-template-columns: minmax(0, 1.65fr) minmax(17rem, 1fr); } }
+
 @media (prefers-reduced-motion: reduce) {
     .dashboard-enter {
         animation: none;

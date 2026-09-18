@@ -84,7 +84,10 @@ def _status_counts(cases: Iterable[CaseResult]) -> dict[str, int]:
 
 def _aggregate_outcome(cases: list[CaseResult]) -> AggregateOutcome:
     counts = _status_counts(cases)
-    if counts[OutcomeStatus.FAIL.value]:
+    if counts[OutcomeStatus.UNAVAILABLE.value]:
+        status = OutcomeStatus.UNAVAILABLE
+        reason = "one or more evaluation cases were unavailable for scoring"
+    elif counts[OutcomeStatus.FAIL.value]:
         status = OutcomeStatus.FAIL
         reason = "one or more evaluation cases failed"
     elif counts[OutcomeStatus.DEGRADED.value]:

@@ -15,6 +15,7 @@ import { orgApi } from "../api/endpoints";
 import { getApiError } from "../utils/apiError";
 import Spinner from "../components/Spinner";
 import { useT } from "../i18n";
+import "./DangerZonePage.css";
 
 export default function DangerZonePage() {
     const t = useT();
@@ -109,51 +110,69 @@ export default function DangerZonePage() {
 
     if (!activeOrgId) {
         return (
-            <div className="animate-fade-in text-center py-12">
+            <div className="danger-page danger-page--empty animate-fade-in">
                 <p className="text-steel-400">{t("common.selectOrgFirst")}</p>
             </div>
         );
     }
 
     return (
-        <div className="animate-fade-in max-w-2xl">
-            <div className="mb-8">
-                <h1 className="text-2xl font-bold text-red-700 tracking-tight">
-                    {t("dangerZone.title")}
-                </h1>
-                <p className="text-sm text-steel-500 mt-1">
-                    {t("dangerZone.desc")}
-                </p>
+        <div className="danger-page animate-fade-in">
+            <div className="danger-page__header">
+                <div>
+                    <h1>{t("dangerZone.title")}</h1>
+                    <p>{t("dangerZone.desc")}</p>
+                </div>
+                <span className="danger-page__rule" aria-hidden="true" />
             </div>
 
             {loading && (
-                <div className="flex items-center justify-center py-12">
+                <div className="danger-page__loading flex items-center justify-center py-12">
                     <Spinner />
                 </div>
             )}
 
             {!loading && activeOrgId === "ef9d44af-d9ad-4a24-8336-7f99d5737d33" && (
-                <div className="bg-white rounded-2xl border border-steel-100 p-6">
-                    <h2 className="text-sm font-semibold text-steel-800 mb-1">{t("dangerZone.deleteOrg")} "{orgName}"</h2>
-                    <p className="text-xs text-steel-400">{t("dangerZone.mainOrgNotice")}</p>
+                <div className="danger-card danger-card--notice">
+                    <div className="danger-card__header">
+                        <span className="danger-card__icon danger-card__icon--quiet" aria-hidden="true">
+                            <svg viewBox="0 0 24 24" fill="none">
+                                <path d="M12 3.5 20 7v5.7c0 4.5-3.1 7.2-8 8.8-4.9-1.6-8-4.3-8-8.8V7l8-3.5Z" stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round" />
+                                <path d="m8.7 12 2.1 2.1 4.5-4.5" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+                            </svg>
+                        </span>
+                        <div>
+                            <h2>{t("dangerZone.deleteOrg")} "{orgName}"</h2>
+                            <p>{t("dangerZone.mainOrgNotice")}</p>
+                        </div>
+                    </div>
                 </div>
             )}
 
             {!loading && (canRequestDeletion || canConfirmDeletion) && orgSlug !== "sundae" && (
-                <div className="bg-white rounded-2xl border border-red-200 p-6">
-                    <h2 className="text-sm font-semibold text-red-700 mb-2">
-                        {t("dangerZone.deleteOrg")} {orgName && `"${orgName}"`}
-                    </h2>
-                    <p className="text-xs text-steel-500 mb-4">
-                        {t("dangerZone.deleteNotice")}
-                    </p>
+                <div className="danger-card danger-card--destructive">
+                    <div className="danger-card__header">
+                        <span className="danger-card__icon" aria-hidden="true">
+                            <svg viewBox="0 0 24 24" fill="none">
+                                <path d="m10.4 4.2-7 12.2a1.4 1.4 0 0 0 1.2 2.1h14.8a1.4 1.4 0 0 0 1.2-2.1l-7-12.2a1.8 1.8 0 0 0-3.2 0Z" stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round" />
+                                <path d="M12 9v4.2M12 16.4v.1" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
+                            </svg>
+                        </span>
+                        <div>
+                            <h2>
+                                {t("dangerZone.deleteOrg")} {orgName && `"${orgName}"`}
+                            </h2>
+                            <p>{t("dangerZone.deleteNotice")}</p>
+                        </div>
+                    </div>
+                    <div className="danger-card__body">
                     {orgStatus === "pending_deletion" ? (
-                        <div className="flex items-center gap-3">
+                        <div className="danger-actions flex items-center gap-3">
                             {canConfirmDeletion && (
                                 <button
                                     onClick={handleConfirmDeletion}
                                     disabled={confirmingDeletion}
-                                    className="px-5 py-2.5 bg-red-600 text-white text-sm font-bold rounded-xl hover:bg-red-700 transition-colors cursor-pointer disabled:opacity-50"
+                                    className="danger-button danger-button--confirm px-5 py-2.5 bg-red-600 text-white text-sm font-bold rounded-xl hover:bg-red-700 transition-colors cursor-pointer disabled:opacity-50"
                                 >
                                     {confirmingDeletion ? <Spinner /> : t("dangerZone.confirmDeletion")}
                                 </button>
@@ -162,13 +181,13 @@ export default function DangerZonePage() {
                                 <button
                                     onClick={handleCancelDeletion}
                                     disabled={cancellingDeletion}
-                                    className="px-5 py-2.5 bg-steel-100 text-steel-700 text-sm font-bold rounded-xl hover:bg-steel-200 transition-colors cursor-pointer disabled:opacity-50"
+                                    className="danger-button danger-button--cancel px-5 py-2.5 bg-steel-100 text-steel-700 text-sm font-bold rounded-xl hover:bg-steel-200 transition-colors cursor-pointer disabled:opacity-50"
                                 >
                                     {cancellingDeletion ? <Spinner /> : t("dangerZone.cancelDeletion")}
                                 </button>
                             )}
                             {!canConfirmDeletion && !canRequestDeletion && (
-                                <div className="text-xs text-steel-500">
+                                <div className="danger-helper text-xs text-steel-500">
                                     {t("dangerZone.pendingInfo")}
                                 </div>
                             )}
@@ -178,16 +197,17 @@ export default function DangerZonePage() {
                             <button
                                 onClick={handleRequestDeletion}
                                 disabled={requestingDeletion}
-                                className="px-5 py-2.5 bg-red-100 text-red-700 text-sm font-bold rounded-xl hover:bg-red-200 transition-colors cursor-pointer disabled:opacity-50"
+                                className="danger-button danger-button--request px-5 py-2.5 bg-red-100 text-red-700 text-sm font-bold rounded-xl hover:bg-red-200 transition-colors cursor-pointer disabled:opacity-50"
                             >
                                 {requestingDeletion ? <Spinner /> : t("dangerZone.requestDeletion")}
                             </button>
                         ) : (
-                            <div className="text-xs text-steel-500">
+                            <div className="danger-helper text-xs text-steel-500">
                                 {t("dangerZone.adminOnly")}
                             </div>
                         )
                     )}
+                    </div>
                 </div>
             )}
 

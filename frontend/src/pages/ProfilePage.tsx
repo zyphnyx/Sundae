@@ -21,6 +21,7 @@ import { supabase } from "../api/supabaseClient";
 import type { MyInvitation } from "../types";
 import Spinner from "../components/Spinner";
 import { useT } from "../i18n";
+import "./ProfilePage.css";
 
 async function getCroppedBlob(src: string, area: Area): Promise<Blob> {
     const img = new Image();
@@ -122,8 +123,8 @@ function LineBindingSection({ orgId, t }: { orgId: string; t: (key: string) => s
     const seconds = countdown % 60;
 
     return (
-        <div className="bg-white rounded-2xl border border-steel-100 mb-6 overflow-hidden">
-            <div className="px-6 py-4 border-b border-steel-100 flex items-center gap-2">
+        <div className="profile-card profile-card--line mb-6 overflow-hidden">
+            <div className="profile-card__header flex items-center gap-2">
                 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" className="w-5 h-5 text-green-500">
                     <path d="M12 2C6.48 2 2 5.93 2 10.73c0 2.86 1.5 5.39 3.83 7.04l-.96 3.53L8.8 19.3c1.01.3 2.08.46 3.2.46 5.52 0 10-3.93 10-8.77S17.52 2 12 2z" />
                 </svg>
@@ -132,7 +133,7 @@ function LineBindingSection({ orgId, t }: { orgId: string; t: (key: string) => s
                     <p className="text-xs text-steel-400 mt-0.5">{t("profile.lineBindingDesc")}</p>
                 </div>
             </div>
-            <div className="px-6 py-4">
+            <div className="profile-card__body">
                 {status?.is_linked ? (
                     <div className="flex items-center justify-between">
                         <div className="flex items-center gap-2">
@@ -443,15 +444,15 @@ export default function ProfilePage() {
     };
 
     return (
-        <div className="animate-fade-in max-w-2xl mx-auto">
-            <div className="mb-8">
+        <div className="profile-page animate-fade-in">
+            <div className="profile-page__header">
                 <h1 className="text-2xl font-bold text-steel-900 tracking-tight">{t("profile.title")}</h1>
                 <p className="text-sm text-steel-500 mt-1">{t("profile.desc")}</p>
             </div>
 
             {/* Section A: Profile Info */}
-            <div className="bg-white rounded-2xl border border-steel-100 p-6 mb-6">
-                <div className="flex items-center justify-between mb-4">
+            <div className="profile-card profile-card--personal mb-6">
+                <div className="profile-card__header flex items-center justify-between">
                     <h2 className="text-sm font-semibold text-steel-800">{t("profile.personalInfo")}</h2>
                     {isUser && !editing && (
                         <button
@@ -463,6 +464,7 @@ export default function ProfilePage() {
                     )}
                 </div>
 
+                <div className="profile-card__body">
                 {editing ? (
                     /* Edit Mode */
                     <div className="space-y-3">
@@ -579,6 +581,7 @@ export default function ProfilePage() {
                         </div>
                     </div>
                 )}
+                </div>
             </div>
 
             {/* Section LINE Binding */}
@@ -594,12 +597,12 @@ export default function ProfilePage() {
                 const platformOrg = orgs.find((o) => o.id === "ef9d44af-d9ad-4a24-8336-7f99d5737d33");
                 if (!platformOrg) return null;
                 return (
-                    <div className="bg-white rounded-2xl border border-steel-100 mb-6 overflow-hidden">
-                        <div className="px-6 py-4 border-b border-steel-100">
+                    <div className="profile-card profile-card--platform mb-6 overflow-hidden">
+                        <div className="profile-card__header">
                             <h2 className="text-sm font-semibold text-steel-800">{t("profile.platform")}</h2>
                             <p className="text-xs text-steel-400 mt-0.5">{t("profile.platformDesc")}</p>
                         </div>
-                        <div className="px-6 py-4 flex items-center gap-3">
+                        <div className="profile-card__body flex items-center gap-3">
                             <div className="w-8 h-8 rounded-md bg-brand-400/20 flex items-center justify-center text-brand-700 text-xs font-bold shrink-0 overflow-hidden">
                                 {platformOrg.logo_url
                                     ? <img src={platformOrg.logo_url} alt={platformOrg.name} className="w-full h-full object-cover" onError={(e) => { (e.currentTarget as HTMLImageElement).style.display = "none"; }} />
@@ -621,8 +624,8 @@ export default function ProfilePage() {
                 const filteredInvitations = invitations.filter((inv) => !orgIds.has(inv.organization_id));
                 const orgDataReady = orgsHaveFetched && !orgsLoading && !orgsFetchFailed;
                 return (
-                    <div className="bg-white rounded-2xl border border-steel-100 mb-6 overflow-hidden">
-                        <div className="px-6 py-4 border-b border-steel-100">
+                    <div className="profile-card profile-card--orgs mb-6 overflow-hidden">
+                        <div className="profile-card__header">
                             <h2 className="text-sm font-semibold text-steel-800">
                                 {t("profile.myOrgs")}{orgDataReady ? ` (${myOrgs.length})` : ""}
                             </h2>
@@ -652,7 +655,7 @@ export default function ProfilePage() {
                                 {myOrgs.length > 0 && (
                                     <div className="divide-y divide-steel-100">
                                         {myOrgs.map((org) => (
-                                            <div key={org.id} className="px-6 py-4 flex items-center gap-3">
+                                            <div key={org.id} className="profile-org-row px-6 py-4 flex items-center gap-3">
                                                 <div className="w-8 h-8 rounded-md bg-brand-400/20 flex items-center justify-center text-brand-700 text-xs font-bold shrink-0 overflow-hidden">
                                                     {org.logo_url
                                                         ? <img src={org.logo_url} alt={org.name} className="w-full h-full object-cover" onError={(e) => { (e.currentTarget as HTMLImageElement).style.display = "none"; }} />
@@ -682,7 +685,7 @@ export default function ProfilePage() {
                                 {/* Invitations within My Organizations */}
                                 {(loadingInvites || filteredInvitations.length > 0) && (
                                     <>
-                                        <div className="px-6 py-3 border-t border-steel-100 bg-steel-50/50">
+                                         <div className="profile-invite-header px-6 py-3 border-t border-steel-100 bg-steel-50/50">
                                             <h3 className="text-xs font-semibold text-steel-500">
                                                 {t("profile.invitations")} {!loadingInvites && filteredInvitations.length > 0 && `(${filteredInvitations.length})`}
                                             </h3>
@@ -694,7 +697,7 @@ export default function ProfilePage() {
                                         ) : (
                                             <div className="divide-y divide-steel-100">
                                                 {filteredInvitations.map((inv) => (
-                                                    <div key={inv.id} className="px-6 py-4 flex items-center gap-4">
+                                                     <div key={inv.id} className="profile-invite-row px-6 py-4 flex items-center gap-4">
                                                         <div className="w-8 h-8 rounded-full bg-brand-100 flex items-center justify-center text-brand-700 font-bold text-xs shrink-0 overflow-hidden">
                                                             {inv.org_logo_url
                                                                 ? <img src={inv.org_logo_url} alt={inv.org_name} className="w-full h-full object-cover" onError={(e) => { (e.currentTarget as HTMLImageElement).style.display = "none"; e.currentTarget.parentElement!.textContent = inv.org_name?.[0]?.toUpperCase() || "O"; }} />

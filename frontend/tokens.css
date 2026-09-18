@@ -3,6 +3,7 @@
     --color-paper-2: oklch(95.5% 0.01 95);
     --color-surface: oklch(99% 0.004 95);
     --color-surface-elevated: oklch(98.5% 0.006 95);
+    --color-surface-quiet: #FCFCF9;
     --color-surface-strong: oklch(22% 0.014 255);
     --color-surface-strong-2: oklch(27% 0.016 255);
     --color-ink: oklch(22% 0.012 255);

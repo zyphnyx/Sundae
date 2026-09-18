@@ -22,8 +22,16 @@ class RagasAdapter:
         return module_available("ragas", self.distribution)
 
     @staticmethod
+    def _reference(case: EvaluationCase) -> str | None:
+        expected = case.expected_behavior
+        if expected.expected_answer and expected.expected_answer.strip():
+            return expected.expected_answer.strip()
+        facts = [fact.strip() for fact in expected.expected_facts if fact and fact.strip()]
+        return "\n".join(facts) if facts else None
+
+    @staticmethod
     def to_sample(case: EvaluationCase, actual: ActualRun) -> dict[str, Any]:
-        """Use current Ragas field names and keep a legacy-compatible view."""
+        """Use current Ragas field names without inventing missing references."""
 
         sample = {
             "user_input": case.query or "",
@@ -31,14 +39,17 @@ class RagasAdapter:
             "retrieved_contexts": [
                 evidence.text for evidence in actual.retrieved_evidence if evidence.text.strip()
             ],
-            "reference": case.expected_behavior.expected_answer or "",
             "sundae_case_id": case.case_id,
             "sundae_origin": case.origin.value if hasattr(case.origin, "value") else str(case.origin),
         }
+        reference = RagasAdapter._reference(case)
+        if reference is not None:
+            sample["reference"] = reference
         sample["question"] = sample["user_input"]
         sample["answer"] = sample["response"]
         sample["contexts"] = sample["retrieved_contexts"]
-        sample["ground_truth"] = sample["reference"]
+        if reference is not None:
+            sample["ground_truth"] = reference
         return sample
 
     @staticmethod
@@ -55,6 +66,9 @@ class RagasAdapter:
         pairs: Iterable[tuple[EvaluationCase, ActualRun]],
         *,
         execute: bool = False,
+        llm: Any | None = None,
+        embeddings: Any | None = None,
+        metrics: Iterable[Any] | None = None,
     ) -> AdapterResult:
         availability = self.availability()
         if not availability.available:
@@ -63,6 +77,8 @@ class RagasAdapter:
         rows = [self.to_sample(case, actual) for case, actual in pair_list]
         metadata = {
             "case_count": len(rows),
+            "reference_available_count": sum("reference" in row for row in rows),
+            "reference_missing_count": sum("reference" not in row for row in rows),
             "telemetry_opt_out_requested": os.getenv("SUNDAE_EVAL_ENABLE_TELEMETRY", "0") != "1",
             "synthetic_cases_self_certifying": False,
         }
@@ -79,6 +95,18 @@ class RagasAdapter:
                 metadata=metadata,
                 raw_output={"rows": rows},
             )
+        if llm is None or embeddings is None:
+            return AdapterResult(
+                adapter=self.name,
+                status=AdapterStatus.FAILED,
+                version=availability.version,
+                message=(
+                    "Ragas execution requires explicit local llm and embeddings; "
+                    "use the isolated collections runner or pass both objects"
+                ),
+                metadata=metadata,
+                raw_output={"rows": rows},
+            )
         try:  # pragma: no cover - optional runtime
             from ragas import evaluate  # type: ignore[import-not-found]
 
@@ -92,8 +120,7 @@ class RagasAdapter:
 
                 dataset = Dataset.from_list(rows)
 
-            metric_objects: list[Any] = []
-            try:
+            if metrics is None:
                 from ragas.metrics.collections import (  # type: ignore[import-not-found]
                     AnswerRelevancy,
                     ContextPrecisionWithReference,
@@ -102,21 +129,20 @@ class RagasAdapter:
                 )
 
                 metric_objects = [
-                    AnswerRelevancy(),
-                    Faithfulness(),
-                    ContextPrecisionWithReference(),
-                    ContextRecall(),
+                    AnswerRelevancy(llm, embeddings, strictness=3),
+                    Faithfulness(llm),
+                    ContextPrecisionWithReference(llm),
+                    ContextRecall(llm),
                 ]
-            except (ImportError, AttributeError):
-                from ragas.metrics import (  # type: ignore[import-not-found]
-                    answer_relevancy,
-                    context_precision,
-                    context_recall,
-                    faithfulness,
-                )
-
-                metric_objects = [answer_relevancy, faithfulness, context_precision, context_recall]
-            result = evaluate(dataset=dataset, metrics=metric_objects)
+            else:
+                metric_objects = list(metrics)
+            result = evaluate(
+                dataset=dataset,
+                metrics=metric_objects,
+                llm=llm,
+                embeddings=embeddings,
+                raise_exceptions=False,
+            )
             raw = result.to_pandas().to_dict(orient="records") if hasattr(result, "to_pandas") else {}
             return AdapterResult(
                 adapter=self.name,

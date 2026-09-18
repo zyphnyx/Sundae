@@ -8,6 +8,7 @@ an API key or a Confident AI account, plus an explicit LLM execution mode.
 from __future__ import annotations
 
 import os
+import re
 import sys
 import time
 from collections.abc import Iterable, Sequence
@@ -100,35 +101,161 @@ class DeepEvalAdapter:
                 return metric_class(**kwargs)
 
     @staticmethod
-    def _extract_scores(result: Any, metric_names: Sequence[str]) -> list[MetricResult]:
-        values: dict[str, list[Any]] = {name: [] for name in metric_names}
-        if hasattr(result, "test_results"):
-            test_results = getattr(result, "test_results") or []
-            for test_result in test_results:
-                for metric_data in getattr(test_result, "metrics_data", ()) or ():
-                    name = str(getattr(metric_data, "name", "")).strip().lower().replace(" ", "_")
-                    if name in values:
-                        values[name].append(getattr(metric_data, "score", None))
-        if not any(values.values()) and isinstance(result, dict):
-            values = {name: [result.get(name)] for name in metric_names}
+    def _metric_name(metric_data: Any) -> str:
+        return str(getattr(metric_data, "name", "")).strip().lower().replace(" ", "_")
+
+    @staticmethod
+    def _numeric(value: Any) -> float | None:
+        try:
+            return float(value) if value is not None else None
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _case_index(test_result: Any, fallback: int, case_count: int) -> int | None:
+        name = str(getattr(test_result, "name", "") or "")
+        match = re.search(r"(?:test[_-]?case|case)[_-]?(\d+)$", name, flags=re.IGNORECASE)
+        if match:
+            index = int(match.group(1))
+            return index if 0 <= index < case_count else None
+        return fallback if fallback < case_count else None
+
+    @staticmethod
+    def _metric_payload(metric_data: Any) -> dict[str, Any]:
+        payload = {
+            "score": getattr(metric_data, "score", None),
+            "reason": getattr(metric_data, "reason", None),
+            "success": getattr(metric_data, "success", None),
+            "threshold": getattr(metric_data, "threshold", None),
+        }
+        error = getattr(metric_data, "error", None)
+        if error is not None:
+            payload["error"] = error
+        return json_safe(payload)
+
+    @classmethod
+    def _normalize_case_scores(
+        cls,
+        result: Any,
+        metric_names: Sequence[str],
+        case_ids: Sequence[str],
+    ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+        """Map framework rows to one deterministic row per case and metric.
+
+        DeepEval can emit duplicate metric entries for one test case and can
+        return rows without a usable case name.  The original compact result
+        remains untouched; this normalized view is the only one used for
+        aggregate scores and cross-checks.
+        """
+
+        normalized_names = tuple(str(name).strip().lower().replace(" ", "_") for name in metric_names)
+        rows: list[dict[str, Any]] = [
+            {"case_id": str(case_id), "metrics": {}}
+            for case_id in case_ids
+        ]
+        accounting: dict[str, dict[str, Any]] = {
+            name: {
+                "case_count": len(rows),
+                "raw_metric_row_count": 0,
+                "duplicate_metric_row_count": 0,
+                "numeric_case_count": 0,
+                "missing_case_count": 0,
+                "error_case_count": 0,
+                "missing_case_ids": [],
+                "error_case_ids": [],
+            }
+            for name in normalized_names
+        }
+        test_results = getattr(result, "test_results", None) if result is not None else None
+        test_results = list(test_results or [])
+        for index, test_result in enumerate(test_results):
+            case_index = cls._case_index(test_result, index, len(rows))
+            if case_index is None:
+                continue
+            row = rows[case_index]
+            for metric_data in getattr(test_result, "metrics_data", ()) or ():
+                name = cls._metric_name(metric_data)
+                if name not in accounting:
+                    continue
+                metric_accounting = accounting[name]
+                metric_accounting["raw_metric_row_count"] += 1
+                candidate = cls._metric_payload(metric_data)
+                existing = row["metrics"].get(name)
+                if existing is None:
+                    row["metrics"][name] = candidate
+                    continue
+                metric_accounting["duplicate_metric_row_count"] += 1
+                duplicate_count = int(existing.get("duplicate_count") or 0) + 1
+                existing["duplicate_count"] = duplicate_count
+                if candidate.get("error"):
+                    existing.setdefault("duplicate_errors", []).append(candidate["error"])
+                if cls._numeric(existing.get("score")) is None and cls._numeric(candidate.get("score")) is not None:
+                    candidate["duplicate_count"] = duplicate_count
+                    if existing.get("error"):
+                        candidate["replaced_error"] = existing["error"]
+                    row["metrics"][name] = candidate
+
+        for row in rows:
+            for name in normalized_names:
+                metric_accounting = accounting[name]
+                metric = row["metrics"].get(name)
+                if metric is None:
+                    metric = {
+                        "score": None,
+                        "reason": None,
+                        "success": False,
+                        "threshold": None,
+                        "error": "metric result missing",
+                        "result_status": "missing",
+                    }
+                    row["metrics"][name] = metric
+                numeric = cls._numeric(metric.get("score"))
+                if numeric is None:
+                    metric_accounting["missing_case_count"] += 1
+                    metric_accounting["missing_case_ids"].append(row["case_id"])
+                else:
+                    metric_accounting["numeric_case_count"] += 1
+                if metric.get("error") or metric.get("replaced_error"):
+                    metric_accounting["error_case_count"] += 1
+                    metric_accounting["error_case_ids"].append(row["case_id"])
+
+        return json_safe(rows), json_safe(accounting)
+
+    @classmethod
+    def _extract_scores(
+        cls,
+        result: Any,
+        metric_names: Sequence[str],
+        case_ids: Sequence[str] | None = None,
+        normalized: tuple[list[dict[str, Any]], dict[str, dict[str, Any]]] | None = None,
+    ) -> list[MetricResult]:
+        if case_ids is None:
+            test_results = getattr(result, "test_results", None) if result is not None else None
+            count = len(list(test_results or [])) or 1
+            case_ids = [f"case-{index + 1}" for index in range(count)]
+        _case_scores, accounting = normalized or cls._normalize_case_scores(result, metric_names, case_ids)
         scores: list[MetricResult] = []
         for name in metric_names:
-            numerics: list[float] = []
-            for score in values.get(name, []):
-                try:
-                    if score is not None:
-                        numerics.append(float(score))
-                except (TypeError, ValueError):
-                    continue
+            metric_accounting = accounting.get(name, {})
+            numeric_count = int(metric_accounting.get("numeric_case_count") or 0)
+            case_count = int(metric_accounting.get("case_count") or len(case_ids))
+            values = [
+                cls._numeric(((row.get("metrics") or {}).get(name) or {}).get("score"))
+                for row in _case_scores
+            ]
+            numerics = [value for value in values if value is not None]
             numeric = sum(numerics) / len(numerics) if numerics else None
-            observed_count = len(values.get(name, []))
-            missing_count = max(0, observed_count - len(numerics))
+            missing_count = int(metric_accounting.get("missing_case_count") or 0)
+            duplicate_count = int(metric_accounting.get("duplicate_metric_row_count") or 0)
             if numeric is None:
                 metric_status = OutcomeStatus.DEGRADED
-                metric_reason = "DeepEval returned no numeric score"
+                metric_reason = f"DeepEval returned no numeric score for {case_count} case(s)"
             elif missing_count:
                 metric_status = OutcomeStatus.DEGRADED
-                metric_reason = f"DeepEval returned numeric scores for {len(numerics)}/{observed_count} case(s)"
+                metric_reason = f"DeepEval returned numeric scores for {numeric_count}/{case_count} case(s)"
+            elif duplicate_count:
+                metric_status = OutcomeStatus.DEGRADED
+                metric_reason = f"DeepEval returned {duplicate_count} duplicate metric row(s); normalized to one row per case"
             else:
                 metric_status = OutcomeStatus.PASS
                 metric_reason = None
@@ -141,41 +268,30 @@ class DeepEvalAdapter:
                     reason=metric_reason,
                     metadata={
                         "standard_metric": name,
-                        "case_count": observed_count,
-                        "numeric_case_count": len(numerics),
+                        "case_count": case_count,
+                        "numeric_case_count": numeric_count,
                         "missing_case_count": missing_count,
+                        "error_case_count": metric_accounting.get("error_case_count", 0),
+                        "raw_metric_row_count": metric_accounting.get("raw_metric_row_count", 0),
+                        "duplicate_metric_row_count": duplicate_count,
+                        "missing_case_ids": metric_accounting.get("missing_case_ids", []),
+                        "error_case_ids": metric_accounting.get("error_case_ids", []),
                     },
                 )
             )
         return scores
 
-    @staticmethod
+    @classmethod
     def _case_scores(
+        cls,
         result: Any,
         metric_names: Sequence[str],
         case_ids: Sequence[str],
     ) -> list[dict[str, Any]]:
-        """Preserve per-case metric values for calibration and disagreement analysis."""
+        """Preserve exactly one normalized metric row per supplied case."""
 
-        output: list[dict[str, Any]] = []
-        test_results = getattr(result, "test_results", None) if result is not None else None
-        for index, test_result in enumerate(test_results or ()):
-            row: dict[str, Any] = {
-                "case_id": case_ids[index] if index < len(case_ids) else f"case-{index + 1}",
-                "metrics": {},
-            }
-            for metric_data in getattr(test_result, "metrics_data", ()) or ():
-                name = str(getattr(metric_data, "name", "")).strip().lower().replace(" ", "_")
-                if name not in metric_names:
-                    continue
-                row["metrics"][name] = {
-                    "score": getattr(metric_data, "score", None),
-                    "reason": getattr(metric_data, "reason", None),
-                    "success": getattr(metric_data, "success", None),
-                    "threshold": getattr(metric_data, "threshold", None),
-                }
-            output.append(json_safe(row))
-        return output
+        rows, _accounting = cls._normalize_case_scores(result, metric_names, case_ids)
+        return rows
 
     @staticmethod
     def _compact_result(result: Any) -> dict[str, Any]:
@@ -234,6 +350,11 @@ class DeepEvalAdapter:
         base_url = os.getenv("SUNDAE_EVAL_BASE_URL", "http://localhost:11434").strip()
         temperature_raw = os.getenv("SUNDAE_EVAL_TEMPERATURE", "0").strip()
         independence = os.getenv("SUNDAE_EVAL_INDEPENDENCE", "").strip()
+        telemetry_opt_out = os.getenv("DEEPEVAL_TELEMETRY_OPT_OUT", "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+        }
         if not provider or not model_name:
             return None, {
                 "provider": provider or None,
@@ -276,7 +397,9 @@ class DeepEvalAdapter:
             }, f"isolated evaluator dependencies are unavailable: {type(exc).__name__}: {exc}"
 
         generation_kwargs: dict[str, Any] = {}
-        num_predict = os.getenv("SUNDAE_EVAL_NUM_PREDICT", "256").strip()
+        # Gemma can truncate schema-constrained Faithfulness JSON at 256
+        # tokens.  Keep this evaluator-only default explicit and overridable.
+        num_predict = os.getenv("SUNDAE_EVAL_NUM_PREDICT", "512").strip()
         try:
             generation_kwargs["num_predict"] = int(num_predict)
         except ValueError:
@@ -298,6 +421,7 @@ class DeepEvalAdapter:
             "generation_kwargs": generation_kwargs,
             "async_mode": False,
             "independence": independence or None,
+            "telemetry_opt_out": telemetry_opt_out,
             "saas_login_performed": False,
         }
         class SundaeOllamaEvaluator(DeepEvalBaseLLM):
@@ -464,15 +588,20 @@ class DeepEvalAdapter:
                 cache_config=CacheConfig(write_cache=False, use_cache=False),
                 error_config=ErrorConfig(ignore_errors=True, skip_on_missing_params=False),
             )
-            safe_result = json_safe(result)
             case_ids = [case.case_id for case, _actual in pair_list]
-            case_scores = self._case_scores(result, selected_metrics, case_ids)
+            normalized = self._normalize_case_scores(result, selected_metrics, case_ids)
+            case_scores, metric_accounting = normalized
             duration = time.perf_counter() - started
             return AdapterResult(
                 adapter=self.name,
                 status=AdapterStatus.AVAILABLE,
                 version=availability.version,
-                metrics=self._extract_scores(result, selected_metrics),
+                metrics=self._extract_scores(
+                    result,
+                    selected_metrics,
+                    case_ids,
+                    normalized=normalized,
+                ),
                 message="DeepEval evaluation completed locally",
                 metadata={
                     "profile": profile,
@@ -485,11 +614,13 @@ class DeepEvalAdapter:
                         "saas_login_performed": False,
                     },
                     "metric_names": list(selected_metrics),
+                    "metric_accounting": metric_accounting,
                 },
                 duration_seconds=duration,
                 call_count=len(test_cases) * len(selected_metrics),
                 raw_output={
                     "case_scores": case_scores,
+                    "metric_accounting": metric_accounting,
                     "result_type": type(result).__name__,
                     "result_summary": self._compact_result(result),
                 },

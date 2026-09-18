@@ -54,6 +54,7 @@ def _settings(**overrides: object) -> Settings:
         ("timeout", "OCR_TIMEOUT"),
         ("no_indexable_text", "NO_INDEXABLE_TEXT"),
         ("extracted_text_too_large", "EXTRACTED_TEXT_TOO_LARGE"),
+        ("missing_canonical_page", "MISSING_CANONICAL_PAGE"),
         ("parse_failed", "DOCUMENT_PARSE_FAILED"),
     ],
 )

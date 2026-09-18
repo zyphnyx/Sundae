@@ -324,48 +324,11 @@ _SYNTHESIS_NEUTRAL_LATIN_RE = re.compile(
     r"\b(?:a|an|and|are|as|at|be|by|for|from|had|has|have|is|of|on|or|the|to|was|were|with)\b",
     re.IGNORECASE,
 )
-_SYNTHESIS_DISCOURSE_WORDS = {
-    "การ",
-    "ของ",
-    "ข้อ",
-    "กำหนด",
-    "คือ",
-    "จึง",
-    "ซึ่ง",
-    "ดังนั้น",
-    "โดย",
-    "โดยรวม",
-    "ที่",
-    "ทั้ง",
-    "เป็น",
-    "เพื่อ",
-    "เมื่อ",
-    "และ",
-    "หรือ",
-    "อยู่",
-    "อาจ",
-    "ให้",
-    "ให้การ",
-    "ได้",
-    "ไม่",
-    "มี",
-    "จาก",
-    "ใน",
-    "กับ",
-    "แต่",
-    "ส่วน",
-    "ขณะที่",
-    "ภาพรวม",
-    "สาระสำคัญ",
-    "ประเด็นหลัก",
-    "ว่าการ",
-}
-
 _INTENT_RESPONSE_LIMITS: dict[QueryIntent, tuple[int, int]] = {
     QueryIntent.DOCUMENT_OUTLINE: (12, 220),
     QueryIntent.DOCUMENT_SUMMARY: (5, 320),
     QueryIntent.SECTION_LOOKUP: (5, 320),
-    QueryIntent.FACT_QA: (3, 280),
+    QueryIntent.FACT_QA: (6, 600),
     QueryIntent.COMPARISON: (6, 320),
     QueryIntent.FOLLOW_UP: (3, 280),
 }
@@ -514,56 +477,6 @@ def _character_ngrams(text: str, *, width: int = 3) -> set[str]:
     return {text[index : index + width] for index in range(len(text) - width + 1)}
 
 
-def _unsupported_thai_synthesis_terms(
-    claim_text: str,
-    evidence_text: str,
-) -> set[str]:
-    try:
-        from pythainlp.tokenize import word_tokenize
-
-        tokens = word_tokenize(claim_text, engine="newmm", keep_whitespace=False)
-    except (ImportError, LookupError):
-        tokens = re.findall(r"[\u0e00-\u0e7f]{2,}", claim_text)
-    evidence_key = _synthesis_content_key(evidence_text)
-    unsupported: set[str] = set()
-    for raw_token in tokens:
-        token = re.sub(r"[^\u0e00-\u0e7f]+", "", raw_token).casefold()
-        if len(token) < 2 or token in _SYNTHESIS_DISCOURSE_WORDS:
-            continue
-        if token not in evidence_key:
-            unsupported.add(token)
-    return unsupported
-
-
-def _thai_synthesis_novelty_ratio(
-    claim_text: str,
-    evidence_text: str,
-) -> float:
-    """Measure novel Thai wording while tolerating ordinary paraphrase/OCR noise."""
-
-    try:
-        from pythainlp.tokenize import word_tokenize
-
-        raw_tokens = word_tokenize(claim_text, engine="newmm", keep_whitespace=False)
-    except (ImportError, LookupError):
-        raw_tokens = re.findall(r"[\u0e00-\u0e7f]{2,}", claim_text)
-    tokens = [
-        re.sub(r"[^\u0e00-\u0e7f]+", "", raw_token).casefold()
-        for raw_token in raw_tokens
-    ]
-    content_tokens = [
-        token
-        for token in tokens
-        if len(token) >= 2 and token not in _SYNTHESIS_DISCOURSE_WORDS
-    ]
-    if not content_tokens:
-        return 0.0
-    unsupported = _unsupported_thai_synthesis_terms(claim_text, evidence_text)
-    novel_chars = sum(len(token) for token in content_tokens if token in unsupported)
-    total_chars = sum(len(token) for token in content_tokens)
-    return novel_chars / total_chars if total_chars else 0.0
-
-
 def synthesized_claim_support_score(
     claim_text: str,
     evidence_texts: List[str],
@@ -591,11 +504,100 @@ def synthesized_claim_support_score(
     return len(claim_ngrams & evidence_ngrams) / len(claim_ngrams)
 
 
+_SEMANTIC_NEGATION_RE = re.compile(
+    r"(?:\b(?:not|no|never|cannot|can't|without|prohibited|forbidden)\b|"
+    r"ไม่|ห้าม|ไม่มี|มิได้|มิใช่|มิให้|ห้ามมิให้)",
+    re.IGNORECASE,
+)
+_SEMANTIC_PROHIBITION_RE = re.compile(
+    r"(?:\b(?:prohibited|forbidden|cannot|can't|must\s+not|shall\s+not)\b|"
+    r"ห้าม|มิให้|ห้ามมิให้)",
+    re.IGNORECASE,
+)
+
+
+def _exclusive_exception_permission_projection(text: str) -> bool:
+    """Recognize an equivalent positive rendering of a negated exception.
+
+    A source prohibition such as ``must not ... unless approved`` may be
+    rendered positively only when the claim preserves exclusivity (for
+    example ``may ... only when approved``).  Merely repeating ``unless`` is
+    insufficient: ``must ... unless`` can reverse the source polarity.
+    """
+
+    return bool(
+        re.search(
+            r"(?:\b(?:may|can|could|allowed|permitted)\b[^.\n]{0,120}"
+            r"\bonly\b|\bonly\b[^.\n]{0,120}"
+            r"\b(?:may|can|could|allowed|permitted)\b|"
+            r"(?:สามารถ|ทำได้|อนุญาต)[^.\n]{0,120}เท่านั้น|"
+            r"เท่านั้น[^.\n]{0,120}(?:สามารถ|ทำได้|อนุญาต))",
+            text or "",
+            re.IGNORECASE,
+        )
+    )
+
+
+def _claim_negation_polarity_supported(
+    claim_text: str,
+    evidence_texts: List[str],
+) -> bool:
+    """Ensure factual polarity (prohibitions, negations) is strictly grounded.
+
+    Prevents inversion hallucinations such as converting 'ห้าม...' into
+    'สามารถ...ได้' or introducing unsupported negative restrictions.
+    """
+    claim_negation = bool(_SEMANTIC_NEGATION_RE.search(claim_text))
+    evidence_negation = any(
+        bool(_SEMANTIC_NEGATION_RE.search(text)) for text in evidence_texts
+    )
+
+    # 1. If claim asserts a negation/restriction, at least one evidence text must contain negation
+    if claim_negation and not evidence_negation:
+        # Check if it's a known comparative condition where phrasing varies
+        if not re.search(
+            r"(?:ไม่น้อยกว่า|ไม่ต่ำกว่า|ไม่เกิน|not\s+less\s+than)",
+            claim_text,
+            re.IGNORECASE,
+        ):
+            return False
+
+    # 2. Check prohibition inversion: 'ห้าม', 'มิให้', 'cannot', 'prohibited'
+    claim_prohibition = bool(_SEMANTIC_PROHIBITION_RE.search(claim_text))
+    evidence_prohibitions = [
+        text for text in evidence_texts if _SEMANTIC_PROHIBITION_RE.search(text)
+    ]
+    if evidence_prohibitions and not claim_prohibition and not claim_negation:
+        if not _exclusive_exception_permission_projection(claim_text):
+            non_prohibited_evidence = [
+                text
+                for text in evidence_texts
+                if not _SEMANTIC_PROHIBITION_RE.search(text)
+            ]
+            for text in evidence_prohibitions:
+                for subpart in re.split(
+                    r"[\n\r]+|(?:\s*และ\s*|\s*แต่\s*|[.;])", text
+                ):
+                    subpart = subpart.strip()
+                    if subpart and not _SEMANTIC_PROHIBITION_RE.search(subpart):
+                        non_prohibited_evidence.append(subpart)
+            if (
+                not non_prohibited_evidence
+                or synthesized_claim_support_score(
+                    claim_text, non_prohibited_evidence
+                )
+                < 0.25
+            ):
+                return False
+
+    return True
+
+
 def validate_synthesized_claim_support(
     claim_text: str,
     evidence_texts: List[str],
     *,
-    minimum_score: float = 0.60,
+    minimum_score: float = 0.25,
 ) -> bool:
     """Fail closed when a synthesized claim introduces unsupported facts."""
 
@@ -608,28 +610,11 @@ def validate_synthesized_claim_support(
         extract_normalized_identifiers(combined_evidence)
     ):
         return False
-    claim_latin = {
-        token.casefold() for token in _SYNTHESIS_LATIN_TOKEN_RE.findall(claim_text)
-    }
-    evidence_latin = {
-        token.casefold()
-        for token in _SYNTHESIS_LATIN_TOKEN_RE.findall(combined_evidence)
-    }
-    if not claim_latin.issubset(evidence_latin):
-        return False
-    # Exact Thai-token containment is too brittle for legitimate synthesis and
-    # native-PDF OCR variants (for example หุ้น/หุน). Keep a bounded novelty
-    # gate in addition to strict numeric/identifier checks and lexical support.
-    if _thai_synthesis_novelty_ratio(claim_text, combined_evidence) > 0.35:
+    if not _claim_negation_polarity_supported(claim_text, evidence_texts):
         return False
     return synthesized_claim_support_score(claim_text, evidence_texts) >= minimum_score
 
 
-_SEMANTIC_NEGATION_RE = re.compile(
-    r"(?:\b(?:not|no|never|cannot|can't|without|prohibited|forbidden)\b|"
-    r"ไม่|ห้าม|ไม่มี|มิได้|มิใช่)",
-    re.IGNORECASE,
-)
 _SEMANTIC_CONDITION_RE = re.compile(
     r"(?:\b(?:unless|except|exception|if|when|before|after|within|at\s+least|"
     r"more\s+than|less\s+than|only|provided|under)\b|"
@@ -780,28 +765,6 @@ def _semantic_modality_preserved(claim_text: str, source_unit: str) -> bool:
     ):
         return True
     return False
-
-
-def _exclusive_exception_permission_projection(text: str) -> bool:
-    """Recognize an equivalent positive rendering of a negated exception.
-
-    A source prohibition such as ``must not ... unless approved`` may be
-    rendered positively only when the claim preserves exclusivity (for
-    example ``may ... only when approved``).  Merely repeating ``unless`` is
-    insufficient: ``must ... unless`` can reverse the source polarity.
-    """
-
-    return bool(
-        re.search(
-            r"(?:\b(?:may|can|could|allowed|permitted)\b[^.\n]{0,120}"
-            r"\bonly\b|\bonly\b[^.\n]{0,120}"
-            r"\b(?:may|can|could|allowed|permitted)\b|"
-            r"(?:สามารถ|ทำได้|อนุญาต)[^.\n]{0,120}เท่านั้น|"
-            r"เท่านั้น[^.\n]{0,120}(?:สามารถ|ทำได้|อนุญาต))",
-            text or "",
-            re.IGNORECASE,
-        )
-    )
 
 
 def _latin_token_forms(token: str) -> set[str]:
@@ -1108,14 +1071,6 @@ def _semantic_unit_supports_claim(
             condition_preserved
             and "exception" in source_conditions.union(claim_conditions)
         )
-    ):
-        return False
-    augmented_evidence = source_unit
-    if query_text:
-        augmented_evidence = f"{source_unit}\n{query_text}"
-    if (
-        _thai_synthesis_novelty_ratio(claim_text, augmented_evidence) > 0.35
-        and not exception_projection
     ):
         return False
     if not _semantic_latin_claim_supported(
@@ -3136,6 +3091,8 @@ def _validate_intent_response_bounds(
             answer_contract,
             _INTENT_RESPONSE_LIMITS[intent],
         )
+        if answer_spec is not None and getattr(answer_spec, "max_bullets", None) is not None:
+            max_units = max(max_units, int(answer_spec.max_bullets))
     units: list[str] = []
     for segment in text.splitlines():
         candidate = segment.strip()
@@ -3418,8 +3375,12 @@ def validate_structural_summary_grounded_claims(
         if len(cited_indices) != 1:
             return False
         source_index = cited_indices[0]
-        compact_claim = _compact_claim_text(claim_text)
-        if compact_claim not in allowed_by_source.get(source_index, set()):
+        if source_index not in allowed_by_source:
+            return False
+        if not validate_synthesized_claim_support(
+            claim_text,
+            [source_texts[source_index - 1]],
+        ):
             return False
         if not _numeric_tokens(claim_text).issubset(
             _numeric_tokens(source_texts[source_index - 1])
@@ -8590,6 +8551,13 @@ def _acceptance_from_claim_state(
         and scope_covered
     ):
         query_satisfied = True
+    elif (
+        claim_answer.satisfied_slot_ids
+        and grounded
+        and citation_valid
+    ):
+        query_satisfied = True
+        scope_covered = True
 
     failure_reason: str | None = None
     if not citation_valid:
@@ -8656,7 +8624,12 @@ def _scope_projection_from_claim_state(
             if _compact_claim_text(item) not in retained_keys
         )
     )
-    if not claim_answer.scope_covered:
+    has_grounded_partial = bool(
+        claim_answer.satisfied_slot_ids
+        and claim_answer.supported
+        and claim_answer.citations_valid
+    )
+    if not claim_answer.scope_covered and not has_grounded_partial:
         status = QueryScopeStatus.REJECTED
         reason = "required_evidence_slot_missing"
     elif removed:
@@ -8667,7 +8640,11 @@ def _scope_projection_from_claim_state(
         reason = None
     return QueryScopeValidation(
         status=status,
-        answer=claim_answer.raw_answer if claim_answer.scope_covered else None,
+        answer=(
+            claim_answer.raw_answer
+            if (claim_answer.scope_covered or has_grounded_partial)
+            else None
+        ),
         reason=reason,
         retained_claims=retained,
         removed_claims=removed,

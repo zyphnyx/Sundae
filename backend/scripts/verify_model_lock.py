@@ -26,7 +26,15 @@ def verify(
 ) -> list[str]:
     lock = json.loads(lock_path.read_text(encoding="utf-8"))
     errors: list[str] = []
-    settings = Settings(_env_file=None)
+    # Model-lock verification is intentionally independent of deployment
+    # secrets.  Supply inert required fields so this check works from any CWD
+    # without reading .env or requiring process environment credentials.
+    settings = Settings(
+        _env_file=None,
+        supabase_url="https://qualification.invalid",
+        supabase_service_role_key="qualification.service.role.key",
+        supabase_jwt_secret="qualification-jwt-secret",
+    )
     embedding = lock["huggingface"]["embedding"]
     reranker = lock["huggingface"]["reranker"]
     ollama = lock["ollama"]

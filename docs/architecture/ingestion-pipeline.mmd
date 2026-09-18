@@ -1,0 +1,18 @@
+%%{init: {"theme":"default","flowchart":{"htmlLabels":false,"curve":"basis"}}}%%
+flowchart TB
+
+    A["POST /api/documents/upload<br/>org admin · magic-byte check · 50 MB cap"] --> B[("Supabase Storage<br/>org_id / document_id")]
+    B --> C{"RPC admit_document_ingestion<br/>queue caps: global 100 / org 20<br/>healthy-worker check"}
+    C -->|"cap / no worker"| X0["HTTP 429 / 503<br/>+ storage cleanup"]
+    C --> D["Worker claims job (FIFO)<br/>claim RPC · lease 300 s · heartbeat 30 s<br/>≤ 3 crash retries · download original<br/>clean stale staged chunks"]
+    D --> G{"Docling parse<br/>isolated subprocess<br/>per-page routing:<br/>text layer ≥ 32 chars/page?"}
+    G -->|"native text"| H["Native PDF extraction<br/>PyMuPDF + pdfplumber<br/>native_primary / native_rescued"]
+    G -->|"scanned"| I["OCR · PP-OCRv5 Thai/English<br/>confidence ≥ 0.35<br/>optional heading re-read"]
+    H --> J{"Post-parse gates<br/>char / page / chunk limits"}
+    I --> J
+    J -->|"failure"| X["RPC fail_document_ingestion<br/>delete staged chunks · status = error<br/>→ manual retry endpoint"]
+    J --> K["Parent–child chunking (small-to-big)<br/>parent 1500 · child ~400 chars<br/>drop NOISE · merge fragments<br/>embed children · BGE-M3 1024-d"]
+    K --> M["Staged inserts · tagged ingestion_run_id<br/>document_parent_chunks +<br/>document_child_chunks (pgvector)"]
+    M --> N{"content_sequence_hash<br/>integrity gate"}
+    N -->|"mismatch"| X
+    N --> O["RPC complete_document_ingestion<br/>ATOMIC PUBLISH<br/>delete old run chunks<br/>status = ready · 100%"]

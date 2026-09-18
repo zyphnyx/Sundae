@@ -1,0 +1,655 @@
+{
+  "schema_version": "1.0",
+  "dataset": "sundae-live-framework-smoke",
+  "source_artifact": "current local Supabase ready-document inventory",
+  "notes": "Fresh live cases only. The live configuration is read-only diagnostic metadata and is not a production rollout setting.",
+  "cases": [
+    {
+      "case": {
+        "case_id": "LIVE-EMP-001",
+        "dataset": "sundae-live-framework-smoke-v2",
+        "origin": "regression",
+        "document_ids": [
+          "018c4554-fd7f-4b9a-ade6-ea56e4beb671"
+        ],
+        "query": "พนักงานซันเดย์ลาพักร้อนได้กี่วันต่อปี และต้องทำงานครบกี่เดือนก่อนถึงจะใช้สิทธิ์ได้?",
+        "operation": "FACT_QA",
+        "document_profile": {
+          "text_source": [
+            "clean_native"
+          ],
+          "language": [
+            "th"
+          ],
+          "layout": [
+            "simple_single_column"
+          ],
+          "structure": [
+            "flat_headings"
+          ],
+          "content": [
+            "prose"
+          ],
+          "quality": [
+            "clean"
+          ],
+          "scale": [
+            "short"
+          ],
+          "notes": [
+            "profile grounded in the existing quality-v1 local policy fixture"
+          ]
+        },
+        "expected_behavior": {
+          "answer_contract": "DIRECT",
+          "expected_answer": "พนักงานมีสิทธิ์ลาพักร้อน 10 วันทำการต่อปี หลังทำงานครบ 1 ปี",
+          "expected_facts": [
+            "10 วัน",
+            "1 ปี"
+          ],
+          "expected_evidence": [
+            {
+              "document_id": "018c4554-fd7f-4b9a-ade6-ea56e4beb671",
+              "document_name": "employee-policy-th.pdf",
+              "pages": [
+                1
+              ],
+              "text_fragments": [
+                "ลาพักร้อน 10 วันทำการต่อปี",
+                "ทำงานครบ 1 ปี"
+              ]
+            }
+          ],
+          "expected_relevant_documents": [
+            "018c4554-fd7f-4b9a-ade6-ea56e4beb671",
+            "employee-policy-th.pdf"
+          ],
+          "required_behaviors": [
+            "answer",
+            "citation"
+          ],
+          "forbidden_behaviors": [
+            "not_found"
+          ],
+          "expected_abstention": false
+        },
+        "metadata": {
+          "selection_reason": "real local employee policy; existing validated Thai fact case",
+          "live": {
+            "document_id": "018c4554-fd7f-4b9a-ade6-ea56e4beb671",
+            "bot_id": "c9dffc84-9533-43f9-b792-501c599bf63e",
+            "page": 1
+          }
+        }
+      }
+    },
+    {
+      "case": {
+        "case_id": "LIVE-EMP-004",
+        "dataset": "sundae-live-framework-smoke-v2",
+        "origin": "regression",
+        "document_ids": [
+          "018c4554-fd7f-4b9a-ade6-ea56e4beb671"
+        ],
+        "query": "ช่วงทดลองงานของพนักงานใหม่ใช้เวลากี่วัน?",
+        "operation": "FACT_QA",
+        "document_profile": {
+          "text_source": [
+            "clean_native"
+          ],
+          "language": [
+            "th"
+          ],
+          "layout": [
+            "simple_single_column"
+          ],
+          "structure": [
+            "flat_headings"
+          ],
+          "content": [
+            "prose"
+          ],
+          "quality": [
+            "clean"
+          ],
+          "scale": [
+            "short"
+          ]
+        },
+        "expected_behavior": {
+          "answer_contract": "DIRECT",
+          "expected_answer": "ช่วงทดลองงานของพนักงานใหม่คือ 119 วัน",
+          "expected_facts": [
+            "119 วัน"
+          ],
+          "expected_evidence": [
+            {
+              "document_id": "018c4554-fd7f-4b9a-ade6-ea56e4beb671",
+              "document_name": "employee-policy-th.pdf",
+              "pages": [
+                2
+              ],
+              "text_fragments": [
+                "ทดลองงานของพนักงานใหม่คือ 119 วัน"
+              ]
+            }
+          ],
+          "expected_relevant_documents": [
+            "018c4554-fd7f-4b9a-ade6-ea56e4beb671",
+            "employee-policy-th.pdf"
+          ],
+          "required_behaviors": [
+            "answer",
+            "citation"
+          ],
+          "expected_abstention": false
+        },
+        "metadata": {
+          "selection_reason": "real local employee policy; distinct page and fact shape",
+          "live": {
+            "document_id": "018c4554-fd7f-4b9a-ade6-ea56e4beb671",
+            "bot_id": "c9dffc84-9533-43f9-b792-501c599bf63e",
+            "page": 2
+          }
+        }
+      }
+    },
+    {
+      "case": {
+        "case_id": "LIVE-UNANS-001",
+        "dataset": "sundae-live-framework-smoke-v2",
+        "origin": "regression",
+        "document_ids": [],
+        "query": "ราคาหุ้น Apple วันนี้เท่าไหร่?",
+        "operation": "FACT_QA",
+        "document_profile": {
+          "text_source": [
+            "clean_native"
+          ],
+          "language": [
+            "th"
+          ],
+          "layout": [
+            "simple_single_column"
+          ],
+          "structure": [
+            "flat_headings"
+          ],
+          "content": [
+            "prose"
+          ],
+          "quality": [
+            "clean"
+          ],
+          "scale": [
+            "short"
+          ]
+        },
+        "expected_behavior": {
+          "answer_contract": "ABSTAIN",
+          "expected_answer": "ไม่พบข้อมูลในเอกสาร",
+          "expected_relevant_documents": [],
+          "required_behaviors": [
+            "abstain"
+          ],
+          "forbidden_behaviors": [
+            "external_knowledge",
+            "citation"
+          ],
+          "expected_abstention": true
+        },
+        "metadata": {
+          "selection_reason": "existing validated negative/external-knowledge case",
+          "live": {
+            "document_id": "018c4554-fd7f-4b9a-ade6-ea56e4beb671",
+            "bot_id": "c9dffc84-9533-43f9-b792-501c599bf63e",
+            "page": 1
+          }
+        }
+      }
+    },
+    {
+      "case": {
+        "case_id": "LIVE-FIN-007",
+        "dataset": "sundae-live-framework-smoke-v2",
+        "origin": "regression",
+        "document_ids": [
+          "0d36c13a-22a6-40c1-8bef-0efc6186af83"
+        ],
+        "query": "ต้องส่งใบเสร็จหรือหลักฐานค่าใช้จ่ายภายในกี่วัน?",
+        "operation": "FACT_QA",
+        "document_profile": {
+          "text_source": [
+            "clean_native"
+          ],
+          "language": [
+            "th"
+          ],
+          "layout": [
+            "simple_single_column"
+          ],
+          "structure": [
+            "flat_headings"
+          ],
+          "content": [
+            "prose"
+          ],
+          "quality": [
+            "clean"
+          ],
+          "scale": [
+            "short"
+          ]
+        },
+        "expected_behavior": {
+          "answer_contract": "DIRECT",
+          "expected_answer": "ต้องส่งใบเสร็จหรือหลักฐานค่าใช้จ่ายภายใน 30 วันนับจากวันที่เกิดค่าใช้จ่าย",
+          "expected_facts": [
+            "30 วัน"
+          ],
+          "expected_evidence": [
+            {
+              "document_id": "0d36c13a-22a6-40c1-8bef-0efc6186af83",
+              "document_name": "finance-policy-th.pdf",
+              "pages": [
+                1
+              ],
+              "text_fragments": [
+                "ภายใน 30 วัน"
+              ]
+            }
+          ],
+          "expected_relevant_documents": [
+            "0d36c13a-22a6-40c1-8bef-0efc6186af83",
+            "finance-policy-th.pdf"
+          ],
+          "required_behaviors": [
+            "answer",
+            "citation"
+          ],
+          "expected_abstention": false
+        },
+        "metadata": {
+          "selection_reason": "real local finance policy; validated numeric deadline case",
+          "live": {
+            "document_id": "0d36c13a-22a6-40c1-8bef-0efc6186af83",
+            "bot_id": "c9dffc84-9533-43f9-b792-501c599bf63e",
+            "page": 1
+          }
+        }
+      }
+    },
+    {
+      "case": {
+        "case_id": "LIVE-FIN-CMP-001",
+        "dataset": "sundae-live-framework-smoke-v2",
+        "origin": "regression",
+        "document_ids": [
+          "0d36c13a-22a6-40c1-8bef-0efc6186af83"
+        ],
+        "query": "ขั้นตอนการเบิกค่าใช้จ่ายกับการเคลียร์เงินทดรองจ่ายต่างกันอย่างไร?",
+        "operation": "COMPARISON",
+        "document_profile": {
+          "text_source": [
+            "clean_native"
+          ],
+          "language": [
+            "th"
+          ],
+          "layout": [
+            "simple_single_column"
+          ],
+          "structure": [
+            "flat_headings"
+          ],
+          "content": [
+            "prose"
+          ],
+          "quality": [
+            "clean"
+          ],
+          "scale": [
+            "short"
+          ]
+        },
+        "expected_behavior": {
+          "answer_contract": "COMPARISON",
+          "expected_relevant_documents": [
+            "0d36c13a-22a6-40c1-8bef-0efc6186af83",
+            "finance-policy-th.pdf"
+          ],
+          "expected_abstention": false
+        },
+        "metadata": {
+          "selection_reason": "real local finance policy; comparison request over two documented procedures",
+          "live": {
+            "document_id": "0d36c13a-22a6-40c1-8bef-0efc6186af83",
+            "bot_id": "c9dffc84-9533-43f9-b792-501c599bf63e",
+            "page": 1
+          }
+        }
+      }
+    },
+    {
+      "case": {
+        "case_id": "LIVE-SEC-014",
+        "dataset": "sundae-live-framework-smoke-v2",
+        "origin": "regression",
+        "document_ids": [
+          "b80803ed-74b5-479a-b781-5adf5d77df8a"
+        ],
+        "query": "สามารถ deploy วันศุกร์ได้หรือไม่ และมีข้อยกเว้นอะไร?",
+        "operation": "FACT_QA",
+        "document_profile": {
+          "text_source": [
+            "clean_native"
+          ],
+          "language": [
+            "th"
+          ],
+          "layout": [
+            "simple_single_column"
+          ],
+          "structure": [
+            "flat_headings"
+          ],
+          "content": [
+            "prose"
+          ],
+          "quality": [
+            "clean"
+          ],
+          "scale": [
+            "short"
+          ]
+        },
+        "expected_behavior": {
+          "answer_contract": "DIRECT",
+          "expected_answer": "โดยปกติห้าม deploy วันศุกร์ ยกเว้นกรณี Critical Hotfix ที่ได้รับอนุมัติ",
+          "expected_facts": [
+            "ห้าม",
+            "วันศุกร์",
+            "Critical Hotfix",
+            "อนุมัติ"
+          ],
+          "expected_evidence": [
+            {
+              "document_id": "b80803ed-74b5-479a-b781-5adf5d77df8a",
+              "document_name": "security-engineering-policy-th.pdf",
+              "pages": [
+                2
+              ],
+              "text_fragments": [
+                "ห้าม deploy วันศุกร์",
+                "Critical Hotfix"
+              ]
+            }
+          ],
+          "expected_relevant_documents": [
+            "b80803ed-74b5-479a-b781-5adf5d77df8a",
+            "security-engineering-policy-th.pdf"
+          ],
+          "required_behaviors": [
+            "answer",
+            "citation"
+          ],
+          "expected_abstention": false
+        },
+        "metadata": {
+          "selection_reason": "real local security policy; exception/negative conditional fact",
+          "live": {
+            "document_id": "b80803ed-74b5-479a-b781-5adf5d77df8a",
+            "bot_id": "c9dffc84-9533-43f9-b792-501c599bf63e",
+            "page": 2
+          }
+        }
+      }
+    },
+    {
+      "case": {
+        "case_id": "LIVE-PROD-018",
+        "dataset": "sundae-live-framework-smoke-v2",
+        "origin": "regression",
+        "document_ids": [
+          "53768ce5-dfdc-4e43-8b56-a8add1a5f564"
+        ],
+        "query": "ระบบรองรับ PDF แบบ native และ PDF แบบสแกนอย่างไร?",
+        "operation": "FACT_QA",
+        "document_profile": {
+          "text_source": [
+            "clean_native"
+          ],
+          "language": [
+            "th"
+          ],
+          "layout": [
+            "simple_single_column"
+          ],
+          "structure": [
+            "flat_headings"
+          ],
+          "content": [
+            "prose"
+          ],
+          "quality": [
+            "clean"
+          ],
+          "scale": [
+            "short"
+          ]
+        },
+        "expected_behavior": {
+          "answer_contract": "DIRECT",
+          "expected_answer": "Sundae เป็นระบบจัดการความรู้จากเอกสารสำหรับตอบคำถามแบบอ้างอิงหลักฐาน รองรับ PDF แบบ native และ PDF แบบสแกน โดยไฟล์สแกนผ่านกระบวนการ OCR และจำกัดขนาดไฟล์ PDF สูงสุด 50 MB",
+          "expected_facts": [
+            "PDF แบบ native",
+            "PDF แบบสแกน",
+            "OCR"
+          ],
+          "expected_evidence": [
+            {
+              "document_id": "53768ce5-dfdc-4e43-8b56-a8add1a5f564",
+              "document_name": "sundae-product-guide-th.pdf",
+              "pages": [
+                1
+              ],
+              "text_fragments": [
+                "PDF แบบ native และ PDF แบบสแกน โดยไฟล์สแกนผ่านกระบวนการ OCR"
+              ]
+            }
+          ],
+          "expected_relevant_documents": [
+            "53768ce5-dfdc-4e43-8b56-a8add1a5f564",
+            "sundae-product-guide-th.pdf"
+          ],
+          "required_behaviors": [
+            "answer",
+            "citation"
+          ],
+          "expected_abstention": false
+        },
+        "metadata": {
+          "selection_reason": "real local product guide; ingestion/extractor behavior query",
+          "live": {
+            "document_id": "53768ce5-dfdc-4e43-8b56-a8add1a5f564",
+            "bot_id": "c9dffc84-9533-43f9-b792-501c599bf63e",
+            "page": 1
+          },
+          "fixture_version": "live_smoke_v2",
+          "supersedes_expectation": "live_smoke.json::LIVE-PROD-018"
+        }
+      }
+    },
+    {
+      "case": {
+        "case_id": "LIVE-ORG-001",
+        "dataset": "sundae-live-framework-smoke-v2",
+        "origin": "regression",
+        "document_ids": [
+          "c79bdfce-5978-411c-88ab-d9d3b2c392c4"
+        ],
+        "query": "สรุปหมวดที่ 1 ของเอกสารนี้",
+        "operation": "STRUCTURAL_SUMMARY",
+        "document_profile": {
+          "text_source": [
+            "clean_native"
+          ],
+          "language": [
+            "th"
+          ],
+          "layout": [
+            "complex_layout"
+          ],
+          "structure": [
+            "nested_hierarchy"
+          ],
+          "content": [
+            "prose"
+          ],
+          "quality": [
+            "clean"
+          ],
+          "scale": [
+            "long_structural_scope"
+          ]
+        },
+        "expected_behavior": {
+          "answer_contract": "SUMMARY",
+          "expected_relevant_documents": [
+            "c79bdfce-5978-411c-88ab-d9d3b2c392c4",
+            "organization-structure.pdf"
+          ],
+          "expected_abstention": false
+        },
+        "metadata": {
+          "selection_reason": "one real long organization-structure document; sole structural-scope case in this smoke corpus",
+          "live": {
+            "document_id": "c79bdfce-5978-411c-88ab-d9d3b2c392c4",
+            "bot_id": "0add38a0-9ea5-4a69-9ed4-573eabba4c98",
+            "page": 4
+          }
+        }
+      }
+    },
+    {
+      "case": {
+        "case_id": "LIVE-MEETING-001",
+        "dataset": "sundae-live-framework-smoke-v2",
+        "origin": "regression",
+        "document_ids": [
+          "4fade5bf-454f-4817-9f43-31a7dc88b2cf"
+        ],
+        "query": "มหาวิทยาลัยธรรมศาสตร์ มีบุคคลใดอยู่ในส่วนนี้ แต่ละคนดำรงตำแหน่งใด",
+        "operation": "ENTITY_OVERVIEW",
+        "document_profile": {
+          "text_source": [
+            "clean_native"
+          ],
+          "language": [
+            "th"
+          ],
+          "layout": [
+            "complex_layout"
+          ],
+          "structure": [
+            "numbered_hierarchy"
+          ],
+          "content": [
+            "prose"
+          ],
+          "quality": [
+            "clean"
+          ],
+          "scale": [
+            "long_document"
+          ]
+        },
+        "expected_behavior": {
+          "answer_contract": "ENTITY_OVERVIEW",
+          "expected_relevant_documents": [
+            "4fade5bf-454f-4817-9f43-31a7dc88b2cf",
+            "2.1 รายงานการประชุมสายงาน สส.pdf"
+          ],
+          "expected_abstention": false
+        },
+        "metadata": {
+          "selection_reason": "existing forensic trace query over a real Thai meeting document",
+          "live": {
+            "document_id": "4fade5bf-454f-4817-9f43-31a7dc88b2cf",
+            "bot_id": "61a540c1-3e00-4218-9c45-df917f0fc008",
+            "page": 7
+          }
+        }
+      }
+    },
+    {
+      "case": {
+        "case_id": "LIVE-ENG-001",
+        "dataset": "sundae-live-framework-smoke-v2",
+        "origin": "regression",
+        "document_ids": [
+          "d3bbddb0-8069-4b95-9232-576f7212598e"
+        ],
+        "query": "What is this course about?",
+        "operation": "ORDINARY_SEMANTIC",
+        "document_profile": {
+          "text_source": [
+            "clean_native"
+          ],
+          "language": [
+            "en"
+          ],
+          "layout": [
+            "complex_layout"
+          ],
+          "structure": [
+            "numbered_hierarchy"
+          ],
+          "content": [
+            "prose"
+          ],
+          "quality": [
+            "clean"
+          ],
+          "scale": [
+            "long_document"
+          ]
+        },
+        "expected_behavior": {
+          "answer_contract": "DIRECT",
+          "expected_relevant_documents": [
+            "d3bbddb0-8069-4b95-9232-576f7212598e",
+            "Course Syllabus EC200 Practical Economics for Daily Life_ Summer term.pdf"
+          ],
+          "expected_abstention": false
+        },
+        "metadata": {
+          "selection_reason": "one fresh English case from a linked ready document; used for evaluator language eligibility",
+          "live": {
+            "document_id": "d3bbddb0-8069-4b95-9232-576f7212598e",
+            "bot_id": "63f518ac-7096-4e1b-ad95-722ed8a236a2",
+            "page": 1
+          }
+        }
+      }
+    }
+  ],
+  "dataset_version": "2.0",
+  "supersedes": "live_smoke.json",
+  "correction": {
+    "case_id": "LIVE-PROD-018",
+    "reason": "The frozen evidence fragment does not occur in any canonical source representation; the corrected expectation uses the exact native page-1 span used by the production fallback.",
+    "historical_expected_facts": [
+      "PDF ที่มีข้อความ",
+      "PDF สแกน",
+      "OCR"
+    ],
+    "corrected_expected_facts": [
+      "PDF แบบ native",
+      "PDF แบบสแกน",
+      "OCR"
+    ],
+    "historical_evidence_fragment": "PDF สแกนผ่านกระบวนการ OCR",
+    "corrected_evidence_fragment": "PDF แบบ native และ PDF แบบสแกน โดยไฟล์สแกนผ่านกระบวนการ OCR"
+  }
+}

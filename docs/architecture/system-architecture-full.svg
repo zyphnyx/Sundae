@@ -1,0 +1,148 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="4800" height="1900" viewBox="0 0 4800 1900">
+<defs>
+<style>
+.title{font:700 78px Arial,sans-serif;fill:#101828}.sub{font:29px Arial,sans-serif;fill:#475467}.zt{font:700 35px Arial,sans-serif}.bt{font:700 31px Arial,sans-serif;fill:#101828}.tx{font:28px Arial,sans-serif;fill:#253047}.sm{font:24px Arial,sans-serif;fill:#344054}.xs{font:21px Arial,sans-serif;fill:#475467}.c{text-anchor:middle}.box{fill:#fff;stroke-width:4}.solid{fill:none;stroke:#202939;stroke-width:5}.background{fill:none;stroke:#15803d;stroke-width:5;stroke-dasharray:16 11}.coord{fill:none;stroke:#5b21b6;stroke-width:5;stroke-dasharray:3 12;stroke-linecap:round}.model{fill:none;stroke:#e23b22;stroke-width:5}.label{fill:#fff;opacity:.98}
+</style>
+<marker id="black" markerWidth="14" markerHeight="14" refX="12" refY="7" orient="auto" markerUnits="strokeWidth"><path d="M0 0L14 7 0 14Z" fill="#202939"/></marker>
+<marker id="blackStart" markerWidth="14" markerHeight="14" refX="2" refY="7" orient="auto" markerUnits="strokeWidth"><path d="M14 0L0 7 14 14Z" fill="#202939"/></marker>
+<marker id="green" markerWidth="14" markerHeight="14" refX="12" refY="7" orient="auto" markerUnits="strokeWidth"><path d="M0 0L14 7 0 14Z" fill="#15803d"/></marker>
+<marker id="greenStart" markerWidth="14" markerHeight="14" refX="2" refY="7" orient="auto" markerUnits="strokeWidth"><path d="M14 0L0 7 14 14Z" fill="#15803d"/></marker>
+<marker id="purple" markerWidth="14" markerHeight="14" refX="12" refY="7" orient="auto" markerUnits="strokeWidth"><path d="M0 0L14 7 0 14Z" fill="#5b21b6"/></marker>
+<marker id="purpleStart" markerWidth="14" markerHeight="14" refX="2" refY="7" orient="auto" markerUnits="strokeWidth"><path d="M14 0L0 7 14 14Z" fill="#5b21b6"/></marker>
+<marker id="red" markerWidth="14" markerHeight="14" refX="12" refY="7" orient="auto" markerUnits="strokeWidth"><path d="M0 0L14 7 0 14Z" fill="#e23b22"/></marker>
+<marker id="redStart" markerWidth="14" markerHeight="14" refX="2" refY="7" orient="auto" markerUnits="strokeWidth"><path d="M14 0L0 7 14 14Z" fill="#e23b22"/></marker>
+</defs>
+<rect width="4800" height="1900" fill="#fff"/>
+<text x="2400" y="90" class="title c">SYSTEM ARCHITECTURE</text>
+<text x="2400" y="138" class="sub c">Container-level overview verified against the current repository</text>
+
+<!-- left-to-right interactive architecture -->
+<rect x="55" y="185" width="585" height="1135" rx="26" fill="#fffaf2" stroke="#d97706" stroke-width="4"/>
+<text x="347" y="245" class="zt c" fill="#9a4d00">USERS AND CHANNELS</text>
+<rect x="720" y="185" width="900" height="1135" rx="26" fill="#f8faff" stroke="#2457d6" stroke-width="4"/>
+<text x="1170" y="245" class="zt c" fill="#1746b4">CLIENT APPLICATIONS</text>
+<rect x="1700" y="185" width="1010" height="1135" rx="26" fill="#fbfaff" stroke="#4c2aa8" stroke-width="4"/>
+<text x="2205" y="245" class="zt c" fill="#3f218c">APPLICATION SERVICES</text>
+
+<!-- users -->
+<rect x="105" y="330" width="485" height="145" rx="20" class="box" stroke="#d97706"/>
+<circle cx="175" cy="402" r="35" fill="#fff7ed" stroke="#d97706" stroke-width="3"/><text x="175" y="411" class="sm c" fill="#9a4d00">WEB</text><text x="385" y="411" class="bt c">End User — Web</text>
+<rect x="105" y="555" width="485" height="145" rx="20" class="box" stroke="#d97706"/>
+<circle cx="175" cy="627" r="35" fill="#fff7ed" stroke="#d97706" stroke-width="3"/><text x="175" y="636" class="sm c" fill="#9a4d00">ADM</text><text x="385" y="636" class="bt c">Organization Admin</text>
+<rect x="105" y="780" width="485" height="145" rx="20" class="box" stroke="#d97706"/>
+<circle cx="175" cy="852" r="35" fill="#fff7ed" stroke="#d97706" stroke-width="3"/><text x="175" y="861" class="sm c" fill="#9a4d00">SUP</text><text x="385" y="861" class="bt c">Support Agent</text>
+<rect x="105" y="1045" width="485" height="145" rx="20" class="box" stroke="#d97706"/>
+<circle cx="175" cy="1117" r="35" fill="#ecfdf3" stroke="#15803d" stroke-width="3"/><text x="175" y="1126" class="sm c" fill="#15803d">LINE</text><text x="385" y="1126" class="bt c">End User — LINE</text>
+
+<!-- one React SPA, with role-specific areas -->
+<rect x="785" y="305" width="770" height="640" rx="24" class="box" stroke="#2457d6"/>
+<text x="1170" y="365" class="bt c">React SPA</text>
+<text x="1170" y="408" class="tx c">React 19 · TypeScript · Vite</text>
+<rect x="845" y="455" width="650" height="115" rx="16" fill="#f7f9ff" stroke="#2457d6" stroke-width="3"/>
+<text x="1170" y="525" class="bt c" font-size="28">Web Chat / Widget</text>
+<rect x="845" y="600" width="650" height="115" rx="16" fill="#f7f9ff" stroke="#2457d6" stroke-width="3"/>
+<text x="1170" y="648" class="bt c" font-size="28">Admin Dashboard and Inbox</text><text x="1170" y="687" class="sm c">Organization administration · human takeover</text>
+<rect x="845" y="745" width="650" height="115" rx="16" fill="#f7f9ff" stroke="#2457d6" stroke-width="3"/>
+<text x="1170" y="793" class="bt c" font-size="28">Approvals Workspace</text><text x="1170" y="832" class="sm c">Support and approval actions</text>
+
+<rect x="785" y="1015" width="770" height="190" rx="22" class="box" stroke="#15803d"/>
+<text x="1170" y="1080" class="bt c">LINE Platform / Messaging API</text>
+<text x="1170" y="1128" class="tx c">Webhook events · reply / push messages</text>
+<text x="1170" y="1170" class="sm c">External communication channel</text>
+
+<!-- application services -->
+<rect x="1770" y="300" width="870" height="205" rx="22" class="box" stroke="#4c2aa8"/>
+<text x="2205" y="360" class="bt c">Caddy Reverse Proxy</text>
+<text x="2205" y="407" class="tx c">Production HTTPS entry point</text>
+<rect x="1825" y="440" width="355" height="42" rx="9" fill="#f4f3ff"/><text x="2002" y="469" class="sm c">Web → Frontend</text>
+<rect x="2225" y="440" width="355" height="42" rx="9" fill="#f4f3ff"/><text x="2402" y="469" class="sm c">/api/*, /health → FastAPI</text>
+
+<rect x="1770" y="565" width="870" height="135" rx="20" class="box" stroke="#4c2aa8"/>
+<text x="2205" y="619" class="bt c">Frontend Container</text><text x="2205" y="664" class="tx c">Nginx serving the React SPA</text>
+
+<rect x="1770" y="765" width="870" height="455" rx="22" class="box" stroke="#4c2aa8"/>
+<text x="2205" y="825" class="bt c">FastAPI Backend</text>
+<rect x="1830" y="870" width="750" height="105" rx="15" fill="#f7f5ff" stroke="#4c2aa8" stroke-width="3" stroke-dasharray="11 8"/>
+<text x="2205" y="914" class="bt c" font-size="27">Authentication and Tenant Context</text><text x="2205" y="952" class="sm c">JWT · X-Active-Org · org_members</text>
+<rect x="1830" y="1000" width="750" height="90" rx="15" fill="#fff" stroke="#4c2aa8" stroke-width="3"/>
+<text x="2205" y="1055" class="bt c" font-size="27">Chat · Widget · Management · LINE Webhook APIs</text>
+<rect x="1830" y="1115" width="750" height="70" rx="15" fill="#fff" stroke="#4c2aa8" stroke-width="3"/>
+<text x="2205" y="1159" class="sm c">CORS · rate limiting · encrypted LINE secrets</text>
+
+<!-- clean right-side groups: no lines cross either group -->
+<rect x="2900" y="185" width="1845" height="550" rx="26" fill="#f7fcf8" stroke="#237a3b" stroke-width="4"/>
+<text x="3822" y="245" class="zt c" fill="#17642d">SUPABASE DATA SERVICES</text>
+<rect x="2965" y="330" width="510" height="245" rx="20" class="box" stroke="#237a3b"/>
+<text x="3220" y="410" class="bt c">Supabase Auth</text><text x="3220" y="457" class="tx c">Identity and JWT</text><text x="3220" y="500" class="sm c">Session verification</text>
+<rect x="3565" y="330" width="510" height="245" rx="20" class="box" stroke="#237a3b"/>
+<text x="3820" y="410" class="bt c">Supabase Storage</text><text x="3820" y="457" class="tx c">Original documents</text><text x="3820" y="500" class="sm c">Upload and download</text>
+<rect x="4165" y="300" width="515" height="305" rx="24" class="box" stroke="#237a3b"/>
+<text x="4422" y="365" class="bt c">PostgreSQL + pgvector</text>
+<text x="4422" y="418" class="sm c">Organizations · Users · Members</text>
+<text x="4422" y="458" class="sm c">Bots · Documents · Job leases</text>
+<text x="4422" y="498" class="sm c">Parent / Child Chunks · Vectors</text>
+<text x="4422" y="538" class="sm c">Chat Sessions · Messages</text>
+
+<rect x="2900" y="800" width="1845" height="365" rx="26" fill="#fff9f7" stroke="#ef492f" stroke-width="4"/>
+<text x="3822" y="860" class="zt c" fill="#d92d20">LOCAL AI SERVICES</text>
+<rect x="2965" y="920" width="510" height="155" rx="20" class="box" stroke="#ef492f"/>
+<text x="3220" y="982" class="bt c" fill="#d92d20">Ollama</text><text x="3220" y="1030" class="tx c">qwen3.5:9b</text>
+<rect x="3565" y="920" width="510" height="155" rx="20" class="box" stroke="#ef492f"/>
+<text x="3820" y="982" class="bt c" fill="#d92d20">Embedding</text><text x="3820" y="1030" class="tx c">BAAI/bge-m3</text>
+<rect x="4165" y="920" width="515" height="155" rx="20" class="box" stroke="#ef492f"/>
+<text x="4422" y="982" class="bt c" fill="#d92d20">Reranker</text><text x="4422" y="1030" class="tx c">BAAI/bge-reranker-v2-m3</text>
+
+<!-- asynchronous worker area -->
+<rect x="2900" y="1230" width="1845" height="530" rx="26" fill="#fbf9ff" stroke="#4c2aa8" stroke-width="4"/>
+<text x="3822" y="1290" class="zt c" fill="#3f218c">ASYNCHRONOUS DOCUMENT INGESTION</text>
+<rect x="3185" y="1360" width="1275" height="300" rx="22" class="box" stroke="#4c2aa8"/>
+<text x="3822" y="1425" class="bt c">Document Ingestion Worker</text>
+<text x="3822" y="1480" class="tx c">Polls pending jobs · claims database lease · renews heartbeat</text>
+<text x="3822" y="1530" class="tx c">Downloads the original file · parses / OCRs · creates Parent–Child chunks</text>
+<text x="3822" y="1580" class="tx c">Generates BGE-M3 embeddings · atomically publishes chunks, vectors and final status</text>
+<text x="3822" y="1625" class="sm c">Independent service with bounded concurrency and retry recovery</text>
+
+<!-- minimal, non-overlapping connections -->
+<path d="M590 402H845" class="solid" marker-start="url(#blackStart)" marker-end="url(#black)"/>
+<path d="M590 627H845" class="solid" marker-start="url(#blackStart)" marker-end="url(#black)"/>
+<path d="M590 852H845" class="solid" marker-start="url(#blackStart)" marker-end="url(#black)"/>
+<path d="M590 1117H785" class="solid" marker-start="url(#blackStart)" marker-end="url(#black)"/>
+
+<path d="M1555 405H1770" class="solid" marker-start="url(#blackStart)" marker-end="url(#black)"/>
+<rect x="1605" y="360" width="120" height="40" rx="8" class="label"/><text x="1665" y="389" class="xs c">HTTPS</text>
+<path d="M2205 505V565" class="solid" marker-end="url(#black)"/>
+<path d="M2420 505V735H2420V765" class="solid" marker-end="url(#black)"/>
+
+<path d="M1555 1085H1660V470H1770" class="background" marker-start="url(#greenStart)" marker-end="url(#green)"/>
+<rect x="1570" y="720" width="245" height="72" rx="9" class="label"/><text x="1692" y="748" class="xs c" fill="#15803d">Webhook / reply</text><text x="1692" y="778" class="xs c" fill="#15803d">Production via Caddy</text>
+<rect x="1390" y="1235" width="230" height="90" rx="14" fill="#fff" stroke="#667085" stroke-width="3" stroke-dasharray="11 8"/>
+<text x="1505" y="1271" class="bt c" font-size="25">ngrok</text><text x="1505" y="1303" class="xs c">Development only</text>
+<path d="M1555 1145H1660V1280H1620" class="background" marker-end="url(#green)"/>
+<path d="M1620 1280H1670V1080H1830" class="background" marker-end="url(#green)"/>
+
+<path d="M2640 930H2790V470H2900" class="solid" marker-start="url(#blackStart)" marker-end="url(#black)"/>
+<rect x="2675" y="430" width="260" height="72" rx="9" class="label"/><text x="2805" y="458" class="xs c">Auth · files · relational</text><text x="2805" y="488" class="xs c">and vector data</text>
+
+<path d="M2640 1010H2790V980H2900" class="model" marker-start="url(#redStart)" marker-end="url(#red)"/>
+<rect x="2665" y="940" width="255" height="66" rx="9" class="label"/><text x="2792" y="968" class="xs c" fill="#d92d20">Chat · embedding</text><text x="2792" y="998" class="xs c" fill="#d92d20">and reranking</text>
+
+<path d="M3820 575H2825V1505H3185" class="background" marker-end="url(#green)"/>
+<rect x="2860" y="1450" width="270" height="42" rx="8" class="label"/><text x="2995" y="1480" class="xs c" fill="#15803d">Download original file</text>
+
+<path d="M3820 1360V1075" class="model" marker-end="url(#red)"/>
+<rect x="3840" y="1150" width="250" height="42" rx="8" class="label"/><text x="3965" y="1180" class="xs c" fill="#d92d20">Chunk embeddings</text>
+
+<path d="M4460 1480H4710V500H4680" class="coord" marker-start="url(#purpleStart)" marker-end="url(#purple)"/>
+<rect x="4475" y="725" width="255" height="98" rx="9" class="label"/><text x="4602" y="754" class="xs c" fill="#5b21b6">Claim · lease · heartbeat</text><text x="4602" y="784" class="xs c" fill="#5b21b6">Publish status · chunks</text><text x="4602" y="814" class="xs c" fill="#5b21b6">and vectors</text>
+
+<!-- legend -->
+<rect x="80" y="1395" width="2280" height="330" rx="20" fill="#fff" stroke="#344054" stroke-width="3"/>
+<text x="130" y="1450" class="bt">CONNECTION LEGEND</text>
+<path d="M140 1510H280" class="solid" marker-start="url(#blackStart)" marker-end="url(#black)"/><text x="320" y="1520" class="tx">Synchronous request / response</text>
+<path d="M140 1575H280" class="background" marker-end="url(#green)"/><text x="320" y="1585" class="tx">Webhook, background processing or file transfer</text>
+<path d="M1250 1510H1390" class="model" marker-start="url(#redStart)" marker-end="url(#red)"/><text x="1430" y="1520" class="tx">Model invocation / result</text>
+<path d="M1250 1575H1390" class="coord" marker-start="url(#purpleStart)" marker-end="url(#purple)"/><text x="1430" y="1585" class="tx">Worker lease, heartbeat and publication</text>
+<text x="130" y="1665" class="sm">Development note: ngrok forwards the LINE webhook directly to FastAPI; Caddy is the production entry point.</text>
+
+<text x="2400" y="1845" class="sub c">Detailed Document Ingestion and Question Answering pipelines are shown in separate diagrams.</text>
+</svg>

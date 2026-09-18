@@ -1,0 +1,221 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Sundae core RAG database schema</title>
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    :root {
+      --paper: #f7f7f7;
+      --paper-2: #ffffff;
+      --ink: #212529;
+      --muted: #555859;
+      --soft: #686c70;
+      --rule: rgba(33,37,41,0.12);
+      --rule-solid: #aaaaaa;
+      --accent: #f8d247;
+      --accent-tint: rgba(248,210,71,0.14);
+      --link: #715800;
+      --sans: 'Geist', system-ui, sans-serif;
+      --serif: 'Instrument Serif', Georgia, serif;
+      --mono: 'Geist Mono', ui-monospace, monospace;
+    }
+    body {
+      min-height: 100vh;
+      padding: 40px 32px;
+      background: var(--paper);
+      color: var(--ink);
+      font-family: var(--sans);
+      display: flex;
+      justify-content: center;
+      align-items: flex-start;
+    }
+    .frame { width: min(100%, 1480px); }
+    .eyebrow {
+      margin-bottom: 8px;
+      color: var(--link);
+      font: 600 11px/1 var(--mono);
+      letter-spacing: .18em;
+      text-transform: uppercase;
+    }
+    h1 {
+      margin-bottom: 8px;
+      font: 400 clamp(30px, 3vw, 44px)/1.05 var(--serif);
+      letter-spacing: -.025em;
+    }
+    .dek {
+      max-width: 980px;
+      margin-bottom: 24px;
+      color: var(--muted);
+      font-size: 14px;
+      line-height: 1.55;
+    }
+    .canvas {
+      overflow-x: auto;
+      border-top: 1px solid var(--rule);
+      border-bottom: 1px solid var(--rule);
+    }
+    svg { display: block; width: 100%; min-width: 1120px; height: auto; }
+    .table { fill: var(--paper-2); stroke: var(--ink); stroke-width: 1; }
+    .head { fill: rgba(33,37,41,.04); }
+    .head-accent { fill: var(--accent-tint); }
+    .alt { fill: rgba(33,37,41,.02); }
+    .hairline { stroke: var(--rule); stroke-width: 1; }
+    .table-name { fill: var(--ink); font: 600 12px var(--sans); }
+    .column { fill: var(--ink); font: 400 12px var(--sans); }
+    .sql-type { fill: var(--muted); font: 400 9px var(--mono); text-anchor: end; }
+    .tag { fill: none; stroke: rgba(33,37,41,.40); stroke-width: .8; }
+    .tag-text { fill: var(--ink); opacity: .78; font: 500 8px var(--mono); text-anchor: middle; }
+    .overflow { fill: var(--muted); font: 400 9px var(--mono); }
+    .index-label { fill: var(--muted); font: 500 8px var(--mono); letter-spacing: .14em; }
+    .index-name { fill: var(--muted); font: 400 9px var(--mono); }
+    .fk { fill: none; stroke: var(--muted); stroke-width: 1.05; }
+    .fk-accent { fill: none; stroke: var(--link); stroke-width: 1.35; }
+    .fk-label { fill: var(--muted); font: 500 8px var(--mono); text-anchor: middle; letter-spacing: .04em; }
+    .fk-label-accent { fill: var(--link); font: 600 8px var(--mono); text-anchor: middle; letter-spacing: .04em; }
+    .legend-label { fill: var(--muted); font: 500 8px var(--mono); letter-spacing: .18em; }
+    .legend-text { fill: var(--muted); font: 400 8.5px var(--sans); }
+    .scope { fill: var(--soft); font: 400 9px var(--mono); }
+  </style>
+</head>
+<body>
+  <main class="frame">
+    <p class="eyebrow">Database schema · current state</p>
+    <h1>Sundae core RAG data model</h1>
+    <p class="dek">Physical PostgreSQL schema for tenant ownership, bot configuration, document ingestion, parent context, and child-vector retrieval. Based on <code>backend/sql/schema_snapshot_latest.sql</code>.</p>
+
+    <div class="canvas">
+      <svg viewBox="0 0 1320 748" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="sundae-core-rag-database-schema-title sundae-core-rag-database-schema-desc">
+        <title id="sundae-core-rag-database-schema-title">Sundae core RAG database schema</title>
+        <desc id="sundae-core-rag-database-schema-desc">Five-table physical PostgreSQL schema showing organizations, bots, documents, document parent chunks, and document child chunks. Foreign keys connect their exact column rows and show cascading delete behavior. Child chunks and their vector index are highlighted as the retrieval focal point.</desc>
+        <defs>
+          <marker id="fk-arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0,8 3,0 6" fill="#555859"/></marker>
+          <marker id="fk-arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0,8 3,0 6" fill="#715800"/></marker>
+        </defs>
+        <rect width="1320" height="748" fill="#f7f7f7"/>
+
+        <!-- Foreign keys are painted first so table surfaces remain crisp. -->
+        <!-- documents.organization_id -> organizations.id (target offset -8) -->
+        <path class="fk" marker-end="url(#fk-arrow)" d="M480 144 H368 Q360 144 360 136 V120 Q360 112 352 112 H300"/>
+        <rect x="370" y="137" width="102" height="14" rx="2" fill="#f7f7f7"/>
+        <text class="fk-label" x="421" y="147">ON DELETE CASCADE</text>
+
+        <!-- bots.organization_id -> organizations.id (target offset +8) -->
+        <path class="fk" marker-end="url(#fk-arrow)" d="M300 452 H332 Q340 452 340 444 V136 Q340 128 332 128 H300"/>
+        <g transform="translate(340 292) rotate(-90)">
+          <rect x="-51" y="-7" width="102" height="14" rx="2" fill="#f7f7f7"/>
+          <text class="fk-label" x="0" y="3">ON DELETE CASCADE</text>
+        </g>
+
+        <!-- document_parent_chunks.document_id -> documents.id (target offset -8) -->
+        <path class="fk" marker-end="url(#fk-arrow)" d="M960 144 H848 Q840 144 840 136 V120 Q840 112 832 112 H780"/>
+        <rect x="850" y="137" width="102" height="14" rx="2" fill="#f7f7f7"/>
+        <text class="fk-label" x="901" y="147">ON DELETE CASCADE</text>
+
+        <!-- document_child_chunks.document_id -> documents.id (target offset +8) -->
+        <path class="fk" marker-end="url(#fk-arrow)" d="M960 476 H868 Q860 476 860 468 V136 Q860 128 852 128 H780"/>
+        <g transform="translate(860 300) rotate(-90)">
+          <rect x="-51" y="-7" width="102" height="14" rx="2" fill="#f7f7f7"/>
+          <text class="fk-label" x="0" y="3">ON DELETE CASCADE</text>
+        </g>
+
+        <!-- document_child_chunks.parent_id -> document_parent_chunks.id (focal cascade) -->
+        <path class="fk-accent" marker-end="url(#fk-arrow-accent)" d="M1260 452 H1276 Q1284 452 1284 444 V128 Q1284 120 1276 120 H1260"/>
+        <g transform="translate(1284 292) rotate(-90)">
+          <rect x="-51" y="-7" width="102" height="14" rx="2" fill="#f7f7f7"/>
+          <text class="fk-label-accent" x="0" y="3">ON DELETE CASCADE</text>
+        </g>
+
+        <!-- public.organizations -->
+        <rect class="table" x="40" y="80" width="260" height="220" rx="6"/>
+        <rect class="head" x="40" y="80" width="260" height="28" rx="6"/>
+        <rect class="head" x="40" y="100" width="260" height="8"/>
+        <line class="hairline" x1="40" y1="108" x2="300" y2="108"/>
+        <text class="table-name" x="52" y="98">public.organizations</text>
+        <rect class="tag" x="248" y="88" width="40" height="12" rx="2"/><text class="tag-text" x="268" y="97">TABLE</text>
+        <rect class="alt" x="40" y="108" width="260" height="24"/><text class="column" x="52" y="124">id</text><rect class="tag" x="204" y="116" width="20" height="12" rx="2"/><text class="tag-text" x="214" y="125">PK</text><text class="sql-type" x="288" y="124">uuid</text>
+        <text class="column" x="52" y="148">name</text><rect class="tag" x="204" y="140" width="20" height="12" rx="2"/><text class="tag-text" x="214" y="149">NN</text><text class="sql-type" x="288" y="148">text</text>
+        <rect class="alt" x="40" y="156" width="260" height="24"/><text class="column" x="52" y="172">slug</text><rect class="tag" x="180" y="164" width="20" height="12" rx="2"/><text class="tag-text" x="190" y="173">UQ</text><rect class="tag" x="204" y="164" width="20" height="12" rx="2"/><text class="tag-text" x="214" y="173">NN</text><text class="sql-type" x="288" y="172">text</text>
+        <text class="column" x="52" y="196">status</text><rect class="tag" x="204" y="188" width="20" height="12" rx="2"/><text class="tag-text" x="214" y="197">NN</text><text class="sql-type" x="288" y="196">text</text>
+        <rect class="alt" x="40" y="204" width="260" height="24"/><text class="column" x="52" y="220">deletion_requested_by</text><text class="sql-type" x="288" y="220">uuid</text>
+        <text class="column" x="52" y="244">deletion_requested_at</text><text class="sql-type" x="288" y="244">timestamptz</text>
+        <rect class="alt" x="40" y="252" width="260" height="24"/><text class="column" x="52" y="268">created_at</text><rect class="tag" x="204" y="260" width="20" height="12" rx="2"/><text class="tag-text" x="214" y="269">NN</text><text class="sql-type" x="288" y="268">timestamptz</text>
+        <text class="column" x="52" y="292">updated_at</text><rect class="tag" x="204" y="284" width="20" height="12" rx="2"/><text class="tag-text" x="214" y="293">NN</text><text class="sql-type" x="288" y="292">timestamptz</text>
+
+        <!-- public.bots -->
+        <rect class="table" x="40" y="388" width="260" height="256" rx="6"/>
+        <rect class="head" x="40" y="388" width="260" height="28" rx="6"/><rect class="head" x="40" y="408" width="260" height="8"/>
+        <line class="hairline" x1="40" y1="416" x2="300" y2="416"/>
+        <text class="table-name" x="52" y="406">public.bots</text><rect class="tag" x="248" y="396" width="40" height="12" rx="2"/><text class="tag-text" x="268" y="405">TABLE</text>
+        <rect class="alt" x="40" y="416" width="260" height="24"/><text class="column" x="52" y="432">id</text><rect class="tag" x="204" y="424" width="20" height="12" rx="2"/><text class="tag-text" x="214" y="433">PK</text><text class="sql-type" x="288" y="432">uuid</text>
+        <text class="column" x="52" y="456">organization_id</text><rect class="tag" x="180" y="448" width="20" height="12" rx="2"/><text class="tag-text" x="190" y="457">FK</text><rect class="tag" x="204" y="448" width="20" height="12" rx="2"/><text class="tag-text" x="214" y="457">NN</text><text class="sql-type" x="288" y="456">uuid</text>
+        <rect class="alt" x="40" y="464" width="260" height="24"/><text class="column" x="52" y="480">name</text><rect class="tag" x="204" y="472" width="20" height="12" rx="2"/><text class="tag-text" x="214" y="481">NN</text><text class="sql-type" x="288" y="480">text</text>
+        <text class="column" x="52" y="504">system_prompt</text><text class="sql-type" x="288" y="504">text</text>
+        <rect class="alt" x="40" y="512" width="260" height="24"/><text class="column" x="52" y="528">is_web_enabled</text><rect class="tag" x="204" y="520" width="20" height="12" rx="2"/><text class="tag-text" x="214" y="529">NN</text><text class="sql-type" x="288" y="528">boolean</text>
+        <text class="column" x="52" y="552">is_active</text><rect class="tag" x="204" y="544" width="20" height="12" rx="2"/><text class="tag-text" x="214" y="553">NN</text><text class="sql-type" x="288" y="552">boolean</text>
+        <rect class="alt" x="40" y="560" width="260" height="24"/><text class="column" x="52" y="576">created_at</text><rect class="tag" x="204" y="568" width="20" height="12" rx="2"/><text class="tag-text" x="214" y="577">NN</text><text class="sql-type" x="288" y="576">timestamptz</text>
+        <text class="overflow" x="52" y="600">+ 3 more columns</text>
+        <line class="hairline" x1="40" y1="608" x2="300" y2="608"/><text class="index-label" x="52" y="622">INDEXES</text><text class="index-name" x="52" y="638">idx_bots_org_id</text>
+
+        <!-- public.documents -->
+        <rect class="table" x="480" y="80" width="300" height="272" rx="6"/>
+        <rect class="head" x="480" y="80" width="300" height="28" rx="6"/><rect class="head" x="480" y="100" width="300" height="8"/>
+        <line class="hairline" x1="480" y1="108" x2="780" y2="108"/>
+        <text class="table-name" x="492" y="98">public.documents</text><rect class="tag" x="728" y="88" width="40" height="12" rx="2"/><text class="tag-text" x="748" y="97">TABLE</text>
+        <rect class="alt" x="480" y="108" width="300" height="24"/><text class="column" x="492" y="124">id</text><rect class="tag" x="664" y="116" width="20" height="12" rx="2"/><text class="tag-text" x="674" y="125">PK</text><text class="sql-type" x="768" y="124">uuid</text>
+        <text class="column" x="492" y="148">organization_id</text><rect class="tag" x="640" y="140" width="20" height="12" rx="2"/><text class="tag-text" x="650" y="149">FK</text><rect class="tag" x="664" y="140" width="20" height="12" rx="2"/><text class="tag-text" x="674" y="149">NN</text><text class="sql-type" x="768" y="148">uuid</text>
+        <rect class="alt" x="480" y="156" width="300" height="24"/><text class="column" x="492" y="172">bot_ids</text><rect class="tag" x="664" y="164" width="20" height="12" rx="2"/><text class="tag-text" x="674" y="173">NN</text><text class="sql-type" x="768" y="172">uuid[]</text>
+        <text class="column" x="492" y="196">name</text><rect class="tag" x="664" y="188" width="20" height="12" rx="2"/><text class="tag-text" x="674" y="197">NN</text><text class="sql-type" x="768" y="196">text</text>
+        <rect class="alt" x="480" y="204" width="300" height="24"/><text class="column" x="492" y="220">status</text><rect class="tag" x="664" y="212" width="20" height="12" rx="2"/><text class="tag-text" x="674" y="221">NN</text><text class="sql-type" x="768" y="220">text</text>
+        <text class="column" x="492" y="244">active_ingestion_run_id</text><text class="sql-type" x="768" y="244">uuid</text>
+        <rect class="alt" x="480" y="252" width="300" height="24"/><text class="column" x="492" y="268">uploaded_by</text><rect class="tag" x="664" y="260" width="20" height="12" rx="2"/><text class="tag-text" x="674" y="269">FK</text><text class="sql-type" x="768" y="268">uuid</text>
+        <text class="overflow" x="492" y="292">+ 25 more columns</text>
+        <line class="hairline" x1="480" y1="300" x2="780" y2="300"/><text class="index-label" x="492" y="314">INDEXES</text><text class="index-name" x="492" y="330">idx_documents_bot_ids · GIN</text><text class="index-name" x="492" y="346">uq_documents_id_organization · UNIQUE</text>
+
+        <!-- public.document_parent_chunks -->
+        <rect class="table" x="960" y="80" width="300" height="272" rx="6"/>
+        <rect class="head" x="960" y="80" width="300" height="28" rx="6"/><rect class="head" x="960" y="100" width="300" height="8"/>
+        <line class="hairline" x1="960" y1="108" x2="1260" y2="108"/>
+        <text class="table-name" x="972" y="98">public.document_parent_chunks</text><rect class="tag" x="1208" y="88" width="40" height="12" rx="2"/><text class="tag-text" x="1228" y="97">TABLE</text>
+        <rect class="alt" x="960" y="108" width="300" height="24"/><text class="column" x="972" y="124">id</text><rect class="tag" x="1144" y="116" width="20" height="12" rx="2"/><text class="tag-text" x="1154" y="125">PK</text><text class="sql-type" x="1248" y="124">uuid</text>
+        <text class="column" x="972" y="148">document_id</text><rect class="tag" x="1120" y="140" width="20" height="12" rx="2"/><text class="tag-text" x="1130" y="149">FK</text><rect class="tag" x="1144" y="140" width="20" height="12" rx="2"/><text class="tag-text" x="1154" y="149">NN</text><text class="sql-type" x="1248" y="148">uuid</text>
+        <rect class="alt" x="960" y="156" width="300" height="24"/><text class="column" x="972" y="172">organization_id</text><rect class="tag" x="1120" y="164" width="20" height="12" rx="2"/><text class="tag-text" x="1130" y="173">FK</text><rect class="tag" x="1144" y="164" width="20" height="12" rx="2"/><text class="tag-text" x="1154" y="173">NN</text><text class="sql-type" x="1248" y="172">uuid</text>
+        <text class="column" x="972" y="196">chunk_index</text><rect class="tag" x="1144" y="188" width="20" height="12" rx="2"/><text class="tag-text" x="1154" y="197">NN</text><text class="sql-type" x="1248" y="196">integer</text>
+        <rect class="alt" x="960" y="204" width="300" height="24"/><text class="column" x="972" y="220">text</text><rect class="tag" x="1144" y="212" width="20" height="12" rx="2"/><text class="tag-text" x="1154" y="221">NN</text><text class="sql-type" x="1248" y="220">text</text>
+        <text class="column" x="972" y="244">char_count</text><text class="sql-type" x="1248" y="244">integer generated</text>
+        <rect class="alt" x="960" y="252" width="300" height="24"/><text class="column" x="972" y="268">ingestion_run_id</text><rect class="tag" x="1144" y="260" width="20" height="12" rx="2"/><text class="tag-text" x="1154" y="269">NN</text><text class="sql-type" x="1248" y="268">uuid</text>
+        <text class="overflow" x="972" y="292">+ 3 more columns</text>
+        <line class="hairline" x1="960" y1="300" x2="1260" y2="300"/><text class="index-label" x="972" y="314">INDEXES</text><text class="index-name" x="972" y="330">uq_parent_chunks_identity_run · UNIQUE</text><text class="index-name" x="972" y="346">idx_parent_chunks_document_active_run</text>
+
+        <!-- public.document_child_chunks (focal child of the highlighted cascade) -->
+        <rect class="table" x="960" y="388" width="300" height="272" rx="6"/>
+        <rect class="head-accent" x="960" y="388" width="300" height="28" rx="6"/><rect class="head-accent" x="960" y="408" width="300" height="8"/>
+        <line class="hairline" x1="960" y1="416" x2="1260" y2="416"/>
+        <text class="table-name" x="972" y="406">public.document_child_chunks</text><rect class="tag" x="1208" y="396" width="40" height="12" rx="2"/><text class="tag-text" x="1228" y="405">TABLE</text>
+        <rect class="alt" x="960" y="416" width="300" height="24"/><text class="column" x="972" y="432">id</text><rect class="tag" x="1144" y="424" width="20" height="12" rx="2"/><text class="tag-text" x="1154" y="433">PK</text><text class="sql-type" x="1248" y="432">uuid</text>
+        <text class="column" x="972" y="456">parent_id</text><rect class="tag" x="1120" y="448" width="20" height="12" rx="2"/><text class="tag-text" x="1130" y="457">FK</text><rect class="tag" x="1144" y="448" width="20" height="12" rx="2"/><text class="tag-text" x="1154" y="457">NN</text><text class="sql-type" x="1248" y="456">uuid</text>
+        <rect class="alt" x="960" y="464" width="300" height="24"/><text class="column" x="972" y="480">document_id</text><rect class="tag" x="1120" y="472" width="20" height="12" rx="2"/><text class="tag-text" x="1130" y="481">FK</text><rect class="tag" x="1144" y="472" width="20" height="12" rx="2"/><text class="tag-text" x="1154" y="481">NN</text><text class="sql-type" x="1248" y="480">uuid</text>
+        <text class="column" x="972" y="504">organization_id</text><rect class="tag" x="1120" y="496" width="20" height="12" rx="2"/><text class="tag-text" x="1130" y="505">FK</text><rect class="tag" x="1144" y="496" width="20" height="12" rx="2"/><text class="tag-text" x="1154" y="505">NN</text><text class="sql-type" x="1248" y="504">uuid</text>
+        <rect class="alt" x="960" y="512" width="300" height="24"/><text class="column" x="972" y="528">chunk_index</text><rect class="tag" x="1144" y="520" width="20" height="12" rx="2"/><text class="tag-text" x="1154" y="529">NN</text><text class="sql-type" x="1248" y="528">integer</text>
+        <text class="column" x="972" y="552">embedding</text><text class="sql-type" x="1248" y="552">vector(1024)</text>
+        <rect class="alt" x="960" y="560" width="300" height="24"/><text class="column" x="972" y="576">ingestion_run_id</text><rect class="tag" x="1144" y="568" width="20" height="12" rx="2"/><text class="tag-text" x="1154" y="577">NN</text><text class="sql-type" x="1248" y="576">uuid</text>
+        <text class="overflow" x="972" y="600">+ 4 more columns</text>
+        <line class="hairline" x1="960" y1="608" x2="1260" y2="608"/><text class="index-label" x="972" y="622">INDEXES</text><text class="index-name" x="972" y="638">idx_child_chunks_embedding · HNSW cosine</text><text class="index-name" x="972" y="654">uq_child_chunks_parent_run_index · UNIQUE</text>
+
+        <!-- Scope + legend -->
+        <line class="hairline" x1="40" y1="688" x2="1280" y2="688"/>
+        <text class="scope" x="40" y="706">SCOPE · 5-table core retrieval slice. Not drawn: user/profile membership, invitations/access groups, ingestion workers/attempts, chat sessions/messages.</text>
+        <text class="scope" x="40" y="722">CONNECTOR CUT · Protective tenant/run-lineage FKs remain in DDL; organization_id and composite ingestion-run links are summarized to keep the column paths traceable.</text>
+        <text class="legend-label" x="40" y="742">LEGEND</text>
+        <rect x="120" y="732" width="20" height="12" rx="2" fill="#fff" stroke="#212529"/><text class="legend-text" x="148" y="741">table</text>
+        <rect class="tag" x="220" y="732" width="20" height="12" rx="2"/><text class="tag-text" x="230" y="741">FK</text><text class="legend-text" x="248" y="741">constraint</text>
+        <line class="fk" x1="360" y1="738" x2="384" y2="738"/><text class="legend-text" x="392" y="741">column-level foreign key</text>
+        <line class="fk-accent" x1="548" y1="738" x2="572" y2="738"/><text class="legend-text" x="580" y="741">focal cascade into vector chunks</text>
+        <text class="legend-text" x="820" y="741">PK primary · UQ unique · NN not null</text>
+      </svg>
+    </div>
+  </main>
+</body>
+</html>

@@ -6,6 +6,7 @@
  */
 
 import { useState, useEffect } from "react";
+import { createPortal } from "react-dom";
 import { documentsApi } from "../api/endpoints";
 import { useT } from "../i18n";
 
@@ -116,12 +117,16 @@ export default function DocumentViewer({ documentId, organizationId, page, filen
     // Derive file extension for icon badge
     const ext = filename.split(".").pop()?.toUpperCase() || "PDF";
 
-    return (
+    return createPortal(
         /* ── Backdrop ── */
         <div
-            className="fixed inset-0 z-50 flex items-center justify-center animate-backdrop-in"
+            className="fixed inset-0 flex items-center justify-center animate-backdrop-in"
+            role="dialog"
+            aria-modal="true"
+            aria-label={filename}
             onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}
             style={{
+                zIndex: "var(--z-modal, 400)",
                 backgroundColor: "rgba(0, 0, 0, 0.65)",
                 backdropFilter: "blur(12px)",
                 WebkitBackdropFilter: "blur(12px)",
@@ -460,6 +465,7 @@ export default function DocumentViewer({ documentId, organizationId, page, filen
                     </span>
                 </div>
             </div>
-        </div>
+        </div>,
+        document.body,
     );
 }

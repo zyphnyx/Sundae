@@ -29,7 +29,9 @@ from app.core.database import close_supabase, get_supabase, init_supabase
 from app.services import llm_generator as llm
 from app.services import rag_pipeline as rag
 from app.services.citation_utils import (
+    GroundedAnswerStrategy,
     build_extractive_fallback_answer,
+    extract_citations,
     finalize_grounded_answer_detailed,
     validate_citation_coverage,
     validate_extractively_grounded_claims,
@@ -70,6 +72,25 @@ def _enum_safe(value: Any) -> Any:
     return value
 
 
+def _capture_generation_strategy(
+    production_strategy: str,
+    *,
+    finalization_answer: str | None,
+    record_mode: bool,
+) -> str:
+    """Project the production disposition into the evaluator capture schema.
+
+    A structured strategy is valid only when a substantive structured answer
+    actually survived finalization. Empty/invalid structured output must retain
+    the production disposition so the capture cannot turn abstention into a
+    structured-validation answer.
+    """
+
+    if record_mode and finalization_answer is not None:
+        return "structured_record_validation"
+    return production_strategy
+
+
 def _parent_payload(parent: RetrievedParentChunk, *, include_text: bool = True) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "parent_id": parent.id,
@@ -89,6 +110,7 @@ def _parent_payload(parent: RetrievedParentChunk, *, include_text: bool = True) 
         "structural_group_ids": list(parent.structural_group_ids),
         "structural_scope_id": parent.structural_scope_id,
         "structural_slice_id": parent.structural_slice_id,
+        "evidence_slot_ids": list(parent.evidence_slot_ids),
         "source_start_offset": parent.source_start_offset,
         "source_end_offset": parent.source_end_offset,
         "matched_children": [
@@ -98,6 +120,136 @@ def _parent_payload(parent: RetrievedParentChunk, *, include_text: bool = True) 
     if include_text:
         payload["content"] = parent.text
     return payload
+
+
+def _structured_source_map(
+    parents: list[RetrievedParentChunk],
+) -> list[dict[str, Any]]:
+    """Expose the exact final-context source ownership map used by the model."""
+
+    return [
+        {
+            "source": index,
+            "parent_id": parent.id,
+            "document_id": parent.document_id,
+            "ingestion_run_id": parent.ingestion_run_id,
+            "page_start": parent.page_start,
+            "page_end": parent.page_end,
+            "chunk_index": parent.chunk_index,
+            "evidence_slot_ids": list(parent.evidence_slot_ids),
+        }
+        for index, parent in enumerate(parents, start=1)
+    ]
+
+
+def _source_quality_scope_payload(
+    answer: str,
+    parents: list[RetrievedParentChunk],
+) -> dict[str, Any]:
+    """Expose the provenance scope used by scalar source-quality checks."""
+
+    cited = sorted(
+        index
+        for index in extract_citations(answer)
+        if 1 <= index <= len(parents)
+    )
+    sources: list[dict[str, Any]] = []
+    for index in cited:
+        parent = parents[index - 1]
+        children = list(parent.matched_children or ())
+        if children:
+            sources.append(
+                {
+                    "source": index,
+                    "scope": "matched_child_chunks",
+                    "parent_id": parent.id,
+                    "parent_pages": [parent.page_start, parent.page_end],
+                    "evidence_ids": [child.id for child in children],
+                    "page_ids": sorted(
+                        {
+                            page
+                            for child in children
+                            for page in range(
+                                child.page_start or 0,
+                                (child.page_end or child.page_start or 0) + 1,
+                            )
+                            if page > 0
+                        }
+                    ),
+                }
+            )
+        else:
+            sources.append(
+                {
+                    "source": index,
+                    "scope": "parent_fallback",
+                    "parent_id": parent.id,
+                    "parent_pages": [parent.page_start, parent.page_end],
+                    "evidence_ids": [parent.id],
+                    "page_ids": [
+                        page
+                        for page in range(
+                            parent.page_start or 0,
+                            (parent.page_end or parent.page_start or 0) + 1,
+                        )
+                        if page > 0
+                    ],
+                }
+            )
+    return {
+        "decision_scope": (
+            "matched_child_chunks"
+            if sources and all(item["scope"] == "matched_child_chunks" for item in sources)
+            else "parent_fallback"
+        ),
+        "sources": sources,
+    }
+
+
+def _structured_validation_trace(
+    validation: Any,
+    parents: list[RetrievedParentChunk],
+) -> dict[str, Any]:
+    """Project structured validation diagnostics without changing semantics."""
+
+    diagnostics = dict(validation.diagnostics or {})
+    source_map = {
+        item["source"]: item for item in _structured_source_map(parents)
+    }
+    field_decisions = []
+    for decision in diagnostics.get("field_decisions", []):
+        item = dict(decision)
+        if item.get("source") in source_map:
+            item["source_resolution"] = source_map[item["source"]]
+        field_decisions.append(item)
+    semantic_decisions = []
+    for decision in diagnostics.get("semantic_constraint_decisions", []):
+        item = dict(decision)
+        if item.get("source") in source_map:
+            item["source_resolution"] = source_map[item["source"]]
+        semantic_decisions.append(item)
+    return {
+        "status": validation.status,
+        "errors": list(validation.errors),
+        "missing_fields": list(validation.missing_fields),
+        "unsupported_constraints": [
+            issue.to_dict() for issue in validation.unsupported_constraints
+        ],
+        "parsed_record_count": validation.parsed_record_count,
+        "validated_record_count": validation.validated_record_count,
+        "record_count": validation.validated_record_count,
+        "rejected_record_count": validation.rejected_record_count,
+        "deduplicated_record_count": validation.deduplicated_record_count,
+        "field_decisions": field_decisions,
+        "semantic_constraint_decisions": semantic_decisions,
+        "pairing_decisions": list(diagnostics.get("pairing_decisions", [])),
+        "source_resolution": list(source_map.values()),
+        "completeness": validation.completeness.to_dict(),
+        "max_records_applied": bool(
+            diagnostics.get("max_records_applied", False)
+        ),
+        "partial_reason": validation.completeness.partial_reason,
+    }
 
 
 def _child_payload(child: MatchedChildChunk) -> dict[str, Any]:
@@ -379,6 +531,13 @@ def _install_retrieval_capture(trace: dict[str, Any]) -> dict[str, Any]:
     async def capture_search(original: Any, *args: Any, **kwargs: Any) -> list[RetrievedParentChunk]:
         parents = await original(*args, **kwargs)
         state["pre_rerank"] = [_parent_payload(parent) for parent in parents]
+        state.setdefault("searches", []).append(
+            {
+                "query_text": kwargs.get("query_text"),
+                "lexical_query_text": kwargs.get("lexical_query_text"),
+                "parent_ids": [parent.id for parent in parents],
+            }
+        )
         return parents
 
     async def capture_hybrid(*args: Any, **kwargs: Any) -> list[RetrievedParentChunk]:
@@ -393,6 +552,13 @@ def _install_retrieval_capture(trace: dict[str, Any]) -> dict[str, Any]:
             "reason": reason,
             "candidates": [_parent_payload(parent) for parent in evidence],
         }
+        state.setdefault("evidence_gates", []).append(
+            {
+                "query_text": kwargs.get("query_text") or (args[1] if len(args) > 1 else None),
+                "reason": reason,
+                "parent_ids": [parent.id for parent in evidence],
+            }
+        )
         return evidence, reason
 
     class CapturingReranker:
@@ -406,6 +572,14 @@ def _install_retrieval_capture(trace: dict[str, Any]) -> dict[str, Any]:
                 "score_threshold": score_threshold,
                 "passages": passages,
             }
+            state.setdefault("reranker_inputs", []).append(
+                {
+                    "query": query,
+                    "top_k": top_k,
+                    "score_threshold": score_threshold,
+                    "passage_count": len(passages),
+                }
+            )
             results = await self.service.rerank(
                 query=query,
                 passages=passages,
@@ -566,11 +740,31 @@ async def _run(args: argparse.Namespace) -> int:
                 if planned.plan.answer_spec is not None
                 else None
             ),
+            "evidence_slot_plan": planned.plan.evidence_slot_plan.to_dict(),
             "standalone_query": planned.plan.standalone_query,
             "canonical_query": planned.transformed_query.canonical_query,
             "lexical_query": planned.transformed_query.lexical_query,
             "transform_reason": planned.transformed_query.transform_reason,
             "used_llm_rewrite": planned.transformed_query.used_llm,
+            "comparison_plan": (
+                planned.plan.comparison_plan.to_dict()
+                if planned.plan.comparison_plan is not None
+                else None
+            ),
+            "comparison_evidence": (
+                result.comparison_trace.to_dict()
+                if result.comparison_trace is not None
+                else None
+            ),
+            "slot_acquisition": (
+                result.slot_acquisition_trace.to_dict()
+                if result.slot_acquisition_trace is not None
+                else None
+            ),
+            "structural_recovery": {
+                "status": result.structural_recovery_status,
+                "reason": result.structural_recovery_reason,
+            },
             "decision": result.decision,
             "retrieval_count": result.retrieval_count,
             "evidence_count": result.evidence_count,
@@ -590,6 +784,7 @@ async def _run(args: argparse.Namespace) -> int:
         trace["final_context"] = {
             "source_count": len(source_texts),
             "source_parent_ids": [parent.id for parent in result.parent_chunks],
+            "source_map": _structured_source_map(result.parent_chunks),
             "assembled_context": llm.assemble_context(source_texts),
         }
 
@@ -605,6 +800,7 @@ async def _run(args: argparse.Namespace) -> int:
             **kw,
         )
         raw_parts: list[str] = []
+        structured_acquisition_trace: dict[str, Any] = {}
         generation_started = time.perf_counter()
         async for token in llm.generate_response_stream(
             user_query=planned.plan.standalone_query,
@@ -613,7 +809,9 @@ async def _run(args: argparse.Namespace) -> int:
             query_intent=planned.plan.effective_intent,
             answer_contract=planned.plan.answer_contract,
             answer_spec=planned.plan.answer_spec,
+            evidence_slot_plan=planned.plan.evidence_slot_plan,
             timeout=args.generation_timeout,
+            structured_acquisition_trace=structured_acquisition_trace,
         ):
             raw_parts.append(token)
         generation_seconds = time.perf_counter() - generation_started
@@ -622,6 +820,10 @@ async def _run(args: argparse.Namespace) -> int:
         raw_model_content = "".join(
             _stream_content(line) for line in llm_capture.get("llm_stream_lines", [])
         )
+        if not raw_model_content and structured_acquisition_trace:
+            raw_model_content = str(
+                structured_acquisition_trace.get("final_raw_model_content") or ""
+            )
         structured_validation: dict[str, Any] | None = None
         if record_mode and planned.plan.answer_spec is not None:
             validation = parse_and_validate_records(
@@ -629,19 +831,15 @@ async def _run(args: argparse.Namespace) -> int:
                 planned.plan.answer_spec,
                 source_texts,
             )
-            structured_validation = {
-                "status": validation.status,
-                "errors": list(validation.errors),
-                "missing_fields": list(validation.missing_fields),
-                "unsupported_constraints": [
-                    issue.to_dict() for issue in validation.unsupported_constraints
-                ],
-                "record_count": len(validation.records),
-            }
+            structured_validation = _structured_validation_trace(
+                validation,
+                result.parent_chunks,
+            )
         trace["llm"] = {
             "request": llm_capture.get("llm_request"),
             "stream_lines": llm_capture.get("llm_stream_lines", []),
             "post_responses": llm_capture.get("llm_post_responses", []),
+            "structured_acquisition": structured_acquisition_trace or None,
             "raw_answer_after_stream_renderer": raw_answer,
             "structured_output_before_render": {
                 "mode": "json"
@@ -664,23 +862,65 @@ async def _run(args: argparse.Namespace) -> int:
             query_intent=planned.plan.effective_intent,
             answer_contract=planned.plan.answer_contract,
             answer_spec=planned.plan.answer_spec,
+            evidence_slot_plan=planned.plan.evidence_slot_plan,
+            comparison_trace=getattr(result, "comparison_trace", None),
+            canonical_draft=structured_acquisition_trace.get(
+                "canonical_answer_draft"
+            ),
         )
-        finalized = finalize_generated_answer(raw_answer, planned)
+        finalized = finalize_generated_answer(
+            raw_answer,
+            planned,
+            canonical_draft=structured_acquisition_trace.get(
+                "canonical_answer_draft"
+            ),
+        )
+        captured_strategy = _capture_generation_strategy(
+            finalized.strategy.value,
+            finalization_answer=finalization.answer,
+            record_mode=record_mode,
+        )
         fallback = build_extractive_fallback_answer(
             planned.plan.standalone_query,
             source_texts,
             answer_spec=planned.plan.answer_spec,
+            evidence_slot_plan=planned.plan.evidence_slot_plan,
+            source_metadata=planned.rag_result.parent_chunks,
         )
         trace["finalizer"] = {
             "input_answer": raw_answer,
             "finalized_answer": finalized.answer,
-            "strategy": (
-                "structured_record_validation"
-                if record_mode
-                else finalization.strategy.value
-            ),
+            "strategy": captured_strategy,
             "legacy_strategy": finalization.strategy.value,
-            "rejection_reason": finalization.rejection_reason,
+            "rejection_reason": finalized.rejection_reason,
+            "raw_rejection_reason": finalization.rejection_reason,
+            "comparison_validation": finalization.comparison_validation,
+            "comparison_finalization": finalization.comparison_validation,
+            "canonical_answer_draft": (
+                finalized.canonical_draft.to_dict()
+                if finalized.canonical_draft is not None
+                else None
+            ),
+            "claim_evidence": (
+                finalized.claim_answer.to_dict()
+                if finalized.claim_answer is not None
+                else None
+            ),
+            "repair": finalized.repair_trace.to_dict(),
+            "query_scope": (
+                finalization.scope_validation.to_dict()
+                if finalization.scope_validation is not None
+                else None
+            ),
+            "acceptance": (
+                finalized.acceptance.to_dict()
+                if finalized.acceptance is not None
+                else None
+            ),
+            "source_quality_scope": _source_quality_scope_payload(
+                raw_answer,
+                result.parent_chunks,
+            ),
             "checks": {
                 "citation_coverage": validate_citation_coverage(raw_answer, len(source_texts)),
                 "extractive_claims_grounded": validate_extractively_grounded_claims(raw_answer, source_texts),
@@ -690,24 +930,31 @@ async def _run(args: argparse.Namespace) -> int:
             },
             "production_wrapper": {
                 "answer": finalized.answer,
-                "strategy": (
-                    "structured_record_validation"
-                    if record_mode
-                    else finalized.strategy.value
-                ),
-                "legacy_strategy": finalized.strategy.value,
+                "strategy": captured_strategy,
+                "legacy_strategy": finalization.strategy.value,
                 "rejection_reason": finalized.rejection_reason,
                 "source_count_after_finalizer": len(finalized.parent_chunks),
+                "claim_evidence": (
+                    finalized.claim_answer.to_dict()
+                    if finalized.claim_answer is not None
+                    else None
+                ),
+                "repair": finalized.repair_trace.to_dict(),
+                "canonical_answer_draft": (
+                    finalized.canonical_draft.to_dict()
+                    if finalized.canonical_draft is not None
+                    else None
+                ),
             },
             "acceptance_explanation": (
                 "The generated answer was not accepted under the scalar contract; "
-                "the finalizer accepted a source-verbatim extractive fallback because its "
-                "citation and grounding checks passed."
-                if finalization.strategy.value == "extractive_fallback"
+                "the production wrapper accepted a source-verbatim extractive fallback "
+                "because its canonical citation, grounding, and contract checks passed."
+                if finalized.strategy is GroundedAnswerStrategy.EXTRACTIVE_FALLBACK
                 else (
                     "The generated answer was accepted under the "
                     f"{answer_mode} answer specification via "
-                    f"{('structured_record_validation' if record_mode else finalization.strategy.value)}."
+                    f"{captured_strategy}."
                 )
             ),
         }
@@ -718,7 +965,7 @@ async def _run(args: argparse.Namespace) -> int:
             and contract_value == "DIRECT"
         ):
             root_cause_stage = "query_classification_and_answer_contract"
-        elif finalization.answer is not None:
+        elif finalized.answer is not None:
             root_cause_stage = "none_in_this_replay"
         else:
             root_cause_stage = "generation_or_finalizer"
@@ -736,8 +983,8 @@ async def _run(args: argparse.Namespace) -> int:
             "evidence": (
                 f"Page {args.page} ({extraction_label}) and the active parent chunks preserve the source evidence, "
                 f"while the query is {intent_value}/{answer_mode}; finalizer strategy="
-                f"{('structured_record_validation' if record_mode else finalization.strategy.value)}, "
-                f"rejection_reason={finalization.rejection_reason!r}."
+                f"{captured_strategy}, "
+                f"rejection_reason={finalized.rejection_reason!r}."
             ),
         }
 

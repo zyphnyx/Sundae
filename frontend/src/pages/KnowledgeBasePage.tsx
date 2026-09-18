@@ -1424,7 +1424,12 @@ export default function KnowledgeBasePage() {
                                 {/* Action Buttons */}
                                 <div className="knowledge-document__actions" role="group" aria-label={t("kb.actionsFor").replace("{name}", doc.name)}>
                                     {doc.file_path && (
-                                        <button type="button" className="knowledge-preview-action" onClick={() => setPreviewDocId(doc.id)}>
+                                        <button
+                                            type="button"
+                                            className="knowledge-preview-action"
+                                            onClick={() => setPreviewDocId(doc.id)}
+                                            title={t("kb.preview")}
+                                        >
                                             <PreviewIcon />
                                             <span>{t("kb.preview")}</span>
                                         </button>
@@ -1436,6 +1441,7 @@ export default function KnowledgeBasePage() {
                                             onClick={() => openTagModal(doc)}
                                             className="knowledge-icon-action"
                                             aria-label={`${t("kb.editTags")}: ${doc.name}`}
+                                            data-tooltip={t("kb.editTags")}
                                         >
                                             <TagIcon />
                                         </button>
@@ -1448,6 +1454,7 @@ export default function KnowledgeBasePage() {
                                             onClick={() => openLinkModal(doc)}
                                             className="knowledge-icon-action"
                                             aria-label={`${t("kb.linkBots")}: ${doc.name}`}
+                                            data-tooltip={t("kb.linkBots")}
                                         >
                                             <LinkIcon />
                                         </button>
@@ -1474,6 +1481,7 @@ export default function KnowledgeBasePage() {
                                             }}
                                             className="knowledge-icon-action"
                                             aria-label={`${t("kb.download")}: ${doc.name}`}
+                                            data-tooltip={t("kb.download")}
                                         >
                                             <DownloadIcon />
                                         </button>
@@ -1516,6 +1524,7 @@ export default function KnowledgeBasePage() {
                                             }}
                                             className="knowledge-icon-action knowledge-icon-action--danger"
                                             aria-label={`${t("kb.deleteDoc")}: ${doc.name}`}
+                                            data-tooltip={t("kb.deleteDoc")}
                                         >
                                             <TrashIcon />
                                         </button>

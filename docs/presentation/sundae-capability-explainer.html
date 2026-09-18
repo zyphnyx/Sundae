@@ -1,0 +1,1284 @@
+<!doctype html>
+<html lang="th">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Visual briefing อธิบายว่า Sundae เพิ่มอะไรให้ระบบอ่าน ค้น และตอบจากเอกสารได้ดีขึ้น">
+  <title>Sundae · Visual Capability Briefing</title>
+  <link rel="stylesheet" href="assets/tokens.css">
+  <link rel="stylesheet" href="assets/presentation.css">
+  <style>
+    /* Hallmark · macrostructure: Evidence Trail · variation: topic-first headings · restrained type scale · capability labels · tone: plain-language client briefing · anchor hue: steel-blue · genre: modern-minimal · theme: SUNDAE Quiet · nav=N9 · footer=Ft5 */
+    /* Hallmark · pre-emit critique: P5 H5 E5 S5 R5 V5 · contrast: pass (46–50) · honest: pass (56) · chrome: pass (57) · tokens: pass (58) · responsive: pass (59, 62–69) · mobile: pass (36, 59, 61–69) · icons: pass (60) · nav: N9 · footer: Ft5 · slop: pass (51–55) */
+
+    .visual-shell {
+      width: min(100%, 72rem);
+    }
+
+    .visual-page,
+    .visual-cover {
+      display: grid;
+      align-content: start;
+      align-self: start;
+      gap: var(--space-8);
+      min-height: 0;
+      margin-block: 0;
+    }
+
+    .visual-cover {
+      grid-template-columns: minmax(0, 1fr);
+      gap: var(--space-8);
+      align-items: center;
+      padding-block-start: var(--space-6);
+      padding-block-end: var(--space-12);
+    }
+
+    .intro-page {
+      gap: var(--space-10);
+      padding-block: var(--space-8) var(--space-10);
+    }
+
+    .intro-page h1 {
+      max-width: 10ch;
+      margin: var(--space-4) 0 0;
+      overflow-wrap: anywhere;
+      font-family: var(--font-display);
+      font-size: clamp(4rem, 11vw, 9rem);
+      font-weight: 720;
+      letter-spacing: -0.06em;
+      line-height: 0.98;
+    }
+
+    .intro-page__meta {
+      margin: var(--space-5) 0 0;
+      color: var(--color-ink-2);
+      font-size: var(--text-lg);
+      line-height: 1.35;
+    }
+
+    .intro-page__purpose {
+      max-width: 56ch;
+      margin: var(--space-4) 0 0;
+      color: var(--color-muted);
+      font-size: var(--text-md);
+      line-height: 1.45;
+    }
+
+    .topic-guide {
+      padding-block-start: var(--space-5);
+      border-block-start: var(--rule-hair) solid var(--color-rule);
+    }
+
+    .topic-guide__list {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: var(--space-2) var(--space-6);
+      margin: var(--space-4) 0 0;
+      padding: 0;
+      list-style: none;
+    }
+
+    .topic-guide__item {
+      display: grid;
+      grid-template-columns: 2.4rem minmax(0, 1fr);
+      gap: var(--space-2);
+      align-items: center;
+      min-width: 0;
+      padding-block: var(--space-2);
+      border-block-start: var(--rule-hair) solid var(--color-rule);
+    }
+
+    .topic-guide__number {
+      color: var(--color-accent);
+      font-family: var(--font-mono);
+      font-size: var(--text-xs);
+    }
+
+    .topic-guide__topic {
+      min-width: 0;
+      color: var(--color-ink-2);
+      font-size: var(--text-sm);
+      line-height: 1.25;
+    }
+
+    .visual-label,
+    .visual-meta {
+      margin: 0;
+      color: var(--color-muted);
+      font-family: var(--font-mono);
+      font-size: var(--text-xs);
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+    }
+
+    .visual-label {
+      color: var(--color-accent);
+    }
+
+    .visual-cover h1,
+    .visual-page h2 {
+      max-width: 24ch;
+      margin: var(--space-4) 0 0;
+      overflow-wrap: anywhere;
+      font-family: var(--font-display);
+      font-weight: 720;
+      letter-spacing: -0.05em;
+      line-height: 1.02;
+    }
+
+    .visual-cover h1 {
+      font-size: clamp(3rem, 5.8vw, 5.4rem);
+    }
+
+    .visual-page h2 {
+      font-size: clamp(2.25rem, 4.25vw, 3.8rem);
+    }
+
+    .visual-lede {
+      max-width: 56ch;
+      margin: var(--space-5) 0 0;
+      color: var(--color-ink-2);
+      font-size: var(--text-md);
+      line-height: 1.45;
+    }
+
+    .visual-cover__map {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 2rem minmax(0, 1fr) 2rem minmax(0, 1fr);
+      gap: var(--space-3);
+      align-items: end;
+      padding-block: var(--space-5);
+      border-block: var(--rule-hair) solid var(--color-rule);
+    }
+
+    .visual-cover__item {
+      display: grid;
+      gap: var(--space-3);
+      justify-items: center;
+      min-width: 0;
+      color: var(--color-ink-2);
+      font-size: var(--text-sm);
+      font-weight: 650;
+      text-align: center;
+    }
+
+    .visual-cover__item:nth-of-type(1) {
+      color: var(--color-accent);
+    }
+
+    .visual-cover__item:nth-of-type(2) {
+      color: var(--color-accent);
+    }
+
+    .visual-cover__item:nth-of-type(3) {
+      color: var(--color-ink-2);
+    }
+
+    .visual-map-arrow {
+      align-self: center;
+      color: var(--color-accent);
+      font-family: var(--font-mono);
+      font-size: var(--text-lg);
+      text-align: center;
+    }
+
+    .visual-cover__number {
+      font-family: var(--font-mono);
+      font-size: var(--text-xs);
+    }
+
+    .visual-cover__item span:last-child {
+      line-height: 1.25;
+    }
+
+    .visual-statement {
+      padding: var(--space-6);
+      border-inline-start: var(--rule-strong) solid var(--color-accent);
+      background: var(--color-paper-2);
+      color: var(--color-ink-2);
+      font-size: var(--text-xl);
+      font-weight: 650;
+      line-height: 1.2;
+    }
+
+    .visual-statement small {
+      display: block;
+      margin-block-start: var(--space-4);
+      color: var(--color-muted);
+      font-family: var(--font-mono);
+      font-size: var(--text-xs);
+      font-weight: 500;
+      line-height: 1.5;
+    }
+
+    .art-document,
+    .art-page,
+    .art-stack,
+    .art-queue {
+      position: relative;
+      display: block;
+      width: 3.8rem;
+      height: 4.8rem;
+      border: var(--rule-strong) solid currentColor;
+      border-radius: var(--radius-xs);
+      color: var(--color-accent);
+    }
+
+    .art-document::before,
+    .art-page::before,
+    .art-stack::before,
+    .art-queue::before {
+      content: "";
+      position: absolute;
+      inset: var(--space-3) var(--space-2) auto;
+      height: var(--space-1);
+      background: currentColor;
+      box-shadow: 0 var(--space-2) currentColor, 0 calc(var(--space-4)) currentColor;
+      opacity: 0.55;
+    }
+
+    .art-document::after {
+      content: "";
+      position: absolute;
+      inset-block-start: -1px;
+      inset-inline-end: -1px;
+      width: 1.2rem;
+      height: 1.2rem;
+      border-inline-start: var(--rule-strong) solid currentColor;
+      border-block-end: var(--rule-strong) solid currentColor;
+      background: var(--color-paper);
+    }
+
+    .art-page {
+      color: var(--color-ink-2);
+      transform: rotate(-5deg);
+    }
+
+    .art-stack {
+      color: var(--color-success);
+      transform: rotate(4deg);
+    }
+
+    .art-stack::after {
+      content: "";
+      position: absolute;
+      inset: var(--space-2) calc(var(--space-2) * -1) calc(var(--space-2) * -1) var(--space-2);
+      z-index: -1;
+      border: var(--rule-strong) solid currentColor;
+      border-radius: var(--radius-xs);
+    }
+
+    .art-lens {
+      position: relative;
+      display: block;
+      width: 4.4rem;
+      height: 4.4rem;
+      border: var(--rule-strong) solid var(--color-accent);
+      border-radius: 50%;
+    }
+
+    .art-lens::after {
+      content: "";
+      position: absolute;
+      inset-block-end: -1rem;
+      inset-inline-end: -0.7rem;
+      width: 1.8rem;
+      height: var(--rule-strong);
+      background: var(--color-accent);
+      transform: rotate(45deg);
+      transform-origin: left center;
+    }
+
+    .art-queue {
+      width: 4.8rem;
+      height: 3.4rem;
+      border-block-width: var(--rule-strong);
+      border-inline-width: 0;
+      border-radius: 0;
+      color: var(--color-accent);
+    }
+
+    .art-queue::before {
+      inset: var(--space-2) var(--space-3) auto;
+      box-shadow: 0 var(--space-2) currentColor, 0 var(--space-4) currentColor;
+    }
+
+    .visual-explain {
+      display: grid;
+      grid-template-columns: minmax(7rem, 0.24fr) minmax(0, 1fr);
+      gap: var(--space-4);
+      max-width: 66ch;
+      margin-block-start: var(--space-5);
+      padding-block-start: var(--space-3);
+      border-block-start: var(--rule-hair) solid var(--color-rule);
+    }
+
+    .visual-explain strong {
+      color: var(--color-accent);
+      font-family: var(--font-mono);
+      font-size: var(--text-xs);
+      font-weight: 600;
+      line-height: 1.35;
+    }
+
+    .visual-explain span {
+      color: var(--color-ink-2);
+      font-size: var(--text-base);
+      line-height: 1.45;
+    }
+
+    .doc-merge {
+      display: grid;
+      grid-template-columns: minmax(0, 1.35fr) 2rem minmax(8rem, 0.7fr) 2rem minmax(0, 1.2fr);
+      gap: var(--space-3);
+      align-items: center;
+      margin-block-start: var(--space-8);
+    }
+
+    .doc-merge__inputs {
+      display: grid;
+      gap: var(--space-2);
+    }
+
+    .doc-merge__input {
+      display: grid;
+      grid-template-columns: 3.5rem minmax(0, 1fr);
+      grid-template-rows: auto auto;
+      gap: var(--space-1) var(--space-3);
+      align-items: center;
+      justify-items: start;
+      min-width: 0;
+      padding: var(--space-3) var(--space-4);
+      border-block-start: var(--rule-hair) solid var(--color-rule);
+      color: var(--color-ink-2);
+      font-size: var(--text-sm);
+      font-weight: 650;
+      text-align: start;
+    }
+
+    .doc-merge__input > .art-document,
+    .doc-merge__input > .art-page,
+    .doc-merge__input > .art-stack {
+      grid-row: 1 / span 2;
+      width: 2.8rem;
+      height: 3.6rem;
+    }
+
+    .doc-merge__input:nth-child(2) {
+      color: var(--color-muted);
+    }
+
+    .doc-merge__input:nth-child(3) {
+      color: var(--color-success);
+    }
+
+    .doc-merge__input small {
+      grid-column: 2;
+      color: var(--color-muted);
+      font-family: var(--font-mono);
+      font-size: var(--text-xs);
+      font-weight: 500;
+    }
+
+    .doc-merge__core,
+    .doc-merge__output {
+      display: grid;
+      gap: var(--space-3);
+      min-height: 8.5rem;
+      padding: var(--space-5);
+      place-items: center;
+      border: var(--rule-hair) solid var(--color-rule);
+      border-radius: var(--radius-sm);
+      text-align: center;
+    }
+
+    .doc-merge__core {
+      border-color: var(--color-accent);
+      background: var(--color-accent-faint);
+      color: var(--color-accent);
+    }
+
+    .doc-merge__core .art-stack {
+      width: 3.2rem;
+      height: 4rem;
+    }
+
+    .doc-merge__output {
+      border-color: var(--color-ink-2);
+      background: var(--color-ink-2);
+      color: var(--color-paper-2);
+    }
+
+    .doc-merge__output span {
+      color: var(--color-paper-3);
+      font-family: var(--font-mono);
+      font-size: var(--text-xs);
+      line-height: 1.35;
+    }
+
+    .doc-merge__arrow {
+      color: var(--color-accent);
+      font-family: var(--font-mono);
+      font-size: var(--text-lg);
+      text-align: center;
+    }
+
+    .docling-board {
+      display: grid;
+      grid-template-columns: minmax(0, 0.85fr) 2rem minmax(0, 1.15fr);
+      gap: var(--space-4);
+      align-items: center;
+      margin-block-start: var(--space-8);
+    }
+
+    .docling-old,
+    .docling-new {
+      display: grid;
+      gap: var(--space-4);
+      min-height: 12rem;
+      padding: var(--space-6);
+      align-content: center;
+      border-block: var(--rule-hair) solid var(--color-rule);
+    }
+
+    .docling-old {
+      color: var(--color-muted);
+    }
+
+    .docling-new {
+      border-block-color: var(--color-accent);
+      background: var(--color-accent-faint);
+      color: var(--color-accent);
+    }
+
+    .docling-old strong,
+    .docling-new strong {
+      display: block;
+      font-size: var(--text-xl);
+      line-height: 1.1;
+    }
+
+    .docling-old span,
+    .docling-new span {
+      display: block;
+      color: var(--color-neutral);
+      font-size: var(--text-sm);
+      line-height: 1.4;
+    }
+
+    .docling-new span {
+      color: var(--color-ink-2);
+    }
+
+    .docling-arrow {
+      color: var(--color-accent);
+      font-family: var(--font-mono);
+      font-size: var(--text-lg);
+      text-align: center;
+    }
+
+    .docling-new__bits {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: var(--space-2);
+    }
+
+    .docling-new__bits span {
+      padding: var(--space-3);
+      border: var(--rule-hair) solid var(--color-accent-soft);
+      color: var(--color-accent);
+      font-family: var(--font-mono);
+      font-size: var(--text-xs);
+      text-align: center;
+    }
+
+    .split-board {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: var(--space-4);
+      margin-block-start: var(--space-8);
+    }
+
+    .split-signal {
+      display: grid;
+      grid-template-columns: 4.5rem minmax(0, 1fr);
+      gap: var(--space-5);
+      align-items: center;
+      min-width: 0;
+      padding: var(--space-6);
+      border-block-start: var(--rule-strong) solid var(--color-accent);
+      background: var(--color-paper-2);
+    }
+
+    .split-signal:nth-child(2) {
+      border-block-start-color: var(--color-warning);
+    }
+
+    .split-signal__mark {
+      color: var(--color-accent);
+      font-family: var(--font-mono);
+      font-size: var(--text-3xl);
+      line-height: 1;
+      text-align: center;
+    }
+
+    .split-signal:nth-child(2) .split-signal__mark {
+      color: var(--color-warning);
+    }
+
+    .split-signal strong {
+      display: block;
+      font-size: var(--text-lg);
+      line-height: 1.15;
+    }
+
+    .split-signal span:last-child {
+      display: block;
+      margin-block-start: var(--space-2);
+      color: var(--color-muted);
+      font-size: var(--text-sm);
+      line-height: 1.4;
+    }
+
+    .merge-result {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: var(--space-2);
+      align-items: center;
+      margin-block-start: var(--space-5);
+    }
+
+    .merge-result span {
+      min-width: 0;
+      padding: var(--space-4);
+      border-block: var(--rule-hair) solid var(--color-rule);
+      color: var(--color-ink-2);
+      font-size: var(--text-sm);
+      font-weight: 650;
+      text-align: center;
+    }
+
+    .merge-result span:nth-child(2) {
+      color: var(--color-accent);
+      font-family: var(--font-mono);
+    }
+
+    .merge-result span:last-child {
+      border-color: var(--color-ink-2);
+      background: var(--color-ink-2);
+      color: var(--color-paper-2);
+    }
+
+    .query-visual {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 2rem minmax(0, 1fr);
+      gap: var(--space-4);
+      align-items: center;
+      margin-block-start: var(--space-8);
+    }
+
+    .query-bubble,
+    .query-canonical {
+      display: grid;
+      min-height: 9rem;
+      padding: var(--space-6);
+      place-items: center;
+      border: var(--rule-hair) solid var(--color-rule);
+      color: var(--color-ink-2);
+      font-size: var(--text-xl);
+      font-weight: 650;
+      line-height: 1.25;
+      text-align: center;
+    }
+
+    .query-bubble {
+      background: var(--color-paper-2);
+    }
+
+    .query-canonical {
+      border-color: var(--color-accent);
+      background: var(--color-accent-faint);
+      color: var(--color-accent);
+    }
+
+    .query-arrow {
+      color: var(--color-accent);
+      font-family: var(--font-mono);
+      font-size: var(--text-lg);
+      text-align: center;
+    }
+
+    .query-guards {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      align-items: center;
+      gap: var(--space-2);
+      margin-block-start: var(--space-5);
+    }
+
+    .query-guards span,
+    .gate-chip {
+      padding: var(--space-2) var(--space-3);
+      border: var(--rule-hair) solid var(--color-rule);
+      color: var(--color-neutral);
+      font-family: var(--font-mono);
+      font-size: var(--text-xs);
+      white-space: nowrap;
+    }
+
+    .query-guards span:nth-child(2) {
+      border-color: var(--color-accent);
+      color: var(--color-accent);
+    }
+
+    .query-guards span:nth-child(3) {
+      border-color: var(--color-success);
+      color: var(--color-success);
+    }
+
+    .system-line {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: var(--space-2);
+      align-items: stretch;
+      margin-block-start: var(--space-10);
+    }
+
+    .system-line__node {
+      position: relative;
+      display: grid;
+      min-height: 8rem;
+      padding: var(--space-4);
+      place-items: center;
+      border-block-start: var(--rule-strong) solid var(--color-accent);
+      background: var(--color-paper-2);
+      color: var(--color-ink-2);
+      font-size: var(--text-sm);
+      font-weight: 650;
+      line-height: 1.25;
+      text-align: center;
+    }
+
+    .system-line__node:not(:last-child)::after {
+      content: "→";
+      position: absolute;
+      inset-inline-end: calc(var(--space-2) * -1);
+      z-index: 1;
+      color: var(--color-accent);
+      font-family: var(--font-mono);
+    }
+
+    .system-line__node:last-child {
+      border-block-start-color: var(--color-ink-2);
+      background: var(--color-ink-2);
+      color: var(--color-paper-2);
+    }
+
+    .next-tag {
+      display: inline-flex;
+      width: fit-content;
+      margin-block-start: var(--space-4);
+      padding: var(--space-2) var(--space-3);
+      border: var(--rule-hair) solid var(--color-warning);
+      background: var(--color-warning-soft);
+      color: var(--color-warning);
+      font-family: var(--font-mono);
+      font-size: var(--text-xs);
+      line-height: 1;
+    }
+
+    .gate-path {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: var(--space-2);
+      align-items: stretch;
+      margin-block-start: var(--space-8);
+    }
+
+    .gate-path__node {
+      position: relative;
+      display: grid;
+      min-height: 7rem;
+      padding: var(--space-4);
+      place-items: center;
+      border: var(--rule-hair) solid var(--color-rule);
+      background: var(--color-paper-2);
+      color: var(--color-ink-2);
+      font-size: var(--text-sm);
+      font-weight: 650;
+      line-height: 1.25;
+      text-align: center;
+    }
+
+    .gate-path__node:not(:last-child)::after {
+      content: "→";
+      position: absolute;
+      inset-inline-end: calc(var(--space-2) * -1);
+      z-index: 1;
+      color: var(--color-accent);
+      font-family: var(--font-mono);
+    }
+
+    .gate-path__node:last-child {
+      border-color: var(--color-ink-2);
+      background: var(--color-ink-2);
+      color: var(--color-paper-2);
+    }
+
+    .gate-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: var(--space-2);
+      margin-block-start: var(--space-5);
+    }
+
+    .gate-grid__item {
+      min-width: 0;
+      padding-block: var(--space-4);
+      border-block-start: var(--rule-hair) solid var(--color-success);
+      color: var(--color-ink-2);
+      font-size: var(--text-sm);
+      font-weight: 650;
+      line-height: 1.25;
+      text-align: center;
+    }
+
+    .gate-chips {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: var(--space-2);
+      margin-block-start: var(--space-5);
+    }
+
+    .gate-chip {
+      border-color: var(--color-rule);
+    }
+
+    .progress-board {
+      display: grid;
+      grid-template-columns: minmax(0, 1.25fr) minmax(15rem, 0.75fr);
+      gap: var(--space-8);
+      align-items: center;
+      margin-block-start: var(--space-8);
+    }
+
+    .progress-track {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: var(--space-2);
+      align-items: start;
+    }
+
+    .progress-track__node {
+      position: relative;
+      min-width: 0;
+      padding-block-start: var(--space-5);
+      border-block-start: var(--rule-strong) solid var(--color-accent);
+    }
+
+    .progress-track__node:not(:last-child)::after {
+      content: "→";
+      position: absolute;
+      inset-block-start: -0.72rem;
+      inset-inline-end: calc(var(--space-2) * -1);
+      color: var(--color-accent);
+      font-family: var(--font-mono);
+    }
+
+    .progress-track__node strong {
+      display: block;
+      color: var(--color-ink-2);
+      font-size: var(--text-sm);
+      line-height: 1.25;
+    }
+
+    .progress-track__node span {
+      display: block;
+      margin-block-start: var(--space-2);
+      color: var(--color-muted);
+      font-family: var(--font-mono);
+      font-size: var(--text-xs);
+      line-height: 1.35;
+    }
+
+    .visibility-card {
+      display: grid;
+      gap: var(--space-3);
+      padding: var(--space-6);
+      border: var(--rule-hair) solid var(--color-accent);
+      background: var(--color-accent-faint);
+    }
+
+    .visibility-card strong {
+      color: var(--color-accent);
+      font-size: var(--text-xl);
+      line-height: 1.1;
+    }
+
+    .visibility-card span {
+      color: var(--color-ink-2);
+      font-size: var(--text-sm);
+      line-height: 1.45;
+    }
+
+    .visibility-tags {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: var(--space-2);
+      margin-block-start: var(--space-6);
+    }
+
+    .visibility-tags span {
+      padding: var(--space-2) var(--space-3);
+      border-block: var(--rule-hair) solid var(--color-rule);
+      color: var(--color-muted);
+      font-family: var(--font-mono);
+      font-size: var(--text-xs);
+    }
+
+    .worker-line {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 2rem minmax(0, 1fr) 2rem minmax(0, 1fr);
+      gap: var(--space-3);
+      align-items: center;
+      margin-block-start: var(--space-8);
+    }
+
+    .worker-line__node {
+      display: grid;
+      min-height: 9rem;
+      padding: var(--space-5);
+      place-items: center;
+      border: var(--rule-hair) solid var(--color-rule);
+      background: var(--color-paper-2);
+      color: var(--color-ink-2);
+      text-align: center;
+    }
+
+    .worker-line__node:nth-of-type(2) {
+      border-color: var(--color-accent);
+      background: var(--color-accent-faint);
+    }
+
+    .worker-line__node:last-of-type {
+      border-color: var(--color-ink-2);
+      background: var(--color-ink-2);
+      color: var(--color-paper-2);
+    }
+
+    .worker-line__node strong {
+      display: block;
+      font-size: var(--text-lg);
+      line-height: 1.15;
+    }
+
+    .worker-line__node span {
+      display: block;
+      margin-block-start: var(--space-2);
+      color: var(--color-muted);
+      font-size: var(--text-sm);
+      line-height: 1.35;
+    }
+
+    .worker-line__node:last-of-type span {
+      color: var(--color-paper-3);
+    }
+
+    .worker-line__arrow {
+      color: var(--color-accent);
+      font-family: var(--font-mono);
+      font-size: var(--text-lg);
+      text-align: center;
+    }
+
+    .worker-benefits {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: var(--space-3);
+      margin-block-start: var(--space-6);
+    }
+
+    .worker-benefits span {
+      padding-block: var(--space-4);
+      border-block-start: var(--rule-hair) solid var(--color-success);
+      color: var(--color-ink-2);
+      font-size: var(--text-sm);
+      font-weight: 650;
+      line-height: 1.25;
+      text-align: center;
+    }
+
+    .closing-line {
+      margin-block-start: var(--space-8);
+      color: var(--color-ink-2);
+      font-size: var(--text-xl);
+      font-weight: 650;
+      line-height: 1.25;
+    }
+
+    .closing-line small {
+      display: block;
+      margin-block-start: var(--space-3);
+      color: var(--color-muted);
+      font-family: var(--font-mono);
+      font-size: var(--text-xs);
+      font-weight: 500;
+    }
+
+    @media (max-width: 56rem) {
+      .visual-cover,
+      .progress-board {
+        grid-template-columns: minmax(0, 1fr);
+      }
+
+      .visual-cover {
+        min-height: 0;
+      }
+    }
+
+    @media (max-width: 44rem) {
+      .visual-page {
+        min-height: 0;
+        padding-block: var(--space-8);
+      }
+
+      .topic-guide__list {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+
+      .visual-explain {
+        grid-template-columns: minmax(0, 1fr);
+        gap: var(--space-2);
+      }
+
+      .doc-merge,
+      .docling-board,
+      .split-board,
+      .query-visual,
+      .system-line,
+      .gate-path,
+      .progress-track,
+      .worker-line,
+      .gate-grid,
+      .worker-benefits,
+      .merge-result {
+        grid-template-columns: minmax(0, 1fr);
+      }
+
+      .visual-cover__map {
+        grid-template-columns: minmax(0, 1fr);
+      }
+
+      .docling-arrow,
+      .query-arrow,
+      .worker-line__arrow,
+      .doc-merge__arrow {
+        transform: rotate(90deg);
+      }
+
+      .visual-map-arrow {
+        transform: rotate(90deg);
+      }
+
+      .gate-path__node,
+      .worker-line__node {
+        min-height: 4rem;
+      }
+
+      .system-line__node {
+        min-height: 4.5rem;
+      }
+
+      .system-line__node:not(:last-child)::after,
+      .gate-path__node:not(:last-child)::after,
+      .progress-track__node:not(:last-child)::after {
+        content: "↓";
+        inset-block-start: auto;
+        inset-block-end: calc(var(--space-2) * -1);
+        inset-inline-end: auto;
+        inset-inline-start: 50%;
+        transform: translateX(-50%);
+      }
+
+      .progress-track__node {
+        padding-block: var(--space-4);
+        border-block-start: var(--rule-hair) solid var(--color-accent);
+      }
+
+      .docling-new__bits {
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+      }
+    }
+
+    @media (max-width: 26rem) {
+      .visual-cover h1,
+      .visual-page h2,
+      .intro-page h1 {
+        font-size: clamp(2.6rem, 15vw, 4rem);
+      }
+
+      .topic-guide__list {
+        grid-template-columns: minmax(0, 1fr);
+      }
+
+      .visual-cover__map,
+      .doc-merge {
+        gap: var(--space-2);
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *,
+      *::before,
+      *::after {
+        scroll-behavior: auto !important;
+      }
+    }
+  </style>
+</head>
+<body>
+  <a class="skip-link" href="#story-0">ข้ามไปยังเนื้อหาหลัก</a>
+  <main class="presentation" aria-label="Visual briefing ความสามารถของ Sundae">
+    <div id="slide-announcer" class="sr-only" aria-live="polite"></div>
+
+    <div class="slides" id="slides">
+      <section class="slide is-active" id="story-0" data-page="00" data-title="Introduction">
+        <div class="slide__inner visual-shell visual-page intro-page">
+          <div>
+            <p class="visual-label">00 / INTRODUCTION</p>
+            <h1>Sundae</h1>
+            <p class="intro-page__meta">ดงดอกเหมย · รายงานความคืบหน้า · การประชุมครั้งที่ 6</p>
+            <p class="intro-page__purpose">วันนี้จะพาดูว่า Sundae เพิ่มอะไรให้ระบบอ่าน ค้น และอ้างอิงเอกสารได้ดีขึ้น</p>
+          </div>
+
+          <div class="topic-guide" aria-label="ลำดับหัวข้อในรายงาน">
+            <p class="visual-label">ลำดับหัวข้อ</p>
+            <ol class="topic-guide__list">
+              <li class="topic-guide__item"><span class="topic-guide__number">01</span><span class="topic-guide__topic">ภาพรวมความสามารถ</span></li>
+              <li class="topic-guide__item"><span class="topic-guide__number">02</span><span class="topic-guide__topic">Docling</span></li>
+              <li class="topic-guide__item"><span class="topic-guide__number">03</span><span class="topic-guide__topic">Native Chunking</span></li>
+              <li class="topic-guide__item"><span class="topic-guide__number">04</span><span class="topic-guide__topic">Hybrid Retrieval</span></li>
+              <li class="topic-guide__item"><span class="topic-guide__number">05</span><span class="topic-guide__topic">Query Transformation</span></li>
+              <li class="topic-guide__item"><span class="topic-guide__number">06</span><span class="topic-guide__topic">End-to-End Pipeline</span></li>
+              <li class="topic-guide__item"><span class="topic-guide__number">07</span><span class="topic-guide__topic">Quality Gate v1</span></li>
+              <li class="topic-guide__item"><span class="topic-guide__number">08</span><span class="topic-guide__topic">Observability &amp; UX</span></li>
+              <li class="topic-guide__item"><span class="topic-guide__number">09</span><span class="topic-guide__topic">OCR Worker</span></li>
+            </ol>
+          </div>
+        </div>
+      </section>
+
+      <section class="slide" id="story-1" data-page="01" data-title="ภาพรวมความสามารถ">
+        <div class="slide__inner visual-shell visual-cover">
+          <div>
+            <p class="visual-label">01 / OVERVIEW</p>
+            <h1>ภาพรวม<br>ความสามารถ</h1>
+            <p class="visual-lede">เราเพิ่ม 3 ชั้นให้ระบบอ่าน ค้น และอ้างอิงได้ดีขึ้น</p>
+            <div class="visual-cover__map" aria-label="สามความสามารถหลัก">
+              <div class="visual-cover__item"><span class="visual-cover__number">01</span><span class="art-document" aria-hidden="true"></span><span>อ่าน</span></div>
+              <span class="visual-map-arrow" aria-hidden="true">→</span>
+              <div class="visual-cover__item"><span class="visual-cover__number">02</span><span class="art-lens" aria-hidden="true"></span><span>ค้น</span></div>
+              <span class="visual-map-arrow" aria-hidden="true">→</span>
+              <div class="visual-cover__item"><span class="visual-cover__number">03</span><span class="art-page" aria-hidden="true"></span><span>อ้างอิง</span></div>
+            </div>
+          </div>
+          <div class="visual-statement">ระบบใหม่ทำ 3 เรื่องต่อกัน: อ่านเอกสาร → ค้นหลักฐาน → อ้างอิงกลับไปที่หน้าเดิม<small>Docling · Hybrid Retrieval · Query Transformation</small></div>
+        </div>
+      </section>
+
+      <section class="slide" id="story-2" data-page="02" data-title="Docling">
+        <div class="slide__inner visual-shell visual-page">
+          <div>
+            <p class="visual-label">02 / DOC PROCESSING</p>
+            <h2>Docling</h2>
+            <p class="visual-lede">รวม PDF หลายแบบให้กลายเป็นโครงสร้างเดียว</p>
+          </div>
+          <div class="doc-merge" aria-label="Native, Scanned และ Mixed เข้า Docling แล้วได้โครงสร้างเดียว">
+            <div class="doc-merge__inputs">
+              <div class="doc-merge__input"><span class="art-document" aria-hidden="true"></span><strong>Native</strong><small>ข้อความอยู่แล้ว</small></div>
+              <div class="doc-merge__input"><span class="art-page" aria-hidden="true"></span><strong>Scanned</strong><small>ต้องอ่านจากภาพ</small></div>
+              <div class="doc-merge__input"><span class="art-stack" aria-hidden="true"></span><strong>Mixed</strong><small>มีทั้งสองแบบ</small></div>
+            </div>
+            <span class="doc-merge__arrow" aria-hidden="true">→</span>
+            <div class="doc-merge__core"><span class="art-stack" aria-hidden="true"></span><strong>Docling</strong></div>
+            <span class="doc-merge__arrow" aria-hidden="true">→</span>
+            <div class="doc-merge__output"><strong>โครงสร้างเดียว</strong><span>ข้อความ · หน้า · โครงสร้าง</span></div>
+          </div>
+          <div class="visual-explain"><strong>ทำหน้าที่อะไร</strong><span>Docling รับทั้ง PDF ที่มีข้อความ, PDF สแกน และไฟล์ผสม แล้วทำให้อยู่ในรูปแบบเดียวกัน</span></div>
+        </div>
+      </section>
+
+      <section class="slide" id="story-3" data-page="03" data-title="Native Chunking">
+        <div class="slide__inner visual-shell visual-page">
+          <div>
+            <p class="visual-label">03 / CHUNKING</p>
+            <h2>Native Chunking</h2>
+            <p class="visual-lede">แบ่งตามโครงสร้างเอกสาร พร้อมเก็บเลขหน้าไว้ด้วย</p>
+          </div>
+          <div class="docling-board" aria-label="เปรียบเทียบวิธีเดิมกับ Docling">
+            <div class="docling-old"><strong>เดิม</strong><span>text blob<br>+ page marker</span></div>
+            <span class="docling-arrow">→</span>
+            <div class="docling-new"><strong>Docling</strong><span>รู้ว่าอะไรอยู่หน้าไหน</span><div class="docling-new__bits"><span>page</span><span>table</span><span>heading</span></div></div>
+          </div>
+          <div class="visual-explain"><strong>จุดที่เพิ่ม</strong><span>เราไม่ได้เก็บแค่ข้อความ แต่เก็บโครงสร้างและเลขหน้าไว้ด้วย จึงตามกลับไปหาต้นทางได้</span></div>
+        </div>
+      </section>
+
+      <section class="slide" id="story-4" data-page="04" data-title="Hybrid Retrieval">
+        <div class="slide__inner visual-shell visual-page">
+          <div>
+            <p class="visual-label">04 / RETRIEVAL</p>
+            <h2>Hybrid Retrieval</h2>
+            <p class="visual-lede">ค้นด้วยทั้งความหมายและคำที่ตรงกัน</p>
+          </div>
+          <div class="split-board" aria-label="สองสัญญาณของ hybrid retrieval">
+            <div class="split-signal"><span class="split-signal__mark">≈</span><span><strong>ความหมาย</strong><span>หาเรื่องเดียวกัน<br>แม้ใช้คำต่างกัน</span></span></div>
+            <div class="split-signal"><span class="split-signal__mark">#</span><span><strong>คำตรง</strong><span>ชื่อเฉพาะ<br>รหัส · ตัวเลข</span></span></div>
+          </div>
+          <div class="merge-result"><span>semantic</span><span>+</span><span>หลักฐานที่ตรง</span></div>
+          <div class="visual-explain"><strong>ทำไมต้อง 2 แบบ</strong><span>คำถามทั่วไปใช้ความหมายช่วยหา ส่วนชื่อเฉพาะ รหัส และตัวเลขต้องใช้คำที่ตรงจริง</span></div>
+        </div>
+      </section>
+
+      <section class="slide" id="story-5" data-page="05" data-title="Query Transformation">
+        <div class="slide__inner visual-shell visual-page">
+          <div>
+            <p class="visual-label">05 / QUERY</p>
+            <h2>Query Transformation</h2>
+            <p class="visual-lede">จัดคำถามให้ค้นได้ตรงขึ้น โดยไม่เปลี่ยนเจตนา</p>
+          </div>
+          <div class="query-visual" aria-label="การทำ query transformation">
+            <div class="query-bubble">“สิทธิ์การลา<br>ในเอกสาร?”</div>
+            <span class="query-arrow">→</span>
+            <div class="query-canonical">หัวข้อชัด<br>คำค้นพร้อม</div>
+          </div>
+          <div class="query-guards"><span>ไม่เติม</span><span>ไม่เปลี่ยนเจตนา</span><span>fallback ปลอดภัย</span></div>
+          <div class="visual-explain"><strong>ระบบทำอะไร</strong><span>ระบบจัดคำถามให้ชัดขึ้นก่อนค้น แต่ไม่เติมข้อมูลและไม่เปลี่ยนเจตนาของผู้ใช้</span></div>
+        </div>
+      </section>
+
+      <section class="slide" id="story-6" data-page="06" data-title="End-to-End Pipeline">
+        <div class="slide__inner visual-shell visual-page">
+          <div>
+            <p class="visual-label">06 / PIPELINE</p>
+            <h2>End-to-End Pipeline</h2>
+            <p class="visual-lede">ทุกชั้นต่อกันจากไฟล์ PDF ไปจนถึงคำตอบ</p>
+          </div>
+          <div class="system-line" aria-label="เส้นทางของระบบตั้งแต่ PDF ถึงคำตอบ">
+            <div class="system-line__node">PDF</div>
+            <div class="system-line__node">Docling</div>
+            <div class="system-line__node">Query<br>Transform</div>
+            <div class="system-line__node">Hybrid<br>Retrieval</div>
+            <div class="system-line__node">คำตอบ<br>+ หน้า</div>
+          </div>
+          <div class="visual-explain"><strong>ภาพรวม</strong><span>ทุกชั้นส่งต่องานกันตั้งแต่ PDF, Docling, Query Transformation และ Retrieval จนได้คำตอบพร้อมหน้าอ้างอิง</span></div>
+        </div>
+      </section>
+
+      <section class="slide" id="story-7" data-page="07" data-title="Quality Gate v1">
+        <div class="slide__inner visual-shell visual-page">
+          <div>
+            <p class="visual-label">07 / QUALITY GATE · P1</p>
+            <h2>Quality Gate v1</h2>
+            <p class="visual-lede">วัดให้ได้ว่าคำตอบถูก มีหลักฐาน และไม่มีข้อมูลรั่ว</p>
+          </div>
+          <div class="gate-path" aria-label="เส้นทางที่ evaluator จะวัด">
+            <div class="gate-path__node">/ask</div>
+            <div class="gate-path__node">ค้น</div>
+            <div class="gate-path__node">สร้างคำตอบ</div>
+            <div class="gate-path__node">ตรวจ</div>
+          </div>
+          <div class="gate-grid" aria-label="สิ่งที่ต้องผ่าน">
+            <div class="gate-grid__item">เอกสารไทยจริง</div>
+            <div class="gate-grid__item">หน้าที่มา</div>
+            <div class="gate-grid__item">ปฏิเสธให้ถูก</div>
+            <div class="gate-grid__item">ไม่มีข้อมูลรั่ว</div>
+          </div>
+          <div class="gate-chips"><span class="gate-chip">Recall@5 ≥ 95%</span><span class="gate-chip">ชื่อ / ตัวเลข ≥ 99%</span><span class="gate-chip">Regression = 100%</span></div>
+          <div class="visual-explain"><strong>ก่อนปล่อยจริง</strong><span>Evaluator จะทดสอบเอกสารไทยและคำถามหลายแบบ เพื่อเช็กคำตอบ ที่มา การปฏิเสธ และไม่มีข้อมูลรั่ว</span></div>
+        </div>
+      </section>
+
+      <section class="slide" id="story-8" data-page="08" data-title="Observability &amp; UX">
+        <div class="slide__inner visual-shell visual-page">
+          <div>
+            <p class="visual-label">08 / OBSERVABILITY · P2</p>
+            <h2>Observability &amp; UX</h2>
+            <p class="visual-lede">เห็นสถานะการทำงานทุกขั้น ไม่ต้องเดาจากคำว่า “กำลังประมวลผล”</p>
+          </div>
+          <div class="progress-board" aria-label="ตัวอย่าง progress รายหน้า">
+            <div class="progress-track">
+              <div class="progress-track__node"><strong>รับงาน</strong><span>queued</span></div>
+              <div class="progress-track__node"><strong>เริ่มอ่าน</strong><span>parse</span></div>
+              <div class="progress-track__node"><strong>OCR 8/19</strong><span>page</span></div>
+              <div class="progress-track__node"><strong>ฝังข้อมูล</strong><span>embed</span></div>
+              <div class="progress-track__node"><strong>พร้อมใช้</strong><span>ready</span></div>
+            </div>
+            <div class="visibility-card"><strong>มองเห็น</strong><span>คิว · เวลา/หน้า · OCR fail · retrieval · finalizer</span></div>
+          </div>
+          <div class="visibility-tags"><span>/live</span><span>/ready</span><span>ETA</span><span>retry</span><span>alert</span></div>
+          <div class="visual-explain"><strong>สิ่งที่ผู้ดูแลเห็น</strong><span>รู้ว่าคิวอยู่ตรงไหน หน้าไหนกำลัง OCR ใช้เวลานานเท่าไร และถ้างานล้มเหลวเพราะอะไร</span></div>
+        </div>
+      </section>
+
+      <section class="slide" id="story-9" data-page="09" data-title="OCR Worker">
+        <div class="slide__inner visual-shell visual-page">
+          <div>
+            <p class="visual-label">09 / WORKER · P3</p>
+            <h2>OCR Worker</h2>
+            <p class="visual-lede">แยกงานหนักออกจาก API เพื่อคุมโหลดและขยายระบบได้</p>
+          </div>
+          <div class="worker-line" aria-label="สถาปัตยกรรม worker ที่วางแผนไว้">
+            <div class="worker-line__node"><span class="art-document" aria-hidden="true"></span><strong>API</strong><span>รับไฟล์</span></div>
+            <span class="worker-line__arrow">→</span>
+            <div class="worker-line__node"><span class="art-queue" aria-hidden="true"></span><strong>Queue</strong><span>lease · retry</span></div>
+            <span class="worker-line__arrow">→</span>
+            <div class="worker-line__node"><span class="art-stack" aria-hidden="true"></span><strong>Worker</strong><span>OCR · chunk · embed</span></div>
+          </div>
+          <div class="worker-benefits"><span>ไม่หยุดเมื่อ API restart</span><span>คุมโหลด</span><span>เพิ่ม worker ได้</span></div>
+          <div class="visual-explain"><strong>ทำไมต้องแยก</strong><span>API รับไฟล์อย่างเดียว ส่วน Queue และ Worker ทำ OCR กับ embedding ต่อ ทำให้ระบบรับงานใหม่ได้ไม่สะดุด</span></div>
+          <p class="closing-line">P1 → P2 → P3<small>วัดให้ผ่าน · มองเห็น · ขยาย</small></p>
+        </div>
+      </section>
+    </div>
+
+    <nav class="presentation-controls" aria-label="ตัวควบคุมสไลด์">
+      <div class="control-group">
+        <button class="control-button" type="button" data-action="previous-slide" aria-label="สไลด์ก่อนหน้า">
+          <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18"><path d="m14.5 5-7 7 7 7" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"></path></svg>
+        </button>
+        <button class="control-button" type="button" data-action="next-slide" aria-label="สไลด์ถัดไป">
+          <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18"><path d="m9.5 5 7 7-7 7" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"></path></svg>
+        </button>
+      </div>
+      <div class="progress-nav" id="progress-nav" aria-label="เลือกสไลด์"></div>
+      <div class="control-group">
+        <span class="slide-counter" id="slide-counter">00 / 09</span>
+        <button class="control-button" type="button" data-action="help" aria-label="เปิดคำแนะนำการใช้งาน">?</button>
+        <button class="control-button" type="button" data-action="fullscreen" aria-label="เปิดหรือปิดโหมดเต็มจอ" aria-pressed="false">
+          <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18"><path d="M8 4H4v4M16 4h4v4M8 20H4v-4M20 16v4h-4" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"></path></svg>
+        </button>
+      </div>
+    </nav>
+
+    <dialog class="presentation-dialog" id="help-dialog" aria-labelledby="help-title">
+      <div class="dialog__header">
+        <h2 id="help-title">วิธีนำเสนอ</h2>
+        <button class="control-button" type="button" data-action="close-dialog" aria-label="ปิดคำแนะนำ">×</button>
+      </div>
+      <div class="dialog__body">
+        <p>ใช้ปุ่มด้านล่างหรือแป้นพิมพ์เพื่อเลื่อนสไลด์</p>
+        <ul class="plain-list">
+          <li><code>←</code> / <code>→</code> หรือ <code>PageUp</code> / <code>PageDown</code> เพื่อเลื่อน</li>
+          <li><code>Home</code> / <code>End</code> เพื่อไปต้นหรือท้ายเด็ค</li>
+          <li><code>F</code> เพื่อเปิดโหมดเต็มจอ และ <code>?</code> เพื่อเปิดคำแนะนำนี้</li>
+        </ul>
+      </div>
+    </dialog>
+  </main>
+  <script src="assets/presentation.js" defer></script>
+</body>
+</html>

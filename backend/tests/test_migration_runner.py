@@ -8,14 +8,23 @@ import pytest
 from scripts import migrate
 
 
-def test_canonical_manifest_and_checksums_verify() -> None:
-    manifest = migrate.load_manifest()
+def test_legacy_manifest_audit_preserves_checksum_anomaly() -> None:
+    manifest = migrate.audit_legacy_manifest()
 
     assert [item.version for item in manifest.migrations] == [
         "20260810_0001",
         "20260811_0002",
     ]
     assert manifest.migrations[0].name == "p3_baseline"
+    assert manifest.migrations[0].integrity_status == "VERIFIED"
+    assert manifest.migrations[1].integrity_status == "HISTORICAL_INTEGRITY_UNRESOLVED"
+    assert manifest.migrations[1].checksum_sha256 == (
+        "b0e04111b3ab3c90dda917a4c39220c74485dc875a2af8c4bf947c57955dd6e6"
+    )
+    assert manifest.migrations[1].actual_checksum_sha256 == (
+        "7abd9ce888e6001287754589f7d778028694de54877d3246814cbadd45fbccb2"
+    )
+    assert manifest.integrity_status == "HISTORICAL_INTEGRITY_UNRESOLVED"
     assert manifest.fingerprint["storage_buckets"] == {
         "documents": False,
         "org_logos": True,
@@ -23,7 +32,7 @@ def test_canonical_manifest_and_checksums_verify() -> None:
 
 
 def test_baseline_excludes_instance_seeds_and_unsafe_legacy_bridges() -> None:
-    migration = migrate.load_manifest().migrations[0]
+    migration = migrate.audit_legacy_manifest().migrations[0]
     names = {source.name for source in migration.sources}
 
     assert "003_user_profiles_rls.sql" not in names
@@ -32,6 +41,20 @@ def test_baseline_excludes_instance_seeds_and_unsafe_legacy_bridges() -> None:
     assert "011_org_members_migration.sql" not in names
     assert "011_multi_tenant_migration.sql" not in names
     assert "20260810_0001_p3_baseline.sql" in names
+
+
+def test_clean_bootstrap_manifest_verifies_as_a_separate_lineage() -> None:
+    manifest = migrate.load_manifest(migrate.DEFAULT_CLEAN_MANIFEST)
+
+    assert manifest.lineage == migrate.CLEAN_BOOTSTRAP_LINEAGE
+    assert manifest.integrity_status == "VERIFIED"
+    assert [item.version for item in manifest.migrations] == ["20260818_0001"]
+    assert manifest.migrations[0].name == "clean_bootstrap_v2"
+    assert manifest.migrations[0].actual_checksum_sha256 == (
+        "577508c5394c563ebaaa8de271963790993009d5538e7f90bb50fc034b9cdf30"
+    )
+    assert "public.document_ingestion_attempts" in manifest.fingerprint["relations"]
+    assert "public.ingestion_runs" not in manifest.fingerprint["relations"]
 
 
 def test_manifest_detects_source_tampering(tmp_path: Path) -> None:

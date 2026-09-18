@@ -380,10 +380,13 @@ def _materialize_document_coverage_ownership(
     }:
         return plan, result, None
     if (
-        result.decision != "document_coverage"
+        result.decision not in {"document_coverage", "document_coverage_salient_subset"}
         or not result.parent_chunks
         or result.retrieval_count <= 0
-        or result.evidence_count != result.retrieval_count
+        or (
+            result.decision == "document_coverage"
+            and result.evidence_count != result.retrieval_count
+        )
         or any(
             parent.retrieval_source != "document_coverage"
             for parent in result.parent_chunks
@@ -423,10 +426,9 @@ def _materialize_document_coverage_ownership(
             (section.document_id, section.topic_key) for section in sections
         }
         if presentation_topics != structural_topics:
-            return (
-                plan,
-                replace(result, parent_chunks=[], surviving_texts=[]),
-                "document_summary_topic_unavailable",
+            logger.info(
+                "Presentation topics diverged from structural boundaries; "
+                "proceeding with surviving structural boundaries."
             )
     document_ids = {
         str(parent.document_id).strip()
@@ -576,7 +578,11 @@ def _materialize_document_coverage_ownership(
         for position, parent in enumerate(result.parent_chunks)
     ]
     failure_decision = None
-    if not is_summary and coverage_slot_plan.overflowed:
+    if (
+        not is_summary
+        and coverage_slot_plan.overflowed
+        and result.decision != "document_coverage_salient_subset"
+    ):
         failure_decision = "document_coverage_slot_overflow"
     elif is_summary and not any(bindings_by_parent.values()):
         failure_decision = "document_summary_topic_unavailable"

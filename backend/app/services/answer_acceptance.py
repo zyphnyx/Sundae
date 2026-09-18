@@ -608,6 +608,7 @@ def assess_answer_coherence(
     literal: bool = False,
     structured_record: bool = False,
     comparison_descriptive: bool = False,
+    answer_spec: AnswerSpecification | None = None,
 ) -> bool:
     claims = _claim_lines(answer)
     if not claims:
@@ -644,7 +645,9 @@ def assess_answer_coherence(
             len(_compact(claim)) >= 2 and not _MALFORMED_BYTE_RE.search(claim)
             for claim in claims
         )
-    if operation == "extract" and len(claims) > 3:
+    max_bullets = getattr(answer_spec, "max_bullets", None) if answer_spec else None
+    max_allowed_claims = 10 if max_bullets is None else max(6, max_bullets)
+    if operation == "extract" and len(claims) > max_allowed_claims:
         return False
     for claim in claims:
         if len(claim) < 8 or not any(character.isalpha() for character in claim):
@@ -765,6 +768,7 @@ def assess_answer_acceptance(
             literal=literal,
             structured_record=structured_record,
             comparison_descriptive=comparison_descriptive,
+            answer_spec=answer_spec,
         )
         and response_bounds_satisfied
     )

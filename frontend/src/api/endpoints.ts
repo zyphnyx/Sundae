@@ -264,7 +264,18 @@ export const chatApi = {
                 }
 
                 if (!response.ok) {
-                    onError(`HTTP ${response.status}`);
+                    let errorMessage = `HTTP ${response.status}`;
+                    try {
+                        const errorBody = await response.json();
+                        if (errorBody?.detail) {
+                            errorMessage = typeof errorBody.detail === "string"
+                                ? `${errorMessage} (${errorBody.detail})`
+                                : `${errorMessage} (${JSON.stringify(errorBody.detail)})`;
+                        }
+                    } catch {
+                        // Fall back to HTTP status if body is not JSON
+                    }
+                    onError(errorMessage);
                     return;
                 }
 
@@ -488,6 +499,20 @@ export const inboxApi = {
     /** Count sessions with human_takeover status (for badge). */
     takeoverCount: (organizationId: string) =>
         apiClient.get<{ count: number }>("/api/inbox/takeover-count", {
+            params: { organization_id: organizationId },
+        }),
+
+    /** Get dashboard summary metrics for an organization. */
+    dashboard: (organizationId: string) =>
+        apiClient.get<{
+            days: { date: string; count: number }[];
+            today_count: number;
+            waiting_count: number;
+            unknown_wait_count: number;
+            oldest_waiting_since: string | null;
+            timezone: string;
+            updated_at: string;
+        }>("/api/inbox/dashboard", {
             params: { organization_id: organizationId },
         }),
 };

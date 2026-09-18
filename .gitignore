@@ -11,6 +11,7 @@ build/
 # ── Virtual Environment ──────────────────────────────────────────
 venv/
 .venv/
+.venv*/
 env/
 
 # ── Environment Variables (SECRETS!) ─────────────────────────────
@@ -48,6 +49,18 @@ backend/artifacts/
 output/
 .deepeval/
 
+# Local evaluation environments and generated run artifacts
+backend/evaluation/.venv*/
+backend/evaluation/answer_acceptance/
+backend/evaluation/baselines/
+backend/evaluation/concise_answers/
+backend/evaluation/e1/runs/
+backend/evaluation/final_freeze/
+backend/evaluation/h2/
+backend/evaluation/heterogeneous_v1_1/live-traces/
+backend/evaluation/qualification/
+backend/evaluation/rag_completion/
+
 # ── Node / Frontend ──────────────────────────────────────────────
 node_modules/
 frontend/dist/
@@ -79,6 +92,14 @@ frontend/test-results/
 # ── Internal Reports (ไม่ push ขึ้น Git) ────────────────────────
 code-reviews/
 docs/internal/
+
+# Generated/duplicate audit reports
+citation-validator-solution-recommendations - Copy.md
+docs/citation-validator-solution-recommendations - Copy.md
+docs/backend-rag-related-test-run-*.html
+docs/backend-rag-test-fix-*.html
+docs/rag-p0-walkthrough-review.html
+/sundae-rag-p0-coding-agent-guideline.html
 
 # ── Project Documents (ตัวอย่างเอกสารโปรเจ็ค) ──────────────────
 ตัวอย่างเอกสารโปรเจ็ค/

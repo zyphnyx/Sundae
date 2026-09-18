@@ -460,7 +460,7 @@ async def _handle_bot_selection(
     session = await _create_line_session(line_user_id, selected_bot_id, organization_id)
 
     if intent == "agent":
-        await _request_human_takeover(session["id"])
+        await _request_human_takeover(session["id"], organization_id)
         greeting = "รับทราบค่ะ กรุณารอสักครู่ เจ้าหน้าที่จะติดต่อกลับโดยเร็วที่สุดค่ะ 🙏"
     else:
         greeting = f"คุณกำลังพูดคุยกับ {bot['name']} พิมพ์คำถามได้เลยค่ะ"
@@ -475,7 +475,7 @@ async def _handle_bot_selection(
 # ── Helper: Human takeover ──────────────────────────────────────
 
 
-async def _request_human_takeover(session_id: str) -> None:
+async def _request_human_takeover(session_id: str, organization_id: str) -> None:
     """Set session status to human_takeover."""
     supabase = get_supabase()
     try:
@@ -483,7 +483,10 @@ async def _request_human_takeover(session_id: str) -> None:
             supabase.table("chat_sessions")
             .update({"status": "human_takeover"})
             .eq("id", session_id)
+            .eq("organization_id", organization_id)
         ).execute()
+        await _save_message(session_id, organization_id, "system", "Staff handoff requested",
+                            {"handoff_requested_by": "line"})
     except Exception as exc:
         logger.warning("[LINE] Failed to set human_takeover for session %s: %s", session_id, exc)
 
@@ -788,14 +791,14 @@ async def line_webhook(
         if user_text.lower() in AGENT_KEYWORDS:
             session = await _get_active_session(line_user_id, org_id)
             if session:
-                await _request_human_takeover(session["id"])
+                await _request_human_takeover(session["id"], org_id)
                 agent_text = "รับทราบค่ะ กรุณารอสักครู่ เจ้าหน้าที่จะติดต่อกลับโดยเร็วที่สุดค่ะ 🙏"
                 background_tasks.add_task(reply_message, reply_token, agent_text, access_token)
                 background_tasks.add_task(_save_message, session["id"], org_id, "assistant", agent_text)
             elif len(bots) == 1:
                 # ไม่มี session, มีบอทเดียว — สร้างใหม่แล้ว takeover ทันที
                 session = await _create_line_session(line_user_id, bots[0]["id"], org_id)
-                await _request_human_takeover(session["id"])
+                await _request_human_takeover(session["id"], org_id)
                 agent_text = "รับทราบค่ะ กรุณารอสักครู่ เจ้าหน้าที่จะติดต่อกลับโดยเร็วที่สุดค่ะ 🙏"
                 background_tasks.add_task(reply_message, reply_token, agent_text, access_token)
                 background_tasks.add_task(_save_message, session["id"], org_id, "assistant", agent_text)

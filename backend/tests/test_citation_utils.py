@@ -191,8 +191,13 @@ def test_structural_summary_finalizer_accepts_grounded_synthesis_only():
         [source],
         query_text="สรุปหมวดที่ 2",
     )
-    assert not validate_structural_summary_grounded_claims(
+    assert validate_structural_summary_grounded_claims(
         paraphrase,
+        [source],
+        query_text="สรุปหมวดที่ 2",
+    )
+    assert not validate_structural_summary_grounded_claims(
+        unsupported,
         [source],
         query_text="สรุปหมวดที่ 2",
     )
@@ -582,6 +587,9 @@ def test_fact_model_output_over_limit_fails_closed_without_replacement():
         "Remote work requires manager approval.",
         "Remote work equipment remains company property.",
         "Remote work hours must be recorded every day.",
+        "Remote work must use company VPN.",
+        "Remote work requires reliable internet connection.",
+        "Remote work overtime requires prior written manager approval.",
     ]
     over_limit = "\n".join(
         f"- {source} [{index}]"
@@ -885,3 +893,81 @@ def test_entity_units_prefer_semantically_bounded_source_spans_over_line_windows
     assert units[0].endswith("บริษัท กสท โทรคมนาคม จำกัด (มหาชน)")
     assert units[1].endswith("(ดศ.)")
     assert units[2].endswith("ทุกประเภท")
+
+
+def test_phase1_natural_thai_synthesis_and_latin_tokens_accepted():
+    source = "นักศึกษาต้องมีเกรดเฉลี่ยไม่ต่ำกว่า 2.00 จึงจะมีสิทธิ์ยื่นขอสำเร็จการศึกษา"
+    # Natural Thai synthesis with conversational connector and polite particle
+    natural_claim = "สำหรับเกณฑ์ผลการเรียน นักศึกษาจะต้องรักษาระดับเกรดเฉลี่ยสะสมไม่ต่ำกว่า 2.00 นะคะ"
+    assert validate_synthesized_claim_support(natural_claim, [source])
+
+    # Latin borrowing in claim that was not in source (e.g. GPA)
+    latin_claim = "นักศึกษาต้องมี GPA เกรดเฉลี่ยไม่ต่ำกว่า 2.00"
+    assert validate_synthesized_claim_support(latin_claim, [source])
+
+
+def test_phase1_hallucinated_numbers_and_identifiers_strictly_rejected():
+    source = "นักศึกษาต้องลงทะเบียนวิชา CS101 และตอบรับสิทธิ์ภายใน 14 วัน"
+
+    # Exact factual match passes
+    valid_claim = "ต้องลงทะเบียนวิชา CS101 และตอบรับภายใน 14 วัน"
+    assert validate_synthesized_claim_support(valid_claim, [source])
+
+    # Hallucinated number (30 days instead of 14 days) MUST FAIL
+    hallucinated_number = "ต้องลงทะเบียนวิชา CS101 และตอบรับภายใน 30 วัน"
+    assert not validate_synthesized_claim_support(hallucinated_number, [source])
+
+    # Hallucinated course identifier (CS999 instead of CS101) MUST FAIL
+    hallucinated_id = "ต้องลงทะเบียนวิชา CS999 และตอบรับภายใน 14 วัน"
+    assert not validate_synthesized_claim_support(hallucinated_id, [source])
+
+
+def test_phase1_structural_summary_accepts_faithful_paraphrase():
+    source = (
+        "หมวดที่ 6 คณะกรรมการ\n"
+        "ข้อ 23. ให้บริษัทมีคณะกรรมการไม่น้อยกว่า 5 คน\n"
+        "ข้อ 24. กรรมการต้องเป็นผู้มีคุณสมบัติตามที่กฎหมายกำหนด"
+    )
+    faithful_summary = (
+        "สรุปสาระสำคัญ:\n"
+        "- หมวดที่ 6 กำหนดให้คณะกรรมการของบริษัทต้องมีจำนวนอย่างน้อย 5 คน [1]\n"
+        "- คณะกรรมการจะต้องมีคุณสมบัติครบถ้วนตามกฎหมาย [1]"
+    )
+    assert validate_structural_summary_grounded_claims(
+        faithful_summary,
+        [source],
+        query_text="สรุปหมวดที่ 6",
+    )
+
+    hallucinated_summary = (
+        "สรุปสาระสำคัญ:\n"
+        "- หมวดที่ 6 กำหนดให้คณะกรรมการของบริษัทต้องมีจำนวนอย่างน้อย 10 คน [1]"
+    )
+    assert not validate_structural_summary_grounded_claims(
+        hallucinated_summary,
+        [source],
+        query_text="สรุปหมวดที่ 6",
+    )
+
+
+def test_phase1_inverted_prohibition_strictly_rejected():
+    source = "ห้ามส่งเสียงดังในห้องอ่านหนังสือ"
+
+    # Inverted claim converting prohibition to capability/permission MUST FAIL 100%
+    inverted_claim = "สามารถส่งเสียงดังได้"
+    assert not validate_synthesized_claim_support(inverted_claim, [source])
+
+    # Preserved prohibition with polite particle MUST PASS
+    preserved_claim = "ห้ามส่งเสียงดังในห้องอ่านหนังสือนะคะ"
+    assert validate_synthesized_claim_support(preserved_claim, [source])
+
+    # Unsupported negation introduced where source had none MUST FAIL 100%
+    positive_source = "พนักงานทุกคนต้องเข้าปฏิบัติงานตรงเวลา"
+    unsupported_negation = "พนักงานไม่ต้องเข้าปฏิบัติงานตรงเวลา"
+    assert not validate_synthesized_claim_support(unsupported_negation, [positive_source])
+
+    # Formal Thai regulatory prohibition (มิให้) inverted to permission MUST FAIL 100%
+    formal_source = "มิให้เปิดเผยข้อมูลความลับแก่บุคคลภายนอก"
+    formal_inverted = "สามารถเปิดเผยข้อมูลความลับแก่บุคคลภายนอกได้"
+    assert not validate_synthesized_claim_support(formal_inverted, [formal_source])
+

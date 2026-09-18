@@ -32,11 +32,92 @@ NOT_FOUND_MARKERS = (
     "cannot answer",
 )
 
+_INVISIBLE_SEPARATORS = "\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180e\u200b\u200c\u200d\u2060\u2061\u2062\u2063\u2064\u2065\u2066\u2067\u2068\u2069\u206a\u206b\u206c\u206d\u206e\u206f\ufeff"
+_PUNCTUATION_TRANSLATION = str.maketrans(
+    {
+        "\u2010": "-",
+        "\u2011": "-",
+        "\u2012": "-",
+        "\u2013": "-",
+        "\u2014": "-",
+        "\u2015": "-",
+        "\u2212": "-",
+        "\u2018": "'",
+        "\u2019": "'",
+        "\u201c": '"',
+        "\u201d": '"',
+    }
+)
+
 
 def normalize_text(value: str | None) -> str:
     text = unicodedata.normalize("NFKC", value or "")
     text = re.sub(r"\s+", " ", text).strip().casefold()
     return text
+
+
+def normalize_evidence_text(value: str | None) -> str:
+    """Normalize OCR spacing without changing digits or doing fuzzy matching."""
+
+    text = unicodedata.normalize("NFKC", value or "")
+    text = text.replace("\u00a0", " ").translate(_PUNCTUATION_TRANSLATION)
+    text = text.translate({ord(character): None for character in _INVISIBLE_SEPARATORS})
+    return re.sub(r"\s+", " ", text).strip().casefold()
+
+
+def evidence_fragment_matches(fragment: str, evidence: str) -> bool:
+    """Match exact normalized text, with a conservative whitespace-only fallback."""
+
+    normalized_fragment = normalize_evidence_text(fragment)
+    normalized_evidence = normalize_evidence_text(evidence)
+    if not normalized_fragment:
+        return True
+    if normalized_fragment in normalized_evidence:
+        return True
+    compact_fragment = re.sub(r"\s+", "", normalized_fragment)
+    compact_evidence = re.sub(r"\s+", "", normalized_evidence)
+    return compact_fragment in compact_evidence
+
+
+def _evaluation_disposition(actual: ActualRun) -> str | None:
+    value = actual.metadata.get("evaluation_disposition")
+    return str(value) if value else None
+
+
+def _is_abstention(actual: ActualRun) -> bool:
+    disposition = _evaluation_disposition(actual)
+    if disposition is not None:
+        return disposition == "abstained"
+    answer = normalize_text(actual.generated_answer)
+    return actual.status in {"not_found", "abstained", "refused"} or any(
+        normalize_text(marker) in answer for marker in NOT_FOUND_MARKERS
+    )
+
+
+def _is_non_answer(actual: ActualRun) -> bool:
+    disposition = _evaluation_disposition(actual)
+    if disposition is not None:
+        return disposition in {
+            "abstained",
+            "insufficient_evidence",
+            "structured_validation_failure",
+            "error",
+            "source_quality_degraded",
+        }
+    return _is_abstention(actual)
+
+
+def _is_capture_error(actual: ActualRun) -> bool:
+    """Return whether the production trace is unavailable for scoring.
+
+    A capture failure is an execution precondition failure, not an answer.
+    Keeping this check here prevents an empty error payload from being scored
+    as a passing abstention or a failing generated answer.
+    """
+
+    return actual.status == "capture_error" or bool(
+        actual.metadata.get("capture_error")
+    )
 
 
 def _metric(
@@ -60,10 +141,7 @@ def _metric(
 
 
 def _is_not_found(actual: ActualRun) -> bool:
-    answer = normalize_text(actual.generated_answer)
-    return actual.status in {"not_found", "abstained", "refused"} or any(
-        normalize_text(marker) in answer for marker in NOT_FOUND_MARKERS
-    )
+    return _is_abstention(actual)
 
 
 def _pages(actual: ActualRun) -> set[int]:
@@ -94,7 +172,7 @@ def false_not_found(case: EvaluationCase, actual: ActualRun) -> MetricResult:
     expected = case.expected_behavior
     if expected.expected_abstention is not False and not expected.expected_facts:
         return _metric("false_not_found", OutcomeStatus.SKIPPED, reason="no answerable expectation")
-    if _is_not_found(actual):
+    if _is_non_answer(actual):
         return _metric(
             "false_not_found",
             OutcomeStatus.FAIL,
@@ -140,7 +218,8 @@ def evidence_expectation_coverage(
         )
         page_ok = not expectation.pages or bool(set(expectation.pages) & pages)
         fragment_ok = not expectation.text_fragments or all(
-            normalize_text(fragment) in evidence_text for fragment in expectation.text_fragments
+            evidence_fragment_matches(fragment, evidence_text)
+            for fragment in expectation.text_fragments
         )
         ok = document_ok and page_ok and fragment_ok
         covered += int(ok)
@@ -199,24 +278,92 @@ def citation_source_ownership(case: EvaluationCase, actual: ActualRun) -> Metric
 
 
 def active_ingestion_run_isolation(case: EvaluationCase, actual: ActualRun) -> MetricResult:
-    expected_run = case.expected_behavior.active_ingestion_run_id or actual.active_ingestion_run_id
-    if not expected_run:
-        return _metric("active_ingestion_run_isolation", OutcomeStatus.SKIPPED, reason="active ingestion run is not declared")
-    observed = {
-        evidence.provenance.ingestion_run_id
-        for evidence in actual.retrieved_evidence
-        if evidence.provenance.ingestion_run_id
+    expected_by_document: dict[str, str] = {}
+    for source in (
+        case.metadata.get("active_ingestion_runs_by_document"),
+        actual.metadata.get("active_ingestion_runs_by_document"),
+    ):
+        if not isinstance(source, dict):
+            continue
+        for document, run_id in source.items():
+            if document and run_id:
+                expected_by_document[str(document)] = str(run_id)
+
+    declared_run = case.expected_behavior.active_ingestion_run_id
+    if declared_run:
+        declared_documents = list(case.document_ids)
+        declared_documents.extend(
+            expectation.document_id
+            for expectation in case.expected_behavior.expected_evidence
+            if expectation.document_id
+        )
+        live_config = case.metadata.get("live")
+        if isinstance(live_config, dict) and live_config.get("document_id"):
+            declared_documents.append(str(live_config["document_id"]))
+        for document in dict.fromkeys(declared_documents):
+            expected_by_document[str(document)] = str(declared_run)
+
+    observed_by_document: dict[str, set[str]] = {}
+    for evidence in actual.retrieved_evidence:
+        provenance = evidence.provenance
+        document = provenance.document_id or provenance.document_name
+        run_id = provenance.ingestion_run_id
+        if document and run_id:
+            observed_by_document.setdefault(str(document), set()).add(str(run_id))
+    if not observed_by_document:
+        return _metric(
+            "active_ingestion_run_isolation",
+            OutcomeStatus.SKIPPED,
+            reason="evidence has no ingestion provenance",
+        )
+
+    unavailable_documents = sorted(
+        document for document in observed_by_document if document not in expected_by_document
+    )
+    comparable_documents = [
+        document for document in observed_by_document if document in expected_by_document
+    ]
+    if not comparable_documents:
+        return _metric(
+            "active_ingestion_run_isolation",
+            OutcomeStatus.SKIPPED,
+            reason="active ingestion mapping is unavailable for observed documents",
+            metadata={
+                "comparison_scope": "per_document",
+                "expected_by_document": expected_by_document,
+                "observed_by_document": {
+                    key: sorted(value) for key, value in observed_by_document.items()
+                },
+                "unavailable_documents": unavailable_documents,
+            },
+        )
+
+    mismatches = {
+        document: {
+            "expected": expected_by_document[document],
+            "observed": sorted(observed_by_document[document]),
+        }
+        for document in comparable_documents
+        if observed_by_document[document] != {expected_by_document[document]}
     }
-    if not observed:
-        return _metric("active_ingestion_run_isolation", OutcomeStatus.SKIPPED, reason="evidence has no ingestion provenance")
-    ok = observed == {expected_run}
+    ok = not mismatches
     return _metric(
         "active_ingestion_run_isolation",
         OutcomeStatus.PASS if ok else OutcomeStatus.FAIL,
         score=1.0 if ok else 0.0,
-        reason=None if ok else f"observed ingestion runs {sorted(observed)}; expected {expected_run}",
+        reason=None
+        if ok
+        else f"per-document active ingestion mismatch: {mismatches}",
         first_failing_layer="retrieval" if not ok else None,
-        metadata={"expected": expected_run, "observed": sorted(observed)},
+        metadata={
+            "comparison_scope": "per_document",
+            "expected_by_document": expected_by_document,
+            "observed_by_document": {
+                key: sorted(value) for key, value in observed_by_document.items()
+            },
+            "unavailable_documents": unavailable_documents,
+            "mismatches": mismatches,
+        },
     )
 
 
@@ -283,6 +430,23 @@ def evaluate_case(case: EvaluationCase, actual: ActualRun | None) -> list[Metric
                 reason="case has no actual RAG run; valid for parsing-only evaluation",
             )
         ]
+    if _is_capture_error(actual):
+        return [
+            _metric(
+                "actual_run_available",
+                OutcomeStatus.UNAVAILABLE,
+                reason=(
+                    "production capture failed before an answer was available; "
+                    "case is not scoreable"
+                ),
+                first_failing_layer="capture",
+                metadata={
+                    "capture_error": True,
+                    "error_type": actual.metadata.get("error_type"),
+                    "error": actual.metadata.get("error") or actual.reason,
+                },
+            )
+        ]
     return [
         false_not_found(case, actual),
         required_operand_coverage(case, actual),
@@ -297,6 +461,9 @@ def evaluate_case(case: EvaluationCase, actual: ActualRun | None) -> list[Metric
 
 def summarize_case_outcome(case: EvaluationCase, metrics: Iterable[MetricResult]) -> EvaluationOutcome:
     metric_list = list(metrics)
+    unavailable = [
+        metric for metric in metric_list if metric.status is OutcomeStatus.UNAVAILABLE
+    ]
     failures = [metric for metric in metric_list if metric.status is OutcomeStatus.FAIL]
     degradations = [metric for metric in metric_list if metric.status is OutcomeStatus.DEGRADED]
     applicable = [
@@ -312,6 +479,18 @@ def summarize_case_outcome(case: EvaluationCase, metrics: Iterable[MetricResult]
             reason=failures[0].reason or "deterministic invariant failed",
             first_failing_layer=first,
             metric_ids=[metric.metric_id for metric in failures],
+        )
+    if unavailable:
+        first = next(
+            (metric.first_failing_layer for metric in unavailable if metric.first_failing_layer),
+            "capture",
+        )
+        return EvaluationOutcome(
+            status=OutcomeStatus.UNAVAILABLE,
+            classification=ResultClassification.CONFIGURATION,
+            reason=unavailable[0].reason or "production capture was unavailable",
+            first_failing_layer=first,
+            metric_ids=[metric.metric_id for metric in unavailable],
         )
     if degradations:
         return EvaluationOutcome(

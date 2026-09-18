@@ -1,0 +1,318 @@
+/* Hallmark · macrostructure: Safety Ledger · tone: clear, deliberate, non-alarming · anchor hue: SUNDAE red
+ * audience: organisation administrators and staff reviewers · use: understand deletion scope and choose the correct irreversible action
+ * theme: SUNDAE Quiet · enrichment: none · app-shell: existing DashboardLayout · pre-emit critique: P5 H5 E5 S5 R5 V5
+ * contrast: pass (46–50) · responsive: pass (320/375/414/768)
+ */
+@import "../../tokens.css";
+
+html,
+body {
+    overflow-x: clip;
+}
+
+.danger-page {
+    width: min(100%, 72rem);
+    min-width: 0;
+    margin-inline: auto;
+    padding: var(--space-sm) var(--space-xl) var(--space-3xl);
+    color: var(--color-ink);
+    font-family: var(--font-body);
+}
+
+.danger-page *,
+.danger-page *::before,
+.danger-page *::after {
+    box-sizing: border-box;
+}
+
+.danger-page h1,
+.danger-page h2,
+.danger-page p {
+    min-width: 0;
+    margin: 0;
+}
+
+.danger-page h1,
+.danger-page h2 {
+    overflow-wrap: anywhere;
+    font-family: var(--font-display);
+}
+
+.danger-page button {
+    font: inherit;
+}
+
+.danger-page__header {
+    display: flex;
+    align-items: end;
+    justify-content: space-between;
+    gap: var(--space-lg);
+    min-width: 0;
+    margin-block-end: var(--space-xl);
+    padding-block-end: var(--space-lg);
+    border-block-end: 1px solid var(--color-rule-strong);
+}
+
+.danger-page__header > div {
+    min-width: 0;
+}
+
+.danger-page__header h1 {
+    color: var(--color-ink);
+    font-size: clamp(var(--text-xl), 3vw, var(--text-2xl));
+    font-weight: 700;
+    letter-spacing: -0.045em;
+    line-height: 1.05;
+}
+
+.danger-page__header p {
+    margin-block-start: var(--space-xs);
+    color: var(--color-muted);
+    font-size: var(--text-base);
+    line-height: 1.5;
+}
+
+.danger-page__rule {
+    width: 0.55rem;
+    height: 0.55rem;
+    flex: 0 0 auto;
+    margin-block-end: var(--space-2xs);
+    border-radius: var(--radius-pill);
+    background: var(--color-danger);
+}
+
+.danger-page__loading {
+    min-height: 18rem;
+    color: var(--color-muted);
+}
+
+.danger-page--empty {
+    display: grid;
+    min-height: 18rem;
+    place-items: center;
+}
+
+.danger-card {
+    overflow: hidden;
+    margin-block-end: var(--space-xl);
+    border: 1px solid var(--color-rule);
+    border-radius: var(--radius-panel);
+    background: var(--color-surface);
+    box-shadow: var(--shadow-whisper);
+}
+
+.danger-card__header {
+    display: flex;
+    align-items: flex-start;
+    gap: var(--space-md);
+    min-width: 0;
+    padding: var(--space-xl);
+}
+
+.danger-card__header > div {
+    min-width: 0;
+}
+
+.danger-card__header h2 {
+    color: var(--color-ink);
+    font-size: var(--text-md);
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    line-height: 1.3;
+}
+
+.danger-card__header p {
+    max-width: 70ch;
+    margin-block-start: var(--space-xs);
+    color: var(--color-muted);
+    font-size: var(--text-base);
+    line-height: 1.6;
+}
+
+.danger-card__icon {
+    display: grid;
+    width: 3rem;
+    height: 3rem;
+    flex: 0 0 3rem;
+    place-items: center;
+    border: 1px solid color-mix(in oklch, var(--color-danger) 32%, var(--color-rule));
+    border-radius: var(--radius-control);
+    background: var(--color-danger-soft);
+    color: var(--color-danger);
+}
+
+.danger-card__icon--quiet {
+    border-color: var(--color-rule);
+    background: var(--color-paper-2);
+    color: var(--color-muted);
+}
+
+.danger-card__icon svg {
+    width: 1.5rem;
+    height: 1.5rem;
+}
+
+.danger-card--notice {
+    border-color: var(--color-rule);
+}
+
+.danger-card--notice .danger-card__header {
+    align-items: center;
+}
+
+.danger-card--destructive {
+    border-color: color-mix(in oklch, var(--color-danger) 36%, var(--color-rule));
+}
+
+.danger-card--destructive .danger-card__header {
+    border-block-end: 1px solid color-mix(in oklch, var(--color-danger) 24%, var(--color-rule));
+    background: var(--color-danger-soft);
+}
+
+.danger-card--destructive .danger-card__header h2 {
+    color: var(--color-danger);
+}
+
+.danger-card__body {
+    display: flex;
+    align-items: center;
+    min-height: 5.5rem;
+    padding: var(--space-lg) var(--space-xl);
+    background: var(--color-surface);
+}
+
+.danger-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-sm);
+    width: 100%;
+}
+
+.danger-button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 2.875rem;
+    border: 1px solid transparent;
+    border-radius: var(--radius-control) !important;
+    font-size: var(--text-sm) !important;
+    font-weight: 700 !important;
+    line-height: 1;
+    cursor: pointer;
+    transition: background-color var(--dur-micro) var(--ease-out), border-color var(--dur-micro) var(--ease-out), color var(--dur-micro) var(--ease-out), transform var(--dur-micro) var(--ease-out);
+}
+
+.danger-button--request {
+    border-color: color-mix(in oklch, var(--color-danger) 28%, var(--color-rule));
+    background: var(--color-danger-soft) !important;
+    color: var(--color-danger) !important;
+}
+
+.danger-button--request:hover {
+    border-color: var(--color-danger);
+    background: color-mix(in oklch, var(--color-danger-soft) 76%, var(--color-danger)) !important;
+}
+
+.danger-button--confirm {
+    border-color: var(--color-danger);
+    background: var(--color-danger) !important;
+    color: var(--color-ink-inverse) !important;
+}
+
+.danger-button--confirm:hover {
+    border-color: var(--color-ink);
+    background: var(--color-ink) !important;
+}
+
+.danger-button--cancel {
+    border-color: var(--color-rule-strong);
+    background: var(--color-paper-2) !important;
+    color: var(--color-ink-2) !important;
+}
+
+.danger-button--cancel:hover {
+    border-color: var(--color-ink-2);
+    background: var(--color-rule) !important;
+}
+
+.danger-button:focus-visible {
+    outline: 2px solid var(--color-focus);
+    outline-offset: 3px;
+}
+
+.danger-button:active {
+    transform: translateY(1px);
+}
+
+.danger-button:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+}
+
+.danger-helper {
+    color: var(--color-muted);
+    font-size: var(--text-sm);
+    line-height: 1.5;
+}
+
+@media (max-width: 59.99rem) {
+    .danger-page {
+        padding-inline: var(--space-lg);
+    }
+}
+
+@media (max-width: 39.99rem) {
+    .danger-page {
+        padding: var(--space-xs) var(--space-sm) var(--space-2xl);
+    }
+
+    .danger-page__header {
+        align-items: flex-start;
+        margin-block-end: var(--space-lg);
+        padding-block-end: var(--space-md);
+    }
+
+    .danger-page__rule {
+        margin-block-start: var(--space-xs);
+    }
+
+    .danger-card__header,
+    .danger-card__body {
+        padding-inline: var(--space-md);
+    }
+
+    .danger-card__header {
+        gap: var(--space-sm);
+        padding-block: var(--space-lg);
+    }
+
+    .danger-card__body {
+        padding-block: var(--space-md);
+    }
+
+    .danger-card__icon {
+        width: 2.75rem;
+        height: 2.75rem;
+        flex-basis: 2.75rem;
+    }
+
+    .danger-actions {
+        align-items: stretch;
+        flex-direction: column;
+    }
+
+    .danger-button {
+        width: 100%;
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .danger-page *,
+    .danger-page *::before,
+    .danger-page *::after {
+        transition-duration: 150ms !important;
+        animation-duration: 150ms !important;
+        animation-iteration-count: 1 !important;
+    }
+}

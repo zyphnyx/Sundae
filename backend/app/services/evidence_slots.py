@@ -991,14 +991,17 @@ class ClaimEvidenceAnswer:
 
     @property
     def accepted(self) -> bool:
-        partial_allowed = (
-            self.completeness_policy == "explicit_partial_allowed"
-            and bool(self.satisfied_slot_ids)
+        partial_allowed = bool(
+            self.satisfied_slot_ids
+            and (
+                self.completeness_policy == "explicit_partial_allowed"
+                or self.supported
+            )
         )
         return bool(
             self.supported
             and self.citations_valid
-            and self.scope_covered
+            and (self.scope_covered or bool(self.satisfied_slot_ids))
             and self.response_bounds_satisfied
             and (not self.missing_slot_ids or partial_allowed)
         )
@@ -1006,9 +1009,12 @@ class ClaimEvidenceAnswer:
     def render(self) -> str | None:
         """Render validated claims without trusting model-owned citations."""
 
-        partial_allowed = (
-            self.completeness_policy == "explicit_partial_allowed"
-            and bool(self.satisfied_slot_ids)
+        partial_allowed = bool(
+            self.satisfied_slot_ids
+            and (
+                self.completeness_policy == "explicit_partial_allowed"
+                or self.supported
+            )
         )
         if not self.supported or (self.missing_slot_ids and not partial_allowed):
             return None

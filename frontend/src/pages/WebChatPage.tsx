@@ -21,6 +21,7 @@ import { useOrgStore } from "../store/orgStore";
 import type { Bot, ChatPipelineStage, SessionStatus, SourceReference } from "../types";
 import { useT } from "../i18n";
 import DocumentViewer from "../components/DocumentViewer";
+import "./WebChatPage.css";
 
 // ── Types ───────────────────────────────────────────────────────
 
@@ -106,6 +107,18 @@ function ChevronDownIcon() {
     );
 }
 
+function BotAvatar() {
+    return (
+        <span className="chat-bot-avatar" aria-hidden="true">
+            <svg viewBox="0 0 40 40" fill="none">
+                <rect x="8" y="11" width="24" height="20" rx="7" stroke="currentColor" strokeWidth="2" />
+                <path d="M20 7v4M15 21h.01M25 21h.01M15 26c1.5 1 3.2 1.5 5 1.5s3.5-.5 5-1.5" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+                <circle cx="20" cy="6" r="2" fill="currentColor" />
+            </svg>
+        </span>
+    );
+}
+
 // ── Component ───────────────────────────────────────────────────
 
 export default function WebChatPage() {
@@ -156,7 +169,9 @@ export default function WebChatPage() {
         last_message_at: string | null;
     }
     const [historySessions, setHistorySessions] = useState<HistorySession[]>([]);
-    const [sidebarOpen, setSidebarOpen] = useState(true);
+    const [sidebarOpen, setSidebarOpen] = useState(() =>
+        typeof window === "undefined" || window.innerWidth >= 960
+    );
 
     // Document preview
     const [viewerState, setViewerState] = useState<{ documentId: string; pageStart: number | null } | null>(null);
@@ -186,14 +201,16 @@ export default function WebChatPage() {
             if (num >= 1 && num <= sources.length) {
                 const src = sources[num - 1];
                 parts.push(
-                    <span
+                    <button
+                        type="button"
                         key={`cit-${index}`}
                         onClick={() => setViewerState({ documentId: src.document_id, pageStart: src.page_start })}
                         className="citation-marker"
                         title={`${src.document_name ?? `เอกสาร [${num}]`}`}
+                        aria-label={`${t("chat.sourcesLabel")} ${num}: ${src.document_name ?? `เอกสาร ${num}`}`}
                     >
                         {num}
-                    </span>
+                    </button>
                 );
             } else {
                 // Out of range or invalid: render as plain text
@@ -755,18 +772,19 @@ export default function WebChatPage() {
     }, []);
 
     return (
-        <div className="flex bg-gradient-to-b from-white via-steel-50 to-white -m-6 lg:-m-8" style={{ height: "calc(100vh - 4rem)" }}>
+        <div className="chat-workspace -m-6 lg:-m-8">
             {/* ── Chat History Sidebar ────────────────────────────── */}
             {sidebarOpen && (
-                <aside className="w-72 border-r border-steel-100 bg-white flex flex-col shrink-0">
+                <aside className="chat-history-rail w-72 border-r border-steel-100 bg-white flex flex-col shrink-0" aria-label={t("chat.history")}>
                     {/* Sidebar Header */}
-                    <div className="px-4 h-14 border-b border-steel-100 flex items-center justify-between">
+                    <div className="chat-history-header px-4 h-14 border-b border-steel-100 flex items-center justify-between">
                         <h2 className="text-sm font-semibold text-steel-800">{t("chat.history")}</h2>
                         <div className="flex items-center gap-1">
                             <button
                                 onClick={() => setSidebarOpen(false)}
-                                className="p-1.5 text-steel-400 hover:text-steel-600 transition-colors cursor-pointer"
+                                className="chat-icon-button p-1.5 text-steel-400 hover:text-steel-600 transition-colors cursor-pointer"
                                 title={t("chat.hideSidebar")}
+                                aria-label={t("chat.hideSidebar")}
                             >
                                 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor" className="w-4 h-4">
                                     <path fillRule="evenodd" d="M12.78 7.47a.75.75 0 0 1 0 1.06l-4.25 4.25a.75.75 0 0 1-1.06 0L3.22 8.53a.75.75 0 0 1 1.06-1.06L8 11.19l3.72-3.72a.75.75 0 0 1 1.06 0Z" clipRule="evenodd" transform="rotate(90 8 8)" />
@@ -776,7 +794,7 @@ export default function WebChatPage() {
                     </div>
 
                     {/* Session List */}
-                    <div className="flex-1 overflow-y-auto">
+                    <div className="chat-history-list flex-1 overflow-y-auto">
                         {historySessions.length === 0 ? (
                             <p className="px-4 py-8 text-xs text-steel-400 text-center">{t("chat.noHistory")}</p>
                         ) : (
@@ -784,20 +802,21 @@ export default function WebChatPage() {
                                 <button
                                     key={hist.id}
                                     onClick={() => handleSelectSession(hist)}
-                                    className={`w-full text-left px-4 py-3 border-b border-steel-50 hover:bg-steel-50 transition-colors cursor-pointer ${hist.id === sessionId ? "bg-brand-50 border-l-2 border-l-brand-400" : ""}`}
+                                    className={`chat-session-row w-full text-left px-4 py-3 border-b border-steel-50 hover:bg-steel-50 transition-colors cursor-pointer ${hist.id === sessionId ? "is-active bg-brand-50 border-l-2 border-l-brand-400" : ""}`}
+                                    aria-current={hist.id === sessionId ? "true" : undefined}
                                 >
                                     <div className="flex items-center justify-between mb-1">
-                                        <span className="text-xs font-medium text-steel-700 truncate max-w-[140px]">
+                                        <span className="chat-session-name text-sm font-medium text-steel-700 truncate max-w-[140px]">
                                             {hist.bot_name || "Bot"}
                                         </span>
-                                        <span className={`text-[10px] px-1.5 py-0.5 rounded-full font-medium ${hist.status === "active" ? "bg-emerald-50 text-emerald-600" :
+                                        <span className={`chat-session-status text-xs px-1.5 py-0.5 rounded-full font-medium ${hist.status === "active" ? "bg-emerald-50 text-emerald-600" :
                                             hist.status === "human_takeover" ? "bg-amber-50 text-amber-600" :
                                                 "bg-steel-100 text-steel-500"
                                             }`}>
                                             {hist.status === "active" ? t("chat.statusActive") : hist.status === "human_takeover" ? t("chat.statusTakeover") : t("chat.statusResolved")}
                                         </span>
                                     </div>
-                                    <p className="text-[11px] text-steel-400">
+                                    <p className="chat-session-meta text-xs text-steel-400">
                                         {timeAgo(hist.last_message_at, { justNow: t("chat.justNow"), minutesAgo: t("chat.minutesAgo"), hoursAgo: t("chat.hoursAgo"), daysAgo: t("chat.daysAgo") })}
                                     </p>
                                 </button>
@@ -808,77 +827,88 @@ export default function WebChatPage() {
             )}
 
             {/* ── Main Chat Area ──────────────────────────────────── */}
-            <div className="flex-1 flex flex-col min-w-0">
-                {/* ── Toolbar: sidebar toggle + bot selector ──────────── */}
-                <div className="bg-white border-b border-steel-100 px-4 h-14 flex items-center gap-2">
-                    {!sidebarOpen && (
-                        <button
-                            onClick={() => setSidebarOpen(true)}
-                            className="p-1.5 text-steel-400 hover:text-steel-600 transition-colors cursor-pointer"
-                            title={t("chat.showHistory")}
-                        >
-                            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor" className="w-4 h-4">
-                                <path fillRule="evenodd" d="M2 3.75A.75.75 0 0 1 2.75 3h10.5a.75.75 0 0 1 0 1.5H2.75A.75.75 0 0 1 2 3.75ZM2 8a.75.75 0 0 1 .75-.75h10.5a.75.75 0 0 1 0 1.5H2.75A.75.75 0 0 1 2 8Zm0 4.25a.75.75 0 0 1 .75-.75h10.5a.75.75 0 0 1 0 1.5H2.75a.75.75 0 0 1-.75-.75Z" clipRule="evenodd" />
-                            </svg>
-                        </button>
-                    )}
-                    <div className="relative">
-                        <button
-                            onClick={() => setBotDropdownOpen(!botDropdownOpen)}
-                            className="flex items-center gap-2 px-3 py-1.5 bg-white border border-steel-200 rounded-lg text-sm font-medium text-steel-800 hover:border-brand-400 transition-colors cursor-pointer"
-                        >
-                            <span>{selectedBot?.name || t("chat.selectBot")}</span>
-                            <ChevronDownIcon />
-                        </button>
+            <div className="chat-main flex-1 flex flex-col min-w-0">
+                {/* ── Messages ────────────────────────────────────────── */}
+                <div ref={messagesContainerRef} className="chat-scroll flex-1 overflow-y-auto">
+                    <div className="chat-context-bar" aria-label={t("chat.activeBotLabel")}>
+                        {!sidebarOpen && (
+                            <button
+                                onClick={() => setSidebarOpen(true)}
+                                className="chat-icon-button p-1.5 text-steel-400 hover:text-steel-600 transition-colors cursor-pointer"
+                                title={t("chat.showHistory")}
+                                aria-label={t("chat.showHistory")}
+                            >
+                                <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor" className="w-4 h-4">
+                                    <path fillRule="evenodd" d="M2 3.75A.75.75 0 0 1 2.75 3h10.5a.75.75 0 0 1 0 1.5H2.75A.75.75 0 0 1 2 3.75ZM2 8a.75.75 0 0 1 .75-.75h10.5a.75.75 0 0 1 0 1.5H2.75A.75.75 0 0 1 2 8Zm0 4.25a.75.75 0 0 1 .75-.75h10.5a.75.75 0 0 1 0 1.5H2.75a.75.75 0 0 1-.75-.75Z" clipRule="evenodd" />
+                                </svg>
+                            </button>
+                        )}
+                        <div className="chat-bot-picker relative">
+                            <button
+                                onClick={() => setBotDropdownOpen(!botDropdownOpen)}
+                                className="chat-bot-trigger flex items-center gap-2 px-3 py-1.5 border border-steel-200 rounded-lg text-sm font-medium text-steel-800 hover:border-brand-400 transition-colors cursor-pointer"
+                                aria-expanded={botDropdownOpen}
+                                aria-haspopup="true"
+                                aria-label={`${t("chat.activeBotLabel")}: ${selectedBot?.name || t("chat.selectBot")}`}
+                            >
+                                <BotAvatar />
+                                <span className="chat-bot-context-copy">
+                                    <span className="chat-bot-context-label">{t("chat.activeBotLabel")}</span>
+                                    <span className="chat-bot-context-name">{selectedBot?.name || t("chat.selectBot")}</span>
+                                </span>
+                                <ChevronDownIcon />
+                            </button>
 
-                        {botDropdownOpen && (
-                            <div className="absolute top-full left-0 mt-1 w-64 bg-white border border-steel-200 rounded-xl shadow-lg z-20 py-1 animate-fade-in">
-                                {bots.length === 0 ? (
-                                    <p className="px-4 py-3 text-xs text-steel-400">{t("chat.noBots")}</p>
-                                ) : (
-                                    bots.map((bot) => (
-                                        <button
-                                            key={bot.id}
-                                            onClick={() => {
-                                                setSelectedBotId(bot.id);
-                                                setBotDropdownOpen(false);
-                                            }}
-                                            className={`w-full text-left px-4 py-2.5 text-sm hover:bg-steel-50 transition-colors cursor-pointer ${bot.id === selectedBotId ? "bg-brand-50 text-brand-700 font-medium" : "text-steel-700"
-                                                }`}
-                                        >
-                                            <p className="font-medium">{bot.name}</p>
-                                            {bot.description && (
-                                                <p className="text-[11px] text-steel-400 truncate mt-0.5">{bot.description}</p>
-                                            )}
-                                        </button>
-                                    ))
-                                )}
-                            </div>
+                            {botDropdownOpen && (
+                                <div className="chat-bot-menu absolute top-full left-0 mt-1 w-64 bg-white border border-steel-200 rounded-xl shadow-lg z-20 py-1 animate-fade-in">
+                                    {bots.length === 0 ? (
+                                        <p className="px-4 py-3 text-xs text-steel-400">{t("chat.noBots")}</p>
+                                    ) : (
+                                        bots.map((bot) => (
+                                            <button
+                                                key={bot.id}
+                                                onClick={() => {
+                                                    setSelectedBotId(bot.id);
+                                                    setBotDropdownOpen(false);
+                                                }}
+                                                className={`w-full text-left px-4 py-2.5 text-sm hover:bg-steel-50 transition-colors cursor-pointer ${bot.id === selectedBotId ? "bg-brand-50 text-brand-700 font-medium" : "text-steel-700"
+                                                    }`}
+                                                aria-pressed={bot.id === selectedBotId}
+                                            >
+                                                <p className="font-medium">{bot.name}</p>
+                                                {bot.description && (
+                                                    <p className="text-[11px] text-steel-400 truncate mt-0.5">{bot.description}</p>
+                                                )}
+                                            </button>
+                                        ))
+                                    )}
+                                </div>
+                            )}
+                        </div>
+
+                        {messages.length > 0 && (
+                            <button
+                                onClick={handleNewChat}
+                                className="chat-new-button flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-steel-600 bg-steel-50 border border-steel-200 rounded-lg hover:bg-steel-100 hover:text-steel-800 transition-colors cursor-pointer"
+                            >
+                                <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor" className="w-3.5 h-3.5">
+                                    <path d="M8.75 3.75a.75.75 0 0 0-1.5 0v3.5h-3.5a.75.75 0 0 0 0 1.5h3.5v3.5a.75.75 0 0 0 1.5 0v-3.5h3.5a.75.75 0 0 0 0-1.5h-3.5v-3.5Z" />
+                                </svg>
+                                {t("chat.newChat")}
+                            </button>
                         )}
                     </div>
-
-                    {messages.length > 0 && (
-                        <button
-                            onClick={handleNewChat}
-                            className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-steel-600 bg-steel-50 border border-steel-200 rounded-lg hover:bg-steel-100 hover:text-steel-800 transition-colors cursor-pointer"
-                        >
-                            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor" className="w-3.5 h-3.5">
-                                <path d="M8.75 3.75a.75.75 0 0 0-1.5 0v3.5h-3.5a.75.75 0 0 0 0 1.5h3.5v3.5a.75.75 0 0 0 1.5 0v-3.5h3.5a.75.75 0 0 0 0-1.5h-3.5v-3.5Z" />
-                            </svg>
-                            {t("chat.newChat")}
-                        </button>
-                    )}
-                </div>
-
-                {/* ── Messages ────────────────────────────────────────── */}
-                <div ref={messagesContainerRef} className="flex-1 overflow-y-auto">
-                    <div className="max-w-3xl mx-auto px-4 sm:px-6 py-6">
+                    <div className="chat-transcript max-w-3xl mx-auto px-4 sm:px-6 py-6">
                         {/* Welcome State */}
                         {messages.length === 0 && (
-                            <div className="flex flex-col items-center justify-center min-h-[60vh] text-center animate-fade-in">
-                                <div className="w-16 h-16 rounded-2xl bg-brand-400 flex items-center justify-center text-steel-900 text-2xl font-bold shadow-lg shadow-brand-200 mb-6">
-                                    S
-                                </div>
+                            <div className="chat-empty flex flex-col items-center justify-center min-h-[60vh] text-center animate-fade-in">
+                                <img
+                                    src="/sundae-icecream-logo.png"
+                                    alt="Sundae"
+                                    width={220}
+                                    height={150}
+                                    className="chat-empty-logo"
+                                />
                                 <h2 className="text-xl font-bold text-steel-900 mb-2">
                                     {t("chat.welcome")}
                                 </h2>
@@ -889,7 +919,7 @@ export default function WebChatPage() {
                                 </p>
 
                                 {/* Suggestion Cards */}
-                                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 w-full max-w-lg">
+                                <div className="chat-prompts grid grid-cols-1 sm:grid-cols-3 gap-3 w-full max-w-lg">
                                     {[
                                         { text: t("chat.suggestion1") },
                                         { text: t("chat.suggestion2") },
@@ -902,7 +932,7 @@ export default function WebChatPage() {
                                                 setInput(q);
                                                 inputRef.current?.focus();
                                             }}
-                                            className="group flex flex-col items-start gap-2 p-4 bg-white rounded-2xl border border-steel-200 hover:border-brand-400 hover:shadow-md hover:shadow-brand-100/50 transition-all duration-200 cursor-pointer text-left"
+                                            className="chat-prompt group flex flex-col items-start gap-2 p-4 bg-white rounded-2xl border border-steel-200 transition-colors duration-200 cursor-pointer text-left"
                                         >
                                             <span className="text-xs text-steel-600 group-hover:text-steel-800 transition-colors leading-relaxed whitespace-pre-line">
                                                 {s.text}
@@ -914,7 +944,7 @@ export default function WebChatPage() {
                         )}
 
                         {/* Chat Messages */}
-                        <div className="space-y-6">
+                        <div className="chat-message-list space-y-6" role="log" aria-live="polite" aria-relevant="additions">
                             {messages.map((msg, msgIdx) => {
                                 // Hide user_read and admin_seen system messages
                                 if (msg.role === "system" && (msg.content === "user_read" || msg.content === "admin_seen")) {
@@ -943,7 +973,7 @@ export default function WebChatPage() {
                                 return (
                                     <div
                                         key={msg.id}
-                                        className={`flex gap-3 animate-fade-in ${isUser ? "justify-end" : "justify-start"}`}
+                                        className={`chat-message-row flex gap-3 animate-fade-in ${isUser ? "is-user justify-end" : isAdmin ? "is-admin justify-start" : "is-assistant justify-start"}`}
                                     >
                                         {/* AI / Admin Avatar */}
                                         {msg.role === "assistant" && (
@@ -962,7 +992,7 @@ export default function WebChatPage() {
                                         )}
 
                                         <div
-                                            className={`max-w-[75%] ${isUser
+                                            className={`chat-bubble max-w-[75%] ${isUser
                                                 ? "bg-steel-800 text-white rounded-2xl rounded-br-lg px-4 py-3 shadow-md shadow-steel-300"
                                                 : isAdmin
                                                     ? "bg-blue-50 text-steel-800 rounded-2xl rounded-bl-lg px-4 py-3 border border-blue-200 shadow-sm"
@@ -991,9 +1021,10 @@ export default function WebChatPage() {
                                                                 : null;
                                                             return (
                                                                 <button
+                                                                    type="button"
                                                                     key={i}
                                                                     onClick={() => setViewerState({ documentId: src.document_id, pageStart: src.page_start })}
-                                                                    className="inline-flex items-center gap-1.5 text-[10px] font-medium bg-steel-50 text-steel-500 pl-1 pr-2.5 py-0.5 rounded-full border border-steel-200 cursor-pointer hover:bg-steel-100 hover:border-steel-300 transition-colors"
+                                                                    className="chat-source-pill inline-flex items-center gap-1.5 text-[10px] font-medium bg-steel-50 text-steel-500 pl-1 pr-2.5 py-0.5 rounded-full border border-steel-200 cursor-pointer transition-colors"
                                                                     title={`${docLabel}${pageLabel ? ` — ${pageLabel}` : ""} (${(src.score * 100).toFixed(0)}%)`}
                                                                 >
                                                                     <span className="inline-flex items-center justify-center bg-brand-400 text-steel-900 font-bold text-[9px] w-3.5 h-3.5 rounded-full shrink-0">{i + 1}</span>
@@ -1095,7 +1126,7 @@ export default function WebChatPage() {
 
                 {/* ── Human Takeover Banner ─────────────────────────── */}
                 {sessionStatus === "human_takeover" && (
-                    <div className="bg-blue-50 border-t border-blue-200 px-4 py-2.5 flex flex-col items-center gap-1.5">
+                    <div className="chat-handoff-banner bg-blue-50 border-t border-blue-200 px-4 py-2.5 flex flex-col items-center gap-1.5" role="status">
                         <div className="flex items-center justify-center gap-3">
                             <span className="text-xs font-medium text-blue-700">
                                 {t("chat.staffCaring")}
@@ -1112,8 +1143,8 @@ export default function WebChatPage() {
 
                 {/* ── Input Area (yellow border per Figma) ─────────────── */}
                 {sessionStatus !== "resolved" && (
-                    <div className="bg-white/80 backdrop-blur-xl border-t border-steel-100">
-                        <div className="max-w-3xl mx-auto px-4 sm:px-6 py-4">
+                    <div className="chat-composer-shell bg-white/80 border-t border-steel-100">
+                        <div className="chat-composer-wrap max-w-3xl mx-auto px-4 sm:px-6 py-4">
                             {/* Request Human button — only when session has messages & still active & not requesting */}
                             {messages.length > 0 && (sessionStatus === "active" || sessionStatus === "helped") && !isLoading && !handoffRequesting && activeOrgRole !== "admin" && (
                                 <div className="flex justify-center mb-3">
@@ -1128,7 +1159,7 @@ export default function WebChatPage() {
                                 </div>
                             )}
 
-                            <div className="flex items-end gap-3 bg-white rounded-2xl border-2 border-brand-400 focus-within:ring-2 focus-within:ring-brand-100 transition-all duration-200 px-4 py-2.5 shadow-sm">
+                            <div className="chat-composer flex items-end gap-3 bg-white rounded-2xl border-2 border-brand-400 transition-colors duration-200 px-4 py-2.5">
                                 <textarea
                                     ref={inputRef}
                                     value={input}
@@ -1137,13 +1168,15 @@ export default function WebChatPage() {
                                     placeholder={sessionStatus === "human_takeover" ? t("chat.placeholderHuman") : t("chat.placeholder")}
                                     disabled={(isLoading && sessionStatus !== "human_takeover") || !selectedBotId || !sessionId}
                                     rows={1}
-                                    className="flex-1 bg-transparent text-sm text-steel-800 placeholder:text-steel-400 resize-none outline-none max-h-[150px] py-1 leading-relaxed disabled:opacity-50"
+                                    className="chat-composer-input flex-1 bg-transparent text-sm text-steel-800 placeholder:text-steel-400 resize-none outline-none max-h-[150px] py-1 leading-relaxed disabled:opacity-50"
+                                    aria-label={sessionStatus === "human_takeover" ? t("chat.placeholderHuman") : t("chat.placeholder")}
                                 />
                                 {isLoading && sessionStatus !== "human_takeover" ? (
                                     <button
                                         onClick={handleCancel}
-                                        className="w-9 h-9 bg-red-500 text-white rounded-xl flex items-center justify-center hover:bg-red-600 transition-all duration-200 cursor-pointer shrink-0"
+                                        className="w-9 h-9 bg-red-500 text-white rounded-xl flex items-center justify-center hover:bg-red-600 transition-colors duration-200 cursor-pointer shrink-0"
                                         title={t("chat.cancelRequest")}
+                                        aria-label={t("chat.cancelRequest")}
                                     >
                                         <StopIcon />
                                     </button>
@@ -1151,7 +1184,8 @@ export default function WebChatPage() {
                                     <button
                                         onClick={handleSend}
                                         disabled={isLoading || !input.trim() || !selectedBotId || !sessionId}
-                                        className="w-9 h-9 bg-brand-400 text-steel-900 rounded-xl flex items-center justify-center hover:bg-brand-500 disabled:bg-steel-200 disabled:text-steel-400 transition-all duration-200 cursor-pointer disabled:cursor-not-allowed shrink-0"
+                                        className="chat-send-button w-9 h-9 bg-brand-400 text-steel-900 rounded-xl flex items-center justify-center disabled:bg-steel-200 disabled:text-steel-400 transition-colors duration-200 cursor-pointer disabled:cursor-not-allowed shrink-0"
+                                        aria-label={t("chat.sendMessage")}
                                     >
                                         <SendIcon />
                                     </button>

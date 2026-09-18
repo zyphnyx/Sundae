@@ -451,7 +451,7 @@ class Settings(BaseSettings):
         description="Ollama model tag for query transformation. Defaults to llm_model.",
     )
     query_transform_timeout_seconds: float = Field(
-        default=12.0,
+        default=30.0,
         description="Timeout for the single semantic query-planning model call.",
     )
     query_transform_max_keywords: int = Field(

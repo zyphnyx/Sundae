@@ -1,0 +1,379 @@
+<!doctype html>
+<html lang="th">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SUNDAE RAG P0 Coding Agent Guideline</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --bg: #f7f8fa;
+      --panel: #ffffff;
+      --text: #1f2933;
+      --muted: #5f6c7b;
+      --border: #d9e2ec;
+      --accent: #14532d;
+      --accent-soft: #dcfce7;
+      --warn: #92400e;
+      --warn-soft: #fffbeb;
+      --code-bg: #111827;
+      --code-text: #e5e7eb;
+    }
+
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: "Segoe UI", Tahoma, sans-serif;
+      line-height: 1.65;
+    }
+
+    main {
+      max-width: 980px;
+      margin: 0 auto;
+      padding: 40px 20px 64px;
+    }
+
+    header {
+      margin-bottom: 28px;
+    }
+
+    h1 {
+      margin: 0 0 8px;
+      font-size: 32px;
+      line-height: 1.2;
+    }
+
+    h2 {
+      margin-top: 34px;
+      padding-top: 18px;
+      border-top: 1px solid var(--border);
+      font-size: 22px;
+    }
+
+    h3 {
+      margin-top: 24px;
+      font-size: 18px;
+    }
+
+    p {
+      margin: 10px 0;
+    }
+
+    ul, ol {
+      padding-left: 24px;
+    }
+
+    li {
+      margin: 6px 0;
+    }
+
+    code {
+      padding: 2px 5px;
+      border-radius: 4px;
+      background: #eef2f7;
+      color: #102a43;
+      font-family: Consolas, "Courier New", monospace;
+      font-size: 0.95em;
+    }
+
+    pre {
+      overflow: auto;
+      padding: 16px;
+      border-radius: 8px;
+      background: var(--code-bg);
+      color: var(--code-text);
+      font-family: Consolas, "Courier New", monospace;
+      font-size: 14px;
+      line-height: 1.5;
+    }
+
+    pre code {
+      padding: 0;
+      background: transparent;
+      color: inherit;
+    }
+
+    .card {
+      margin: 18px 0;
+      padding: 18px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--panel);
+    }
+
+    .callout {
+      margin: 18px 0;
+      padding: 16px 18px;
+      border-left: 4px solid var(--accent);
+      border-radius: 6px;
+      background: var(--accent-soft);
+    }
+
+    .warning {
+      border-left-color: var(--warn);
+      background: var(--warn-soft);
+    }
+
+    .muted {
+      color: var(--muted);
+    }
+
+    .checklist li {
+      list-style: none;
+      margin-left: -20px;
+    }
+
+    .checklist li::before {
+      content: "□ ";
+      color: var(--accent);
+      font-weight: 700;
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>SUNDAE RAG P0 Coding Agent Guideline</h1>
+      <p class="muted">แนวทางสำหรับสั่ง coding agent ให้ทำ patch แรกแบบจำกัด scope เพื่อปิดความเสี่ยงด้าน strict grounding ในระบบ RAG</p>
+    </header>
+
+    <section class="card">
+      <h2>ภารกิจหลัก</h2>
+      <p>
+        ให้ coding agent อ่าน <code>rag_audit_report.md</code> และแก้เฉพาะ P0 patch ที่ลดความเสี่ยง strict grounding มากที่สุดก่อน
+        โดยโฟกัส 3 เรื่อง: custom prompt ต้องไม่ลบ grounding/refusal rules, reranker ต้องถูกใช้ใน production path จริง,
+        และ evidence/source response ต้องมี <code>chunk_id</code> สำหรับตรวจย้อนกลับระดับ chunk
+      </p>
+      <div class="callout">
+        ขอบเขตสำคัญ: patch นี้เป็นงานแก้ behavior เฉพาะจุด ไม่ใช่งานเปลี่ยนสถาปัตยกรรม retrieval หรือเปลี่ยน model
+      </div>
+    </section>
+
+    <section>
+      <h2>ข้อกำหนดที่ต้องยึด</h2>
+      <ul>
+        <li>ห้ามเปลี่ยน embedding model จาก <code>BAAI/bge-m3</code></li>
+        <li>ห้ามเปลี่ยน reranker model จาก <code>bge-reranker-v2-m3</code></li>
+        <li>ห้ามเปลี่ยน LLM จาก Qwen 9B via Ollama</li>
+        <li>ห้ามเพิ่ม BM25, FTS, PostgreSQL <code>tsvector</code>, sparse retrieval หรือ database migration ใหญ่ใน patch นี้</li>
+        <li>ห้ามทำ grounding verifier เต็มรูปแบบใน patch นี้</li>
+        <li>ห้าม refactor RAG pipeline ใหญ่เกินจำเป็น แม้จะเห็นโอกาสปรับโครงสร้างก็ตาม</li>
+      </ul>
+    </section>
+
+    <section>
+      <h2>ไฟล์ที่ต้องตรวจเป็นอันดับแรก</h2>
+      <ul>
+        <li><code>backend/app/services/llm_generator.py</code></li>
+        <li><code>backend/app/routers/chat.py</code></li>
+        <li><code>backend/app/routers/widget.py</code></li>
+        <li><code>backend/app/routers/webhook_line.py</code></li>
+        <li><code>backend/app/services/vector_search.py</code></li>
+        <li><code>backend/app/services/ai_models.py</code></li>
+        <li>schema/model ที่นิยาม <code>SourceChunk</code> หรือ response sources</li>
+      </ul>
+    </section>
+
+    <section>
+      <h2>แนวทางทำงานสำหรับ Agent</h2>
+      <ol>
+        <li>อ่าน <code>rag_audit_report.md</code> และไฟล์เป้าหมายก่อนแก้ code</li>
+        <li>ค้นหา call path ของ Web Chat, Widget และ LINE ว่าเรียก retrieval, reranker และ LLM อย่างไร</li>
+        <li>แก้ทีละ behavior โดยเริ่มจาก prompt grounding, ต่อด้วย reranker path, แล้วจบที่ source schema</li>
+        <li>เพิ่มหรือปรับ test ที่เล็กที่สุดซึ่งพิสูจน์ behavior ใหม่ได้จริง</li>
+        <li>รัน test ที่เกี่ยวข้อง และสรุปผลแบบระบุ command ที่ใช้</li>
+        <li>หากเจอข้อจำกัดของ test framework หรือข้อมูล mock ไม่พอ ให้ระบุข้อจำกัดชัดเจนในสรุปงาน</li>
+      </ol>
+    </section>
+
+    <section>
+      <h2>งานที่ 1: ป้องกัน Custom Prompt ลบ Grounding Rules</h2>
+      <p>
+        ปัญหาปัจจุบันคือ custom bot <code>system_prompt</code> สามารถแทนที่ default <code>SYSTEM_PROMPT</code> ทั้งก้อนได้
+        ทำให้กฎ grounding/refusal หายไป
+      </p>
+      <p>เปลี่ยนแนวคิดจากการเลือก prompt อย่างใดอย่างหนึ่ง:</p>
+      <pre><code>prompt = system_prompt or SYSTEM_PROMPT</code></pre>
+      <p>เป็นการ append grounding rules เสมอเมื่อมี custom prompt:</p>
+      <pre><code>if system_prompt:
+    prompt = system_prompt + "\n\n" + GROUNDING_RULES
+else:
+    prompt = SYSTEM_PROMPT</code></pre>
+      <h3>ข้อกำหนดการแก้</h3>
+      <ul>
+        <li>แยก <code>GROUNDING_RULES</code> ออกมาให้ reuse และ test ได้</li>
+        <li><code>SYSTEM_PROMPT</code> เดิมยังต้องมีกฎ grounding/refusal ครบ</li>
+        <li>custom prompt ใช้ได้เฉพาะเพิ่มบุคลิกหรือบริบทของ bot ไม่ใช่แทนที่ safety rules</li>
+        <li>กฎที่ห้ามถูก override คือ ตอบจาก context เท่านั้น, ห้ามใช้ความรู้เดิม, ห้ามแต่งข้อมูล, และต้อง refusal เมื่อข้อมูลไม่พอ</li>
+      </ul>
+    </section>
+
+    <section>
+      <h2>งานที่ 2: ทำให้ Reranker อยู่ใน Production Path จริง</h2>
+      <p>
+        ปัจจุบัน <code>search_parent_chunks()</code> ถูกเรียกด้วย <code>top_k=3</code> และ reranker ทำงานเฉพาะเมื่อ
+        <code>len(parent_results) &gt; 2</code> ทำให้บาง production request ใช้ vector order เดิมโดยไม่ได้ rerank
+      </p>
+      <p>ให้แก้ behavior ใน 3 channel ให้เหมือนกัน:</p>
+      <ul>
+        <li>Web Chat: <code>backend/app/routers/chat.py</code></li>
+        <li>Widget: <code>backend/app/routers/widget.py</code></li>
+        <li>LINE: <code>backend/app/routers/webhook_line.py</code></li>
+      </ul>
+      <pre><code>parent_results = await search_parent_chunks(..., top_k=10)
+
+if parent_results and len(parent_results) &gt;= 2:
+    reranker = get_reranker_service()
+    parent_results = await reranker.rerank(
+        query,
+        parent_results,
+        top_k=5,
+    )</code></pre>
+      <h3>ข้อกำหนดการแก้</h3>
+      <ul>
+        <li>เพิ่ม candidate ก่อน rerank จาก <code>top_k=3</code> เป็น <code>top_k=10</code> หรือ <code>top_k=15</code></li>
+        <li>เรียก reranker เมื่อมี candidate ตั้งแต่ 2 รายการขึ้นไป</li>
+        <li>ถ้ามี candidate เพียง 1 รายการ ใช้รายการนั้นได้โดยไม่ต้อง rerank</li>
+        <li>final context หลัง rerank ควรเหลือประมาณ 5-8 chunks ตาม pattern เดิมของระบบ</li>
+        <li>ถ้ามี helper กลางที่เหมาะสม ให้ลด logic ซ้ำได้ แต่ต้องไม่ขยาย scope เป็น refactor ใหญ่</li>
+      </ul>
+    </section>
+
+    <section>
+      <h2>งานที่ 3: เพิ่ม chunk_id ใน Evidence / Sources</h2>
+      <p>
+        source metadata ต้องตรวจย้อนกลับถึง parent chunk ที่ใช้สร้าง context ได้จริง
+        ดังนั้นทุก source/evidence response ต้องมี <code>chunk_id</code>
+      </p>
+      <h3>ทุก source ต้องมี field ต่อไปนี้</h3>
+      <ul>
+        <li><code>document_id</code></li>
+        <li><code>document_name</code></li>
+        <li><code>chunk_id</code></li>
+        <li><code>page_start</code></li>
+        <li><code>page_end</code></li>
+        <li><code>score</code></li>
+      </ul>
+      <h3>ข้อกำหนดการแก้</h3>
+      <ul>
+        <li><code>chunk_id</code> ต้องมาจาก stable parent chunk UUID หรือ ID จริงที่ใช้สร้าง context</li>
+        <li>ห้ามใช้ลำดับแสดงผล เช่น <code>1</code>, <code>2</code>, <code>3</code> เป็น <code>chunk_id</code></li>
+        <li>ถ้ามี Pydantic schema, serializer, frontend type หรือ TypeScript interface ต้องแก้ให้ครบ chain</li>
+      </ul>
+    </section>
+
+    <section>
+      <h2>Test Coverage ขั้นต่ำ</h2>
+      <ul class="checklist">
+        <li>เมื่อส่ง custom <code>system_prompt</code> แล้ว prompt สุดท้ายยังมีกฎให้ตอบจาก context/evidence เท่านั้น</li>
+        <li>เมื่อข้อมูลไม่พอ prompt สุดท้ายยังบังคับ refusal ว่าไม่พบข้อมูลในเอกสาร</li>
+        <li>เมื่อ parent results มีอย่างน้อย 2 รายการ ต้องเรียก reranker</li>
+        <li>candidate <code>top_k</code> ก่อน rerank ต้องมากกว่า 3</li>
+        <li>Web Chat, Widget และ LINE ต้องมี reranker behavior เหมือนกัน</li>
+        <li>response source ทุกตัวต้องมี <code>chunk_id</code></li>
+        <li><code>chunk_id</code> ต้องตรงกับ parent chunk ID จริง ไม่ใช่ index ชั่วคราว</li>
+      </ul>
+    </section>
+
+    <section>
+      <h2>Acceptance Criteria</h2>
+      <ul>
+        <li>Custom bot prompt ไม่สามารถทำให้ grounding/refusal rules หายได้</li>
+        <li>Reranker ถูกเรียกใน Web Chat, Widget และ LINE เมื่อมี parent candidates อย่างน้อย 2 รายการ</li>
+        <li>Candidate count ก่อน rerank เพิ่มจาก 3 เป็น 10 หรือ 15</li>
+        <li>Final context ใช้ผล rerank ไม่ใช่ vector order เดิม</li>
+        <li>Sources/evidence response มี <code>chunk_id</code> ทุกตัว</li>
+        <li>Tests ที่เกี่ยวข้องผ่าน</li>
+        <li>ไม่มีการเปลี่ยน embedding/reranker/LLM model</li>
+        <li>ไม่มีการเพิ่ม BM25/FTS หรือ database migration ใหญ่</li>
+      </ul>
+    </section>
+
+    <section>
+      <h2>Prompt สำหรับส่งให้ Coding Agent</h2>
+      <p>สามารถใช้ข้อความนี้เป็น task prompt แบบย่อให้ agent ตัวที่จะลงมือแก้ code:</p>
+      <pre><code>คุณคือ coding agent ใน repo SUNDAE ให้ทำ P0 patch สำหรับ RAG strict grounding แบบจำกัด scope
+
+ก่อนแก้ code ให้อ่าน rag_audit_report.md และตรวจไฟล์หลัก:
+- backend/app/services/llm_generator.py
+- backend/app/routers/chat.py
+- backend/app/routers/widget.py
+- backend/app/routers/webhook_line.py
+- backend/app/services/vector_search.py
+- backend/app/services/ai_models.py
+- schema/model ของ SourceChunk หรือ response sources
+
+งานที่ต้องทำ:
+1. แก้ custom system_prompt ไม่ให้ override grounding/refusal rules
+   - แยก GROUNDING_RULES ให้ reuse/test ได้
+   - ถ้ามี custom prompt ให้ append GROUNDING_RULES ต่อท้ายเสมอ
+   - SYSTEM_PROMPT เดิมยังต้องมีกฎ grounding/refusal ครบ
+
+2. แก้ reranker path ใน Web Chat, Widget และ LINE
+   - search_parent_chunks ใช้ top_k=10 หรือ 15 ก่อน rerank
+   - เรียก reranker เมื่อ parent_results มี >= 2 รายการ
+   - reranker.rerank ใช้ top_k ประมาณ 5 หรือให้ final context เหลือ 5-8 chunks ตาม pattern เดิม
+   - ทั้ง 3 channel ต้องมี behavior เหมือนกัน
+
+3. เพิ่ม chunk_id ใน evidence/source response
+   - ทุก source ต้องมี document_id, document_name, chunk_id, page_start, page_end, score
+   - chunk_id ต้องเป็น stable parent chunk ID จริง ห้ามใช้ index ชั่วคราว
+   - แก้ schema/type/serializer ที่เกี่ยวข้องให้ครบ
+
+ห้ามทำใน patch นี้:
+- ห้ามเปลี่ยน embedding model BAAI/bge-m3
+- ห้ามเปลี่ยน reranker model bge-reranker-v2-m3
+- ห้ามเปลี่ยน LLM Qwen 9B
+- ห้ามเพิ่ม BM25/FTS/sparse retrieval/database migration ใหญ่
+- ห้ามทำ grounding verifier เต็มรูปแบบ
+- ห้าม refactor RAG pipeline ใหญ่เกินจำเป็น
+
+เพิ่มหรือปรับ tests ให้ครอบคลุม:
+- custom prompt ไม่ลบ grounding/refusal rules
+- reranker ถูกเรียกเมื่อ parent results >= 2 และ candidate top_k > 3
+- Web Chat, Widget และ LINE ไม่มี behavior ต่างกันโดยไม่ตั้งใจ
+- source ทุกตัวมี chunk_id ที่ตรงกับ parent chunk ID จริง
+
+เมื่อเสร็จให้รายงาน:
+- ไฟล์ที่แก้
+- behavior ก่อน/หลัง
+- tests ที่รันและผลลัพธ์
+- ข้อจำกัดหรือจุดที่เหลือสำหรับ patch ถัดไป</code></pre>
+    </section>
+
+    <section>
+      <h2>รูปแบบสรุปงานหลัง Agent ทำเสร็จ</h2>
+      <pre><code>สรุป SUNDAE RAG P0 Patch
+
+ไฟล์ที่แก้:
+- ...
+
+Behavior ก่อน/หลัง:
+- ก่อน: ...
+- หลัง: ...
+
+Tests:
+- Command: ...
+- Result: ...
+
+Acceptance:
+- Custom prompt preserves grounding/refusal rules: PASS/FAIL
+- Reranker runs for Web Chat/Widget/LINE when candidates >= 2: PASS/FAIL
+- Candidate top_k increased from 3: PASS/FAIL
+- Sources include stable chunk_id: PASS/FAIL
+
+ข้อจำกัด/งานถัดไป:
+- ...</code></pre>
+    </section>
+
+    <section class="callout warning">
+      <h2>Patch ถัดไปที่ยังไม่ควรทำตอนนี้</h2>
+      <p>
+        Inline citations, lightweight citation validator, grounding verifier, eval set 50-100 cases,
+        และ hybrid retrieval ด้วย BM25/FTS/sparse retrieval ให้เก็บไว้หลัง P0 patch นี้ผ่านก่อน
+      </p>
+    </section>
+  </main>
+</body>
+</html>

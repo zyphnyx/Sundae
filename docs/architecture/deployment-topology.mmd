@@ -1,0 +1,36 @@
+%%{init: {"theme":"default","flowchart":{"htmlLabels":false,"curve":"basis"}}}%%
+flowchart LR
+
+    subgraph host["DOCKER HOST · sundae-network (bridge)"]
+        CADDY["caddy · prod profile<br/>auto-HTTPS :443 reverse proxy"]
+        NGROK["ngrok · dev profile<br/>LINE webhook tunnel → :8001"]
+
+        FRONTEND["frontend<br/>multi-stage node build → nginx:1.28 :80<br/>SPA + security headers + CSP"]
+
+        BACKEND["backend<br/>python:3.13-slim · uvicorn :8000<br/>healthcheck /health/ready · hash-locked deps"]
+
+        WORKER["ingestion-worker<br/>same image as backend<br/>python -m app.ingestion_worker<br/>DOCUMENT_INGESTION_RUNTIME=external"]
+
+        OLLAMA["ollama · prod profile · GPU<br/>OLLAMA_NUM_PARALLEL=2"]
+
+        VOL1[("model caches<br/>HuggingFace · PaddleOCR")]
+        VOL2[("caddy data")]
+    end
+
+    INTERNET["Internet clients<br/>browser · widget · admin app"] --> CADDY
+    LINEPLAT["LINE Platform"] --> NGROK
+
+    CADDY -->|"/api/* · /health"| BACKEND
+    CADDY -->|"/*"| FRONTEND
+    NGROK --> BACKEND
+
+    BACKEND -->|"generate / transform"| OLLAMA
+    WORKER --> OLLAMA
+    OLLAMA --- VOL1
+
+    CADDY --- VOL2
+
+    BACKEND -.->|"REST · service-role key"| SUPA[("EXTERNAL · self-hosted Supabase<br/>Auth · Postgres + pgvector · Storage<br/>configured via .env · not in compose")]
+    WORKER -.->|"claim / lease / chunk RPCs"| SUPA
+
+    BACKEND -.->|"optional"| REDIS[("EXTERNAL · Redis<br/>distributed auth cache")]

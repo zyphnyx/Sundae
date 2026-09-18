@@ -15,12 +15,13 @@ import type { Area } from "react-easy-crop";
 import { useToastStore } from "../store/toastStore";
 import { useOrgStore, selectIsOrgAdmin } from "../store/orgStore";
 import { useAuthStore } from "../store/authStore";
-import { orgApi, botsApi, adminApi } from "../api/endpoints";
+import { orgApi, accessGroupsApi, adminApi } from "../api/endpoints";
 import { getApiError } from "../utils/apiError";
 import type { OrgMember, OrgInvitation, PendingUser } from "../types";
 import Spinner from "../components/Spinner";
 import ConfirmModal from "../components/ConfirmModal";
-import { useT } from "../i18n";
+import { useLocaleStore, useT } from "../i18n";
+import "./OrganizationPage.css";
 
 async function getCroppedBlob(src: string, area: Area): Promise<Blob> {
     const img = new Image();
@@ -256,207 +257,131 @@ function MemberManagement({ orgId, isProtectedOrg }: { orgId: string; isProtecte
     };
 
     return (
-        <div className="bg-white rounded-2xl border border-steel-100 p-6">
-            <div className="flex items-center justify-between mb-4">
-                <h2 className="text-base font-semibold text-steel-800">
-                    {t("org.members")} ({loading ? "..." : members.length})
-                </h2>
-            </div>
-
-            {/* Member List */}
-            {loading ? (
-                <div className="flex items-center gap-2 text-steel-400 py-4">
-                    <Spinner /> <span className="text-sm">{t("common.loading")}</span>
+        <section className="org-directory">
+            <header className="org-directory__head">
+                <div className="org-directory__title">
+                    <h2>{t("org.members")}</h2>
+                    <span className="org-directory__count">{loading ? "..." : members.length}</span>
                 </div>
-            ) : (
-                <div className="divide-y divide-steel-100 mb-5">
-                    {members.map((m) => (
-                        <div key={m.user_id} className="flex items-center gap-3 py-3">
-                            {m.avatar_url ? (
-                                <img
-                                    src={m.avatar_url}
-                                    alt="avatar"
-                                    className="w-8 h-8 rounded-full object-cover shrink-0 border border-steel-100"
-                                    onError={(e) => { (e.currentTarget as HTMLImageElement).style.display = "none"; }}
-                                />
-                            ) : (
-                                <div className="w-8 h-8 rounded-full bg-brand-100 flex items-center justify-center text-brand-700 font-bold text-xs shrink-0">
-                                    {([m.first_name, m.last_name].filter(Boolean).join(" ") || m.email)?.[0]?.toUpperCase() || "?"}
-                                </div>
-                            )}
-                            <div className="flex-1 min-w-0">
-                                <p className="text-sm font-medium text-steel-800 truncate">
-                                    {[m.first_name, m.last_name].filter(Boolean).join(" ") || t("common.noName")}
-                                </p>
-                                <p className="text-xs text-steel-400 truncate">{m.email}</p>
-                            </div>
-                            <span className={`text-[10px] font-semibold px-2 py-0.5 rounded-full ${
-                                m.org_role === "admin"
-                                    ? "bg-brand-100 text-brand-700"
-                                    : m.role === "admin"
-                                        ? "bg-red-100 text-red-700"
-                                        : m.role === "support"
-                                            ? "bg-violet-100 text-violet-700"
-                                            : "bg-steel-100 text-steel-500"
-                            }`}>
-                                {m.role === "admin" ? "admin" : m.role === "support" ? "support" : m.org_role === "admin" ? t("role.adminOrg") : m.org_role}
-                            </span>
-                            {m.role !== "admin" && m.role !== "support" && (canManage || canRemove) && (
-                                <div className="flex items-center gap-2">
-                                    {/* Promote member → Org Admin (not in protected org) */}
-                                    {canManage && m.org_role === "member" && (
-                                        <button
-                                            onClick={() => handlePromote(m.user_id, [m.first_name, m.last_name].filter(Boolean).join(" ") || m.email)}
-                                            disabled={promotingId === m.user_id}
-                                            className="text-xs text-brand-600 hover:text-brand-800 transition-colors cursor-pointer disabled:opacity-50"
-                                            title={t("org.promoteTitle")}
-                                        >
-                                            {promotingId === m.user_id ? "..." : t("org.promote")}
-                                        </button>
-                                    )}
-                                    {/* Demote Org Admin → member (not in protected org) */}
-                                    {canManage && m.org_role === "admin" && members.filter(x => x.org_role === "admin").length > 1 && m.user_id !== currentUserId && (
-                                        <button
-                                            onClick={() => handleDemote(m.user_id, [m.first_name, m.last_name].filter(Boolean).join(" ") || m.email)}
-                                            disabled={demotingId === m.user_id}
-                                            className="text-xs text-amber-600 hover:text-amber-800 transition-colors cursor-pointer disabled:opacity-50"
-                                            title={t("org.demoteTitle")}
-                                        >
-                                            {demotingId === m.user_id ? "..." : t("org.demote")}
-                                        </button>
-                                    )}
-                                    {/* Remove member */}
-                                    {canRemove && m.org_role === "member" && (
-                                        <button
-                                            onClick={() => handleRemove(m.user_id, [m.first_name, m.last_name].filter(Boolean).join(" ") || m.email)}
-                                            disabled={removingId === m.user_id}
-                                            className="text-xs text-red-500 hover:text-red-700 transition-colors cursor-pointer disabled:opacity-50"
-                                        >
-                                            {removingId === m.user_id ? "..." : t("common.delete")}
-                                        </button>
-                                    )}
-                                </div>
-                            )}
-                        </div>
-                    ))}
-                </div>
-            )}
+            </header>
 
-            {/* Pending Members (Org Admin only) */}
-            {canManage && !pendingLoading && pendingMembers.length > 0 && (
-                <div className="border-t border-steel-100 pt-4 mb-4">
-                    <div className="flex items-center gap-2 mb-3">
-                        <p className="text-xs font-medium text-amber-700">{t("org.pendingMembers")}</p>
-                        <span className="text-[10px] font-bold bg-amber-100 text-amber-700 px-2 py-0.5 rounded-full">
-                            {pendingMembers.length}
-                        </span>
-                    </div>
-                    <div className="space-y-2">
-                        {pendingMembers.map((pu) => (
-                            <div key={pu.id} className="flex items-center gap-3 py-2 px-3 bg-amber-50 border border-amber-200 rounded-xl">
-                                <div className="w-8 h-8 rounded-full bg-amber-100 flex items-center justify-center text-amber-700 font-bold text-xs shrink-0">
-                                    {([pu.first_name, pu.last_name].filter(Boolean).join(" ") || pu.email)?.[0]?.toUpperCase() || "?"}
-                                </div>
-                                <div className="flex-1 min-w-0">
-                                    <p className="text-sm font-medium text-steel-800 truncate">
-                                        {[pu.first_name, pu.last_name].filter(Boolean).join(" ") || t("common.noName")}
-                                    </p>
-                                    <p className="text-xs text-steel-400 truncate">{pu.email}</p>
-                                </div>
-                                <span className="text-[10px] text-steel-400 hidden sm:block">
-                                    {isNaN(new Date(pu.created_at).getTime()) ? "—" : new Date(pu.created_at).toLocaleDateString("th-TH")}
-                                </span>
-                                <div className="flex gap-2">
-                                    <button
-                                        onClick={() => handlePendingApprove(pu.id)}
-                                        disabled={pendingApprovingId === pu.id || pendingRejectingId === pu.id}
-                                        className="px-3 py-1.5 bg-brand-400 text-steel-900 text-xs font-bold rounded-lg hover:bg-brand-500 transition-colors cursor-pointer disabled:opacity-50"
-                                    >
-                                        {pendingApprovingId === pu.id ? "..." : t("approvals.approve")}
-                                    </button>
-                                    <button
-                                        onClick={() => handlePendingReject(pu.id)}
-                                        disabled={pendingApprovingId === pu.id || pendingRejectingId === pu.id}
-                                        className="px-3 py-1.5 bg-red-100 text-red-700 text-xs font-bold rounded-lg hover:bg-red-200 transition-colors cursor-pointer disabled:opacity-50"
-                                    >
-                                        {pendingRejectingId === pu.id ? "..." : t("approvals.reject")}
-                                    </button>
-                                </div>
-                            </div>
-                        ))}
-                    </div>
-                </div>
-            )}
-
-            {/* Invite Form */}
-            <div className="border-t border-steel-100 pt-4">
-                <p className="text-xs font-medium text-steel-600 mb-2">{t("org.invite")}</p>
-                <form onSubmit={handleInvite} className="flex gap-2">
-                    <input
-                        type="email"
-                        value={inviteEmail}
-                        onChange={(e) => setInviteEmail(e.target.value)}
-                        placeholder="email@example.com"
-                        required
-                        disabled={inviting}
-                        className="flex-1 px-3 py-2 bg-steel-50 border border-steel-200 rounded-xl text-sm focus:ring-2 focus:ring-brand-200 focus:border-brand-400 outline-none transition-all disabled:opacity-50"
-                    />
-                    <button
-                        type="submit"
-                        disabled={inviting || !inviteEmail.trim()}
-                        className="px-4 py-2 bg-brand-400 text-steel-900 text-xs font-bold rounded-xl hover:bg-brand-500 transition-colors cursor-pointer shadow-sm disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-1"
-                    >
-                        {inviting ? <><Spinner /> {t("org.inviteSending")}</> : t("org.sendInvite")}
-                    </button>
-                </form>
-            </div>
-
-            {/* Invitation History */}
-            <div className="border-t border-steel-100 pt-4 mt-4">
-                <p className="text-xs font-medium text-steel-600 mb-3">{t("org.invitationHistory")}</p>
-                {invLoading ? (
-                    <div className="flex items-center gap-2 text-steel-400 py-2">
-                        <Spinner /> <span className="text-sm">{t("common.loading")}</span>
-                    </div>
-                ) : invitations.length === 0 ? (
-                    <p className="text-xs text-steel-400 py-2">{t("org.noInvitations")}</p>
-                ) : (
-                    <div className="space-y-2">
-                        {invitations.map((inv) => {
-                            const statusColors: Record<string, string> = {
-                                pending: "bg-amber-100 text-amber-700",
-                                accepted: "bg-green-100 text-green-700",
-                                declined: "bg-red-100 text-red-700",
-                                expired: "bg-steel-100 text-steel-500",
-                                revoked: "bg-steel-100 text-steel-500",
-                            };
-                            const statusKey = `org.invStatus.${inv.status}` as const;
-                            return (
-                                <div key={inv.id} className="flex items-center gap-3 py-2 px-3 bg-steel-50 rounded-xl">
-                                    <div className="flex-1 min-w-0">
-                                        <p className="text-sm font-medium text-steel-800 truncate">{inv.invited_email}</p>
-                                        <p className="text-[11px] text-steel-400 truncate">
-                                            {inv.invited_by_email && <>{t("org.invitedBy")} {inv.invited_by_email} · </>}
-                                            {new Date(inv.created_at).toLocaleDateString()}
-                                        </p>
+            <div className="org-directory__body">
+                <div className="org-directory__people">
+                    {loading ? (
+                        <div className="org-directory__loading"><Spinner /> <span>{t("common.loading")}</span></div>
+                    ) : (
+                        <div className="org-member-list">
+                            {members.map((m) => (
+                                <div key={m.user_id} className="org-member-row">
+                                    {m.avatar_url ? (
+                                        <img src={m.avatar_url} alt="" className="org-member-avatar" onError={(e) => { (e.currentTarget as HTMLImageElement).style.display = "none"; }} />
+                                    ) : (
+                                        <div className="org-member-avatar org-member-avatar--fallback" aria-hidden="true">
+                                            {([m.first_name, m.last_name].filter(Boolean).join(" ") || m.email)?.[0]?.toUpperCase() || "?"}
+                                        </div>
+                                    )}
+                                    <div className="org-member-copy">
+                                        <p>{[m.first_name, m.last_name].filter(Boolean).join(" ") || t("common.noName")}</p>
+                                        <p>{m.email}</p>
                                     </div>
-                                    <span className={`text-[10px] font-semibold px-2 py-0.5 rounded-full whitespace-nowrap ${statusColors[inv.status] || "bg-steel-100 text-steel-500"}`}>
-                                        {t(statusKey)}
+                                    <span className="org-role-pill">
+                                        {m.role === "admin" ? "admin" : m.role === "support" ? "support" : m.org_role === "admin" ? t("role.adminOrg") : m.org_role}
                                     </span>
-                                    {canManage && inv.status === "pending" && (
-                                        <button
-                                            onClick={() => handleRevoke(inv.id, inv.invited_email)}
-                                            disabled={revokingId === inv.id}
-                                            className="text-xs text-red-500 hover:text-red-700 transition-colors cursor-pointer disabled:opacity-50 shrink-0"
-                                        >
-                                            {revokingId === inv.id ? "..." : t("org.revoke")}
-                                        </button>
+                                    {m.role !== "admin" && m.role !== "support" && (canManage || canRemove) && (
+                                        <div className="org-member-actions">
+                                            {canManage && m.org_role === "member" && (
+                                                <button onClick={() => handlePromote(m.user_id, [m.first_name, m.last_name].filter(Boolean).join(" ") || m.email)} disabled={promotingId === m.user_id} className="org-member-action org-member-action--promote" title={t("org.promoteTitle")}>
+                                                    {promotingId === m.user_id ? "..." : t("org.promote")}
+                                                </button>
+                                            )}
+                                            {canManage && m.org_role === "admin" && members.filter(x => x.org_role === "admin").length > 1 && m.user_id !== currentUserId && (
+                                                <button onClick={() => handleDemote(m.user_id, [m.first_name, m.last_name].filter(Boolean).join(" ") || m.email)} disabled={demotingId === m.user_id} className="org-member-action" title={t("org.demoteTitle")}>
+                                                    {demotingId === m.user_id ? "..." : t("org.demote")}
+                                                </button>
+                                            )}
+                                            {canRemove && m.org_role === "member" && (
+                                                <button onClick={() => handleRemove(m.user_id, [m.first_name, m.last_name].filter(Boolean).join(" ") || m.email)} disabled={removingId === m.user_id} className="org-member-action org-member-action--remove">
+                                                    {removingId === m.user_id ? "..." : t("common.delete")}
+                                                </button>
+                                            )}
+                                        </div>
                                     )}
                                 </div>
-                            );
-                        })}
-                    </div>
-                )}
+                            ))}
+                        </div>
+                    )}
+
+                    {canManage && !pendingLoading && pendingMembers.length > 0 && (
+                        <section className="org-pending-members">
+                            <header className="org-pending-members__head">
+                                <h3>{t("org.pendingMembers")}</h3>
+                                <span>{pendingMembers.length}</span>
+                            </header>
+                            {pendingMembers.map((pu) => (
+                                <div key={pu.id} className="org-pending-member">
+                                    <div className="org-member-avatar org-member-avatar--fallback" aria-hidden="true">
+                                        {([pu.first_name, pu.last_name].filter(Boolean).join(" ") || pu.email)?.[0]?.toUpperCase() || "?"}
+                                    </div>
+                                    <div className="org-member-copy">
+                                        <p>{[pu.first_name, pu.last_name].filter(Boolean).join(" ") || t("common.noName")}</p>
+                                        <p>{pu.email}</p>
+                                    </div>
+                                    <time>{isNaN(new Date(pu.created_at).getTime()) ? "—" : new Date(pu.created_at).toLocaleDateString("th-TH")}</time>
+                                    <div className="org-member-actions">
+                                        <button onClick={() => handlePendingApprove(pu.id)} disabled={pendingApprovingId === pu.id || pendingRejectingId === pu.id} className="org-member-action org-member-action--approve">
+                                            {pendingApprovingId === pu.id ? "..." : t("approvals.approve")}
+                                        </button>
+                                        <button onClick={() => handlePendingReject(pu.id)} disabled={pendingApprovingId === pu.id || pendingRejectingId === pu.id} className="org-member-action org-member-action--remove">
+                                            {pendingRejectingId === pu.id ? "..." : t("approvals.reject")}
+                                        </button>
+                                    </div>
+                                </div>
+                            ))}
+                        </section>
+                    )}
+                </div>
+
+                <aside className="org-directory__tools">
+                    <section className="org-invite">
+                        <h3>{t("org.invite")}</h3>
+                        <form onSubmit={handleInvite} className="org-invite__form">
+                            <label className="org-visually-hidden" htmlFor="org-invite-email">email</label>
+                            <input id="org-invite-email" type="email" value={inviteEmail} onChange={(e) => setInviteEmail(e.target.value)} placeholder="email@example.com" required disabled={inviting} className="org-input" />
+                            <button type="submit" disabled={inviting || !inviteEmail.trim()} className="org-button org-button--primary">
+                                {inviting ? <><Spinner /> {t("org.inviteSending")}</> : t("org.sendInvite")}
+                            </button>
+                        </form>
+                    </section>
+
+                    <section className="org-invitations">
+                        <h3>{t("org.invitationHistory")}</h3>
+                        {invLoading ? (
+                            <div className="org-directory__loading"><Spinner /> <span>{t("common.loading")}</span></div>
+                        ) : invitations.length === 0 ? (
+                            <p className="org-empty-state">{t("org.noInvitations")}</p>
+                        ) : (
+                            <div className="org-invitation-list">
+                                {invitations.map((inv) => {
+                                    const statusKey = `org.invStatus.${inv.status}` as const;
+                                    return (
+                                        <div key={inv.id} className="org-invitation-row">
+                                            <div>
+                                                <p>{inv.invited_email}</p>
+                                                <p>{inv.invited_by_email && <>{t("org.invitedBy")} {inv.invited_by_email} · </>}{new Date(inv.created_at).toLocaleDateString()}</p>
+                                            </div>
+                                            <span className="org-role-pill">{t(statusKey)}</span>
+                                            {canManage && inv.status === "pending" && (
+                                                <button onClick={() => handleRevoke(inv.id, inv.invited_email)} disabled={revokingId === inv.id} className="org-member-action org-member-action--remove">
+                                                    {revokingId === inv.id ? "..." : t("org.revoke")}
+                                                </button>
+                                            )}
+                                        </div>
+                                    );
+                                })}
+                            </div>
+                        )}
+                    </section>
+                </aside>
             </div>
 
             {/* Invite Confirm Modal */}
@@ -477,7 +402,7 @@ function MemberManagement({ orgId, isProtectedOrg }: { orgId: string; isProtecte
                 onCancel={() => setInviteConfirm(null)}
                 variant={inviteConfirm?.type === "not_registered" ? "info" : "warning"}
             />
-        </div>
+        </section>
     );
 }
 
@@ -485,6 +410,7 @@ function MemberManagement({ orgId, isProtectedOrg }: { orgId: string; isProtecte
 
 export default function OrganizationPage() {
     const t = useT();
+    const locale = useLocaleStore((s) => s.locale);
     const toast = useToastStore((s) => s.addToast);
     const activeOrgId = useOrgStore((s) => s.activeOrgId);
     const isOrgAdmin = useOrgStore(selectIsOrgAdmin);
@@ -498,9 +424,12 @@ export default function OrganizationPage() {
     const [orgNameDraft, setOrgNameDraft] = useState("");
     const [editingName, setEditingName] = useState(false);
     const [orgLogoUrl, setOrgLogoUrl] = useState<string | null>(null);
+    const [orgStatus, setOrgStatus] = useState("active");
     const [orgCreatedAt, setOrgCreatedAt] = useState<string | null>(null);
     const [memberCount, setMemberCount] = useState<number>(0);
-    const [botCount, setBotCount] = useState<number>(0);
+    const [orgAdminCount, setOrgAdminCount] = useState<number>(0);
+    const [accessGroupCount, setAccessGroupCount] = useState<number>(0);
+    const [pendingInvitationCount, setPendingInvitationCount] = useState<number>(0);
     const [loading, setLoading] = useState(true);
     const [saving, setSaving] = useState(false);
     const [uploadingLogo, setUploadingLogo] = useState(false);
@@ -518,21 +447,36 @@ export default function OrganizationPage() {
     const loadData = useCallback(async () => {
         if (!activeOrgId) return;
         setLoading(true);
+        setMemberCount(0);
+        setOrgAdminCount(0);
+        setAccessGroupCount(0);
+        setPendingInvitationCount(0);
         try {
             const { data } = await orgApi.get(activeOrgId);
             setOrgName(data.name);
             setOrgNameDraft(data.name);
             setOrgLogoUrl(data.logo_url ?? null);
+            setOrgStatus(data.status ?? "active");
             setOrgCreatedAt(data.created_at ?? null);
-            // Fetch counts
-            try {
-                const [membersRes, botsRes] = await Promise.all([
-                    orgApi.listMembers(activeOrgId),
-                    botsApi.list(activeOrgId),
-                ]);
-                setMemberCount(membersRes.data?.length ?? 0);
-                setBotCount(botsRes.data?.length ?? 0);
-            } catch { /* non-critical */ }
+            const [membersResult, groupsResult, invitationsResult] = await Promise.allSettled([
+                orgApi.listMembers(activeOrgId),
+                accessGroupsApi.list(activeOrgId),
+                orgApi.listOrgInvitations(activeOrgId),
+            ]);
+
+            if (membersResult.status === "fulfilled") {
+                const members = membersResult.value.data ?? [];
+                setMemberCount(members.length);
+                setOrgAdminCount(members.filter((member) => member.org_role === "admin").length);
+            }
+            if (groupsResult.status === "fulfilled") {
+                setAccessGroupCount(groupsResult.value.data?.length ?? 0);
+            }
+            if (invitationsResult.status === "fulfilled") {
+                setPendingInvitationCount(
+                    invitationsResult.value.data?.filter((invitation) => invitation.status === "pending").length ?? 0,
+                );
+            }
         } catch (err) {
             console.error("[Org] Load failed:", err);
             toast("error", t("org.loadFailed"));
@@ -633,6 +577,10 @@ export default function OrganizationPage() {
         }
     };
 
+    const dateLocale = locale === "th" ? "th-TH" : "en-US";
+    const formattedCreatedAt = orgCreatedAt
+        ? new Intl.DateTimeFormat(dateLocale, { day: "numeric", month: "short", year: "numeric" }).format(new Date(orgCreatedAt))
+        : "—";
     if (!activeOrgId) {
         return (
             <div className="animate-fade-in text-center py-12">
@@ -642,79 +590,86 @@ export default function OrganizationPage() {
     }
 
     return (
-        <div className="animate-fade-in">
-            <div className="mb-8">
-                <h1 className="text-2xl font-bold text-steel-900 tracking-tight">
+        <main className="org-page">
+            <header className="org-page__header">
+                <div>
+                <h1>
                     {t("org.title")}
                 </h1>
-                <p className="text-sm text-steel-500 mt-1">
+                <p>
                     {t("org.desc")}
                 </p>
-            </div>
+                </div>
+                <span className="org-page__signal" aria-hidden="true" />
+            </header>
 
             {/* Loading */}
             {loading && (
-                <div className="flex items-center justify-center py-12">
+                <div className="org-page__loading">
                     <Spinner />
                 </div>
             )}
 
             {/* 1. Org Info */}
             {!loading && canManage && (
-                <div className="bg-white rounded-2xl border border-steel-100 mb-6 overflow-hidden">
-                    {/* Header band */}
-                    <div className="h-20 bg-gradient-to-r from-brand-400/20 via-brand-400/10 to-transparent" />
-
-                    <div className="px-6 pb-6 -mt-10">
-                        <div className="flex items-end gap-5 mb-6">
-                            {/* Logo — overlaps header band */}
+                <section className="org-identity">
+                    <div className="org-identity__primary">
+                        <div className="org-identity__mark">
                             <div
-                                className="w-24 h-24 rounded-2xl border-4 border-white bg-steel-50 flex items-center justify-center overflow-hidden cursor-pointer relative group shadow-sm shrink-0"
+                                className="org-profile__logo"
                                 onClick={() => logoInputRef.current?.click()}
+                                role="button"
+                                tabIndex={0}
+                                aria-label="Change organisation logo"
+                                onKeyDown={(event) => {
+                                    if (event.key === "Enter" || event.key === " ") {
+                                        event.preventDefault();
+                                        logoInputRef.current?.click();
+                                    }
+                                }}
                             >
                                 {orgLogoUrl ? (
                                     <img
                                         src={orgLogoUrl}
                                         alt="org logo"
-                                        className="w-full h-full object-cover"
+                                        className="org-profile__logo-image"
                                         onError={() => setOrgLogoUrl(null)}
                                     />
                                 ) : (
-                                    <span className="text-3xl font-bold text-steel-300">
+                                    <span className="org-profile__logo-fallback">
                                         {orgName?.[0]?.toUpperCase() || "O"}
                                     </span>
                                 )}
-                                <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
-                                    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="white" className="w-5 h-5">
+                                <div className="org-profile__logo-overlay">
+                                    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor">
                                         <path fillRule="evenodd" d="M1 8a2 2 0 0 1 2-2h.93a2 2 0 0 0 1.664-.89l.812-1.22A2 2 0 0 1 8.07 3h3.86a2 2 0 0 1 1.664.89l.812 1.22A2 2 0 0 0 16.07 6H17a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8Zm13.5 3a4.5 4.5 0 1 1-9 0 4.5 4.5 0 0 1 9 0ZM10 14a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z" clipRule="evenodd" />
                                     </svg>
                                 </div>
                                 {uploadingLogo && (
-                                    <div className="absolute inset-0 bg-white/70 flex items-center justify-center">
+                                    <div className="org-profile__logo-loading">
                                         <Spinner />
                                     </div>
                                 )}
                             </div>
-                            <input ref={logoInputRef} type="file" accept=".jpg,.jpeg,.png,.webp" className="hidden" onChange={handleLogoUpload} />
+                            <input ref={logoInputRef} type="file" accept=".jpg,.jpeg,.png,.webp" className="org-visually-hidden" onChange={handleLogoUpload} />
 
-                            {/* Org Name */}
-                            <div className="flex-1 min-w-0 pb-1">
+                            <div className="org-identity__name">
                                 {editingName ? (
-                                    <div className="flex items-center gap-2">
+                                    <div className="org-name-editor">
                                         <input
                                             ref={nameInputRef}
                                             type="text"
                                             value={orgNameDraft}
                                             onChange={(e) => setOrgNameDraft(e.target.value)}
                                             onKeyDown={(e) => { if (e.key === "Enter") handleSaveName(); if (e.key === "Escape") handleCancelEdit(); }}
-                                            className="flex-1 px-3 py-1.5 bg-steel-50 border-2 border-brand-400 rounded-xl text-xl font-bold text-steel-900 focus:ring-2 focus:ring-brand-200 outline-none transition-all"
+                                            className="org-name-editor__input"
                                             disabled={saving}
                                             maxLength={100}
                                         />
                                         <button
                                             onClick={handleSaveName}
                                             disabled={saving || !orgNameDraft.trim()}
-                                            className="w-9 h-9 flex items-center justify-center text-white bg-green-500 hover:bg-green-600 rounded-xl transition-colors cursor-pointer disabled:opacity-50 shrink-0"
+                                            className="org-icon-button org-icon-button--save"
                                             title={t("common.save")}
                                         >
                                             {saving ? <Spinner /> : (
@@ -725,7 +680,7 @@ export default function OrganizationPage() {
                                         </button>
                                         <button
                                             onClick={handleCancelEdit}
-                                            className="w-9 h-9 flex items-center justify-center text-steel-500 bg-steel-100 hover:bg-steel-200 rounded-xl transition-colors cursor-pointer shrink-0"
+                                            className="org-icon-button"
                                             title={t("common.cancel")}
                                         >
                                             <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="w-4 h-4">
@@ -734,11 +689,11 @@ export default function OrganizationPage() {
                                         </button>
                                     </div>
                                 ) : (
-                                    <div className="flex items-center gap-2">
-                                        <h3 className="text-xl font-bold text-steel-900 truncate">{orgName}</h3>
+                                    <div className="org-name-display">
+                                        <h2>{orgName}</h2>
                                         <button
                                             onClick={handleStartEdit}
-                                            className="p-1.5 text-steel-400 hover:text-brand-600 hover:bg-brand-50 rounded-lg transition-all cursor-pointer shrink-0"
+                                            className="org-icon-button"
                                             title={t("common.edit")}
                                         >
                                             <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="w-4 h-4">
@@ -748,26 +703,41 @@ export default function OrganizationPage() {
                                         </button>
                                     </div>
                                 )}
+                                <div className="org-identity__meta">
+                                    <span className={`org-identity__status ${orgStatus === "active" ? "is-active" : "is-warning"}`}>
+                                        {orgStatus === "active" ? t("org.status.active") : t("org.status.pending_deletion")}
+                                    </span>
+                                    <span aria-hidden="true">·</span>
+                                    <span>{t("common.created")}</span>
+                                    <time dateTime={orgCreatedAt ?? undefined}>{formattedCreatedAt}</time>
+                                </div>
+                                <p className="org-identity__role">
+                                    <span>{t("org.yourRole")}</span>
+                                    <strong>{t("role.adminOrg")}</strong>
+                                </p>
                             </div>
                         </div>
 
-                        {/* Info grid */}
-                        <div className="grid grid-cols-3 gap-4">
-                            <div className="bg-steel-50 rounded-xl px-4 py-3 text-center">
-                                <p className="text-2xl font-bold text-steel-800">{memberCount}</p>
-                                <p className="text-[11px] text-steel-500 mt-0.5">{t("org.members")}</p>
+                        <div className="org-identity__facts">
+                            <div>
+                                <p>{memberCount}</p>
+                                <p>{t("org.metricMembers")}</p>
                             </div>
-                            <div className="bg-steel-50 rounded-xl px-4 py-3 text-center">
-                                <p className="text-2xl font-bold text-steel-800">{botCount}</p>
-                                <p className="text-[11px] text-steel-500 mt-0.5">{t("nav.bots")}</p>
+                            <div>
+                                <p>{orgAdminCount}</p>
+                                <p>{t("org.metricAdmins")}</p>
                             </div>
-                            <div className="bg-steel-50 rounded-xl px-4 py-3 text-center">
-                                <p className="text-sm font-semibold text-steel-800 mt-1">{orgCreatedAt ? new Date(orgCreatedAt).toLocaleDateString("th-TH", { day: "numeric", month: "short", year: "numeric" }) : "-"}</p>
-                                <p className="text-[11px] text-steel-500 mt-0.5">{t("common.created")}</p>
+                            <div>
+                                <p>{accessGroupCount}</p>
+                                <p>{t("org.metricAccessGroups")}</p>
+                            </div>
+                            <div>
+                                <p>{pendingInvitationCount}</p>
+                                <p>{t("org.metricPendingInvitations")}</p>
                             </div>
                         </div>
                     </div>
-                </div>
+                </section>
             )}
 
             {/* 2. Member Management — Org Admin OR platform staff (can invite, cannot promote/demote/remove) */}
@@ -777,8 +747,8 @@ export default function OrganizationPage() {
 
             {/* Image Crop Modal */}
             {cropSrc && createPortal(
-                <div className="fixed inset-0 flex items-center justify-center z-50 p-4">
-                    <div className="bg-white rounded-2xl shadow-2xl w-full max-w-lg flex flex-col overflow-hidden">
+                <div className="org-crop-modal">
+                    <div className="org-crop-modal__dialog bg-white rounded-2xl shadow-2xl w-full max-w-lg flex flex-col overflow-hidden">
                         <div className="px-6 py-4 border-b border-steel-100">
                             <h3 className="text-base font-bold text-steel-900">{t("org.cropTitle")}</h3>
                             <p className="text-xs text-steel-400 mt-0.5">{t("org.cropDesc")}</p>
@@ -829,6 +799,6 @@ export default function OrganizationPage() {
                 document.body
             )}
 
-        </div>
+        </main>
     );
 }

@@ -171,6 +171,36 @@ async def test_estimate_service_rejects_malformed_rpc_rows():
 
 
 @pytest.mark.asyncio
+async def test_embedded_estimate_does_not_report_missing_external_worker():
+    client = _rpc_client(
+        [
+            {
+                "document_id": "doc-embedded",
+                "queue_position": 1,
+                "estimated_start_at": None,
+                "estimated_finish_at": None,
+                "eta_seconds": None,
+                "healthy_worker_count": 0,
+                "available_capacity": 0,
+                "retryable": False,
+                "eta_sample_count": 0,
+                "eta_basis": "no_healthy_worker",
+            }
+        ]
+    )
+
+    result = await get_document_ingestion_estimates(
+        client,
+        organization_id=ORG_ID,
+        document_ids=["doc-embedded"],
+        settings=_settings(document_ingestion_runtime="embedded"),
+    )
+
+    assert result["doc-embedded"].healthy_worker_count == 1
+    assert result["doc-embedded"].eta_basis == "embedded_runtime"
+
+
+@pytest.mark.asyncio
 async def test_overview_service_merges_operational_limits_without_content():
     client = _rpc_client([_overview_row()])
     settings = _settings(
@@ -198,6 +228,34 @@ async def test_overview_service_merges_operational_limits_without_content():
             "p_history_limit": 200,
         },
     )
+
+
+@pytest.mark.asyncio
+async def test_embedded_overview_reports_effective_runtime_capacity():
+    row = _overview_row()
+    row.update(
+        {
+            "queued_count": 0,
+            "active_count": 1,
+            "healthy_worker_count": 0,
+            "total_concurrency": 0,
+            "active_jobs": 0,
+            "available_capacity": 0,
+            "no_healthy_worker": True,
+        }
+    )
+
+    overview = await get_ingestion_overview(
+        _rpc_client([row]),
+        organization_id=ORG_ID,
+        settings=_settings(document_ingestion_runtime="embedded"),
+    )
+
+    assert overview.healthy_worker_count == 1
+    assert overview.total_concurrency == 1
+    assert overview.active_jobs == 1
+    assert overview.available_capacity == 0
+    assert overview.no_healthy_worker is False
 
 
 def test_processing_response_merges_estimate_and_keeps_fallback_nullable():

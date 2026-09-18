@@ -1,0 +1,233 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>SUNDAE current system architecture</title>
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    :root {
+      --paper: #f7f7f7;
+      --paper-2: #ffffff;
+      --ink: #212529;
+      --muted: #555859;
+      --soft: #686c70;
+      --accent: #f8d247;
+      --accent-tint: rgba(248, 210, 71, 0.14);
+      --link: #715800;
+      --rule: rgba(33, 37, 41, 0.12);
+      --sans: 'Geist', system-ui, sans-serif;
+      --serif: 'Instrument Serif', serif;
+      --mono: 'Geist Mono', ui-monospace, monospace;
+    }
+    body {
+      min-height: 100vh;
+      padding: 48px 32px;
+      background: var(--paper);
+      color: var(--ink);
+      font-family: var(--sans);
+    }
+    main { width: 100%; max-width: 1248px; margin: 0 auto; }
+    .eyebrow {
+      margin-bottom: 8px;
+      color: var(--link);
+      font-family: var(--mono);
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: 0.16em;
+      text-transform: uppercase;
+    }
+    h1 {
+      margin-bottom: 8px;
+      color: var(--ink);
+      font-family: var(--serif);
+      font-size: 32px;
+      font-weight: 400;
+      line-height: 1.12;
+    }
+    .subtitle {
+      margin-bottom: 24px;
+      color: var(--muted);
+      font-size: 16px;
+      line-height: 1.5;
+    }
+    .canvas { width: 100%; overflow-x: auto; }
+    svg { width: 100%; min-width: 960px; display: block; }
+    .note {
+      padding-top: 12px;
+      border-top: 1px solid var(--rule);
+      color: var(--soft);
+      font-family: var(--mono);
+      font-size: 12px;
+      line-height: 1.5;
+    }
+    @media (max-width: 720px) { body { padding: 32px 16px; } }
+    @media print { body { padding: 0; } .canvas { overflow: visible; } }
+  </style>
+</head>
+<body>
+  <main>
+    <p class="eyebrow">Architecture · current state · 2026-09-01</p>
+    <h1>SUNDAE system architecture</h1>
+    <p class="subtitle">Multi-channel RAG platform with a separated ingestion worker, Supabase data plane, and local AI runtime.</p>
+
+    <div class="canvas">
+      <svg viewBox="0 0 1200 620" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="sundae-system-architecture-current-title sundae-system-architecture-current-desc">
+        <title id="sundae-system-architecture-current-title">SUNDAE current system architecture</title>
+        <desc id="sundae-system-architecture-current-desc">Architecture overview showing web, widget, and LINE channels entering the SUNDAE runtime, which connects FastAPI and the ingestion worker to Supabase and local AI models.</desc>
+        <defs>
+          <marker id="arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+            <polygon points="0 0, 8 3, 0 6" fill="#555859"/>
+          </marker>
+          <marker id="arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+            <polygon points="0 0, 8 3, 0 6" fill="#f8d247"/>
+          </marker>
+          <marker id="arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+            <polygon points="0 0, 8 3, 0 6" fill="#715800"/>
+          </marker>
+        </defs>
+
+        <rect width="1200" height="620" fill="#f7f7f7"/>
+
+        <!-- Zones -->
+        <rect x="32" y="72" width="160" height="440" rx="8" fill="rgba(33,37,41,0.02)" stroke="rgba(33,37,41,0.12)" stroke-width="0.8"/>
+        <rect x="48" y="76" width="80" height="16" rx="4" fill="#f7f7f7"/>
+        <text x="88" y="88" fill="#686c70" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.14em">CHANNELS</text>
+
+        <rect x="224" y="72" width="560" height="440" rx="8" fill="rgba(33,37,41,0.02)" stroke="rgba(33,37,41,0.12)" stroke-width="0.8"/>
+        <rect x="240" y="76" width="112" height="16" rx="4" fill="#f7f7f7"/>
+        <text x="296" y="88" fill="#686c70" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.14em">SUNDAE RUNTIME</text>
+
+        <rect x="816" y="72" width="344" height="440" rx="8" fill="rgba(33,37,41,0.02)" stroke="rgba(33,37,41,0.12)" stroke-width="0.8"/>
+        <rect x="832" y="76" width="128" height="16" rx="4" fill="#f7f7f7"/>
+        <text x="896" y="88" fill="#686c70" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.14em">PLATFORM SERVICES</text>
+
+        <!-- Connectors: draw before nodes -->
+        <line x1="176" y1="328" x2="256" y2="328" stroke="#715800" stroke-width="1.2" marker-end="url(#arrow-link)"/>
+        <path d="M 304,288 H 496 Q 504,288 504,280 V 220" fill="none" stroke="#715800" stroke-width="1.2" marker-end="url(#arrow-link)"/>
+        <line x1="400" y1="328" x2="448" y2="328" stroke="#715800" stroke-width="1.2" marker-end="url(#arrow-link)"/>
+        <line x1="552" y1="220" x2="552" y2="280" stroke="#555859" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <line x1="608" y1="180" x2="880" y2="180" stroke="#715800" stroke-width="1.2" marker-end="url(#arrow-link)"/>
+        <path d="M 616,280 V 256 Q 616,248 624,248 H 952 Q 960,248 960,240 V 220" fill="none" stroke="#555859" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <line x1="648" y1="328" x2="880" y2="328" stroke="#555859" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <path d="M 552,420 V 400 Q 552,392 560,392 H 952 Q 960,392 960,384 V 368" fill="none" stroke="#555859" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <path d="M 648,460 H 808 Q 816,460 816,452 V 336 a 8,8 0 0,1 0,-16 V 236 Q 816,228 824,228 H 932 Q 940,228 940,220" fill="none" stroke="#555859" stroke-width="1" stroke-dasharray="4,3" marker-end="url(#arrow)"/>
+
+        <!-- Connector labels: opaque masks with visible clearance -->
+        <rect x="184" y="308" width="64" height="12" rx="4" fill="#f7f7f7"/>
+        <text x="216" y="316" fill="#715800" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">HTTPS + SSE</text>
+
+        <rect x="416" y="268" width="64" height="12" rx="4" fill="#f7f7f7"/>
+        <text x="448" y="276" fill="#715800" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">ROUTE UI</text>
+
+        <rect x="408" y="308" width="32" height="12" rx="4" fill="#f7f7f7"/>
+        <text x="424" y="316" fill="#715800" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">API</text>
+
+        <rect x="564" y="240" width="56" height="12" rx="4" fill="#f7f7f7"/>
+        <text x="592" y="248" fill="#555859" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">SESSION</text>
+
+        <rect x="712" y="160" width="64" height="12" rx="4" fill="#f7f7f7"/>
+        <text x="744" y="168" fill="#715800" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">AUTH</text>
+
+        <rect x="724" y="228" width="64" height="12" rx="4" fill="#f7f7f7"/>
+        <text x="756" y="236" fill="#555859" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">RAG DATA</text>
+
+        <rect x="692" y="308" width="72" height="12" rx="4" fill="#f7f7f7"/>
+        <text x="728" y="316" fill="#555859" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">INFER</text>
+
+        <rect x="700" y="372" width="80" height="12" rx="4" fill="#f7f7f7"/>
+        <text x="740" y="380" fill="#555859" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">EMBED</text>
+
+        <rect x="740" y="404" width="64" height="12" rx="4" fill="#f7f7f7"/>
+        <text x="772" y="412" fill="#555859" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">CLAIM JOB</text>
+
+        <!-- Channel node -->
+        <rect x="48" y="280" width="128" height="96" rx="8" fill="#f7f7f7"/>
+        <rect x="48" y="280" width="128" height="96" rx="8" fill="rgba(85,88,89,0.10)" stroke="#686c70" stroke-width="1"/>
+        <rect x="56" y="288" width="40" height="16" rx="4" fill="transparent" stroke="rgba(104,108,112,0.48)" stroke-width="0.8"/>
+        <text x="76" y="300" fill="#686c70" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">CHAN</text>
+        <text x="112" y="324" fill="#212529" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Users &amp; channels</text>
+        <text x="112" y="344" fill="#555859" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle">Admin · widget</text>
+        <text x="112" y="360" fill="#555859" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle">LINE OA</text>
+
+        <!-- Edge node -->
+        <rect x="256" y="288" width="144" height="80" rx="8" fill="#f7f7f7"/>
+        <rect x="256" y="288" width="144" height="80" rx="8" fill="rgba(33,37,41,0.03)" stroke="rgba(33,37,41,0.30)" stroke-width="1"/>
+        <rect x="264" y="296" width="40" height="16" rx="4" fill="transparent" stroke="rgba(33,37,41,0.24)" stroke-width="0.8"/>
+        <text x="284" y="308" fill="#686c70" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">EDGE</text>
+        <text x="328" y="332" fill="#212529" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Ingress</text>
+        <text x="328" y="352" fill="#555859" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle">Caddy · ngrok</text>
+
+        <!-- Frontend node -->
+        <rect x="448" y="140" width="160" height="80" rx="8" fill="#f7f7f7"/>
+        <rect x="448" y="140" width="160" height="80" rx="8" fill="#ffffff" stroke="#212529" stroke-width="1"/>
+        <rect x="456" y="148" width="32" height="16" rx="4" fill="transparent" stroke="rgba(33,37,41,0.40)" stroke-width="0.8"/>
+        <text x="472" y="160" fill="#212529" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">WEB</text>
+        <text x="528" y="184" fill="#212529" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">React frontend</text>
+        <text x="528" y="204" fill="#555859" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle">React 19 · Vite · nginx</text>
+
+        <!-- Backend focal node -->
+        <rect x="448" y="280" width="200" height="96" rx="8" fill="#f7f7f7"/>
+        <rect x="448" y="280" width="200" height="96" rx="8" fill="rgba(248,210,71,0.14)" stroke="#f8d247" stroke-width="1.2"/>
+        <rect x="456" y="288" width="40" height="16" rx="4" fill="transparent" stroke="#715800" stroke-width="0.8"/>
+        <text x="476" y="300" fill="#715800" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">CORE</text>
+        <text x="548" y="324" fill="#212529" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">FastAPI + RAG</text>
+        <text x="548" y="344" fill="#555859" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle">Chat · bots · inbox · approvals</text>
+        <text x="548" y="360" fill="#555859" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle">LINE · email · SSE</text>
+
+        <!-- Worker node -->
+        <rect x="448" y="420" width="200" height="80" rx="8" fill="#f7f7f7"/>
+        <rect x="448" y="420" width="200" height="80" rx="8" fill="#ffffff" stroke="#555859" stroke-width="1"/>
+        <rect x="456" y="428" width="40" height="16" rx="4" fill="transparent" stroke="rgba(85,88,89,0.48)" stroke-width="0.8"/>
+        <text x="476" y="440" fill="#555859" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">WORK</text>
+        <text x="548" y="464" fill="#212529" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Ingestion worker</text>
+        <text x="548" y="484" fill="#555859" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle">Docling/OCR · chunk · embed</text>
+
+        <!-- Supabase node -->
+        <rect x="880" y="140" width="200" height="80" rx="8" fill="#f7f7f7"/>
+        <rect x="880" y="140" width="200" height="80" rx="8" fill="rgba(33,37,41,0.05)" stroke="#555859" stroke-width="1"/>
+        <rect x="888" y="148" width="40" height="16" rx="4" fill="transparent" stroke="rgba(85,88,89,0.48)" stroke-width="0.8"/>
+        <text x="908" y="160" fill="#555859" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">DATA</text>
+        <text x="980" y="184" fill="#212529" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Supabase</text>
+        <text x="980" y="204" fill="#555859" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle">Auth · Postgres/pgvector · Storage</text>
+
+        <!-- AI runtime node -->
+        <rect x="880" y="288" width="200" height="80" rx="8" fill="#f7f7f7"/>
+        <rect x="880" y="288" width="200" height="80" rx="8" fill="rgba(33,37,41,0.03)" stroke="rgba(33,37,41,0.30)" stroke-width="1"/>
+        <rect x="888" y="296" width="32" height="16" rx="4" fill="transparent" stroke="rgba(33,37,41,0.24)" stroke-width="0.8"/>
+        <text x="904" y="308" fill="#686c70" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">AI</text>
+        <text x="980" y="332" fill="#212529" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Local AI runtime</text>
+        <text x="980" y="352" fill="#555859" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle">Ollama Qwen · BGE embed/rerank</text>
+
+        <!-- Legend -->
+        <line x1="32" y1="544" x2="1160" y2="544" stroke="rgba(33,37,41,0.12)" stroke-width="0.8"/>
+        <text x="32" y="564" fill="#555859" font-size="8" font-family="'Geist Mono', monospace" letter-spacing="0.14em">LEGEND</text>
+
+        <rect x="32" y="580" width="16" height="12" rx="4" fill="rgba(85,88,89,0.10)" stroke="#686c70" stroke-width="1"/>
+        <text x="56" y="588" fill="#555859" font-size="8" font-family="'Geist', sans-serif">Channel</text>
+
+        <rect x="152" y="580" width="16" height="12" rx="4" fill="#ffffff" stroke="#212529" stroke-width="1"/>
+        <text x="176" y="588" fill="#555859" font-size="8" font-family="'Geist', sans-serif">Runtime</text>
+
+        <rect x="280" y="580" width="16" height="12" rx="4" fill="rgba(248,210,71,0.14)" stroke="#f8d247" stroke-width="1"/>
+        <text x="304" y="588" fill="#555859" font-size="8" font-family="'Geist', sans-serif">Core orchestration</text>
+
+        <rect x="456" y="580" width="16" height="12" rx="4" fill="rgba(33,37,41,0.05)" stroke="#555859" stroke-width="1"/>
+        <text x="480" y="588" fill="#555859" font-size="8" font-family="'Geist', sans-serif">State</text>
+
+        <rect x="560" y="580" width="16" height="12" rx="4" fill="rgba(33,37,41,0.03)" stroke="rgba(33,37,41,0.30)" stroke-width="1"/>
+        <text x="584" y="588" fill="#555859" font-size="8" font-family="'Geist', sans-serif">External service</text>
+
+        <line x1="724" y1="588" x2="756" y2="588" stroke="#715800" stroke-width="1.2" marker-end="url(#arrow-link)"/>
+        <text x="768" y="588" fill="#555859" font-size="8" font-family="'Geist', sans-serif">HTTP / API</text>
+
+        <line x1="900" y1="588" x2="932" y2="588" stroke="#555859" stroke-width="1" stroke-dasharray="4,3" marker-end="url(#arrow)"/>
+        <text x="944" y="588" fill="#555859" font-size="8" font-family="'Geist', sans-serif">Leased async job</text>
+      </svg>
+    </div>
+
+    <p class="note">Scope: current repository and Docker Compose topology. Detailed RAG-query and ingestion stages are intentionally collapsed into their owning runtime components.</p>
+  </main>
+</body>
+</html>

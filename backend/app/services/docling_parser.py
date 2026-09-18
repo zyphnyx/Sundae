@@ -23,6 +23,11 @@ from typing import Any, Callable, Iterable
 
 from app.core.config import Settings, get_settings
 from app.services.chunking import StructuredTextSegment
+from app.services.document_layout_cleanup import (
+    retrieval_document_with_clause_boundaries,
+    group_native_paragraphs,
+    retrieval_document_without_furniture,
+)
 from app.services.native_pdf_extraction import (
     CanonicalBlock,
     CanonicalPage,
@@ -1081,7 +1086,7 @@ def _canonical_page_segments(page: CanonicalPage) -> list[StructuredTextSegment]
             structural_owner=block.table_id or block.column_id,
             source_block_ids=block.source_block_ids,
         )
-        for block in page.blocks
+        for block in group_native_paragraphs(page.blocks)
         if block.text.strip()
     ]
 
@@ -2173,9 +2178,12 @@ def _segments_from_conversion(
 ) -> list[StructuredTextSegment]:
     document_page_start, document_page_end = _document_page_range(result.document)
     _validate_batch_provenance(document_page_start, document_page_end, batch)
+    retrieval_document = retrieval_document_with_clause_boundaries(
+        retrieval_document_without_furniture(result.document)
+    )
 
     segments: list[StructuredTextSegment] = []
-    for chunk in chunker.chunk(dl_doc=result.document):
+    for chunk in chunker.chunk(dl_doc=retrieval_document):
         text = chunker.contextualize(chunk=chunk).strip()
         if not text:
             continue
@@ -2202,7 +2210,7 @@ def _segments_from_conversion(
     # gives us valid Markdown in that case, which is preferable to rejecting
     # a short but meaningful page range.
     if not segments:
-        export_to_markdown = getattr(result.document, "export_to_markdown", None)
+        export_to_markdown = getattr(retrieval_document, "export_to_markdown", None)
         fallback_markdown = export_to_markdown() if callable(export_to_markdown) else ""
         fallback_text = str(fallback_markdown or "").replace("\x00", "").strip()
         if fallback_text:

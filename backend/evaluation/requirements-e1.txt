@@ -1,0 +1,11 @@
+# E1 modern evaluator environment (Python 3.12).
+# Do not install this profile into backend/venv or evaluation/.venv.
+deepeval==4.1.5
+ragas==0.4.3
+ollama==0.6.2
+# Ragas 0.4.3 imports the legacy ChatVertexAI compatibility module removed
+# from langchain-community 0.4.x.
+langchain-community==0.3.31
+# Local-only Ragas AnswerRelevancy embeddings; weights are already cached at
+# the repository's locked BAAI/bge-m3 revision.
+sentence-transformers==5.2.3

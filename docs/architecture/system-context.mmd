@@ -1,0 +1,52 @@
+%%{init: {"theme":"default","flowchart":{"htmlLabels":false,"curve":"basis"}}}%%
+flowchart TB
+
+    subgraph clients["CLIENTS"]
+        U1["Org admin / staff<br/>Web App · React 19 + Vite"]
+        U4["Human agents<br/>Inbox console"]
+        U2["Website visitor<br/>embedded widget.js (IIFE)"]
+        U3["LINE OA followers"]
+    end
+
+    subgraph deploy["DEPLOYMENT · docker compose · sundae-network"]
+        PROXY["Caddy (prod, HTTPS) / ngrok (dev)<br/>/api/* → backend · else → frontend"]
+        FE["Frontend container<br/>nginx · React SPA"]
+
+        subgraph BE["FastAPI backend · uvicorn :8000"]
+            RT["Routers: chat · widget · document · bot ·<br/>organization · access_group · inbox ·<br/>approval · webhook_line · health"]
+            QP["RAG query pipeline<br/>(in-process services)"]
+            AIM["Local AI models<br/>BGE-M3 embedder<br/>BGE-reranker-v2-m3"]
+        end
+
+        WRK["Ingestion worker<br/>app.ingestion_worker<br/>(scales CPU / GPU)"]
+        OLL["Ollama (GPU)<br/>qwen3.5:9b-q4_K_M"]
+    end
+
+    subgraph infra["EXTERNAL INFRASTRUCTURE"]
+        SUPA[("Self-hosted Supabase<br/>Auth JWT · Postgres + pgvector<br/>Storage: documents bucket")]
+        REDIS[("Redis · optional<br/>auth profile cache")]
+        LAPI["LINE Messaging API<br/>reply / push"]
+        RS["Resend<br/>invitation email"]
+    end
+
+    U1 --> PROXY
+    PROXY --> FE
+    U1 -->|"JWT + X-Active-Org"| RT
+    U4 -->|"JWT"| RT
+    U2 -->|"HMAC session token · SSE"| RT
+    U3 -->|"webhook · HMAC signature"| RT
+
+    RT --> QP
+    QP --> AIM
+    QP --> OLL
+
+    RT --> SUPA
+    QP --> SUPA
+    RT -->|"claim / lease RPCs"| SUPA
+    WRK -->|"poll claim RPCs"| SUPA
+    WRK -->|"embed via shared image"| AIM
+
+    RT -->|"reply token"| LAPI
+    LAPI -->|"push (agent replies)"| RT
+    RT --> RS
+    RT -.->|"multi-worker only"| REDIS

@@ -417,14 +417,19 @@ async def test_summary_keeps_separate_source_lines_owned_by_the_same_topic():
 
 
 @pytest.mark.asyncio
-async def test_summary_rejects_presentation_only_topic_as_a_section_boundary():
+async def test_summary_proceeds_with_surviving_structural_topics_when_presentation_diverges():
     planned = await _retrieve_coverage(
         "Summarize this document.",
         "# Storage\nKeep lenses dry.\n• Cleaning guidance\nUse soft cloth only.",
     )
 
-    assert planned.rag_result.parent_chunks == []
-    assert planned.rag_result.decision == "document_summary_topic_unavailable"
+    assert planned.rag_result.parent_chunks != []
+    assert planned.rag_result.decision != "document_summary_topic_unavailable"
+    assert [
+        binding.raw_surface
+        for parent in planned.rag_result.parent_chunks
+        for binding in parent.slot_evidence_bindings
+    ] == ["Keep lenses dry.", "Use soft cloth only."]
 
 
 @pytest.mark.asyncio

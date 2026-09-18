@@ -1,0 +1,908 @@
+<!doctype html>
+<html lang="th">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light">
+  <title>Sundae · ระบบ RAG ที่เชื่อถือได้</title>
+  <link rel="stylesheet" href="assets/tokens.css">
+  <link rel="stylesheet" href="assets/presentation.css">
+</head>
+<body>
+  <a class="skip-link" href="#story-1">ข้ามไปยังสไลด์</a>
+
+  <main class="presentation" aria-label="สื่อนำเสนอระบบ Sundae">
+    <div id="slide-announcer" class="sr-only" aria-live="polite" aria-atomic="true"></div>
+
+    <div class="slides" id="slides">
+      <section class="slide is-active" id="story-1" data-title="อัปเดตโครงการ Sundae" aria-labelledby="story-title-1">
+        <span class="scene-label">สไลด์ 01 / 11 · บทนำ</span>
+        <div class="slide__inner hero-grid sequence-hero">
+          <div class="hero-copy">
+            <div class="brand-lockup">
+              <span class="brand-mark" aria-hidden="true">S</span>
+              <span class="brand-name">SUNDAE</span>
+            </div>
+            <p class="stage-kicker">อัปเดตความคืบหน้าโครงการ</p>
+            <h1 class="display" id="story-title-1">เราแก้ระบบให้<span class="accent">เชื่อถือได้ขึ้นอย่างไร</span></h1>
+            <p class="lede">สื่อนี้เล่า 3 งานหลักที่ทำไปแล้ว ตั้งแต่การอ่านเอกสาร การสร้างคำตอบ ไปจนถึงการทำให้งานเบื้องหลังล้มแล้วกลับมาทำต่อได้</p>
+          </div>
+
+          <ol class="sequence-preview" aria-label="หัวข้ออัปเดตสามเรื่อง">
+            <li><span>01</span><strong>อ่านเอกสารให้ถูก</strong><small>ก่อนเริ่มค้นหา</small></li>
+            <li><span>02</span><strong>ตอบจากหลักฐาน</strong><small>ก่อนให้ AI สรุป</small></li>
+            <li><span>03</span><strong>ทำงานต่อได้</strong><small>แม้ worker สะดุด</small></li>
+          </ol>
+        </div>
+      </section>
+
+      <section class="slide" id="story-2" data-title="ภาพรวมสามอัปเดต" aria-labelledby="story-title-2">
+        <span class="scene-label">สไลด์ 02 / 11 · ภาพรวม</span>
+        <div class="slide__inner">
+          <div class="slide__head">
+            <div>
+              <p class="stage-kicker">ลำดับการเล่าเรื่อง</p>
+              <h2 class="slide-title" id="story-title-2">3 อัปเดต เรียงตาม<span class="accent">เส้นทางของข้อมูล</span></h2>
+            </div>
+            <p class="lede">เริ่มจากเอกสารเข้าระบบ ไปสู่คำตอบที่ผู้ใช้เห็น และจบที่งานเบื้องหลังซึ่งต้องทำต่อได้อย่างปลอดภัย</p>
+          </div>
+
+          <ol class="update-sequence" aria-label="สามอัปเดตหลัก">
+            <li>
+              <span class="update-sequence__number">01</span>
+              <div><strong>Reliable ingestion</strong><h3>อ่านเอกสารให้ถูกก่อน</h3><p>ตรวจหลายแหล่ง กู้ข้อความที่หาย และสร้างข้อมูลกลางต่อหน้า</p></div>
+            </li>
+            <li>
+              <span class="update-sequence__number">02</span>
+              <div><strong>Grounded answering</strong><h3>ตอบจากหลักฐานที่ผ่านด่าน</h3><p>ค้นแบบผสม ขยายบริบท และไม่ตอบเกินสิ่งที่ค้นพบ</p></div>
+            </li>
+            <li>
+              <span class="update-sequence__number">03</span>
+              <div><strong>Durable operations</strong><h3>งานล้มแล้วกลับมาทำต่อได้</h3><p>แยก API กับ worker ใช้ lease และคุมคิวแยกแต่ละองค์กร</p></div>
+            </li>
+          </ol>
+        </div>
+      </section>
+
+      <section class="slide" id="story-3" data-title="อัปเดตหนึ่ง อ่านเอกสารให้ถูก" aria-labelledby="story-title-3">
+        <span class="scene-label">สไลด์ 03 / 11 · อัปเดต 01</span>
+        <div class="slide__inner">
+          <div class="stage-heading">
+            <span class="stage-heading__number">01</span>
+            <div>
+              <p class="stage-kicker">สิ่งที่เราแก้</p>
+              <h2 class="slide-title" id="story-title-3">อ่านเอกสารให้ถูก<span class="accent">ก่อนเริ่มค้นหา</span></h2>
+              <p class="lede">ปัญหาเดิมคือเอกสารดูถูกต้องด้วยตา แต่ตัวดึงข้อความอาจทำอักขระหาย เช่น ENL211 เหลือเพียง “11”</p>
+            </div>
+          </div>
+
+          <div class="case-comparison" aria-label="เปรียบเทียบผลก่อนและหลังแก้">
+            <article>
+              <p class="mono-label danger">ก่อนแก้ · เชื่อแหล่งเดียว</p>
+              <code>11 Listening and Speaking II</code>
+              <p>ข้อมูลผิดตั้งแต่ต้น ทำให้ขั้นค้นหาและคำตอบผิดตาม</p>
+            </article>
+            <article>
+              <p class="mono-label success">หลังแก้ · ตรวจหลายแหล่ง</p>
+              <code>ENL211 Listening and Speaking II</code>
+              <p>ระบบเห็นความไม่ตรงกัน แล้วเลือกผลกู้ข้อความที่สมบูรณ์กว่า</p>
+            </article>
+          </div>
+
+          <p class="stage-takeaway"><strong>สิ่งที่ทำ:</strong> เพิ่มการวิเคราะห์คุณภาพต่อหน้า ใช้หลาย extractor และเก็บที่มาของข้อมูลทุกส่วน</p>
+        </div>
+      </section>
+
+      <section class="slide" id="story-4" data-title="กระบวนการอ่านเอกสาร" aria-labelledby="story-title-4">
+        <span class="scene-label">สไลด์ 04 / 11 · กระบวนการ 01</span>
+        <div class="slide__inner">
+          <div class="slide__head">
+            <div>
+              <p class="stage-kicker">อัปเดต 01 ทำงานอย่างไร</p>
+              <h2 class="slide-title" id="story-title-4">ไฟล์หนึ่งไฟล์ผ่าน<span class="accent">6 ด่าน</span></h2>
+            </div>
+            <p class="lede">แต่ละด่านลดโอกาสที่ข้อความผิดจะไหลต่อไปถึงระบบค้นหา</p>
+          </div>
+
+          <div class="pipeline" id="ingestion-pipeline" data-step="0" data-max-step="6" aria-label="กระบวนการนำเข้าเอกสารหกด่าน">
+            <div class="pipeline__step"><span><small>01</small>รับไฟล์และแยกหน้า</span></div>
+            <div class="pipeline__step"><span><small>02</small>ตรวจคุณภาพแต่ละหน้า</span></div>
+            <div class="pipeline__step"><span><small>03</small>ดึงข้อความหลายวิธี</span></div>
+            <div class="pipeline__step"><span><small>04</small>กู้ข้อความหรือใช้ OCR</span></div>
+            <div class="pipeline__step"><span><small>05</small>สร้างข้อมูลกลาง</span></div>
+            <div class="pipeline__step"><span><small>06</small>แบ่งส่วนและเผยแพร่</span></div>
+          </div>
+
+          <div class="action-row">
+            <button class="action-button action-button--accent" type="button" data-action="cycle-pipeline">ไล่กระบวนการทีละด่าน</button>
+            <span class="chip">เผยแพร่เมื่อทุกหน้าผ่านเท่านั้น</span>
+          </div>
+        </div>
+      </section>
+
+      <section class="slide" id="story-5" data-title="อัปเดตสอง ตอบจากหลักฐาน" aria-labelledby="story-title-5">
+        <span class="scene-label">สไลด์ 05 / 11 · อัปเดต 02</span>
+        <div class="slide__inner">
+          <div class="stage-heading">
+            <span class="stage-heading__number">02</span>
+            <div>
+              <p class="stage-kicker">สิ่งที่เราแก้</p>
+              <h2 class="slide-title" id="story-title-5">ให้ AI ตอบจาก<span class="accent">หลักฐาน ไม่ใช่การเดา</span></h2>
+              <p class="lede">เราเปลี่ยนจากการส่งข้อความจำนวนมากให้โมเดล เป็นการคัดหลักฐานที่ตรงคำถามและมีบริบทเพียงพอก่อน</p>
+            </div>
+          </div>
+
+          <div class="change-ledger" aria-label="สิ่งที่เพิ่มในระบบตอบคำถาม">
+            <div><span>01</span><strong>ค้นหาแบบผสม</strong><p>ใช้ทั้งความหมายของประโยคและคำที่ตรงกัน</p></div>
+            <div><span>02</span><strong>Small-to-big</strong><p>ค้นด้วยส่วนเล็ก แต่คืนบริบทส่วนใหญ่ให้โมเดล</p></div>
+            <div><span>03</span><strong>Evidence gate</strong><p>หยุดคำตอบเมื่อหลักฐานอ่อนหรือไม่ตรงคำถาม</p></div>
+          </div>
+
+          <p class="stage-takeaway"><strong>ผลที่ต้องการ:</strong> คำตอบสั้นพออ่านง่าย แต่ยังระบุหน้าและข้อความต้นทางให้ตรวจย้อนกลับได้</p>
+        </div>
+      </section>
+
+      <section class="slide" id="story-6" data-title="กระบวนการสร้างคำตอบ" aria-labelledby="story-title-6">
+        <span class="scene-label">สไลด์ 06 / 11 · กระบวนการ 02</span>
+        <div class="slide__inner">
+          <div class="slide__head">
+            <div>
+              <p class="stage-kicker">อัปเดต 02 ทำงานอย่างไร</p>
+              <h2 class="slide-title" id="story-title-6">คำถามเดินทางผ่าน<span class="accent">5 ขั้น</span></h2>
+            </div>
+            <div>
+              <div class="mode-switch" data-retrieval-tabs role="tablist" aria-label="เลือกโหมดค้นหา">
+                <button class="tab-button" type="button" role="tab" data-retrieval-mode="dense" aria-selected="false">เวกเตอร์</button>
+                <button class="tab-button" type="button" role="tab" data-retrieval-mode="hybrid" aria-selected="true">แบบผสม</button>
+              </div>
+              <p class="body-copy" id="retrieval-mode-caption">ค้นหาแบบผสม: ใช้ทั้งความหมายและคำตรง ก่อนตรวจหลักฐาน</p>
+            </div>
+          </div>
+
+          <div class="qa-flow" aria-label="ห้าขั้นจากคำถามสู่คำตอบ">
+            <div class="qa-flow__step">รับคำถาม</div>
+            <div class="qa-flow__step">ค้นด้วยเวกเตอร์</div>
+            <div class="qa-flow__step" id="lexical-signal">ค้นด้วยคำตรง</div>
+            <div class="qa-flow__step">ตรวจและจัดอันดับ</div>
+            <div class="qa-flow__step">ตอบพร้อมอ้างอิง</div>
+          </div>
+
+          <div class="answer-path">
+            <p><span>คำถาม</span> “ENL211 คือวิชาอะไร?”</p>
+            <p><span>หลักฐาน</span> หน้า 06 · ENL211 — Listening and Speaking II</p>
+            <p><span>คำตอบ</span> ENL211 คือวิชา Listening and Speaking II พร้อมที่มาหน้า 06</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="slide" id="story-7" data-title="อัปเดตสาม งานล้มแล้วทำต่อได้" aria-labelledby="story-title-7">
+        <span class="scene-label">สไลด์ 07 / 11 · อัปเดต 03</span>
+        <div class="slide__inner">
+          <div class="stage-heading">
+            <span class="stage-heading__number">03</span>
+            <div>
+              <p class="stage-kicker">สิ่งที่เราแก้</p>
+              <h2 class="slide-title" id="story-title-7">แยกงานหนักออกจาก<span class="accent">ชีวิตของ API</span></h2>
+              <p class="lede">เดิมการรีสตาร์ต API อาจรบกวน parsing, OCR และ embedding ที่กำลังทำอยู่ เราจึงย้ายงานเหล่านี้ให้ worker รับช่วง</p>
+            </div>
+          </div>
+
+          <div class="worker-compare" aria-label="เปรียบเทียบก่อนและหลังแยก worker">
+            <article class="worker-panel">
+              <p class="mono-label warning">ก่อนแก้ · ผูกกัน</p>
+              <h3>API รับไฟล์และทำงานหนักเอง</h3>
+              <div class="worker-flow"><span>Upload</span><span>Parse / OCR</span><span>Embed</span></div>
+              <p>API หยุด งานที่กำลังทำอาจหยุดตาม</p>
+            </article>
+            <article class="worker-panel worker-panel--accent">
+              <p class="mono-label accent">หลังแก้ · แยกหน้าที่</p>
+              <h3>API บันทึกงาน แล้ว worker ทำต่อ</h3>
+              <div class="worker-flow"><span>202 Accepted</span><span>Durable queue</span><span>Worker</span></div>
+              <p>API รีสตาร์ตได้ โดยงานเดิมยังมีสถานะและผู้รับผิดชอบ</p>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <section class="slide" id="story-8" data-title="กระบวนการกู้คืนงาน" aria-labelledby="story-title-8">
+        <span class="scene-label">สไลด์ 08 / 11 · กระบวนการ 03</span>
+        <div class="slide__inner">
+          <div class="slide__head">
+            <div>
+              <p class="stage-kicker">อัปเดต 03 ทำงานอย่างไร</p>
+              <h2 class="slide-title" id="story-title-8">Worker ล้มได้ แต่<span class="accent">งานไม่ย้อนกลับ</span></h2>
+            </div>
+            <p class="lede">ระบบใช้ lease และรหัส run เพื่อให้ worker ตัวใหม่รับช่วง โดยข้อมูลจากงานเก่าไม่สามารถเขียนทับผลล่าสุดได้</p>
+          </div>
+
+          <div class="crash-stage" id="crash-stage" data-phase="0" aria-label="สี่ขั้นของการกู้คืนงาน">
+            <article class="crash-event"><span>01</span><h3>Worker A รับงาน</h3><p>Claim งานและต่อ lease</p></article>
+            <article class="crash-event"><span>02</span><h3>A หยุดทำงาน</h3><p>Heartbeat หายและ lease หมด</p></article>
+            <article class="crash-event"><span>03</span><h3>Worker B รับช่วง</h3><p>สร้าง run ใหม่และทำต่อ</p></article>
+            <article class="crash-event"><span>04</span><h3>เผยแพร่แบบ atomic</h3><p>รับเฉพาะ run ที่ยังเป็นเจ้าของงาน</p></article>
+          </div>
+
+          <div class="action-row">
+            <button class="action-button action-button--accent" type="button" data-action="cycle-crash">จำลอง worker ล้ม</button>
+            <span class="chip">คิวจำกัดแยกแต่ละองค์กร</span>
+            <span class="chip">งานซ้ำถูกกันออก</span>
+          </div>
+        </div>
+      </section>
+
+      <section class="slide" id="story-9" data-title="ผลที่ยืนยันแล้ว" aria-labelledby="story-title-9">
+        <span class="scene-label">สไลด์ 09 / 11 · ผลลัพธ์</span>
+        <div class="slide__inner">
+          <div class="slide__head">
+            <div>
+              <p class="stage-kicker">หลักฐานที่รันแล้ว</p>
+              <h2 class="slide-title" id="story-title-9">สิ่งที่ทำไม่ได้จบที่<span class="accent">คำว่า “น่าจะใช้ได้”</span></h2>
+            </div>
+            <p class="lede">เราเก็บผลทดสอบของ ingestion, retrieval, worker และสัญญาการปล่อยระบบไว้เป็นหลักฐาน</p>
+          </div>
+
+          <div class="metric-wall" aria-label="ผลทดสอบที่ยืนยันแล้ว">
+            <article class="metric"><strong>698</strong><span class="metric__label">backend tests ผ่าน</span></article>
+            <article class="metric"><strong>29</strong><span class="metric__label">สัญญา API/worker (P3) ผ่าน</span></article>
+            <article class="metric"><strong>17</strong><span class="metric__label">quality gate cases ผ่าน</span></article>
+            <article class="metric"><strong>4.54×</strong><span class="metric__label">ความเร็วเมื่อใช้ worker 2 ตัว</span></article>
+          </div>
+
+          <p class="source-note">ผลที่บันทึกเมื่อ 10 ส.ค. 2026 ใน local environment · ไม่พบ failed, error หรือ skipped ในชุด backend ที่รายงาน</p>
+        </div>
+      </section>
+
+      <section class="slide" id="story-10" data-title="งานที่ยังเหลือ" aria-labelledby="story-title-10">
+        <span class="scene-label">สไลด์ 10 / 11 · ขั้นถัดไป</span>
+        <div class="slide__inner">
+          <div class="slide__head">
+            <div>
+              <p class="stage-kicker">ขอบเขตที่ยังไม่อ้างว่าสำเร็จ</p>
+              <h2 class="slide-title" id="story-title-10">ของที่พร้อมในเครื่อง<span class="accent">ยังต้องพิสูจน์ในระบบจริง</span></h2>
+            </div>
+            <p class="lede">ส่วนต่อไปต้องใช้สิทธิ์และโครงสร้างพื้นฐานของ target environment จึงจะตรวจได้ครบ</p>
+          </div>
+
+          <div class="remaining-work" aria-label="งานที่ยังต้องทำสี่รายการ">
+            <div><span>01</span><strong>Production canary</strong><p>ปล่อยกับงานจริงขนาดเล็กก่อนขยาย</p></div>
+            <div><span>02</span><strong>Memory smoke test</strong><p>ตรวจการใช้หน่วยความจำบน CPU/GPU จริง</p></div>
+            <div><span>03</span><strong>Alert wiring</strong><p>ต่อสัญญาณเตือนเข้าช่องทางปฏิบัติการ</p></div>
+            <div><span>04</span><strong>Rollback drill</strong><p>ซ้อมย้อนเวอร์ชันเมื่อการปล่อยมีปัญหา</p></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="slide statement-slide" id="story-11" data-title="สรุป" aria-labelledby="story-title-11">
+        <span class="scene-label">สไลด์ 11 / 11 · สรุป</span>
+        <div class="slide__inner">
+          <p class="stage-kicker">สามอัปเดต หนึ่งเป้าหมาย</p>
+          <h2 class="statement" id="story-title-11">อ่านให้ถูก ค้นให้ตรง และ<span class="accent">ทำงานต่อได้</span></h2>
+          <ol class="closing-sequence" aria-label="สรุปสามอัปเดต">
+            <li><span>01</span>เอกสารถูกตรวจและกู้ก่อนนำไปค้นหา</li>
+            <li><span>02</span>คำตอบผ่านการคัดหลักฐานก่อนถึง AI</li>
+            <li><span>03</span>งานเบื้องหลังมีคิว มี lease และกู้คืนได้</li>
+          </ol>
+          <div class="action-row">
+            <button class="action-button action-button--accent" type="button" data-action="open-architecture">เปิดภาพรวมสถาปัตยกรรม</button>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <template id="legacy-slides">
+      <section class="slide is-active" id="slide-1" data-title="Sundae" aria-labelledby="title-1">
+        <span class="scene-label">สไลด์ 01 / 14 · บทนำ</span>
+        <div class="slide__inner hero-grid">
+          <div class="hero-copy">
+            <div class="brand-lockup">
+              <span class="brand-mark" aria-hidden="true">S</span>
+              <span class="brand-name">SUNDAE</span>
+            </div>
+            <h1 class="display" id="title-1">จากเอกสารยุ่ง ๆ สู่คำตอบที่<span class="accent">ตรวจย้อนกลับได้</span></h1>
+            <p class="lede">Sundae ไม่ได้พยายาม “คุยกับ PDF” แต่สร้างเส้นทางจากคำถาม ไปยังหลักฐานที่ตรวจแล้ว ก่อนอนุญาตให้ AI ตอบ</p>
+            <div class="chip-row" aria-label="หัวข้อหลัก">
+              <span class="chip chip--accent">ค้นพร้อมหลักฐาน</span>
+              <span class="chip">เอกสารภาษาไทย</span>
+              <span class="chip">คำตอบมีที่มา</span>
+            </div>
+          </div>
+
+          <figure class="system-illustration" aria-label="คำถามไหลผ่านระบบ Sundae ไปยังหลักฐานและคำตอบ">
+            <div class="orbit-node orbit-node--question">คำถาม<br>ของผู้ใช้</div>
+            <div class="orbit-node orbit-node--evidence">หลักฐาน<br>ที่ตรวจแล้ว</div>
+            <div class="orbit-node orbit-node--answer">คำตอบ<br>พร้อมที่มา</div>
+            <div class="orbit-core">Sundae</div>
+            <span class="orbit-path orbit-path--a" aria-hidden="true"></span>
+            <span class="orbit-path orbit-path--b" aria-hidden="true"></span>
+            <span class="orbit-path orbit-path--c" aria-hidden="true"></span>
+          </figure>
+        </div>
+      </section>
+
+      <section class="slide" id="slide-2" data-title="เอกสารจริงไม่ได้เรียบร้อย" aria-labelledby="title-2">
+        <span class="scene-label">สไลด์ 02 / 14 · ปัญหาหลัก</span>
+        <div class="slide__inner">
+          <div class="slide__head">
+            <div>
+              <p class="eyebrow">จากภาพง่าย ๆ สู่ของจริง</p>
+              <h2 class="slide-title" id="title-2">แนวคิดดูง่าย แต่<span class="accent">เอกสารจริงไม่เรียบร้อย</span></h2>
+            </div>
+            <p class="lede">ถ้า text extraction ผิดตั้งแต่ต้น ต่อให้โมเดลเก่งแค่ไหน คำตอบก็ยังอ้างจากหลักฐานที่ผิด</p>
+          </div>
+
+          <div class="naive-flow" aria-label="แนวคิด RAG แบบง่าย">
+            <div class="naive-flow__step">PDF</div>
+            <div class="naive-flow__step">แบ่งข้อความ</div>
+            <div class="naive-flow__step">ค้นหา</div>
+            <div class="naive-flow__step">ให้ LLM ตอบ</div>
+          </div>
+
+          <div class="messy-grid" aria-label="ปัญหาที่พบในเอกสารจริง">
+            <article class="card">
+              <p class="mono-label">01 · ไฟล์ดิจิทัล</p>
+              <h3>มี text layer แต่ตัวอักษรหาย</h3>
+              <p>หน้าอ่านด้วยตาได้ แต่ character map ภายในไม่สมบูรณ์</p>
+            </article>
+            <article class="card">
+              <p class="mono-label">02 · ไฟล์สแกน</p>
+              <h3>เอกสารเป็นภาพ</h3>
+              <p>ต้อง OCR และยังต้องรักษาหมายเลขหน้าไว้ให้ตรวจย้อนกลับได้</p>
+            </article>
+            <article class="card">
+              <p class="mono-label">03 · โครงหน้าเอกสาร</p>
+              <h3>ตารางและลำดับการอ่าน</h3>
+              <p>ข้อความครบแต่เรียงผิด ก็ทำให้ความหมายของแถวและหัวข้อเปลี่ยน</p>
+            </article>
+            <article class="card">
+              <p class="mono-label">04 · การทำงานของระบบ</p>
+              <h3>งานอาจล้มกลางทาง</h3>
+              <p>API restart, worker crash, queue เต็ม และงานซ้ำ ล้วนกระทบความน่าเชื่อถือ</p>
+            </article>
+          </div>
+
+          <p class="inline-callout"><strong>ประเด็นสำคัญ:</strong> ความน่าเชื่อถือของ RAG เริ่มก่อนคำถามแรก—เริ่มตั้งแต่ตอนรับเอกสารเข้าไป</p>
+        </div>
+      </section>
+
+      <section class="slide" id="slide-3" data-title="กรณี ENL211" aria-labelledby="title-3">
+        <span class="scene-label">สไลด์ 03 / 14 · ตัวอย่างจริง</span>
+        <div class="slide__inner two-col">
+          <div>
+            <p class="eyebrow">กรณีทดสอบซ้ำ · หน้า 06</p>
+            <h2 class="slide-title" id="title-3">ผู้ใช้อ่านเห็น <span class="accent">ENL211</span><br>แต่ extractor เห็นแค่ “11”</h2>
+            <p class="lede">เอกสารหลักสูตรจริงมีแถว “ENL211 Listening and Speaking II” แต่ผลจาก PyMuPDF สูญเสียอักขระบางส่วน</p>
+
+            <div class="extract-compare">
+              <div class="extract-box extract-box--bad">
+                <p class="mono-label danger">PyMuPDF · primary</p>
+                <code>11</code>
+              </div>
+              <div class="extract-box extract-box--good">
+                <p class="mono-label success">pdfplumber · rescue</p>
+                <code>ENL211 Listening and Speaking II</code>
+              </div>
+            </div>
+
+            <details class="tech-details">
+              <summary>ดูรายละเอียดเทคนิค</summary>
+              <div class="tech-details__body">
+                ระบบไม่ตัดสินจาก missing <code>/ToUnicode</code> เพียงอย่างเดียว แต่รวมหลายสัญญาณ เช่น extractor disagreement และจำนวนอักขระจาก text operators ก่อนเลือก native rescue; หน้านี้กู้ได้โดยไม่เรียก OCR
+              </div>
+            </details>
+          </div>
+
+          <figure class="sample-document" aria-label="ตัวอย่างแถวในเอกสารหลักสูตร">
+            <div class="sample-document__row">
+              <strong>ENL201</strong>
+              <span>English for Communication</span>
+            </div>
+            <div class="sample-document__row">
+              <strong>ENL211</strong>
+              <span>Listening and Speaking II</span>
+            </div>
+            <div class="sample-document__row">
+              <strong>ENL221</strong>
+              <span>Reading and Writing II</span>
+            </div>
+          </figure>
+        </div>
+      </section>
+
+      <section class="slide" id="slide-4" data-title="ขั้นตอนนำเข้าเอกสาร" aria-labelledby="title-4">
+        <span class="scene-label">สไลด์ 04 / 14 · การนำเข้าเอกสาร</span>
+        <div class="slide__inner">
+          <div class="slide__head">
+            <div>
+              <p class="eyebrow">ความถูกต้องมาก่อนความเร็ว</p>
+              <h2 class="slide-title" id="title-4">เอกสารหนึ่งไฟล์ผ่าน<span class="accent">หลายด่าน</span>ก่อนค้นหาได้</h2>
+            </div>
+            <p class="lede">ทุกขั้นรักษา page provenance และงานจะถูกเผยแพร่ให้ค้นหาได้ก็ต่อเมื่อทั้ง run ผ่านครบ</p>
+          </div>
+
+          <div class="pipeline" id="ingestion-pipeline" data-step="0" data-max-step="8" aria-label="ขั้นตอนนำเข้าเอกสารแปดขั้น">
+            <div class="pipeline__step"><span><small>01</small>รับไฟล์ต้นฉบับ</span></div>
+            <div class="pipeline__step"><span><small>02</small>ตรวจแต่ละหน้า</span></div>
+            <div class="pipeline__step"><span><small>03</small>ดึงข้อความเดิม</span></div>
+            <div class="pipeline__step"><span><small>04</small>กู้ข้อความ / OCR</span></div>
+            <div class="pipeline__step"><span><small>05</small>สร้างข้อมูลกลาง</span></div>
+            <div class="pipeline__step"><span><small>06</small>แบ่งบริบทใหญ่ + เล็ก</span></div>
+            <div class="pipeline__step"><span><small>07</small>สร้างเวกเตอร์ส่วนเล็ก</span></div>
+            <div class="pipeline__step"><span><small>08</small>เผยแพร่พร้อมกัน</span></div>
+          </div>
+
+          <div class="number-strip" aria-label="หลักประกันสำคัญของ ingestion">
+            <div class="number-strip__item">
+              <span class="number-strip__value">1</span>
+              <span class="number-strip__label">canonical representation ต่อหน้า</span>
+            </div>
+            <div class="number-strip__item">
+              <span class="number-strip__value">2</span>
+              <span class="number-strip__label">ระดับ chunk: parent + child</span>
+            </div>
+            <div class="number-strip__item">
+              <span class="number-strip__value">0</span>
+              <span class="number-strip__label">failed page ที่ยอมให้ publish</span>
+            </div>
+          </div>
+
+          <div class="action-row">
+            <button class="action-button action-button--accent" type="button" data-action="cycle-pipeline">เริ่มไล่ทีละขั้น</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="slide" id="slide-5" data-title="รวมผลให้เป็นหนึ่ง" aria-labelledby="title-5">
+        <span class="scene-label">สไลด์ 05 / 14 · รวมผลให้เป็นหนึ่ง</span>
+        <div class="slide__inner">
+          <div class="slide__head">
+            <div>
+              <p class="eyebrow">หนึ่งหน้า ตรวจจากหลายแหล่ง</p>
+              <h2 class="slide-title" id="title-5">หลาย extractor ให้ข้อมูล แต่ระบบสร้าง<span class="accent">คำตอบกลางเพียงหนึ่งชุด</span></h2>
+            </div>
+            <p class="lede">เราเก็บที่มาของแต่ละ block แล้ว reconcile เฉพาะส่วนที่ primary มีหลักฐานว่าขาด—ไม่ต่อข้อความแบบเดาสุ่ม</p>
+          </div>
+
+          <div class="canonical-map">
+            <div>
+              <div class="source-tabs" data-source-tabs role="tablist" aria-label="เลือกดูแหล่ง extraction">
+                <button class="tab-button" type="button" role="tab" data-source="pymupdf" aria-selected="false">PyMuPDF</button>
+                <button class="tab-button" type="button" role="tab" data-source="pdfplumber" aria-selected="false">pdfplumber</button>
+                <button class="tab-button" type="button" role="tab" data-source="ocr" aria-selected="false">OCR</button>
+                <button class="tab-button" type="button" role="tab" data-source="canonical" aria-selected="true">ข้อมูลกลาง</button>
+              </div>
+              <p class="body-copy">กดชื่อแหล่งข้อมูลเพื่อดูว่า block ใดเป็นผู้ให้หลักฐาน</p>
+              <details class="tech-details">
+                <summary>ดูรายละเอียดเทคนิค</summary>
+                <div class="tech-details__body">สถานะหน้าแยกเป็น native primary, native rescued และ OCR rescued พร้อม quality score, fallback reasons และ source block IDs</div>
+              </details>
+            </div>
+
+            <div class="canonical-page">
+              <div class="canonical-page__content">
+                <p class="mono-label" id="canonical-source-label">ข้อมูลกลาง: รวมผลแล้ว</p>
+                <span class="canonical-page__line" data-source-line="pymupdf" data-source="inactive">Primary block: “11”</span>
+                <span class="canonical-page__line" data-source-line="pdfplumber" data-source="inactive">Rescue block: “ENL211 Listening and Speaking II”</span>
+                <span class="canonical-page__line" data-source-line="ocr" data-source="inactive">OCR: ไม่ถูกเรียกใช้สำหรับหน้านี้</span>
+                <span class="canonical-page__line" data-source-line="canonical" data-source="active"><strong>Canonical:</strong> ENL211 Listening and Speaking II</span>
+              </div>
+              <span class="chip chip--success">page 06 · trusted</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="slide" id="slide-6" data-title="ค้นจากส่วนเล็กไปสู่บริบทใหญ่" aria-labelledby="title-6">
+        <span class="scene-label">สไลด์ 06 / 14 · การค้นหา</span>
+        <div class="slide__inner">
+          <div class="slide__head">
+            <div>
+              <p class="eyebrow">ค้นส่วนเล็ก ตอบด้วยบริบทใหญ่</p>
+              <h2 class="slide-title" id="title-6">ค้นด้วยข้อความสั้น แต่ตอบด้วย<span class="accent">บริบทที่ใหญ่พอ</span></h2>
+            </div>
+            <p class="lede">Child chunk ช่วยค้นหาให้แม่น ส่วน parent chunk คืนบริบทเต็มเพื่อไม่ให้คำตอบตัดหัวข้อหรือเงื่อนไขสำคัญออกไป</p>
+          </div>
+
+          <div class="retrieval-stage" id="retrieval-stage" data-expanded="false">
+            <div class="query-card">
+              <p class="mono-label">คำถาม</p>
+              <p>“ENL211 คือวิชาอะไร?”</p>
+            </div>
+
+            <div class="child-parent">
+              <div class="child-hit">child hit · ENL211</div>
+              <div class="parent-context">
+                <p class="mono-label">บริบทใหญ่ · หน้า 06</p>
+                <p>ENL211 — Listening and Speaking II พร้อมข้อความรอบข้างและตำแหน่งหน้าที่ใช้เป็นหลักฐาน</p>
+              </div>
+            </div>
+
+            <div class="answer-card">
+              <p class="mono-label">คำตอบที่มีหลักฐาน</p>
+              <p><strong>ENL211 คือวิชา Listening and Speaking II</strong></p>
+              <span class="chip chip--success">อ้างอิงหน้า 6</span>
+            </div>
+          </div>
+
+          <div class="action-row">
+            <button class="action-button action-button--accent" type="button" data-action="toggle-parent" aria-pressed="false">ขยายดูบริบทใหญ่</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="slide" id="slide-7" data-title="จากคำถามสู่คำตอบ" aria-labelledby="title-7">
+        <span class="scene-label">สไลด์ 07 / 14 · การสร้างคำตอบ</span>
+        <div class="slide__inner">
+          <div class="slide__head">
+            <div>
+              <p class="eyebrow">หลักฐานมาก่อน</p>
+              <h2 class="slide-title" id="title-7">LLM ไม่ได้เห็น “ทุกอย่าง”<br>เห็นเฉพาะหลักฐานที่<span class="accent">ผ่านด่าน</span></h2>
+            </div>
+            <div>
+              <div class="mode-switch" data-retrieval-tabs role="tablist" aria-label="โหมดค้นหา">
+                <button class="tab-button" type="button" role="tab" data-retrieval-mode="dense" aria-selected="false">เวกเตอร์</button>
+                <button class="tab-button" type="button" role="tab" data-retrieval-mode="hybrid" aria-selected="true">ค้นหาแบบผสม</button>
+              </div>
+              <p class="body-copy" id="retrieval-mode-caption">ค้นหาแบบผสม: ใช้ทั้งความหมายและคำตรง ก่อนตรวจหลักฐาน</p>
+            </div>
+          </div>
+
+          <div class="qa-flow" aria-label="ขั้นตอนตอบคำถาม">
+            <div class="qa-flow__step">วิเคราะห์คำถาม</div>
+            <div class="qa-flow__step">ค้นด้วยเวกเตอร์</div>
+            <div class="qa-flow__step" id="lexical-signal">ค้นด้วยคำ</div>
+            <div class="qa-flow__step">ตรวจหลักฐาน</div>
+            <div class="qa-flow__step">จัดอันดับใหม่</div>
+            <div class="qa-flow__step">ตอบพร้อมอ้างอิง</div>
+          </div>
+
+          <div class="answer-compare">
+            <article class="answer-sample answer-sample--unsafe">
+              <p class="mono-label danger">ไม่มี grounding</p>
+              <p>“น่าจะเป็นวิชาฝึกฟังและพูดภาษาอังกฤษระดับกลาง”</p>
+              <p class="muted">ฟังดูสมเหตุสมผล แต่มีคำว่า “น่าจะ” และเติมระดับวิชาเอง</p>
+            </article>
+            <article class="answer-sample answer-sample--grounded">
+              <p class="mono-label success">Sundae grounding</p>
+              <p>“ENL211 คือวิชา Listening and Speaking II”</p>
+              <p class="muted">ตอบจากข้อความในเอกสาร และถ้าไม่มีหลักฐานจะตอบว่า “ไม่พบข้อมูลในเอกสาร”</p>
+            </article>
+          </div>
+
+          <details class="tech-details">
+            <summary>ดูรายละเอียดเทคนิค</summary>
+            <div class="tech-details__body">ค่าเริ่มต้นปัจจุบัน: hybrid retrieval, BAAI/bge-m3 สำหรับ embedding, BAAI/bge-reranker-v2-m3 สำหรับ reranking และ qwen3.5:9b-q4_K_M ผ่าน Ollama; revisions/digests ถูกล็อกใน repository</div>
+          </details>
+        </div>
+      </section>
+
+      <section class="slide" id="slide-8" data-title="แยกงานหนักออกจาก API" aria-labelledby="title-8">
+        <span class="scene-label">สไลด์ 08 / 14 · แยกงานหนักออก</span>
+        <div class="slide__inner">
+          <div class="slide__head">
+            <div>
+              <p class="eyebrow">ก่อนแก้ / หลังแก้</p>
+              <h2 class="slide-title" id="title-8">งานหนักไม่ควร<span class="accent">ผูกชีวิตไว้กับ API</span></h2>
+            </div>
+            <p class="lede">PostgreSQL documents table เป็น durable queue ส่วน standalone worker รับผิดชอบ parsing, OCR, chunking และ embedding</p>
+          </div>
+
+          <div class="worker-compare">
+            <article class="worker-diagram">
+              <p class="mono-label warning">ก่อนแก้ · ผูกกับ API</p>
+              <h3 class="section-title">API รับ request และทำงาน ingestion</h3>
+              <div class="worker-diagram__nodes">
+                <div class="worker-node worker-node--coupled"><span>Upload API</span><span>+</span></div>
+                <div class="worker-node worker-node--coupled"><span>Parser / OCR</span><span>+</span></div>
+                <div class="worker-node worker-node--coupled"><span>Embed / publish</span><span>API process</span></div>
+              </div>
+              <p class="body-copy">API restart อาจรบกวนงานที่กำลังประมวลผล</p>
+            </article>
+
+            <article class="worker-diagram">
+              <p class="mono-label accent">หลังแก้ · ทำงานต่อได้</p>
+              <h3 class="section-title">API บันทึกงาน แล้ว worker รับช่วง</h3>
+              <div class="worker-diagram__nodes">
+                <div class="worker-node worker-node--durable"><span>API</span><span>202 Accepted</span></div>
+                <div class="worker-node worker-node--durable"><span>PostgreSQL queue</span><span>durable</span></div>
+                <div class="worker-node worker-node--durable"><span>Standalone worker</span><span>lease</span></div>
+              </div>
+              <p class="body-copy">รีสตาร์ต API ได้ ขณะที่ worker-owned job เดิมยังทำต่อ</p>
+            </article>
+          </div>
+
+          <p class="source-note">สถานะปัจจุบัน: architecture และ local validation พร้อมแล้ว; production canary ยังต้องทำใน target environment</p>
+        </div>
+      </section>
+
+      <section class="slide" id="slide-9" data-title="กู้คืนเมื่อ worker หยุดทำงาน" aria-labelledby="title-9">
+        <span class="scene-label">สไลด์ 09 / 14 · กู้คืนเมื่อระบบล้ม</span>
+        <div class="slide__inner">
+          <div class="slide__head">
+            <div>
+              <p class="eyebrow">สิทธิ์ทำงาน + รหัสงานแต่ละรอบ</p>
+              <h2 class="slide-title" id="title-9">Worker ล้มได้ แต่<span class="accent">ข้อมูลชุดเก่าต้องไม่ถูกเขียนทับ</span></h2>
+            </div>
+            <p class="lede">ทุกการประมวลผลมี ingestion run ID ของตัวเอง และการ publish จะผ่านก็ต่อเมื่อ worker ยังเป็นเจ้าของ lease นั้นอยู่</p>
+          </div>
+
+          <div class="crash-stage" id="crash-stage" data-phase="0" aria-label="ลำดับการกู้คืนเมื่อ worker ล้ม">
+            <article class="crash-event">
+              <span class="crash-event__num">01</span>
+              <h3>Worker A รับงาน</h3>
+              <p>Claim Run A และต่อ lease ด้วย heartbeat</p>
+            </article>
+            <article class="crash-event">
+              <span class="crash-event__num">02</span>
+              <h3>A หยุดทำงาน</h3>
+              <p>Heartbeat หาย; lease หมดอายุ</p>
+            </article>
+            <article class="crash-event">
+              <span class="crash-event__num">03</span>
+              <h3>Worker B รับช่วง</h3>
+              <p>Reclaim งานเป็น Run B แบบ FIFO</p>
+            </article>
+            <article class="crash-event">
+              <span class="crash-event__num">04</span>
+              <h3>Publish แบบ atomic</h3>
+              <p>Run B active; การ publish เก่าจาก Run A ถูกปฏิเสธ</p>
+            </article>
+          </div>
+
+          <div class="action-row">
+            <button class="action-button action-button--accent" type="button" data-action="cycle-crash">จำลอง worker crash</button>
+            <span class="chip">crash budget: 3 attempts</span>
+            <span class="chip chip--success">one active run</span>
+          </div>
+        </div>
+      </section>
+
+      <section class="slide" id="slide-10" data-title="คุมคิวแยกแต่ละองค์กร" aria-labelledby="title-10">
+        <span class="scene-label">สไลด์ 10 / 14 · คุมคิวแต่ละองค์กร</span>
+        <div class="slide__inner">
+          <div class="slide__head">
+            <div>
+              <p class="eyebrow">คิวที่ไม่ให้ใครเบียดทุกคน</p>
+              <h2 class="slide-title" id="title-10">องค์กรหนึ่งใช้งานหนัก<br>ไม่ควรทำให้<span class="accent">ทุกองค์กรหยุดตาม</span></h2>
+            </div>
+            <p class="lede">Admission control ตรวจทั้ง global hard limit และ per-organization hard limit ภายใน transaction เดียว</p>
+          </div>
+
+          <div class="queue-stage" id="queue-stage" data-state="accepted">
+            <div class="tenant-lanes">
+              <div class="tenant-lane">
+                <strong>Org A</strong>
+                <div class="queue-items" aria-label="คิวของ Org A">
+                  <span class="queue-item"></span><span class="queue-item"></span><span class="queue-item"></span><span class="queue-item"></span><span class="queue-item queue-item--blocked"></span>
+                </div>
+                <span class="chip chip--warning">ใกล้ limit</span>
+              </div>
+              <div class="tenant-lane">
+                <strong>Org B</strong>
+                <div class="queue-items" aria-label="คิวของ Org B">
+                  <span class="queue-item"></span><span class="queue-item"></span>
+                </div>
+                <span class="chip chip--success">รับงานได้</span>
+              </div>
+            </div>
+
+            <div class="queue-response">
+              <p class="mono-label">UPLOAD RESPONSE</p>
+              <span class="queue-response__code" id="queue-code">202</span>
+              <p class="queue-response__message" id="queue-message">Org B ยังรับงานได้ · global capacity ยังเหลือ</p>
+              <button class="action-button" type="button" data-action="toggle-queue">ทำให้ Org A เต็ม</button>
+            </div>
+          </div>
+
+          <details class="tech-details">
+            <summary>ดู error contract</summary>
+            <div class="tech-details__body">Global full: <code>429 INGESTION_QUEUE_FULL</code> · Organization full: <code>429 INGESTION_ORG_QUEUE_FULL</code> · ทั้งคู่มี <code>Retry-After</code> ซึ่งเป็น retry policy ไม่ใช่ ETA</div>
+          </details>
+        </div>
+      </section>
+
+      <section class="slide" id="slide-11" data-title="ติดตามสถานะงาน" aria-labelledby="title-11">
+        <span class="scene-label">สไลด์ 11 / 14 · ติดตามสถานะ</span>
+        <div class="slide__inner">
+          <div class="slide__head">
+            <div>
+              <p class="eyebrow">บอกผู้ใช้ว่าทำไมต้องรอ</p>
+              <h2 class="slide-title" id="title-11">ผู้ใช้ควรรู้ว่า<span class="accent">งานอยู่ตรงไหน</span> ไม่ใช่เห็นแค่ spinner</h2>
+            </div>
+            <p class="lede">Sundae แสดง queue position, stage, progress, worker capacity และ ETA แบบ conservative—ถ้าหลักฐานไม่พอจะไม่เดาเวลา</p>
+          </div>
+
+          <div class="observability-grid">
+            <article class="status-card status-card--wide">
+              <p class="mono-label">เอกสาร · กำลังประมวลผล</p>
+              <span class="status-card__value">กำลังประมวลผลเอกสาร</span>
+              <p class="body-copy">เสร็จแล้ว 50% · ผ่านกรณีทดสอบ PostgreSQL</p>
+              <div class="progress-bar" aria-label="ความคืบหน้า 50 เปอร์เซ็นต์"><div class="progress-bar__fill"></div></div>
+              <div class="chip-row">
+                <span class="chip">status: processing</span>
+                <span class="chip chip--accent">50%</span>
+                <span class="chip">ETA: 50s</span>
+              </div>
+            </article>
+            <article class="status-card">
+              <p class="mono-label">กำลังรองรับ</p>
+              <span class="status-card__value">1 / 2</span>
+              <p class="body-copy">one free slot across concurrency 2</p>
+            </article>
+            <article class="status-card">
+              <p class="mono-label">ลำดับในคิว</p>
+              <span class="status-card__value">1 · 2</span>
+              <p class="body-copy">tenant-scoped FIFO</p>
+            </article>
+            <article class="status-card">
+              <p class="mono-label">ETA</p>
+              <span class="status-card__value">~ 50s</span>
+              <p class="body-copy">p75 from matching history</p>
+            </article>
+            <article class="status-card">
+              <p class="mono-label">ข้อมูลยังไม่พอ</p>
+              <span class="status-card__value">กำลังประเมิน…</span>
+              <p class="body-copy">แทนการแต่ง ETA เมื่อ sample ไม่พอ</p>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <section class="slide" id="slide-12" data-title="หลักฐานการทดสอบ" aria-labelledby="title-12">
+        <span class="scene-label">สไลด์ 12 / 14 · หลักฐานการทดสอบ</span>
+        <div class="slide__inner evidence-layout">
+          <div>
+            <p class="eyebrow">หลักฐานที่ตรวจแล้วในเครื่อง</p>
+            <h2 class="slide-title" id="title-12">ความน่าเชื่อถือไม่ได้มาจากคำว่า “น่าจะ”<br>แต่มาจาก<span class="accent">หลักฐานที่รันแล้ว</span></h2>
+            <div class="metric-wall" aria-label="ผลการทดสอบปัจจุบัน">
+              <article class="metric">
+                <span class="metric__value">698</span>
+                <span class="metric__label">backend tests ผ่าน · 0 failed / errors / skipped</span>
+              </article>
+              <article class="metric">
+                <span class="metric__value">93</span>
+                <span class="metric__label">P3 contract tests ผ่าน</span>
+              </article>
+              <article class="metric">
+                <span class="metric__value">60/60</span>
+                <span class="metric__label">quality gate cases ผ่าน</span>
+              </article>
+              <article class="metric">
+                <span class="metric__value">1.995×</span>
+                <span class="metric__label">speedup: 2 workers · duplicate 0 / 0</span>
+              </article>
+            </div>
+            <div class="chip-row">
+              <span class="chip chip--success">frontend build · exit 0</span>
+              <span class="chip chip--success">PostgreSQL behavior executed</span>
+              <span class="chip">quality gate · 2 Aug 2026</span>
+            </div>
+          </div>
+
+          <aside class="evidence-note">
+            <strong>ขอบเขตของหลักฐาน</strong>
+            <p>ผล 698 tests และ P3 validation บันทึกเมื่อ 10 ส.ค. 2026 บน local environment</p>
+            <p>ยังไม่อ้างว่า production canary, GPU/CPU memory smoke, alert wiring หรือ rollback drill สำเร็จ เพราะต้องใช้สิทธิ์และ infrastructure จริง</p>
+          </aside>
+        </div>
+      </section>
+
+      <section class="slide" id="slide-13" data-title="ปล่อยระบบซ้ำได้" aria-labelledby="title-13">
+        <span class="scene-label">สไลด์ 13 / 14 · การปล่อยระบบ</span>
+        <div class="slide__inner release-layout">
+          <div>
+            <p class="eyebrow">ใช้ต้นทางเดียวกัน สร้างระบบแบบเดิมได้</p>
+            <h2 class="slide-title" id="title-13">ระบบที่เชื่อถือได้ต้อง<span class="accent">สร้างซ้ำได้</span> ไม่ใช่แค่รันได้ครั้งเดียว</h2>
+            <div class="release-chain" aria-label="สายการปล่อยระบบแบบทำซ้ำได้">
+              <div class="release-chain__step"><span class="release-chain__num">01</span><span>ตรวจ Git commit</span></div>
+              <div class="release-chain__step"><span class="release-chain__num">02</span><span>ล็อก dependency และเครื่องมือ</span></div>
+              <div class="release-chain__step"><span class="release-chain__num">03</span><span>ล็อกเวอร์ชันโมเดลและ Ollama</span></div>
+              <div class="release-chain__step"><span class="release-chain__num">04</span><span>กำหนดลำดับ migration และ checksum</span></div>
+              <div class="release-chain__step"><span class="release-chain__num">05</span><span>ใช้ backend image เดียวกัน</span></div>
+              <div class="release-chain__step"><span class="release-chain__num">06</span><span>ทดสอบก่อนนำขึ้นใช้งาน</span></div>
+            </div>
+          </div>
+
+          <div class="release-gates">
+            <div class="gate">
+              <span class="gate__mark">PASS</span>
+              <div><strong>มีใน repository</strong><br><span class="muted">release contract, model lock, migration runner, readiness checks, CI jobs</span></div>
+            </div>
+            <div class="gate">
+              <span class="gate__mark">PASS</span>
+              <div><strong>ยืนยันใน local</strong><br><span class="muted">backend suite, frontend build, migration/SQL behavior</span></div>
+            </div>
+            <div class="gate gate--pending">
+              <span class="gate__mark">NEXT</span>
+              <div><strong>รอ target environment</strong><br><span class="muted">production canary, memory smoke, alerts, rollback drill</span></div>
+            </div>
+            <p class="inline-callout">หลักสำคัญ: API และ worker ต้องมาจาก backend image เดียวกัน และ schema ที่ deploy แล้วไม่แก้ย้อนหลัง</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="slide statement-slide" id="slide-14" data-title="บทสรุป" aria-labelledby="title-14">
+        <span class="scene-label">สไลด์ 14 / 14 · สรุป</span>
+        <div class="slide__inner">
+          <p class="eyebrow">Sundae ไม่ใช่แค่ “คุยกับ PDF”</p>
+          <h2 class="statement" id="title-14">คำตอบที่น่าเชื่อถือ เกิดจาก<span class="accent">ระบบที่เคารพหลักฐาน</span></h2>
+          <div class="statement-sub" aria-label="องค์ประกอบของ Sundae">
+            <span>รับเอกสารอย่างเชื่อถือได้</span>
+            <span>งานล้มแล้วทำต่อได้</span>
+            <span>ค้นหาเป็นขั้นตอน</span>
+            <span>ตอบเฉพาะเมื่อมีหลักฐาน</span>
+            <span>สร้างระบบซ้ำได้</span>
+          </div>
+          <div class="action-row">
+            <button class="action-button action-button--accent" type="button" data-action="open-architecture">เปิดภาพรวมสถาปัตยกรรม</button>
+            <button class="action-button" type="button" data-action="help">ดูปุ่มควบคุม</button>
+          </div>
+        </div>
+      </section>
+    </template>
+
+    <nav class="presentation-controls" aria-label="ตัวควบคุมสไลด์">
+      <div class="control-group">
+        <button class="control-button" type="button" data-action="previous-slide" aria-label="สไลด์ก่อนหน้า">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 18-6-6 6-6"></path></svg>
+        </button>
+        <button class="control-button" type="button" data-action="next-slide" aria-label="สไลด์ถัดไป">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 18 6-6-6-6"></path></svg>
+        </button>
+      </div>
+
+      <div class="progress-nav" id="progress-nav" aria-label="เลือกสไลด์"></div>
+
+      <div class="control-group">
+        <span class="slide-counter" id="slide-counter">01 / 14</span>
+        <button class="control-button" type="button" data-action="help" aria-label="เปิดหน้าช่วยเหลือ">?</button>
+        <button class="control-button" type="button" data-action="fullscreen" aria-label="เปิดหรือปิดโหมดเต็มจอ" aria-pressed="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3H3v5M16 3h5v5M8 21H3v-5M16 21h5v-5"></path></svg>
+        </button>
+      </div>
+    </nav>
+  </main>
+
+  <dialog class="presentation-dialog" id="help-dialog" aria-labelledby="help-title">
+    <div class="dialog__header">
+      <h2 id="help-title">วิธีนำเสนอ</h2>
+      <button class="control-button" type="button" data-action="close-dialog" aria-label="ปิดหน้าช่วยเหลือ">×</button>
+    </div>
+    <div class="dialog__body">
+      <div class="shortcut-grid">
+        <div class="shortcut"><kbd>→</kbd><span>สไลด์ถัดไป</span></div>
+        <div class="shortcut"><kbd>←</kbd><span>สไลด์ก่อนหน้า</span></div>
+        <div class="shortcut"><kbd>Space</kbd><span>สไลด์ถัดไป</span></div>
+        <div class="shortcut"><kbd>F</kbd><span>เปิด / ปิดเต็มจอ</span></div>
+        <div class="shortcut"><kbd>?</kbd><span>เปิดหน้าช่วยเหลือนี้</span></div>
+        <div class="shortcut"><kbd>Esc</kbd><span>ปิด dialog / ออกจากเต็มจอ</span></div>
+      </div>
+      <p class="inline-callout"><strong>เวลาแนะนำ 10–15 นาที:</strong> ใช้สไลด์ละประมาณ 50–70 วินาที และให้เวลามากขึ้นกับกระบวนการในสไลด์ 4, 6 และ 8</p>
+      <p class="body-copy">บนจอสัมผัส ปัดซ้ายหรือขวาได้ ปุ่มทดลองเป็นส่วนเสริม—กดสไลด์ถัดไปอย่างเดียวก็เล่าเรื่องได้ครบ</p>
+    </div>
+  </dialog>
+
+  <dialog class="presentation-dialog" id="architecture-dialog" aria-labelledby="architecture-title">
+    <div class="dialog__header">
+      <h2 id="architecture-title">ภาพรวมสถาปัตยกรรม Sundae</h2>
+      <button class="control-button" type="button" data-action="close-dialog" aria-label="ปิดภาพรวมสถาปัตยกรรม">×</button>
+    </div>
+    <div class="dialog__body">
+      <div class="architecture-map" aria-label="สถาปัตยกรรมตั้งแต่ frontend ถึง local model">
+        <div class="arch-node"><strong>React + Vite</strong><span>Admin, Knowledge Base, Chat UI</span></div>
+        <div class="arch-node"><strong>FastAPI</strong><span>Auth, upload, chat, health</span></div>
+        <div class="arch-node"><strong>Supabase</strong><span>PostgreSQL, Storage, tenant-scoped RPCs</span></div>
+        <div class="arch-node"><strong>Ingestion worker</strong><span>Docling, native rescue, PP-OCRv5 Thai, chunk + embed</span></div>
+        <div class="arch-node"><strong>Local AI</strong><span>bge-m3, bge-reranker-v2-m3, Qwen 3.5 9B via Ollama</span></div>
+      </div>
+      <p class="inline-callout">เส้นทางคำถามใช้ query planning → hybrid retrieval → evidence gate → rerank → grounded answer; เส้นทางเอกสารใช้ durable job → staged chunks → atomic publication</p>
+      <p class="source-note">อ้างอิงจากโค้ดและเอกสารใน repository ณ 10 ส.ค. 2026; ไม่แสดงค่า secret หรือข้อมูล production</p>
+    </div>
+  </dialog>
+
+  <noscript>
+    <p class="inline-callout">JavaScript ถูกปิดอยู่: สไลด์ทั้งหมดจะแสดงต่อกันและยังอ่านเนื้อหาได้ แต่ปุ่มนำทางและการทดลองจะไม่ทำงาน</p>
+  </noscript>
+
+  <script src="assets/presentation.js" defer></script>
+</body>
+</html>

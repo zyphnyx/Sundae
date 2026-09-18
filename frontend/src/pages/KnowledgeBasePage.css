@@ -1010,6 +1010,7 @@
 }
 
 .knowledge-icon-action {
+    position: relative;
     inline-size: 2.75rem;
     block-size: 2.75rem;
     display: grid;
@@ -1019,6 +1020,37 @@
     border: 1px solid var(--color-rule);
     background-color: var(--color-surface);
     color: var(--color-muted);
+}
+
+.knowledge-icon-action::after {
+    position: absolute;
+    z-index: 3;
+    inset-inline-start: 50%;
+    inset-block-end: calc(100% + var(--space-2xs));
+    width: max-content;
+    max-width: min(14rem, calc(100vw - var(--space-lg) * 2));
+    padding: 0.4rem 0.55rem;
+    border-radius: var(--radius-control);
+    background-color: var(--color-ink);
+    box-shadow: var(--shadow-whisper);
+    color: var(--color-surface);
+    content: attr(data-tooltip);
+    font-size: var(--text-xs);
+    font-weight: 650;
+    line-height: 1.25;
+    opacity: 0;
+    pointer-events: none;
+    text-align: center;
+    transform: translate(-50%, 0.25rem);
+    transition: opacity 140ms ease, transform 140ms ease;
+    visibility: hidden;
+}
+
+.knowledge-icon-action:hover::after,
+.knowledge-icon-action:focus-visible::after {
+    opacity: 1;
+    transform: translate(-50%, 0);
+    visibility: visible;
 }
 
 .knowledge-icon-action--danger {

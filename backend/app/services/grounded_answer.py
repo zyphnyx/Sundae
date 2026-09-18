@@ -7,9 +7,10 @@ grounding so offline evaluators cannot silently drift away from production.
 
 from __future__ import annotations
 
+import re
 import time
-from dataclasses import dataclass
-from typing import Any, Awaitable, Callable
+from dataclasses import dataclass, replace
+from typing import Any, Awaitable, Callable, Sequence
 
 from app.services.answer_acceptance import (
     AnswerAcceptance,
@@ -192,6 +193,98 @@ def _proven_structure_failure(
             StructuralReasonCode.GENERATION_VALIDATION_FAILED.value,
         )
     return None
+
+
+_GENERIC_INTERNAL_SLOT_LABELS = frozenset({
+    "answer",
+    "extract",
+    "summary",
+    "comparison",
+    "overview",
+    "detail",
+    "heading",
+    "scalar",
+    "structural",
+    "obligation",
+    "all",
+    "fact",
+    "unknown",
+})
+
+
+def _is_meaningful_slot_label(value: Any) -> bool:
+    if not value or not isinstance(value, str):
+        return False
+    cleaned = value.strip()
+    if not cleaned:
+        return False
+    if cleaned.casefold() in _GENERIC_INTERNAL_SLOT_LABELS:
+        return False
+    if cleaned.isdigit() or len(cleaned) < 2:
+        return False
+    stripped = re.sub(r"^(?:slot[-_]|coverage[-_])", "", cleaned, flags=re.IGNORECASE)
+    if (
+        (len(stripped) >= 6 and re.fullmatch(r"[0-9a-fA-F-]+", stripped) is not None)
+        or stripped.isdigit()
+        or len(stripped) < 2
+    ):
+        return False
+    return True
+
+
+def _format_missing_boundary_note(
+    missing_slot_ids: Sequence[str],
+    evidence_slot_plan: Any = None,
+) -> str:
+    """Format a transparent boundary note for missing query facets."""
+    if not missing_slot_ids:
+        return ""
+    slots_by_id = {
+        slot.slot_id: slot
+        for slot in getattr(evidence_slot_plan, "slots", ())
+        if hasattr(slot, "slot_id")
+    }
+    missing_labels: list[str] = []
+    for slot_id in missing_slot_ids:
+        slot = slots_by_id.get(slot_id)
+        label: str | None = None
+        if slot is not None:
+            render_label = getattr(slot, "render_label", None)
+            subject = getattr(slot, "subject", None)
+            property_name = getattr(slot, "property", None)
+            request_text = getattr(slot, "request_text", None)
+
+            if _is_meaningful_slot_label(render_label):
+                label = str(render_label).strip()
+            elif _is_meaningful_slot_label(subject) and _is_meaningful_slot_label(property_name):
+                label = f"{subject} ({property_name})"
+            elif _is_meaningful_slot_label(subject):
+                label = str(subject).strip()
+            elif _is_meaningful_slot_label(property_name):
+                label = str(property_name).strip()
+            elif _is_meaningful_slot_label(request_text) and len(str(request_text).strip()) <= 80:
+                label = str(request_text).strip()
+
+        if not label:
+            cleaned_id = re.sub(r"^(?:slot[-_]|coverage[-_])", "", str(slot_id))
+            cleaned_id = cleaned_id.replace("_", " ").strip()
+            if _is_meaningful_slot_label(cleaned_id):
+                label = cleaned_id
+
+        if label and label not in missing_labels:
+            missing_labels.append(label)
+
+    if not missing_labels:
+        return "\n\n⚠️ ข้อจำกัดของข้อมูล: ในเอกสารที่ค้นพบไม่ปรากฏข้อมูลเกี่ยวกับประเด็นที่สอบถามเพิ่มเติม"
+    elif len(missing_labels) == 1:
+        missing_text = f'"{missing_labels[0]}"'
+    elif len(missing_labels) == 2:
+        missing_text = f'"{missing_labels[0]}" และ "{missing_labels[1]}"'
+    else:
+        formatted = [f'"{item}"' for item in missing_labels]
+        missing_text = f"{', '.join(formatted[:-1])} และ {formatted[-1]}"
+
+    return f"\n\n⚠️ ข้อจำกัดของข้อมูล: ในเอกสารที่ค้นพบไม่ปรากฏข้อมูลเกี่ยวกับ {missing_text}"
 
 
 def finalize_generated_answer(
@@ -419,6 +512,51 @@ def finalize_generated_answer(
         strategy = finalization.strategy
         reason = finalization.rejection_reason
         acceptance = finalization.acceptance
+        claim_answer = finalization.claim_answer
+        if (
+            not is_refusal
+            and claim_answer is not None
+            and claim_answer.satisfied_slot_ids
+            and claim_answer.supported
+            and claim_answer.citations_valid
+        ):
+            partial_answer = (
+                claim_answer.render()
+                or (claim_answer.raw_answer if claim_answer.citations_valid else "")
+            ).strip()
+            if partial_answer:
+                boundary_note = _format_missing_boundary_note(
+                    claim_answer.missing_slot_ids,
+                    evidence_slot_plan,
+                )
+                if boundary_note and "ข้อจำกัดของข้อมูล" not in partial_answer:
+                    partial_answer = f"{partial_answer}{boundary_note}"
+                return FinalizedGeneratedAnswer(
+                    answer=partial_answer,
+                    parent_chunks=finalization_parent_chunks,
+                    strategy=(
+                        GroundedAnswerStrategy.VALIDATED_MODEL
+                        if strategy in {
+                            GroundedAnswerStrategy.INSUFFICIENT_EVIDENCE,
+                            GroundedAnswerStrategy.NO_EVIDENCE,
+                        }
+                        else strategy
+                    ),
+                    rejection_reason=None,
+                    acceptance=(
+                        replace(
+                            acceptance,
+                            status=AnswerAcceptanceStatus.PASS,
+                            failure_reason=None,
+                            query_satisfied=True,
+                        )
+                        if acceptance is not None and acceptance.status is AnswerAcceptanceStatus.FAIL
+                        else acceptance
+                    ),
+                    claim_answer=claim_answer,
+                    repair_trace=finalization.repair_trace,
+                    canonical_draft=finalization.canonical_draft,
+                )
         if strategy is GroundedAnswerStrategy.SOURCE_QUALITY_DEGRADED:
             rejection_message = SOURCE_QUALITY_DEGRADED_MESSAGE
         elif strategy is GroundedAnswerStrategy.INSUFFICIENT_EVIDENCE:
@@ -454,6 +592,18 @@ def finalize_generated_answer(
         and finalization.acceptance.status is AnswerAcceptanceStatus.DEGRADED
     ):
         delivered_answer = f"{SOURCE_QUALITY_WARNING}\n{delivered_answer}"
+    claim_answer = finalization.claim_answer
+    if (
+        claim_answer is not None
+        and claim_answer.satisfied_slot_ids
+        and claim_answer.missing_slot_ids
+    ):
+        boundary_note = _format_missing_boundary_note(
+            claim_answer.missing_slot_ids,
+            evidence_slot_plan,
+        )
+        if boundary_note and "ข้อจำกัดของข้อมูล" not in delivered_answer:
+            delivered_answer = f"{delivered_answer.rstrip()}{boundary_note}"
     return FinalizedGeneratedAnswer(
         answer=delivered_answer,
         parent_chunks=finalization_parent_chunks,

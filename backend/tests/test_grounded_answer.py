@@ -1083,3 +1083,251 @@ async def test_multi_document_ambiguity_names_actual_documents():
 
     assert "หมวดที่ 2 สิทธิผู้ใช้ ในไฟล์ policy-a.pdf" in result.answer
     assert "หมวดที่ 2 การอนุมัติ ในไฟล์ policy-b.pdf" in result.answer
+
+
+def test_boundary_honest_grounding_delivers_verified_answer_with_limitation_note():
+    from app.services.evidence_slots import EvidenceSlot, EvidenceSlotPlan, SlotRequirement, SlotEvidenceBinding
+
+    slot_a = EvidenceSlot(
+        slot_id="slot_academic_status",
+        subject="นักศึกษา",
+        property="พ้นสภาพ",
+        request_text="เกณฑ์พ้นสภาพนักศึกษา",
+        retrieval_query="เกณฑ์พ้นสภาพนักศึกษา",
+        requirement=SlotRequirement.REQUIRED,
+        ordinal=1,
+        render_label="เกณฑ์พ้นสภาพนักศึกษา",
+    )
+    slot_b = EvidenceSlot(
+        slot_id="slot_fee_waiver",
+        subject="ค่าธรรมเนียม",
+        property="ขั้นตอนการขอผ่อนผัน",
+        request_text="ขั้นตอนการขอผ่อนผันค่าธรรมเนียม",
+        retrieval_query="ขั้นตอนการขอผ่อนผันค่าธรรมเนียม",
+        requirement=SlotRequirement.REQUIRED,
+        ordinal=2,
+        render_label="ขั้นตอนการขอผ่อนผันค่าธรรมเนียม",
+    )
+    slot_plan = EvidenceSlotPlan(
+        slots=(slot_a, slot_b),
+        operation="extract",
+        completeness_policy="all_required",
+    )
+    source = "นักศึกษาที่มีเกรดเฉลี่ยสะสมต่ำกว่า 1.80 จะพ้นสภาพนักศึกษา"
+    planned = _planned(
+        "เกณฑ์พ้นสภาพและขั้นตอนขอผ่อนผันค่าธรรมเนียม",
+        source_text=source,
+    )
+    binding = SlotEvidenceBinding(
+        slot_id=slot_a.slot_id,
+        evidence_id=planned.rag_result.parent_chunks[0].id,
+        source_unit_id=f"{planned.rag_result.parent_chunks[0].id}:span:0:{len(source)}",
+        parent_id=planned.rag_result.parent_chunks[0].id,
+        raw_surface=source,
+        normalized_surface=source,
+        display_surface=source,
+        document_id=planned.rag_result.parent_chunks[0].document_id,
+        page_start=1,
+        page_end=1,
+        start_offset=0,
+        end_offset=len(source),
+        binding_kind="exact_surface",
+    )
+    parent = replace(planned.rag_result.parent_chunks[0], slot_evidence_bindings=(binding,))
+    planned = replace(
+        planned,
+        plan=replace(planned.plan, evidence_slot_plan=slot_plan),
+        rag_result=replace(planned.rag_result, parent_chunks=[parent]),
+    )
+
+    raw_answer = "- นักศึกษาที่มีเกรดเฉลี่ยสะสมต่ำกว่า 1.80 จะพ้นสภาพนักศึกษา [1]"
+    result = finalize_generated_answer(raw_answer, planned)
+
+    assert result.answer != INSUFFICIENT_EVIDENCE_MESSAGE
+    assert "นักศึกษาที่มีเกรดเฉลี่ยสะสมต่ำกว่า 1.80 จะพ้นสภาพนักศึกษา [1]" in result.answer
+    assert "⚠️ ข้อจำกัดของข้อมูล: ในเอกสารที่ค้นพบไม่ปรากฏข้อมูลเกี่ยวกับ" in result.answer
+    assert "ขั้นตอนการขอผ่อนผันค่าธรรมเนียม" in result.answer
+    assert result.parent_chunks == tuple(planned.rag_result.parent_chunks)
+    assert result.claim_answer is not None
+    assert "slot_academic_status" in result.claim_answer.satisfied_slot_ids
+    assert "slot_fee_waiver" in result.claim_answer.missing_slot_ids
+
+
+def test_boundary_honest_acceptance_from_claim_state_accepts_partial():
+    from app.services.citation_utils import _acceptance_from_claim_state
+    from app.services.answer_acceptance import AnswerAcceptanceStatus
+    from app.services.evidence_slots import (
+        ClaimEvidence,
+        ClaimEvidenceAnswer,
+        ClaimSupportState,
+        EvidenceEdge,
+    )
+
+    edge = EvidenceEdge(
+        source_index=1,
+        evidence_id="parent-1",
+        source_text="เกณฑ์พ้นสภาพนักศึกษาคือเกรดต่ำกว่า 1.80",
+    )
+    claim = ClaimEvidence(
+        claim_id="claim-1",
+        slot_id="slot_academic_status",
+        text="เกณฑ์พ้นสภาพนักศึกษาคือเกรดต่ำกว่า 1.80",
+        evidence_ids=("parent-1",),
+        source_indices=(1,),
+        support_state=ClaimSupportState.SUPPORTED,
+        evidence_edges=(edge,),
+        slot_ids=("slot_academic_status",),
+    )
+    claim_answer = ClaimEvidenceAnswer(
+        raw_answer="- เกณฑ์พ้นสภาพนักศึกษาคือเกรดต่ำกว่า 1.80 [1]",
+        claims=(claim,),
+        required_slot_ids=("slot_academic_status", "slot_fee_waiver"),
+        citations_valid=True,
+        scope_covered=False,
+        response_bounds_satisfied=True,
+    )
+
+    acceptance = _acceptance_from_claim_state(
+        claim_answer,
+        ["เกณฑ์พ้นสภาพนักศึกษาคือเกรดต่ำกว่า 1.80"],
+    )
+
+    assert acceptance.query_satisfied is True
+    assert acceptance.status is AnswerAcceptanceStatus.PASS
+    assert acceptance.failure_reason is None
+
+
+def test_boundary_honest_note_filters_opaque_hashes_and_generic_properties():
+    from app.services.grounded_answer import _format_missing_boundary_note
+    from app.services.evidence_slots import EvidenceSlot, EvidenceSlotPlan, SlotRequirement
+
+    # 1. Opaque hex digest should never leak to the user
+    note = _format_missing_boundary_note(["slot-38a4ef7b1928014a"])
+    assert "38a4ef7b1928014a" not in note
+    assert "ประเด็นที่สอบถามเพิ่มเติม" in note
+
+    # 2. Generic internal property 'answer' should not shadow real subject 'ค่าธรรมเนียม'
+    slot_fee = EvidenceSlot(
+        slot_id="slot-1",
+        subject="ค่าธรรมเนียม",
+        property="answer",
+        request_text="ค่าธรรมเนียม",
+        retrieval_query="ค่าธรรมเนียม",
+        requirement=SlotRequirement.REQUIRED,
+        ordinal=1,
+        render_label="answer",
+    )
+    plan_fee = EvidenceSlotPlan(slots=(slot_fee,))
+    note_fee = _format_missing_boundary_note(["slot-1"], plan_fee)
+    assert '"answer"' not in note_fee
+    assert '"ค่าธรรมเนียม"' in note_fee
+
+    # 3. Pure generic slot with no subject should cleanly fall back
+    slot_generic = EvidenceSlot(
+        slot_id="slot-2",
+        subject=None,
+        property="answer",
+        request_text="",
+        retrieval_query="",
+        requirement=SlotRequirement.REQUIRED,
+        ordinal=2,
+        render_label="answer",
+    )
+    plan_generic = EvidenceSlotPlan(slots=(slot_generic,))
+    note_generic = _format_missing_boundary_note(["slot-2"], plan_generic)
+    assert "answer" not in note_generic
+    assert "ประเด็นที่สอบถามเพิ่มเติม" in note_generic
+
+
+def test_boundary_honest_note_formatting_multi_labels():
+    from app.services.grounded_answer import _format_missing_boundary_note
+    from app.services.evidence_slots import EvidenceSlot, EvidenceSlotPlan, SlotRequirement
+
+    def _make_slot(slot_id: str, label: str) -> EvidenceSlot:
+        return EvidenceSlot(
+            slot_id=slot_id,
+            subject=None,
+            property=label,
+            request_text=label,
+            retrieval_query=label,
+            requirement=SlotRequirement.REQUIRED,
+            ordinal=1,
+            render_label=label,
+        )
+
+    # 1 label
+    p1 = EvidenceSlotPlan(slots=(_make_slot("s1", "หัวข้อ ก"),))
+    note1 = _format_missing_boundary_note(["s1"], p1)
+    assert 'ไม่ปรากฏข้อมูลเกี่ยวกับ "หัวข้อ ก"' in note1
+
+    # 2 labels
+    p2 = EvidenceSlotPlan(slots=(_make_slot("s1", "หัวข้อ ก"), _make_slot("s2", "หัวข้อ ข")))
+    note2 = _format_missing_boundary_note(["s1", "s2"], p2)
+    assert 'ไม่ปรากฏข้อมูลเกี่ยวกับ "หัวข้อ ก" และ "หัวข้อ ข"' in note2
+
+    # 3 labels
+    p3 = EvidenceSlotPlan(slots=(
+        _make_slot("s1", "หัวข้อ ก"),
+        _make_slot("s2", "หัวข้อ ข"),
+        _make_slot("s3", "หัวข้อ ค"),
+    ))
+    note3 = _format_missing_boundary_note(["s1", "s2", "s3"], p3)
+    assert 'ไม่ปรากฏข้อมูลเกี่ยวกับ "หัวข้อ ก", "หัวข้อ ข" และ "หัวข้อ ค"' in note3
+
+
+def test_boundary_honest_rejects_hallucinated_claims_for_missing_facet():
+    from app.services.citation_utils import _acceptance_from_claim_state
+    from app.services.answer_acceptance import AnswerAcceptanceStatus
+    from app.services.evidence_slots import (
+        ClaimEvidence,
+        ClaimEvidenceAnswer,
+        ClaimSupportState,
+        EvidenceEdge,
+        EvidenceSlot,
+        EvidenceSlotPlan,
+        SlotRequirement,
+    )
+
+    edge = EvidenceEdge(
+        source_index=1,
+        evidence_id="parent-1",
+        source_text="เกณฑ์พ้นสภาพนักศึกษาคือเกรดต่ำกว่า 1.80",
+    )
+    supported_claim = ClaimEvidence(
+        claim_id="claim-1",
+        slot_id="slot_academic_status",
+        text="เกณฑ์พ้นสภาพนักศึกษาคือเกรดต่ำกว่า 1.80",
+        evidence_ids=("parent-1",),
+        source_indices=(1,),
+        support_state=ClaimSupportState.SUPPORTED,
+        evidence_edges=(edge,),
+        slot_ids=("slot_academic_status",),
+    )
+    hallucinated_claim = ClaimEvidence(
+        claim_id="claim-2",
+        slot_id="slot_fee_waiver",
+        text="การขอผ่อนผันค่าธรรมเนียมสามารถทำได้โดยติดต่อฝ่ายการเงิน [1]",
+        evidence_ids=(),
+        source_indices=(),
+        support_state=ClaimSupportState.UNSUPPORTED,
+        evidence_edges=(),
+        slot_ids=("slot_fee_waiver",),
+    )
+    claim_answer = ClaimEvidenceAnswer(
+        raw_answer="- เกณฑ์พ้นสภาพคือเกรดต่ำกว่า 1.80 [1]\n- การขอผ่อนผันสามารถทำได้ [1]",
+        claims=(supported_claim, hallucinated_claim),
+        required_slot_ids=("slot_academic_status", "slot_fee_waiver"),
+        citations_valid=True,
+        scope_covered=False,
+        response_bounds_satisfied=True,
+    )
+
+    acceptance = _acceptance_from_claim_state(
+        claim_answer,
+        ["เกณฑ์พ้นสภาพนักศึกษาคือเกรดต่ำกว่า 1.80"],
+    )
+
+    assert acceptance.query_satisfied is False
+    assert acceptance.status is AnswerAcceptanceStatus.FAIL
+    assert acceptance.failure_reason == "answer_not_grounded"
+

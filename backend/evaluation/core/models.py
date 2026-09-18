@@ -378,7 +378,7 @@ class EvaluationArtifact(StrictModel):
     source_artifacts: list[str] = Field(default_factory=list)
     cases: list[CaseResult] = Field(default_factory=list)
     external_evaluations: list[ExternalEvaluation] = Field(default_factory=list)
-    aggregate_metrics: dict[str, float | int | str | None] = Field(default_factory=dict)
+    aggregate_metrics: dict[str, bool | float | int | str | None] = Field(default_factory=dict)
     outcome: AggregateOutcome
     performance: LatencyBreakdown = Field(default_factory=LatencyBreakdown)
     calibration: list[CalibrationRecord] = Field(default_factory=list)

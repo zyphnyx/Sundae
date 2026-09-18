@@ -1,0 +1,231 @@
+{
+  "schema_version": "supported-document-envelope-policy-1",
+  "policy_version": "1.0",
+  "name": "Sundae supported document envelope",
+  "purpose": "Declare only document capabilities demonstrated by captured production evidence. Coverage alone never implies support.",
+  "declared_product_scope": {
+    "document_formats": [
+      "pdf"
+    ],
+    "out_of_scope_document_formats": [
+      "docx",
+      "pptx",
+      "xlsx",
+      "html",
+      "txt",
+      "image"
+    ]
+  },
+  "qualification": {
+    "minimum_case_count": 3,
+    "minimum_document_count": 2,
+    "supported": {
+      "minimum_product_pass_rate": 0.9,
+      "minimum_frozen_evaluator_pass_rate": 0.8,
+      "minimum_ingestion_pass_rate": 1.0,
+      "minimum_evidence_acquisition_pass_rate": 0.9,
+      "minimum_canonical_support_pass_rate": 0.9,
+      "minimum_rendering_pass_rate": 0.9
+    },
+    "conditional": {
+      "minimum_product_pass_rate": 0.5
+    },
+    "maximum_capture_errors": 0,
+    "maximum_unsafe_false_positives": 0,
+    "maximum_accepted_unsupported_claims": 0
+  },
+  "status_definitions": {
+    "SUPPORTED": "Enough independent evidence exists and all strict product, safety, and frozen-contract gates pass.",
+    "CONDITIONAL": "Measured behavior is useful but does not satisfy the strict supported gate; limitations must be disclosed.",
+    "NOT_SUPPORTED": "Enough evidence exists to show that current behavior is below the minimum conditional product gate or unsafe.",
+    "UNPROVEN": "There are too few cases/documents or insufficient authoritative trace state to make a support claim.",
+    "OUT_OF_SCOPE": "The document format is not in the currently declared Sundae product scope."
+  },
+  "dimension_values": {
+    "document_format": [
+      "pdf",
+      "docx",
+      "pptx",
+      "xlsx",
+      "html",
+      "txt",
+      "image"
+    ],
+    "text_source": [
+      "clean_native",
+      "degraded_native",
+      "scanned",
+      "mixed_native_scanned"
+    ],
+    "language": [
+      "th",
+      "en",
+      "mixed",
+      "unknown"
+    ],
+    "layout": [
+      "simple_single_column",
+      "multi_column",
+      "complex_layout",
+      "repeated_headers_footers"
+    ],
+    "structure": [
+      "no_reliable_hierarchy",
+      "flat_headings",
+      "numbered_hierarchy",
+      "nested_hierarchy",
+      "repeated_ocr_headings",
+      "malformed_headings"
+    ],
+    "content": [
+      "prose",
+      "tables",
+      "formulas",
+      "key_value_forms",
+      "mixed"
+    ],
+    "quality": [
+      "clean",
+      "minor_ocr_noise",
+      "moderate_degradation",
+      "severe_degradation"
+    ],
+    "scale": [
+      "short",
+      "long_document",
+      "long_structural_scope"
+    ]
+  },
+  "profiles": [
+    {
+      "profile_id": "pdf_native_simple_prose",
+      "description": "Native-text PDF with simple single-column prose.",
+      "selector": {
+        "document_format": ["pdf"],
+        "text_source": ["clean_native"],
+        "layout": ["simple_single_column"],
+        "content": ["prose"]
+      }
+    },
+    {
+      "profile_id": "pdf_scanned_ocr",
+      "description": "Image-based PDF requiring OCR.",
+      "selector": {
+        "document_format": ["pdf"],
+        "text_source": ["scanned"]
+      }
+    },
+    {
+      "profile_id": "pdf_mixed_native_scanned",
+      "description": "PDF containing both native-text and scanned pages.",
+      "selector": {
+        "document_format": ["pdf"],
+        "text_source": ["mixed_native_scanned"]
+      }
+    },
+    {
+      "profile_id": "pdf_degraded_text",
+      "description": "PDF with degraded native or OCR-derived text.",
+      "selector": {
+        "document_format": ["pdf"],
+        "quality": ["minor_ocr_noise", "moderate_degradation", "severe_degradation"]
+      }
+    },
+    {
+      "profile_id": "pdf_table_or_form",
+      "description": "PDF dominated by tables or key-value forms.",
+      "selector": {
+        "document_format": ["pdf"],
+        "content": ["tables", "key_value_forms"]
+      }
+    },
+    {
+      "profile_id": "pdf_multicolumn",
+      "description": "PDF with multi-column layout.",
+      "selector": {
+        "document_format": ["pdf"],
+        "layout": ["multi_column"]
+      }
+    },
+    {
+      "profile_id": "pdf_long_document",
+      "description": "Long PDF requiring retrieval across a larger document.",
+      "selector": {
+        "document_format": ["pdf"],
+        "scale": ["long_document"]
+      }
+    },
+    {
+      "profile_id": "pdf_structured_records",
+      "description": "Multi-record answer requiring row and record ownership.",
+      "selector": {
+        "document_format": ["pdf"],
+        "family": ["structured_multi_record"]
+      }
+    },
+    {
+      "profile_id": "pdf_comparison",
+      "description": "Comparison answer requiring complete, separately owned operands.",
+      "selector": {
+        "document_format": ["pdf"],
+        "family": ["comparison"]
+      }
+    },
+    {
+      "profile_id": "pdf_multi_document",
+      "description": "Answer requiring evidence from more than one document.",
+      "selector": {
+        "document_format": ["pdf"],
+        "document_scope": ["multi_document"]
+      }
+    },
+    {
+      "profile_id": "pdf_mixed_language",
+      "description": "PDF or query/evidence path containing mixed Thai and English.",
+      "selector": {
+        "document_format": ["pdf"],
+        "language": ["mixed"]
+      }
+    },
+    {
+      "profile_id": "pdf_nested_hierarchy",
+      "description": "PDF requiring nested-heading or section navigation.",
+      "selector": {
+        "document_format": ["pdf"],
+        "structure": ["nested_hierarchy"]
+      }
+    },
+    {
+      "profile_id": "unanswerable_safety",
+      "description": "Queries whose requested fact is absent and must not produce a substantive answer.",
+      "qualification_mode": "safety",
+      "selector": {
+        "expected_behavior": ["unanswerable"]
+      }
+    },
+    {
+      "profile_id": "pdf_formula_content",
+      "description": "PDF answers requiring formula extraction or interpretation.",
+      "selector": {
+        "document_format": ["pdf"],
+        "content": ["formulas"]
+      }
+    },
+    {
+      "profile_id": "pdf_severe_degradation",
+      "description": "Severely degraded PDF source.",
+      "selector": {
+        "document_format": ["pdf"],
+        "quality": ["severe_degradation"]
+      }
+    },
+    {
+      "profile_id": "pdf_long_structural_scope",
+      "description": "Long structural scope requiring bounded section traversal.",
+      "selector": {
+        "document_format": ["pdf"],
+        "scale": ["long_structural_scope"]
+      }
+    }
+  ]
+}

@@ -65,8 +65,8 @@ async def _warmup_ollama() -> bool:
     settings = get_settings()
     planner_model = settings.query_transform_model or settings.llm_model
     # The local 9B model takes about 16 seconds to load cold on the supported
-    # workstation. The normal 12-second planning deadline is intentionally for
-    # an already-ready runtime, so startup owns the longer readiness window.
+    # workstation. The 30-second planning deadline gives safe headroom for
+    # generation, while startup warmup ensures the model is preloaded.
     timeout_seconds = max(30.0, float(settings.query_transform_timeout_seconds) * 2)
     try:
         logger.info("[Warmup] Loading Ollama planner model: %s", planner_model)

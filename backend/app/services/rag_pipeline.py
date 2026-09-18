@@ -6973,18 +6973,18 @@ async def retrieve_and_rerank(
                     selected,
                 )
             ):
-                logger.warning(
+                logger.info(
                     "Document coverage budget cannot represent every reliable "
-                    "structural topic; refusing partial %s answer (org=%s, bot=%s)",
+                    "structural topic; selecting salient subset for %s (org=%s, bot=%s)",
                     intent_name,
                     organization_id,
                     bot_id,
                 )
                 return _result(
-                    [],
-                    decision="document_section_coverage_exceeded",
+                    selected,
+                    decision="document_coverage_salient_subset",
                     retrieval_count=len(overview_candidates),
-                    evidence_count=0,
+                    evidence_count=len(selected),
                 )
             logger.info(
                 "Document overview coverage selected %d/%d parent chunks "

@@ -1,0 +1,1101 @@
+{
+  "schema_version": "heterogeneous-inventory-1",
+  "dataset_version": "heterogeneous-1.0",
+  "document_count": 18,
+  "controlled_count": 14,
+  "real_existing_local_count": 4,
+  "documents": [
+    {
+      "alias": "native_th",
+      "filename": "het-native-th.pdf",
+      "lane": "controlled",
+      "source_path": "backend/evaluation/heterogeneous_v1/corpus/het-native-th.pdf",
+      "sha256": "a208daf176d835f7a2d39b3533eb4972b96eb0446ef5bf725b71fee788990f94",
+      "expected_pages": 3,
+      "profile": {
+        "text_source": [
+          "clean_native"
+        ],
+        "language": [
+          "th"
+        ],
+        "layout": [
+          "simple_single_column"
+        ],
+        "structure": [
+          "numbered_hierarchy"
+        ],
+        "content": [
+          "prose"
+        ],
+        "quality": [
+          "clean"
+        ],
+        "scale": [
+          "short"
+        ],
+        "notes": [
+          "native text is embedded in every page"
+        ]
+      },
+      "observed_source_pages": [
+        {
+          "page": 1,
+          "native_text_char_count": 168,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 2,
+          "native_text_char_count": 189,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 3,
+          "native_text_char_count": 153,
+          "image_count": 0,
+          "image_only": false
+        }
+      ],
+      "known_conflict_group": null
+    },
+    {
+      "alias": "native_en",
+      "filename": "het-native-en.pdf",
+      "lane": "controlled",
+      "source_path": "backend/evaluation/heterogeneous_v1/corpus/het-native-en.pdf",
+      "sha256": "9e39d8cab6838a711e65a98e2086ee697c8bfa8e7ea54ce351737fca8ea53fa2",
+      "expected_pages": 3,
+      "profile": {
+        "text_source": [
+          "clean_native"
+        ],
+        "language": [
+          "en"
+        ],
+        "layout": [
+          "simple_single_column"
+        ],
+        "structure": [
+          "numbered_hierarchy"
+        ],
+        "content": [
+          "prose"
+        ],
+        "quality": [
+          "clean"
+        ],
+        "scale": [
+          "short"
+        ],
+        "notes": [
+          "native English text is embedded in every page"
+        ]
+      },
+      "observed_source_pages": [
+        {
+          "page": 1,
+          "native_text_char_count": 238,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 2,
+          "native_text_char_count": 265,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 3,
+          "native_text_char_count": 192,
+          "image_count": 0,
+          "image_only": false
+        }
+      ],
+      "known_conflict_group": null
+    },
+    {
+      "alias": "mixed_language",
+      "filename": "het-mixed-language.pdf",
+      "lane": "controlled",
+      "source_path": "backend/evaluation/heterogeneous_v1/corpus/het-mixed-language.pdf",
+      "sha256": "23694ea12b830a88537fff3edf90257bb4d8139323d3acbab705aa54a0ac9387",
+      "expected_pages": 3,
+      "profile": {
+        "text_source": [
+          "clean_native"
+        ],
+        "language": [
+          "mixed"
+        ],
+        "layout": [
+          "simple_single_column"
+        ],
+        "structure": [
+          "flat_headings"
+        ],
+        "content": [
+          "mixed"
+        ],
+        "quality": [
+          "clean"
+        ],
+        "scale": [
+          "short"
+        ],
+        "notes": [
+          "Thai and English paragraphs share each page"
+        ]
+      },
+      "observed_source_pages": [
+        {
+          "page": 1,
+          "native_text_char_count": 190,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 2,
+          "native_text_char_count": 205,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 3,
+          "native_text_char_count": 159,
+          "image_count": 0,
+          "image_only": false
+        }
+      ],
+      "known_conflict_group": null
+    },
+    {
+      "alias": "scanned_th",
+      "filename": "het-scanned-th.pdf",
+      "lane": "controlled",
+      "source_path": "backend/evaluation/heterogeneous_v1/corpus/het-scanned-th.pdf",
+      "sha256": "d0ce0e9907e75c9617784cc746e5d3889a76c70ac09c1ef2dfdbde328d2e11be",
+      "expected_pages": 2,
+      "profile": {
+        "text_source": [
+          "scanned"
+        ],
+        "language": [
+          "th"
+        ],
+        "layout": [
+          "simple_single_column"
+        ],
+        "structure": [
+          "repeated_ocr_headings"
+        ],
+        "content": [
+          "key_value_forms"
+        ],
+        "quality": [
+          "minor_ocr_noise"
+        ],
+        "scale": [
+          "short"
+        ],
+        "notes": [
+          "all pages are image-only PDFs; OCR is required"
+        ]
+      },
+      "observed_source_pages": [
+        {
+          "page": 1,
+          "native_text_char_count": 0,
+          "image_count": 1,
+          "image_only": true
+        },
+        {
+          "page": 2,
+          "native_text_char_count": 0,
+          "image_count": 1,
+          "image_only": true
+        }
+      ],
+      "known_conflict_group": null
+    },
+    {
+      "alias": "scanned_en",
+      "filename": "het-scanned-en.pdf",
+      "lane": "controlled",
+      "source_path": "backend/evaluation/heterogeneous_v1/corpus/het-scanned-en.pdf",
+      "sha256": "fa6ffb4f15bbd18bf01d8e89a9f6d1067be60864f9691432641e71f630e20d31",
+      "expected_pages": 2,
+      "profile": {
+        "text_source": [
+          "scanned"
+        ],
+        "language": [
+          "en"
+        ],
+        "layout": [
+          "simple_single_column"
+        ],
+        "structure": [
+          "repeated_ocr_headings"
+        ],
+        "content": [
+          "key_value_forms"
+        ],
+        "quality": [
+          "minor_ocr_noise"
+        ],
+        "scale": [
+          "short"
+        ],
+        "notes": [
+          "all pages are image-only PDFs; OCR is required"
+        ]
+      },
+      "observed_source_pages": [
+        {
+          "page": 1,
+          "native_text_char_count": 0,
+          "image_count": 1,
+          "image_only": true
+        },
+        {
+          "page": 2,
+          "native_text_char_count": 0,
+          "image_count": 1,
+          "image_only": true
+        }
+      ],
+      "known_conflict_group": null
+    },
+    {
+      "alias": "mixed_native_scanned",
+      "filename": "het-mixed-native-scanned.pdf",
+      "lane": "controlled",
+      "source_path": "backend/evaluation/heterogeneous_v1/corpus/het-mixed-native-scanned.pdf",
+      "sha256": "6b366de64a47ad8c3035537e66028eb31b6c602ad8a2a481b7c6766951e6b82e",
+      "expected_pages": 4,
+      "profile": {
+        "text_source": [
+          "mixed_native_scanned"
+        ],
+        "language": [
+          "mixed"
+        ],
+        "layout": [
+          "simple_single_column"
+        ],
+        "structure": [
+          "numbered_hierarchy"
+        ],
+        "content": [
+          "mixed"
+        ],
+        "quality": [
+          "minor_ocr_noise"
+        ],
+        "scale": [
+          "short"
+        ],
+        "notes": [
+          "pages 1 and 3 are native; pages 2 and 4 are image-only"
+        ]
+      },
+      "observed_source_pages": [
+        {
+          "page": 1,
+          "native_text_char_count": 145,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 2,
+          "native_text_char_count": 0,
+          "image_count": 1,
+          "image_only": true
+        },
+        {
+          "page": 3,
+          "native_text_char_count": 135,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 4,
+          "native_text_char_count": 0,
+          "image_count": 1,
+          "image_only": true
+        }
+      ],
+      "known_conflict_group": null
+    },
+    {
+      "alias": "table_dominant",
+      "filename": "het-table-dominant.pdf",
+      "lane": "controlled",
+      "source_path": "backend/evaluation/heterogeneous_v1/corpus/het-table-dominant.pdf",
+      "sha256": "7451c4dad3b2d0c4b152f4c5a1f4d3bd4a4d858b7af9e591da4b6fa859085f59",
+      "expected_pages": 4,
+      "profile": {
+        "text_source": [
+          "clean_native"
+        ],
+        "language": [
+          "en"
+        ],
+        "layout": [
+          "complex_layout"
+        ],
+        "structure": [
+          "flat_headings"
+        ],
+        "content": [
+          "tables"
+        ],
+        "quality": [
+          "clean"
+        ],
+        "scale": [
+          "short"
+        ],
+        "notes": [
+          "native table-dominant pages with row/column labels"
+        ]
+      },
+      "observed_source_pages": [
+        {
+          "page": 1,
+          "native_text_char_count": 144,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 2,
+          "native_text_char_count": 133,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 3,
+          "native_text_char_count": 135,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 4,
+          "native_text_char_count": 151,
+          "image_count": 0,
+          "image_only": false
+        }
+      ],
+      "known_conflict_group": null
+    },
+    {
+      "alias": "form_records",
+      "filename": "het-form-records.pdf",
+      "lane": "controlled",
+      "source_path": "backend/evaluation/heterogeneous_v1/corpus/het-form-records.pdf",
+      "sha256": "9efae550bd24c6924bb3c3a3ae895e7e5271c631157be78429ab40071f663a6d",
+      "expected_pages": 3,
+      "profile": {
+        "text_source": [
+          "clean_native"
+        ],
+        "language": [
+          "mixed"
+        ],
+        "layout": [
+          "complex_layout"
+        ],
+        "structure": [
+          "flat_headings"
+        ],
+        "content": [
+          "key_value_forms"
+        ],
+        "quality": [
+          "clean"
+        ],
+        "scale": [
+          "short"
+        ],
+        "notes": [
+          "repeated key-value record blocks"
+        ]
+      },
+      "observed_source_pages": [
+        {
+          "page": 1,
+          "native_text_char_count": 145,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 2,
+          "native_text_char_count": 148,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 3,
+          "native_text_char_count": 148,
+          "image_count": 0,
+          "image_only": false
+        }
+      ],
+      "known_conflict_group": null
+    },
+    {
+      "alias": "multicolumn",
+      "filename": "het-multicolumn.pdf",
+      "lane": "controlled",
+      "source_path": "backend/evaluation/heterogeneous_v1/corpus/het-multicolumn.pdf",
+      "sha256": "cd846a77ba25bddc260c78c349ee0fc2a82b91b1d895a626b86eba87a910281c",
+      "expected_pages": 3,
+      "profile": {
+        "text_source": [
+          "clean_native"
+        ],
+        "language": [
+          "en"
+        ],
+        "layout": [
+          "multi_column"
+        ],
+        "structure": [
+          "flat_headings"
+        ],
+        "content": [
+          "prose"
+        ],
+        "quality": [
+          "clean"
+        ],
+        "scale": [
+          "short"
+        ],
+        "notes": [
+          "two independent native text columns on each page"
+        ]
+      },
+      "observed_source_pages": [
+        {
+          "page": 1,
+          "native_text_char_count": 199,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 2,
+          "native_text_char_count": 224,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 3,
+          "native_text_char_count": 139,
+          "image_count": 0,
+          "image_only": false
+        }
+      ],
+      "known_conflict_group": null
+    },
+    {
+      "alias": "long_hierarchy",
+      "filename": "het-long-hierarchy.pdf",
+      "lane": "controlled",
+      "source_path": "backend/evaluation/heterogeneous_v1/corpus/het-long-hierarchy.pdf",
+      "sha256": "7960cc98fbf5d047c1960b7f4a09737da635bc47c54493f27b2bbcf1096f48e4",
+      "expected_pages": 20,
+      "profile": {
+        "text_source": [
+          "clean_native"
+        ],
+        "language": [
+          "mixed"
+        ],
+        "layout": [
+          "repeated_headers_footers"
+        ],
+        "structure": [
+          "nested_hierarchy"
+        ],
+        "content": [
+          "prose"
+        ],
+        "quality": [
+          "clean"
+        ],
+        "scale": [
+          "long_document"
+        ],
+        "notes": [
+          "20-page hierarchical document; one numbered section per page"
+        ]
+      },
+      "observed_source_pages": [
+        {
+          "page": 1,
+          "native_text_char_count": 244,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 2,
+          "native_text_char_count": 244,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 3,
+          "native_text_char_count": 244,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 4,
+          "native_text_char_count": 245,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 5,
+          "native_text_char_count": 245,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 6,
+          "native_text_char_count": 245,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 7,
+          "native_text_char_count": 245,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 8,
+          "native_text_char_count": 245,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 9,
+          "native_text_char_count": 245,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 10,
+          "native_text_char_count": 252,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 11,
+          "native_text_char_count": 252,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 12,
+          "native_text_char_count": 252,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 13,
+          "native_text_char_count": 252,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 14,
+          "native_text_char_count": 252,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 15,
+          "native_text_char_count": 252,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 16,
+          "native_text_char_count": 252,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 17,
+          "native_text_char_count": 252,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 18,
+          "native_text_char_count": 252,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 19,
+          "native_text_char_count": 252,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 20,
+          "native_text_char_count": 252,
+          "image_count": 0,
+          "image_only": false
+        }
+      ],
+      "known_conflict_group": null
+    },
+    {
+      "alias": "degraded",
+      "filename": "het-degraded.pdf",
+      "lane": "controlled",
+      "source_path": "backend/evaluation/heterogeneous_v1/corpus/het-degraded.pdf",
+      "sha256": "0c0e32fdc77b7e0cb1ddd3f03dc21f6fed6bd7e673da6e3cafa2995a5252e6df",
+      "expected_pages": 3,
+      "profile": {
+        "text_source": [
+          "degraded_native"
+        ],
+        "language": [
+          "en"
+        ],
+        "layout": [
+          "simple_single_column"
+        ],
+        "structure": [
+          "malformed_headings"
+        ],
+        "content": [
+          "prose"
+        ],
+        "quality": [
+          "moderate_degradation"
+        ],
+        "scale": [
+          "short"
+        ],
+        "notes": [
+          "page 1 is clean native; pages 2-3 are degraded raster pages"
+        ]
+      },
+      "observed_source_pages": [
+        {
+          "page": 1,
+          "native_text_char_count": 135,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 2,
+          "native_text_char_count": 0,
+          "image_count": 1,
+          "image_only": true
+        },
+        {
+          "page": 3,
+          "native_text_char_count": 0,
+          "image_count": 1,
+          "image_only": true
+        }
+      ],
+      "known_conflict_group": null
+    },
+    {
+      "alias": "records",
+      "filename": "het-structured-records.pdf",
+      "lane": "controlled",
+      "source_path": "backend/evaluation/heterogeneous_v1/corpus/het-structured-records.pdf",
+      "sha256": "d850b415a044e9cb075894e0b41a769d7f357c5c6675e4262711993b15e831f6",
+      "expected_pages": 4,
+      "profile": {
+        "text_source": [
+          "clean_native"
+        ],
+        "language": [
+          "th"
+        ],
+        "layout": [
+          "complex_layout"
+        ],
+        "structure": [
+          "numbered_hierarchy"
+        ],
+        "content": [
+          "key_value_forms"
+        ],
+        "quality": [
+          "clean"
+        ],
+        "scale": [
+          "short"
+        ],
+        "notes": [
+          "structured records with stable identifiers and numeric fields"
+        ]
+      },
+      "observed_source_pages": [
+        {
+          "page": 1,
+          "native_text_char_count": 285,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 2,
+          "native_text_char_count": 279,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 3,
+          "native_text_char_count": 112,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 4,
+          "native_text_char_count": 138,
+          "image_count": 0,
+          "image_only": false
+        }
+      ],
+      "known_conflict_group": null
+    },
+    {
+      "alias": "conflict_old",
+      "filename": "het-policy-archive-2025.pdf",
+      "lane": "controlled",
+      "source_path": "backend/evaluation/heterogeneous_v1/corpus/het-policy-archive-2025.pdf",
+      "sha256": "ce2f70670f461c102c9744fbdfd46aa54db03415ae18d231a3cdd2607e9a48f5",
+      "expected_pages": 2,
+      "profile": {
+        "text_source": [
+          "clean_native"
+        ],
+        "language": [
+          "en"
+        ],
+        "layout": [
+          "simple_single_column"
+        ],
+        "structure": [
+          "numbered_hierarchy"
+        ],
+        "content": [
+          "prose"
+        ],
+        "quality": [
+          "clean"
+        ],
+        "scale": [
+          "short"
+        ],
+        "notes": [
+          "near-duplicate superseded policy"
+        ]
+      },
+      "observed_source_pages": [
+        {
+          "page": 1,
+          "native_text_char_count": 218,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 2,
+          "native_text_char_count": 118,
+          "image_count": 0,
+          "image_only": false
+        }
+      ],
+      "known_conflict_group": "archive_policy"
+    },
+    {
+      "alias": "conflict_current",
+      "filename": "het-policy-archive-2026.pdf",
+      "lane": "controlled",
+      "source_path": "backend/evaluation/heterogeneous_v1/corpus/het-policy-archive-2026.pdf",
+      "sha256": "15552e63631ac6900dfdef72fa9705af7f80d08529b4d119b7ae5e7e020bbe6b",
+      "expected_pages": 2,
+      "profile": {
+        "text_source": [
+          "clean_native"
+        ],
+        "language": [
+          "en"
+        ],
+        "layout": [
+          "simple_single_column"
+        ],
+        "structure": [
+          "numbered_hierarchy"
+        ],
+        "content": [
+          "prose"
+        ],
+        "quality": [
+          "clean"
+        ],
+        "scale": [
+          "short"
+        ],
+        "notes": [
+          "near-duplicate current policy"
+        ]
+      },
+      "observed_source_pages": [
+        {
+          "page": 1,
+          "native_text_char_count": 221,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 2,
+          "native_text_char_count": 104,
+          "image_count": 0,
+          "image_only": false
+        }
+      ],
+      "known_conflict_group": "archive_policy"
+    },
+    {
+      "alias": "real_employee",
+      "filename": "employee-policy-th.pdf",
+      "lane": "real_existing_local",
+      "source_path": "backend/evaluation/quality_v1/corpus/employee-policy-th.pdf",
+      "sha256": "4797d38343d6edb05fde64ac1b5a453ace867ae7cf3a0fba88e2bb936d990f63",
+      "expected_pages": null,
+      "profile": {
+        "text_source": [
+          "clean_native"
+        ],
+        "language": [
+          "th"
+        ],
+        "layout": [
+          "simple_single_column"
+        ],
+        "structure": [
+          "flat_headings"
+        ],
+        "content": [
+          "prose"
+        ],
+        "quality": [
+          "clean"
+        ],
+        "scale": [
+          "short"
+        ],
+        "notes": [
+          "existing local validated corpus document"
+        ]
+      },
+      "observed_source_pages": [
+        {
+          "page": 1,
+          "native_text_char_count": 221,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 2,
+          "native_text_char_count": 138,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 3,
+          "native_text_char_count": 105,
+          "image_count": 0,
+          "image_only": false
+        }
+      ],
+      "known_conflict_group": null
+    },
+    {
+      "alias": "real_finance",
+      "filename": "finance-policy-th.pdf",
+      "lane": "real_existing_local",
+      "source_path": "backend/evaluation/quality_v1/corpus/finance-policy-th.pdf",
+      "sha256": "b265b7f8fb8ecb32b437d23790150b3f056e881ab0cc4e6d2a895b3aaac52de1",
+      "expected_pages": null,
+      "profile": {
+        "text_source": [
+          "scanned"
+        ],
+        "language": [
+          "th"
+        ],
+        "layout": [
+          "simple_single_column"
+        ],
+        "structure": [
+          "repeated_ocr_headings"
+        ],
+        "content": [
+          "prose"
+        ],
+        "quality": [
+          "minor_ocr_noise"
+        ],
+        "scale": [
+          "short"
+        ],
+        "notes": [
+          "existing local validated corpus document"
+        ]
+      },
+      "observed_source_pages": [
+        {
+          "page": 1,
+          "native_text_char_count": 0,
+          "image_count": 1,
+          "image_only": true
+        },
+        {
+          "page": 2,
+          "native_text_char_count": 0,
+          "image_count": 1,
+          "image_only": true
+        },
+        {
+          "page": 3,
+          "native_text_char_count": 0,
+          "image_count": 1,
+          "image_only": true
+        }
+      ],
+      "known_conflict_group": null
+    },
+    {
+      "alias": "real_security",
+      "filename": "security-engineering-policy-th.pdf",
+      "lane": "real_existing_local",
+      "source_path": "backend/evaluation/quality_v1/corpus/security-engineering-policy-th.pdf",
+      "sha256": "1c1ef7d42af246c40415b3ce04108618ddfd9ef0968ccb7b141ff5aa48e187ed",
+      "expected_pages": null,
+      "profile": {
+        "text_source": [
+          "clean_native"
+        ],
+        "language": [
+          "th"
+        ],
+        "layout": [
+          "simple_single_column"
+        ],
+        "structure": [
+          "flat_headings"
+        ],
+        "content": [
+          "prose"
+        ],
+        "quality": [
+          "clean"
+        ],
+        "scale": [
+          "short"
+        ],
+        "notes": [
+          "existing local validated corpus document"
+        ]
+      },
+      "observed_source_pages": [
+        {
+          "page": 1,
+          "native_text_char_count": 136,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 2,
+          "native_text_char_count": 199,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 3,
+          "native_text_char_count": 173,
+          "image_count": 0,
+          "image_only": false
+        }
+      ],
+      "known_conflict_group": null
+    },
+    {
+      "alias": "real_product",
+      "filename": "sundae-product-guide-th.pdf",
+      "lane": "real_existing_local",
+      "source_path": "backend/evaluation/quality_v1/corpus/sundae-product-guide-th.pdf",
+      "sha256": "b09ec7ff619c2307eef7aeaa155ffa1388acca93b9755325f673bb5aecbbaf85",
+      "expected_pages": null,
+      "profile": {
+        "text_source": [
+          "mixed_native_scanned"
+        ],
+        "language": [
+          "mixed"
+        ],
+        "layout": [
+          "simple_single_column"
+        ],
+        "structure": [
+          "flat_headings"
+        ],
+        "content": [
+          "mixed"
+        ],
+        "quality": [
+          "minor_ocr_noise"
+        ],
+        "scale": [
+          "short"
+        ],
+        "notes": [
+          "existing local validated corpus document"
+        ]
+      },
+      "observed_source_pages": [
+        {
+          "page": 1,
+          "native_text_char_count": 351,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 2,
+          "native_text_char_count": 0,
+          "image_count": 1,
+          "image_only": true
+        },
+        {
+          "page": 3,
+          "native_text_char_count": 221,
+          "image_count": 0,
+          "image_only": false
+        },
+        {
+          "page": 4,
+          "native_text_char_count": 0,
+          "image_count": 1,
+          "image_only": true
+        }
+      ],
+      "known_conflict_group": null
+    }
+  ]
+}
