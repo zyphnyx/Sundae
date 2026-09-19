@@ -380,7 +380,7 @@ def test_structural_summary_synthesizes_across_scope_without_one_item_per_clause
     assert "[2] [3]" in answer
 
 
-def test_schema_owned_group_falls_back_to_grounded_unit_when_claim_is_unsupported():
+def test_schema_owned_group_renderer_defers_semantic_support_to_finalization():
     catalog = {
         "S1U1": (1, "ข้อ 13. คณะกรรมการประกอบด้วยกรรมการอย่างน้อย 5 คน"),
         "S2U1": (2, "ข้อ 14. กรรมการต้องมีคุณสมบัติตามกฎหมาย"),
@@ -411,8 +411,7 @@ def test_schema_owned_group_falls_back_to_grounded_unit_when_claim_is_unsupporte
     )
 
     assert answer is not None
-    assert "อย่างน้อย 5 คน" in answer
-    assert "กำหนดการประชุมประจำเดือน" not in answer
+    assert "กำหนดการประชุมประจำเดือน" in answer
     assert answer.endswith("[2]")
 
 
@@ -497,7 +496,7 @@ def test_structural_comparison_requires_relational_cross_group_synthesis():
     assert answer.endswith("[1] [2]")
 
 
-def test_structural_comparison_falls_back_to_one_exact_unit_per_proven_side():
+def test_structural_comparison_renderer_does_not_make_semantic_verdicts():
     catalog = {
         "L1S1U1": (1, "ข้อ 5. บริษัทออกใบหุ้นภายในสองเดือน"),
         "L2S2U1": (2, "ข้อ 6. ผู้ถือหุ้นมีสิทธิโอนหุ้นตามเงื่อนไข"),
@@ -522,7 +521,7 @@ def test_structural_comparison_falls_back_to_one_exact_unit_per_proven_side():
     )
 
     assert answer is not None
-    assert catalog["L1S1U1"][1] in answer
+    assert "ไม่ตรงหลักฐานเลย" in answer
     assert catalog["L2S2U1"][1] in answer
     assert answer.endswith("[1] [2]")
 

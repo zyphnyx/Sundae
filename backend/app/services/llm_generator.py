@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, replace
-from itertools import combinations
 import logging
 import re
 import unicodedata
@@ -41,7 +40,6 @@ from app.services.citation_utils import (
     extract_numbered_article_source_units,
     extract_summary_source_units,
     synthesized_claim_support_score,
-    validate_synthesized_claim_support,
 )
 from app.services.answer_spec import (
     AnswerSpecification,
@@ -1202,7 +1200,6 @@ _COMPARISON_SYNTHESIS_CUE_RE = re.compile(
     r"whereas|while|difference|similar|relationship|in contrast)",
     re.IGNORECASE,
 )
-_SYNTHESIS_UNIT_MATCH_MIN_SCORE = 0.15
 _SYNTHESIS_INCOMPLETE_END_RE = re.compile(
     r"(?:ซึ่ง(?:ทั้ง)?|และ|หรือ|โดย|เมื่อ|หาก|ถ้า|ส่วน|ขณะที่|while|whereas|and|or|which)\s*$",
     re.IGNORECASE,
@@ -1300,60 +1297,21 @@ def _render_structural_comparison_payload(
                 preferred_ids=evidence_ids,
             )
 
-        candidate_sources = sorted(
-            {
-                evidence_catalog[evidence_id][0]
-                for evidence_id in allowed_ids
-                if evidence_id in evidence_catalog
-            }
+        selected_groups = {
+            group
+            for group, group_ids in required_id_groups.items()
+            if set(evidence_ids).intersection(group_ids)
+        }
+        if not required_groups.issubset(selected_groups):
+            return exact_fallback(
+                allowed_ids,
+                claim_text=claim_text,
+                preferred_ids=evidence_ids,
+            )
+        source_indices = sorted(
+            {evidence_catalog[evidence_id][0] for evidence_id in evidence_ids}
         )
-        for source_count in range(1, len(candidate_sources) + 1):
-            valid_scopes: list[tuple[float, tuple[int, ...]]] = []
-            for source_scope in combinations(candidate_sources, source_count):
-                supporting_ids = [
-                    catalog_id
-                    for catalog_id, (source_index, _unit) in evidence_catalog.items()
-                    if source_index in source_scope
-                ]
-                evidence_texts = [
-                    evidence_catalog[evidence_id][1] for evidence_id in supporting_ids
-                ]
-                if not validate_synthesized_claim_support(claim_text, evidence_texts):
-                    continue
-                matched_ids = {
-                    evidence_id
-                    for evidence_id in allowed_ids
-                    if evidence_id in evidence_catalog
-                    and evidence_catalog[evidence_id][0] in source_scope
-                    and synthesized_claim_support_score(
-                        claim_text,
-                        [evidence_catalog[evidence_id][1]],
-                    )
-                    >= _SYNTHESIS_UNIT_MATCH_MIN_SCORE
-                }
-                matched_groups = {
-                    group
-                    for group, group_ids in required_id_groups.items()
-                    if matched_ids.intersection(group_ids)
-                }
-                if not required_groups.issubset(matched_groups):
-                    continue
-                relevance = sum(
-                    synthesized_claim_support_score(
-                        claim_text,
-                        [evidence_catalog[evidence_id][1]],
-                    )
-                    for evidence_id in matched_ids
-                )
-                valid_scopes.append((relevance, source_scope))
-            if valid_scopes:
-                _score, source_indices = max(valid_scopes, key=lambda item: item[0])
-                return claim_text, list(source_indices)
-        return exact_fallback(
-            allowed_ids,
-            claim_text=claim_text,
-            preferred_ids=evidence_ids,
-        )
+        return claim_text, source_indices
 
     rendered_sides: list[str] = []
     rendered_sources: set[int] = set()
@@ -1512,29 +1470,9 @@ def _render_structural_synthesis(
         source_indices = sorted(
             {evidence_catalog[evidence_id][0] for evidence_id in evidence_ids}
         )
-        supporting_ids = [
-            catalog_id
-            for catalog_id, (source_index, _unit) in evidence_catalog.items()
-            if source_index in source_indices
-        ]
-        # Citations resolve to complete parent sources. Validate against the
-        # complete cited parents, not only the model's unit-level bookkeeping.
-        evidence_texts = [
-            evidence_catalog[evidence_id][1] for evidence_id in supporting_ids
-        ]
-        support_valid = validate_synthesized_claim_support(
-            claim_text,
-            evidence_texts,
-        )
-        matched_supporting_ids = [
-            evidence_id
-            for evidence_id in supporting_ids
-            if synthesized_claim_support_score(
-                claim_text,
-                [evidence_catalog[evidence_id][1]],
-            )
-            >= _SYNTHESIS_UNIT_MATCH_MIN_SCORE
-        ]
+        # The renderer owns schema, Evidence ID, group, and presentation
+        # validity only. Canonical finalization decides factual support.
+        matched_supporting_ids = list(evidence_ids)
         group_support_valid = (
             required_group is None
             or bool(
@@ -1549,7 +1487,6 @@ def _render_structural_synthesis(
         )
         if (
             not claim_coherent
-            or not support_valid
             or not matched_supporting_ids
             or not group_support_valid
         ):
@@ -3862,11 +3799,6 @@ async def _reduce_grounded_intermediates(
         return None
     if not assess_answer_coherence(claim, operation="summarize"):
         return None
-    if not validate_synthesized_claim_support(
-        claim,
-        [item.text for item in intermediates],
-    ):
-        return None
     return _GroundedIntermediate(
         text=claim,
         source_indices=tuple(
@@ -3992,8 +3924,6 @@ async def _compare_grounded_intermediates(
             return None
         claim = " ".join(str(value.get("text", "")).split()).strip()
         if not (12 <= len(claim) <= 240):
-            return None
-        if not validate_synthesized_claim_support(claim, [side.text]):
             return None
         rendered.append(claim)
         citations.update(side.source_indices)
@@ -4435,12 +4365,17 @@ async def generate_response(
                 )
                 return NO_EVIDENCE_MESSAGE
             if structured_acquisition_trace is not None:
-                draft = _build_validated_cited_draft(
+                draft = build_server_validated_canonical_draft(
                     generated,
                     retrieved_contexts,
+                    query_text=user_query,
                     slot_plan=evidence_slot_plan,
-                    retrieved_sources=retrieved_sources,
+                    source_metadata=retrieved_sources,
+                    query_intent=intent,
+                    answer_contract=contract,
+                    answer_spec=spec,
                     provenance_mode="server_validated_structural_synthesis",
+                    allow_source_owned_fallback=False,
                 )
                 if draft is not None:
                     structured_acquisition_trace["canonical_answer_draft"] = (
@@ -4669,12 +4604,17 @@ async def generate_response(
             assistant_message = rendered_summary
             if structured_acquisition_trace is not None:
                 draft = (
-                    _build_validated_cited_draft(
+                    build_server_validated_canonical_draft(
                         assistant_message,
                         retrieved_contexts,
+                        query_text=user_query,
                         slot_plan=evidence_slot_plan,
-                        retrieved_sources=retrieved_sources,
-                        provenance_mode="structural_synthesis_validation",
+                        source_metadata=retrieved_sources,
+                        query_intent=intent,
+                        answer_contract=contract,
+                        answer_spec=spec,
+                        provenance_mode="server_validated_structural_synthesis",
+                        allow_source_owned_fallback=False,
                     )
                     if structural_synthesis_mode
                     else _build_source_selection_draft(
@@ -4699,7 +4639,10 @@ async def generate_response(
                 ),
                 query_text=user_query,
             )
-            if structured_acquisition_trace is not None:
+            if (
+                structured_acquisition_trace is not None
+                and intent is not QueryIntent.COMPARISON
+            ):
                 draft = build_server_validated_canonical_draft(
                     assistant_message,
                     retrieved_contexts,
@@ -5287,12 +5230,17 @@ async def generate_response_stream(
             else:
                 if structured_acquisition_trace is not None:
                     draft = (
-                        _build_validated_cited_draft(
+                        build_server_validated_canonical_draft(
                             rendered_summary,
                             retrieved_contexts,
+                            query_text=user_query,
                             slot_plan=evidence_slot_plan,
-                            retrieved_sources=retrieved_sources,
-                            provenance_mode="structural_synthesis_validation",
+                            source_metadata=retrieved_sources,
+                            query_intent=intent,
+                            answer_contract=contract,
+                            answer_spec=spec,
+                            provenance_mode="server_validated_structural_synthesis",
+                            allow_source_owned_fallback=False,
                         )
                         if structural_synthesis_mode
                         else _build_source_selection_draft(
@@ -5310,7 +5258,11 @@ async def generate_response_stream(
                 yield rendered_summary
             return
 
-        if emitted_visible_content and structured_acquisition_trace is not None:
+        if (
+            emitted_visible_content
+            and structured_acquisition_trace is not None
+            and intent is not QueryIntent.COMPARISON
+        ):
             draft = build_server_validated_canonical_draft(
                 "".join(ordinary_parts),
                 retrieved_contexts,
