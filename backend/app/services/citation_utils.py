@@ -687,6 +687,22 @@ _SEMANTIC_EQUIVALENT_TOKEN_GROUPS = (
     frozenset({"complete", "completed", "completes", "completing"}),
     frozenset({"receive", "received", "receives", "receiving"}),
 )
+_SEMANTIC_ENUMERATED_STATE_PATTERNS = {
+    "approved": re.compile(
+        r"(?:\b(?:approved|accepted)\b|(?<!ไม่)อนุมัติ)",
+        re.IGNORECASE,
+    ),
+    "pending": re.compile(
+        r"(?:\b(?:pending|awaiting)\b|รอดำเนินการ|อยู่ระหว่างดำเนินการ)",
+        re.IGNORECASE,
+    ),
+    "rejected": re.compile(
+        r"(?:\b(?:rejected|denied)\b|ปฏิเสธ|ไม่อนุมัติ)",
+        re.IGNORECASE,
+    ),
+    "active": re.compile(r"(?:\bactive\b|ใช้งานอยู่)", re.IGNORECASE),
+    "inactive": re.compile(r"(?:\binactive\b|ไม่ได้ใช้งาน)", re.IGNORECASE),
+}
 
 _INLINE_REFERENCE_RE = re.compile(
     r"(?:\b(?:document\s+reference|source\s+reference|document|source|reference)\s*"
@@ -804,22 +820,13 @@ def _semantic_latin_tokens(text: str) -> set[str]:
     }
 
 
-def _semantic_latin_claim_supported(
-    claim_text: str,
-    source_text: str,
-    *,
-    query_text: str = "",
-) -> bool:
-    evidence_forms = _semantic_latin_tokens(source_text)
-    query_forms = _semantic_latin_tokens(query_text)
-    claim_tokens = {
-        token.casefold()
-        for token in _SYNTHESIS_LATIN_TOKEN_RE.findall(claim_text)
-        if token.casefold() not in _SEMANTIC_LATIN_STOPWORDS
-    }
-    return all(
-        _latin_token_forms(token).intersection(evidence_forms | query_forms)
-        for token in claim_tokens
+def _semantic_enumerated_state_signature(text: str) -> frozenset[str]:
+    """Return bounded state values whose substitution changes the fact."""
+
+    return frozenset(
+        state
+        for state, pattern in _SEMANTIC_ENUMERATED_STATE_PATTERNS.items()
+        if pattern.search(text or "")
     )
 
 
@@ -1029,6 +1036,10 @@ def _semantic_unit_supports_claim(
         extract_normalized_identifiers(source_unit)
     ):
         return False
+    claim_states = _semantic_enumerated_state_signature(claim_text)
+    source_states = _semantic_enumerated_state_signature(source_unit)
+    if claim_states and source_states and claim_states != source_states:
+        return False
     claim_conditions = _semantic_condition_signature(claim_text)
     source_conditions = _semantic_condition_signature(source_unit)
     prerequisite_preserved = _prerequisite_condition_preserved(
@@ -1073,12 +1084,12 @@ def _semantic_unit_supports_claim(
         )
     ):
         return False
-    if not _semantic_latin_claim_supported(
-        claim_text,
-        source_unit,
-        query_text=query_text,
-    ):
-        return False
+    # Latin vocabulary is not an invariant.  A grounded answer may use a
+    # harmless English synonym or explanatory term that does not occur
+    # verbatim in the source.  The bounded semantic score below still
+    # requires positive source overlap, while the deterministic checks above
+    # continue to fail closed for changed numbers, identifiers, polarity,
+    # conditions, and modality.
     source_score = synthesized_claim_support_score(claim_text, [source_unit])
     if source_score >= minimum_score:
         return True
@@ -1259,6 +1270,56 @@ def _semantic_unit_supports_claim_with_anchors(
     )
 
 
+def _semantic_composition_target_supported(
+    target_text: str,
+    full_claim_text: str,
+    source_unit: str,
+    *,
+    query_text: str,
+    answer_context_text: str,
+    minimum_score: float = 0.60,
+) -> bool:
+    """Validate one coordinated member, inheriting only omitted modality."""
+
+    if _semantic_unit_supports_claim_with_anchors(
+        target_text,
+        source_unit,
+        minimum_score=minimum_score,
+        query_text=query_text,
+        answer_context_text=answer_context_text,
+    ):
+        return True
+    # English and Thai coordination commonly elide the subject and modality
+    # after the conjunction (``supports native and scanned PDFs``).  Let that
+    # member inherit the full claim's already-explicit modality, while still
+    # requiring its own positive lexical support and factual invariants.
+    if (
+        _semantic_modality_signature(target_text)
+        or not _semantic_modality_signature(full_claim_text)
+        or not _semantic_modality_preserved(full_claim_text, source_unit)
+    ):
+        return False
+    if not _numeric_tokens(target_text).issubset(_numeric_tokens(source_unit)):
+        return False
+    if not extract_normalized_identifiers(target_text).issubset(
+        extract_normalized_identifiers(source_unit)
+    ):
+        return False
+    target_states = _semantic_enumerated_state_signature(target_text)
+    source_states = _semantic_enumerated_state_signature(source_unit)
+    if target_states and source_states and target_states != source_states:
+        return False
+    if _semantic_negation_signature(target_text) != _semantic_negation_signature(
+        source_unit
+    ):
+        return False
+    if _semantic_condition_signature(target_text) != _semantic_condition_signature(
+        source_unit
+    ):
+        return False
+    return synthesized_claim_support_score(target_text, [source_unit]) >= minimum_score
+
+
 def _source_unit_supports_semantic_claim(
     claim_text: str,
     source_text: str,
@@ -1418,11 +1479,12 @@ def _canonical_supporting_spans(
         for clause in _COMPOSITION_CLAUSE_SPLIT_RE.split(support_claim_text)
         if clause.strip(" ,.;:–—")
     )
-    support_targets = (
-        (support_claim_text, *clauses)
-        if len(clauses) >= 2
-        else (support_claim_text,)
-    )
+    # A coordinated claim is supported only when every asserted member is
+    # source-owned.  Scoring the longer sentence as one unit lets a highly
+    # overlapping prefix dilute an unsupported final item (for example an
+    # extra subject in a list), so the clauses themselves are the proof
+    # targets.  This is semantic composition, not a vocabulary-subset gate.
+    support_targets = clauses if len(clauses) >= 2 else (support_claim_text,)
     contributing_indices: set[int] = set()
     ranked: list[tuple[float, float, int, str]] = []
     claim_identifiers = extract_normalized_identifiers(support_claim_text)
@@ -1447,8 +1509,9 @@ def _canonical_supporting_spans(
                 )
             )
             if any(
-                _semantic_unit_supports_claim_with_anchors(
+                _semantic_composition_target_supported(
                     target,
+                    support_claim_text,
                     unit,
                     query_text=query_text,
                     answer_context_text=answer_context_text,
@@ -1463,7 +1526,17 @@ def _canonical_supporting_spans(
                 query_text=query_text,
                 answer_context_text=answer_context_text,
             )
-            if composed:
+            composed_text = "\n".join(composed)
+            if composed and all(
+                _semantic_composition_target_supported(
+                    target,
+                    support_claim_text,
+                    composed_text,
+                    query_text=query_text,
+                    answer_context_text=answer_context_text,
+                )
+                for target in support_targets
+            ):
                 contributing_indices.add(index)
                 composed_support.extend(composed)
     if set(source_indices) - contributing_indices:
@@ -1471,11 +1544,15 @@ def _canonical_supporting_spans(
     if composed_support:
         return tuple(dict.fromkeys(composed_support))
     for _, _, _, unit in sorted(ranked, reverse=True):
-        if _semantic_unit_supports_claim_with_anchors(
-            support_claim_text,
-            unit,
-            query_text=query_text,
-            answer_context_text=answer_context_text,
+        if all(
+            _semantic_composition_target_supported(
+                target,
+                support_claim_text,
+                unit,
+                query_text=query_text,
+                answer_context_text=answer_context_text,
+            )
+            for target in support_targets
         ):
             return (unit,)
 
@@ -1494,8 +1571,9 @@ def _canonical_supporting_spans(
             (
                 unit
                 for _, unit in clause_units
-                if _semantic_unit_supports_claim_with_anchors(
+                if _semantic_composition_target_supported(
                     clause,
+                    support_claim_text,
                     unit,
                     query_text=query_text,
                     answer_context_text=answer_context_text,
@@ -5201,6 +5279,12 @@ _TYPED_EDGE_SUPPORT_REASONS = frozenset(
         "server_validated_structural_synthesis",
     }
 )
+_ORDINARY_SEMANTIC_EDGE_SUPPORT_REASONS = frozenset(
+    {
+        "compositional_semantic_support",
+        "canonical_citation_reownership",
+    }
+)
 
 
 def _canonical_authoritative_bindings(
@@ -5459,15 +5543,50 @@ def _canonical_draft_claim_authority(
             for slot_id in claim.slot_ids
         )
     if mode == "server_validated_ordinary_semantic":
-        return bool(
-            _canonical_supporting_spans(
-                claim.text,
-                tuple(sorted({edge.source_index for edge in edges})),
-                source_texts,
-                query_text=query_text,
-                answer_context_text=draft.rendered_answer,
+        # The ordinary draft was produced from ClaimEvidence after the
+        # canonical support pass.  Its edges are the proof carrier: validate
+        # their source identity and the independently assigned slot ownership
+        # here, but do not ask the semantic validator to prove the claim a
+        # second time.
+        if any(
+            edge.support_reason not in _ORDINARY_SEMANTIC_EDGE_SUPPORT_REASONS
+            for edge in edges
+        ):
+            return False
+        slots_by_id = {slot.slot_id: slot for slot in slot_plan.slots}
+        candidate_count = len(slot_plan.slots)
+        for slot_id in claim.slot_ids:
+            slot = slots_by_id.get(slot_id)
+            if slot is None:
+                return False
+            subject_key = _compact_claim_text(
+                str(getattr(slot, "subject", "") or "")
             )
-        )
+            source_key = _compact_claim_text(
+                " ".join(edge.source_text for edge in edges)
+            )
+            subject_ownership_proven = bool(
+                subject_key and subject_key in source_key
+            )
+            slot_owned = _slot_claim_matches(
+                slot,
+                claim.text,
+                candidate_count=candidate_count,
+                subject_ownership_proven=subject_ownership_proven,
+            ) or _legacy_claim_mentions_slot_request(slot, claim.text)
+            if (
+                not slot_owned
+                and len(slot_plan.required_slots) == 1
+                and slot_id == slot_plan.required_slots[0].slot_id
+            ):
+                # A single required obligation was the only possible owner
+                # when the proof was materialized.  This preserves ordinary
+                # scalar answers whose natural wording does not repeat the
+                # planner's synthetic property label.
+                slot_owned = True
+            if not slot_owned:
+                return False
+        return True
     # A synthesized multi-slot claim may carry one edge per obligation.  Each
     # slot must have at least one typed edge that proves it; requiring every
     # edge to prove every slot would reject valid comparison/multi-fragment
@@ -5686,17 +5805,6 @@ def _claim_evidence_answer_from_canonical_draft(
             source_metadata=source_metadata,
             source_texts=source_texts,
             query_text=query_text,
-        ):
-            return None
-        if (
-            draft.provenance_mode == "server_validated_ordinary_semantic"
-            and not _canonical_supporting_spans(
-                claim_text,
-                tuple(sorted({edge.source_index for edge in edges})),
-                source_texts,
-                query_text=query_text,
-                answer_context_text=rendered,
-            )
         ):
             return None
         claims.append(
@@ -6317,24 +6425,14 @@ def _claim_evidence_answer(
             )
         if support_state is ClaimSupportState.SUPPORTED and not evidence_edges:
             support_state = ClaimSupportState.UNCERTAIN
+        # The canonical support pass already selected the source-owned
+        # surfaces.  ClaimEvidence carries that proof downstream verbatim;
+        # deriving this field through the scope matcher would constitute a
+        # second semantic decision for the same claim.
         source_surface_values = tuple(
             dict.fromkeys(
                 str(value).strip()
-                for value in (
-                    comparison_decision.get("supporting_spans", ())
-                    if comparison_decision is not None
-                    and comparison_decision.get("supporting_spans")
-                    else (
-                        unit
-                        for index in source_indices
-                        for unit in _scope_matching_source_units(
-                            claim_text,
-                            (index,),
-                            source_texts,
-                            query_text=query_text if semantic else "",
-                        )
-                    )
-                )
+                for value in supporting_spans
                 if str(value).strip()
             )
         )
@@ -8372,11 +8470,6 @@ def build_server_validated_canonical_draft(
             source_metadata=source_metadata,
         )
     )
-    prevalidated = validate_ordinary_semantic_grounded_claims(
-        candidate,
-        source_texts,
-        query_text=query_text,
-    )
     scope_pruning_enabled = bool(
         resolved_spec is not None
         and resolved_spec.operation.casefold() == "extract"
@@ -8385,29 +8478,25 @@ def build_server_validated_canonical_draft(
         and not is_record_answer_spec(resolved_spec)
     )
 
-    def materialize(allow_pruning: bool) -> ClaimEvidenceAnswer | None:
-        return _claim_evidence_answer(
-            candidate,
-            source_texts,
-            query_text=query_text,
-            slot_plan=slot_plan,
-            source_metadata=source_metadata,
-            semantic=True,
-            claims_prevalidated=prevalidated,
-            response_bounds_satisfied=response_bounds_validator(candidate),
-            response_bounds_validator=response_bounds_validator,
-            query_coverage_validator=query_coverage_validator,
-            scope_pruning_enabled=scope_pruning_enabled,
-            allow_pruning=allow_pruning,
-        )
-
-    unpruned_claim_answer = materialize(False)
-    claim_answer = materialize(True)
+    claim_answer = _claim_evidence_answer(
+        candidate,
+        source_texts,
+        query_text=query_text,
+        slot_plan=slot_plan,
+        source_metadata=source_metadata,
+        semantic=True,
+        response_bounds_satisfied=response_bounds_validator(candidate),
+        response_bounds_validator=response_bounds_validator,
+        query_coverage_validator=query_coverage_validator,
+        scope_pruning_enabled=scope_pruning_enabled,
+        allow_pruning=True,
+    )
     pruning_applied = bool(
-        unpruned_claim_answer is not None
-        and claim_answer is not None
-        and tuple(claim.claim_id for claim in unpruned_claim_answer.claims)
-        != tuple(claim.claim_id for claim in claim_answer.claims)
+        claim_answer is not None
+        and _compact_claim_text(CITATION_PATTERN.sub("", candidate))
+        != _compact_claim_text(
+            CITATION_PATTERN.sub("", claim_answer.raw_answer)
+        )
     )
     if (
         claim_answer is None
@@ -9100,29 +9189,6 @@ def finalize_grounded_answer_detailed(
                 source_texts,
                 query_text=query_text,
                 source_metadata=source_metadata,
-            )
-        elif ordinary_scalar_semantic_mode:
-            # Ordinary semantic validation is line-oriented.  A single
-            # unsupported over-answer must not erase proof for an otherwise
-            # source-owned required claim.
-            canonical_prevalidated = any(
-                validate_ordinary_semantic_grounded_claims(
-                    line,
-                    source_texts,
-                    query_text=canonical_query_text,
-                )
-                for line in cleaned.splitlines()
-                if line.strip()
-            )
-        elif semantic_operation_mode:
-            canonical_prevalidated = any(
-                validate_ordinary_semantic_grounded_claims(
-                    line,
-                    source_texts,
-                    query_text=canonical_query_text,
-                )
-                for line in cleaned.splitlines()
-                if line.strip()
             )
         elif is_record_answer_spec(resolved_spec):
             record_validation = validate_rendered_record_details(
