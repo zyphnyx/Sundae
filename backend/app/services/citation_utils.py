@@ -1320,35 +1320,6 @@ def _semantic_composition_target_supported(
     return synthesized_claim_support_score(target_text, [source_unit]) >= minimum_score
 
 
-def _source_unit_supports_semantic_claim(
-    claim_text: str,
-    source_text: str,
-    *,
-    minimum_score: float = 0.60,
-    query_text: str = "",
-) -> bool:
-    units = _validation_source_units(source_text)
-    ranked = sorted(
-        (
-            synthesized_claim_support_score(claim_text, [unit]),
-            unit,
-        )
-        for unit in units
-        if unit.strip()
-    )
-    for score, unit in reversed(ranked):
-        if score < (0.35 if query_text else minimum_score):
-            break
-        if _semantic_unit_supports_claim_with_anchors(
-            claim_text,
-            unit,
-            minimum_score=minimum_score,
-            query_text=query_text,
-        ):
-            return True
-    return False
-
-
 _COMPOSITION_CLAUSE_SPLIT_RE = re.compile(
     r"(?:\s*[;；]\s*|\s+(?:and|whereas|while|และ|ขณะที่|ส่วน)\s+)",
     re.IGNORECASE,
@@ -1598,15 +1569,13 @@ def validate_ordinary_semantic_grounded_claims(
     text: str,
     source_texts: List[str],
     *,
-    minimum_score: float = 0.60,
     query_text: str = "",
 ) -> bool:
-    """Validate non-structural explanations without requiring verbatim text.
+    """Compatibility adapter over the canonical ordinary support owner.
 
-    This contract is deliberately narrower than a general semantic judge:
-    every citation must be in range and own the claim, numbers/identifiers,
-    polarity, and explicit conditions must survive, and only bounded lexical
-    variation (including English inflection) is tolerated.
+    This function owns no semantic thresholds or policy.  It only parses the
+    legacy boolean-validator surface and delegates every claim to
+    ``_canonical_supporting_spans``.
     """
 
     if not source_texts:
@@ -4100,14 +4069,6 @@ def _scope_line_parts(
     )
 
 
-def _scope_claim_has_source_match(
-    claim: str,
-    citations: Sequence[int],
-    source_texts: Sequence[str],
-) -> bool:
-    return bool(_scope_matching_source_units(claim, citations, source_texts))
-
-
 def _scope_source_unit_is_document_chrome(
     unit: str,
     source_text: str,
@@ -4124,13 +4085,18 @@ def _scope_source_unit_is_document_chrome(
     )
 
 
-def _scope_matching_source_units(
+def _scope_candidate_source_units(
     claim: str,
     citations: Sequence[int],
     source_texts: Sequence[str],
-    *,
-    query_text: str = "",
 ) -> tuple[str, ...]:
+    """Locate source units after another path has already proved grounding.
+
+    Exact containment is preferred.  The bounded score fallback ranks likely
+    surfaces only; it does not validate a claim and must never be used as the
+    authority that changes an ordinary claim to ``SUPPORTED``.
+    """
+
     claim_key = _compact_claim_text(claim)
     if not claim_key or not citations:
         return ()
@@ -4152,21 +4118,34 @@ def _scope_matching_source_units(
                 or _compact_claim_text(unit) in claim_key
             )
         ]
-        if not source_matches and query_text:
-            source_matches = [
-                unit
+        if not source_matches:
+            ranked_candidates = sorted(
+                (
+                    max(
+                        synthesized_claim_support_score(claim, [unit]),
+                        direct_answer_relevance_score(
+                            claim,
+                            unit,
+                            require_all=False,
+                        ),
+                    ),
+                    -len(unit),
+                    unit,
+                )
                 for unit in units
                 if unit.strip()
                 and not _scope_source_unit_is_document_chrome(
                     unit,
                     source_texts[source_index - 1],
                 )
-                and _semantic_unit_supports_claim_with_anchors(
-                    claim,
-                    unit,
-                    query_text=query_text,
-                )
-            ]
+            )
+            if ranked_candidates and ranked_candidates[-1][0] >= 0.35:
+                best_score = ranked_candidates[-1][0]
+                source_matches = [
+                    unit
+                    for score, _, unit in reversed(ranked_candidates)
+                    if score >= 0.35 and best_score - score <= 0.08
+                ][:3]
         if not source_matches:
             return ()
         matches.extend(source_matches)
@@ -4412,11 +4391,10 @@ def validate_query_scope_claims(
             part.text,
             require_all=False,
         )
-        matching_units = _scope_matching_source_units(
+        matching_units = _scope_candidate_source_units(
             part.text,
             part.citations,
             source_texts,
-            query_text=query_text,
         )
         evidence_owned = bool(matching_units)
         matching_unit_scores = [
@@ -6092,29 +6070,8 @@ def _claim_evidence_answer(
                     )
                 supporting_spans = tuple(dict.fromkeys(exact_spans))
                 support_reason = "exact_source_unit"
-            if not supporting_spans:
+            if not supporting_spans and comparison_decision is None:
                 reowned_candidates: list[tuple[int, tuple[str, ...]]] = []
-                for candidate_index in range(1, len(source_texts) + 1):
-                    candidate_spans = (
-                        _canonical_supporting_spans(
-                            claim_text,
-                            (candidate_index,),
-                            source_texts,
-                            query_text=query_text,
-                            answer_context_text=text,
-                        )
-                        if semantic
-                        else tuple(
-                            unit
-                            for unit in _source_support_windows(
-                                source_texts[candidate_index - 1]
-                            )
-                            if _compact_claim_text(unit)
-                            == _compact_claim_text(claim_text)
-                        )
-                    )
-                    if candidate_spans:
-                        reowned_candidates.append((candidate_index, candidate_spans))
                 citation_conflict = any(
                     _explicit_citation_has_competing_version(
                         claim_text,
@@ -6123,7 +6080,40 @@ def _claim_evidence_answer(
                     for index in source_indices
                     if 1 <= index <= len(source_texts)
                 )
-                if len(reowned_candidates) == 1 and not citation_conflict:
+                # Reownership is citation repair, not a second truth model.
+                # Search only sources not already rejected by the canonical
+                # cited-source pass, and use that same canonical support
+                # function to prove every alternative.  An explicit
+                # competing version blocks the search before any replacement
+                # source can be considered.
+                if not citation_conflict:
+                    cited_index_set = set(source_indices)
+                    for candidate_index in range(1, len(source_texts) + 1):
+                        if candidate_index in cited_index_set:
+                            continue
+                        candidate_spans = (
+                            _canonical_supporting_spans(
+                                claim_text,
+                                (candidate_index,),
+                                source_texts,
+                                query_text=query_text,
+                                answer_context_text=text,
+                            )
+                            if semantic
+                            else tuple(
+                                unit
+                                for unit in _source_support_windows(
+                                    source_texts[candidate_index - 1]
+                                )
+                                if _compact_claim_text(unit)
+                                == _compact_claim_text(claim_text)
+                            )
+                        )
+                        if candidate_spans:
+                            reowned_candidates.append(
+                                (candidate_index, candidate_spans)
+                            )
+                if len(reowned_candidates) == 1:
                     source_indices = (reowned_candidates[0][0],)
                     supporting_spans = reowned_candidates[0][1]
                     support_reason = "canonical_citation_reownership"
@@ -6132,15 +6122,18 @@ def _claim_evidence_answer(
                 and claims_prevalidated
                 and comparison_validation is None
             ):
+                # A specialized validator (structural/record compatibility)
+                # supplied the proof before this point.  This locator only
+                # materializes source surfaces for that existing proof; it is
+                # never reachable as an ordinary semantic support fallback.
                 supporting_spans = tuple(
                     dict.fromkeys(
                         unit
                         for index in source_indices
-                        for unit in _scope_matching_source_units(
+                        for unit in _scope_candidate_source_units(
                             claim_text,
                             (index,),
                             source_texts,
-                            query_text=query_text if semantic else "",
                         )
                     )
                 )
