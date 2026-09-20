@@ -36,6 +36,7 @@ from app.services.answer_acceptance import assess_answer_coherence
 from app.services.citation_utils import (
     build_server_validated_canonical_draft,
     build_structured_table_projection,
+    canonical_candidate_fingerprint,
     extract_entity_source_units,
     extract_numbered_article_source_units,
     extract_summary_source_units,
@@ -2623,6 +2624,19 @@ def _ordinary_draft_provenance_mode(
     return "server_validated_ordinary_semantic"
 
 
+def _record_canonical_proof_attempt(
+    trace: MutableMapping[str, Any],
+    candidate: str,
+    draft: CanonicalAnswerDraft | None,
+) -> None:
+    """Carry one candidate's canonical proof outcome into finalization."""
+
+    trace["canonical_proof_attempt"] = {
+        "candidate_fingerprint": canonical_candidate_fingerprint(candidate),
+        "status": "supported" if draft is not None else "rejected",
+    }
+
+
 def _server_evidence_edge(
     source_index: int,
     source_text: str,
@@ -4377,6 +4391,11 @@ async def generate_response(
                     provenance_mode="server_validated_structural_synthesis",
                     allow_source_owned_fallback=False,
                 )
+                _record_canonical_proof_attempt(
+                    structured_acquisition_trace,
+                    generated,
+                    draft,
+                )
                 if draft is not None:
                     structured_acquisition_trace["canonical_answer_draft"] = (
                         draft.to_dict()
@@ -4625,6 +4644,12 @@ async def generate_response(
                         provenance_mode="structural_catalog_selection",
                     )
                 )
+                if structural_synthesis_mode:
+                    _record_canonical_proof_attempt(
+                        structured_acquisition_trace,
+                        assistant_message,
+                        draft,
+                    )
                 if draft is not None:
                     structured_acquisition_trace["canonical_answer_draft"] = (
                         draft.to_dict()
@@ -4655,6 +4680,12 @@ async def generate_response(
                     provenance_mode=_ordinary_draft_provenance_mode(
                         retrieved_sources
                     ),
+                    allow_source_owned_fallback=False,
+                )
+                _record_canonical_proof_attempt(
+                    structured_acquisition_trace,
+                    assistant_message,
+                    draft,
                 )
                 if draft is not None:
                     structured_acquisition_trace["canonical_answer_draft"] = (
@@ -5251,6 +5282,12 @@ async def generate_response_stream(
                             provenance_mode="structural_catalog_selection",
                         )
                     )
+                    if structural_synthesis_mode:
+                        _record_canonical_proof_attempt(
+                            structured_acquisition_trace,
+                            rendered_summary,
+                            draft,
+                        )
                     if draft is not None:
                         structured_acquisition_trace["canonical_answer_draft"] = (
                             draft.to_dict()
@@ -5275,6 +5312,12 @@ async def generate_response_stream(
                 provenance_mode=_ordinary_draft_provenance_mode(
                     retrieved_sources
                 ),
+                allow_source_owned_fallback=False,
+            )
+            _record_canonical_proof_attempt(
+                structured_acquisition_trace,
+                "".join(ordinary_parts),
+                draft,
             )
             if draft is not None:
                 structured_acquisition_trace["canonical_answer_draft"] = (

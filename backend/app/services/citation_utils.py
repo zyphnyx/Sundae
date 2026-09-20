@@ -123,6 +123,19 @@ _QUERY_SCOPE_DOCUMENT_HEADING_RE = re.compile(
 )
 
 
+def canonical_candidate_fingerprint(text: str) -> str:
+    """Return a stable identity for one generated answer candidate.
+
+    Recovery uses this identity only to carry a prior canonical-proof outcome
+    across the generation/finalization boundary. It is not a support score or
+    a second validation policy.
+    """
+
+    normalized = unicodedata.normalize("NFKC", str(text or ""))
+    normalized = "\n".join(line.rstrip() for line in normalized.splitlines()).strip()
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
 class GroundedAnswerStrategy(str, Enum):
     """Stable diagnostic values for the finalized answer path."""
 
@@ -3874,7 +3887,8 @@ def _build_slot_owned_repair_answer(
         or len(slot_plan.required_slots) > max_lines
         or source_metadata is None
         or len(source_metadata) != len(source_texts)
-        or slot_plan.operation.casefold() not in {"extract", "compare"}
+        or slot_plan.operation.casefold()
+        not in {"extract", "compare", "explain", "analyze"}
     ):
         return None
 
@@ -5164,6 +5178,7 @@ def _canonical_draft_edge_valid(
 
 _AUTHORITATIVE_DRAFT_MODES = frozenset(
     {
+        "extractive_literal_fallback",
         "obligation_owned_source_unit",
         "structured_validation",
         "structured_table_projection",
@@ -5401,6 +5416,31 @@ def _canonical_draft_claim_authority(
             projection is not None
             and projection.draft is not None
             and draft == projection.draft
+        )
+    if mode == "extractive_literal_fallback":
+        if any(edge.support_reason != "exact_source_unit" for edge in edges):
+            return False
+        claim_key = _compact_claim_text(claim.text)
+        if not claim_key or any(
+            _compact_claim_text(edge.source_text) != claim_key for edge in edges
+        ):
+            return False
+        slots_by_id = {slot.slot_id: slot for slot in slot_plan.slots}
+        return all(
+            slot_id in slots_by_id
+            and (
+                _slot_claim_matches(
+                    slots_by_id[slot_id],
+                    claim.text,
+                    candidate_count=len(slot_plan.slots),
+                    subject_ownership_proven=True,
+                )
+                or (
+                    len(slot_plan.required_slots) == 1
+                    and slot_id == slot_plan.required_slots[0].slot_id
+                )
+            )
+            for slot_id in claim.slot_ids
         )
     if mode in _BINDING_REQUIRED_DRAFT_MODES:
         return all(
@@ -5844,6 +5884,7 @@ def _claim_evidence_answer(
     scope_pruning_enabled: bool = False,
     canonical_draft: CanonicalAnswerDraft | Mapping[str, Any] | None = None,
     allow_pruning: bool = True,
+    allow_citation_reownership: bool = True,
 ) -> ClaimEvidenceAnswer | None:
     """Materialize validated prose as source-owned claim objects."""
 
@@ -6042,6 +6083,7 @@ def _claim_evidence_answer(
                 not supporting_spans
                 and comparison_decision is None
                 and structural_validation is None
+                and allow_citation_reownership
             ):
                 reowned_candidates: list[tuple[int, tuple[str, ...]]] = []
                 citation_conflict = any(
@@ -8389,7 +8431,7 @@ def build_server_validated_canonical_draft(
     answer_contract: AnswerContract | str | None = None,
     answer_spec: AnswerSpecification | None = None,
     provenance_mode: str = "server_validated_ordinary_semantic",
-    allow_source_owned_fallback: bool = True,
+    allow_source_owned_fallback: bool = False,
 ) -> CanonicalAnswerDraft | None:
     """Build a typed draft from a safely pruned, server-validated answer.
 
@@ -8647,6 +8689,80 @@ def _acceptance_from_claim_state(
     )
 
 
+def _literal_fallback_draft(
+    claim_answer: ClaimEvidenceAnswer,
+    slot_plan: EvidenceSlotPlan,
+) -> CanonicalAnswerDraft | None:
+    """Carry an already materialized literal proof without semantic re-proof."""
+
+    if not claim_answer.claims or any(
+        claim.support_state is not ClaimSupportState.SUPPORTED
+        or not claim.evidence_edges
+        or any(
+            edge.support_reason != "exact_source_unit"
+            for edge in claim.evidence_edges
+        )
+        for claim in claim_answer.claims
+    ):
+        return None
+    return CanonicalAnswerDraft(
+        claims=tuple(
+            CanonicalClaimDraft(
+                text=claim.text,
+                slot_ids=claim.slot_ids,
+                evidence_edges=claim.evidence_edges,
+                source_surface_values=claim.source_surface_values,
+                result_identity=claim.result_identity,
+                independently_separable=claim.independently_separable,
+            )
+            for claim in claim_answer.claims
+        ),
+        required_slot_ids=claim_answer.required_slot_ids,
+        operation=slot_plan.operation,
+        completeness_policy=claim_answer.completeness_policy,
+        expected_result_count=claim_answer.expected_result_count,
+        rendered_answer=claim_answer.raw_answer,
+        provenance_mode="extractive_literal_fallback",
+    )
+
+
+def _ordinary_semantic_draft(
+    claim_answer: ClaimEvidenceAnswer,
+    slot_plan: EvidenceSlotPlan,
+) -> CanonicalAnswerDraft | None:
+    """Carry a direct finalizer's single canonical semantic proof downstream."""
+
+    if not claim_answer.claims or any(
+        claim.support_state is not ClaimSupportState.SUPPORTED
+        or not claim.evidence_edges
+        or any(
+            edge.support_reason not in _ORDINARY_SEMANTIC_EDGE_SUPPORT_REASONS
+            for edge in claim.evidence_edges
+        )
+        for claim in claim_answer.claims
+    ):
+        return None
+    return CanonicalAnswerDraft(
+        claims=tuple(
+            CanonicalClaimDraft(
+                text=claim.text,
+                slot_ids=claim.slot_ids,
+                evidence_edges=claim.evidence_edges,
+                source_surface_values=claim.source_surface_values,
+                result_identity=claim.result_identity,
+                independently_separable=claim.independently_separable,
+            )
+            for claim in claim_answer.claims
+        ),
+        required_slot_ids=claim_answer.required_slot_ids,
+        operation=slot_plan.operation,
+        completeness_policy=claim_answer.completeness_policy,
+        expected_result_count=claim_answer.expected_result_count,
+        rendered_answer=claim_answer.raw_answer,
+        provenance_mode="server_validated_ordinary_semantic",
+    )
+
+
 def _scope_projection_from_claim_state(
     original_answer: str,
     claim_answer: ClaimEvidenceAnswer,
@@ -8787,6 +8903,8 @@ def finalize_grounded_answer_detailed(
     evidence_slot_plan: EvidenceSlotPlan | None = None,
     comparison_trace: Any = None,
     canonical_draft: CanonicalAnswerDraft | Mapping[str, Any] | None = None,
+    prior_semantic_proof: str | None = None,
+    literal_fallback: bool = False,
 ) -> GroundedAnswerFinalization:
     """Finalize an answer and report which safe production path won.
 
@@ -8896,14 +9014,45 @@ def finalize_grounded_answer_detailed(
         or structural_selection
         or intent is QueryIntent.DOCUMENT_OUTLINE
     )
-    # An externally supplied source-owned draft is the safe fallback, not an
-    # instruction to replace valid model prose.  First attempt to materialize
-    # the bounded model answer against the same authoritative bindings.  The
-    # builder labels only a genuinely accepted model draft with this mode;
-    # when validation fails it returns the ordinary source-owned fallback and
-    # the supplied draft remains authoritative below.
+    # A valid externally supplied source-owned draft may represent a distinct
+    # replacement candidate. When no generation-time proof outcome accompanies
+    # it, the visible model candidate may receive one canonical attempt before
+    # that replacement is consumed. The builder is explicitly forbidden from
+    # selecting yet another fallback inside this authority probe.
     draft_was_supplied = canonical_draft is not None
     supplied_draft = _coerce_canonical_draft(canonical_draft)
+    if draft_was_supplied and supplied_draft is None:
+        reason = "invalid_canonical_draft"
+        return GroundedAnswerFinalization(
+            None,
+            GroundedAnswerStrategy.NO_EVIDENCE,
+            reason,
+            failed_answer_acceptance(reason),
+        )
+    if prior_semantic_proof not in {None, "supported", "rejected"}:
+        reason = "invalid_canonical_proof_state"
+        return GroundedAnswerFinalization(
+            None,
+            GroundedAnswerStrategy.NO_EVIDENCE,
+            reason,
+            failed_answer_acceptance(reason),
+        )
+    if prior_semantic_proof == "supported" and supplied_draft is None:
+        reason = "missing_canonical_proof"
+        return GroundedAnswerFinalization(
+            None,
+            GroundedAnswerStrategy.NO_EVIDENCE,
+            reason,
+            failed_answer_acceptance(reason),
+        )
+    if prior_semantic_proof == "rejected":
+        reason = "canonical_semantic_proof_rejected"
+        return GroundedAnswerFinalization(
+            None,
+            GroundedAnswerStrategy.NO_EVIDENCE,
+            reason,
+            failed_answer_acceptance(reason),
+        )
     canonical_draft = supplied_draft
     supplied_matches_visible_answer = bool(
         supplied_draft is not None
@@ -8916,6 +9065,8 @@ def finalize_grounded_answer_detailed(
     if (
         supplied_draft is not None
         and not supplied_matches_visible_answer
+        and prior_semantic_proof is None
+        and not literal_fallback
         and not specialized_semantic_proof
         and resolved_slot_plan is not None
         and _claim_evidence_answer_from_canonical_draft(
@@ -8947,22 +9098,6 @@ def finalize_grounded_answer_detailed(
             and model_draft.provenance_mode == model_precedence_mode
         ):
             canonical_draft = model_draft
-    if (
-        not draft_was_supplied
-        and not specialized_semantic_proof
-        and resolved_slot_plan is not None
-        and query_text is not None
-    ):
-        canonical_draft = build_server_validated_canonical_draft(
-            text,
-            query_text=canonical_query_text,
-            source_texts=source_texts,
-            slot_plan=resolved_slot_plan,
-            source_metadata=source_metadata,
-            query_intent=intent,
-            answer_contract=contract,
-            answer_spec=resolved_spec,
-        )
     structural_draft_carrier = bool(
         canonical_draft is not None
         and canonical_draft.provenance_mode
@@ -8977,6 +9112,7 @@ def finalize_grounded_answer_detailed(
     claim_answer_trace: ClaimEvidenceAnswer | None = None
     if (
         query_text is not None
+        and not literal_fallback
         and is_literal_answer_spec(resolved_spec)
         and (
             intent is QueryIntent.SECTION_LOOKUP
@@ -9089,7 +9225,13 @@ def finalize_grounded_answer_detailed(
         canonical_prevalidated = False
         structural_validation: tuple[dict[str, Any], ...] | None = None
         record_validation: tuple[RenderedRecordProof, ...] = ()
-        if comparison_mode:
+        if literal_fallback:
+            # The replacement candidate is an exact cited source unit. Its
+            # canonical materialization below establishes literal fidelity,
+            # source identity, and slot ownership once; do not send it through
+            # any natural-language semantic proof path.
+            canonical_prevalidated = False
+        elif comparison_mode:
             comparison_validation = validate_comparison_grounded_claims(
                 text,
                 source_texts,
@@ -9211,12 +9353,15 @@ def finalize_grounded_answer_detailed(
             slot_plan=resolved_slot_plan,
             source_metadata=source_metadata,
             semantic=bool(
-                semantic_operation_mode
-                or ordinary_scalar_semantic_mode
-                or section_lookup_semantic_mode
-                or comparison_mode
-                or structural_selection
-                or intent is QueryIntent.DOCUMENT_SUMMARY
+                not literal_fallback
+                and (
+                    semantic_operation_mode
+                    or ordinary_scalar_semantic_mode
+                    or section_lookup_semantic_mode
+                    or comparison_mode
+                    or structural_selection
+                    or intent is QueryIntent.DOCUMENT_SUMMARY
+                )
             ),
             claims_prevalidated=canonical_prevalidated,
             comparison_validation=comparison_validation,
@@ -9235,9 +9380,24 @@ def finalize_grounded_answer_detailed(
                 }
             ),
             canonical_draft=canonical_draft,
+            allow_citation_reownership=not literal_fallback,
         )
         if canonical_claim_answer is not None:
             claim_answer_trace = canonical_claim_answer
+            if literal_fallback and canonical_draft is None:
+                canonical_draft = _literal_fallback_draft(
+                    canonical_claim_answer,
+                    resolved_slot_plan,
+                )
+            elif (
+                canonical_draft is None
+                and not specialized_semantic_proof
+                and prior_semantic_proof is None
+            ):
+                canonical_draft = _ordinary_semantic_draft(
+                    canonical_claim_answer,
+                    resolved_slot_plan,
+                )
             scope_validation = _scope_projection_from_claim_state(
                 canonical_input_text,
                 canonical_claim_answer,
@@ -9348,7 +9508,11 @@ def finalize_grounded_answer_detailed(
                 RepairTrace(),
                 canonical_draft,
             )
-        rejection_reason = "canonical_support_state_unavailable"
+        rejection_reason = (
+            "invalid_canonical_draft"
+            if draft_was_supplied
+            else "canonical_support_state_unavailable"
+        )
         acceptance = failed_answer_acceptance(rejection_reason)
     else:
         rejection_reason = "no_source_evidence"

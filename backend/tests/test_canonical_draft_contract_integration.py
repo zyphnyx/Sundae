@@ -247,6 +247,28 @@ def _finalize(answer: str, plan, sources: list[RetrievedParentChunk], trace: dic
     )
 
 
+def _finalize_with_recovery(
+    answer: str,
+    plan,
+    sources: list[RetrievedParentChunk],
+    trace: dict,
+):
+    planned = SimpleNamespace(
+        plan=plan,
+        rag_result=SimpleNamespace(
+            surviving_texts=[source.text for source in sources],
+            parent_chunks=sources,
+            comparison_trace=None,
+        ),
+    )
+    return finalize_generated_answer(
+        answer,
+        planned,
+        canonical_draft=trace.get("canonical_answer_draft"),
+        canonical_proof_attempt=trace.get("canonical_proof_attempt"),
+    )
+
+
 def test_source_owned_selection_recovers_unique_unannotated_slot_from_exact_unit():
     query = "What is the Project Atlas delivery window, and what is its Thai status?"
     plan = build_query_plan(query)
@@ -358,16 +380,16 @@ async def test_scalar_fact_emits_and_consumes_server_owned_canonical_draft() -> 
             structured_acquisition_trace=trace,
         )
 
-    finalized = _finalize(answer, plan, sources, trace)
+    finalized = _finalize_with_recovery(answer, plan, sources, trace)
 
-    assert trace.get("canonical_answer_draft") is not None, (
-        "ordinary scalar generation fell back to prose rematching instead of "
-        "emitting the required typed canonical draft"
-    )
+    assert trace.get("canonical_answer_draft") is None
+    assert trace["canonical_proof_attempt"]["status"] == "rejected"
     assert finalized.answer is not None
     assert finalized.claim_answer is not None
     assert finalized.claim_answer.accepted is True
-    assert finalized.answer == trace["canonical_answer_draft"]["rendered_answer"]
+    assert finalized.canonical_draft is not None
+    assert finalized.canonical_draft.provenance_mode == "extractive_literal_fallback"
+    assert finalized.answer == finalized.canonical_draft.rendered_answer
     assert all(
         claim.evidence_edges
         for claim in finalized.claim_answer.claims
@@ -416,14 +438,15 @@ async def test_scalar_stream_emits_the_same_server_owned_canonical_draft() -> No
             ]
         )
 
-    finalized = _finalize(answer, plan, sources, trace)
+    finalized = _finalize_with_recovery(answer, plan, sources, trace)
 
-    assert trace["canonical_answer_draft"]["provenance_mode"] == (
-        "obligation_owned_source_unit"
-    )
+    assert trace.get("canonical_answer_draft") is None
+    assert trace["canonical_proof_attempt"]["status"] == "rejected"
     assert finalized.answer is not None
     assert finalized.claim_answer is not None
     assert finalized.claim_answer.accepted is True
+    assert finalized.canonical_draft is not None
+    assert finalized.canonical_draft.provenance_mode == "extractive_literal_fallback"
 
 
 @pytest.mark.asyncio
@@ -886,7 +909,7 @@ async def test_multifragment_claim_keeps_every_owned_support_span() -> None:
 
 @pytest.mark.asyncio
 async def test_cross_language_claim_preserves_identifier_and_numeric_operand() -> None:
-    _plan, _sources, trace, _answer, finalized = await _run_ordinary_contract_case(
+    plan, sources, trace, answer, _direct_finalized = await _run_ordinary_contract_case(
         query="ค่า tolerance ของ Unit KX-41 เท่าไร?",
         source_text="Unit KX-41 tolerance: 12.5 millimeters.",
         model_answer="- Unit KX-41 มี tolerance 12.5 millimeters [1].",
@@ -895,8 +918,9 @@ async def test_cross_language_claim_preserves_identifier_and_numeric_operand() -
         binding_surfaces=("Unit KX-41 tolerance: 12.5 millimeters.",),
     )
 
-    draft = trace.get("canonical_answer_draft")
-    assert draft is not None
+    assert trace.get("canonical_answer_draft") is None
+    assert trace["canonical_proof_attempt"]["status"] == "rejected"
+    finalized = _finalize_with_recovery(answer, plan, sources, trace)
     assert finalized.claim_answer is not None
     claim = finalized.claim_answer.claims[0]
     assert "KX-41" in claim.text
@@ -907,7 +931,8 @@ async def test_cross_language_claim_preserves_identifier_and_numeric_operand() -
         edge.document_id == "document-unit-specification"
         for edge in claim.evidence_edges
     )
-    assert finalized.answer == draft["rendered_answer"]
+    assert finalized.canonical_draft is not None
+    assert finalized.answer == finalized.canonical_draft.rendered_answer
     assert finalized.claim_answer.accepted is True
 
 

@@ -8,6 +8,7 @@ import pytest
 
 from app.services.citation_utils import (
     GroundedAnswerStrategy,
+    build_extractive_fallback_answer,
     build_slot_owned_canonical_draft,
     build_structured_table_projection,
     finalize_grounded_answer_detailed,
@@ -151,10 +152,7 @@ def test_finalize_generated_answer_promotes_bounded_source_owned_fallback():
         planned,
     )
 
-    assert result.strategy in {
-        GroundedAnswerStrategy.VALIDATED_MODEL,
-        GroundedAnswerStrategy.SOURCE_QUALITY_DEGRADED,
-    }
+    assert result.strategy is GroundedAnswerStrategy.EXTRACTIVE_FALLBACK
     assert source in result.answer
     assert result.parent_chunks
     assert result.claim_answer is not None
@@ -212,10 +210,7 @@ def test_rejected_generation_uses_source_owned_recovery_for_scalar_answers(
         _planned(query, source_text=source, authoritative=True),
     )
 
-    assert result.strategy in {
-        GroundedAnswerStrategy.VALIDATED_MODEL,
-        GroundedAnswerStrategy.SOURCE_QUALITY_DEGRADED,
-    }
+    assert result.strategy is GroundedAnswerStrategy.EXTRACTIVE_FALLBACK
     assert result.parent_chunks
     assert result.claim_answer is not None
     assert result.claim_answer.accepted is True
@@ -481,14 +476,23 @@ def test_refusal_recovery_requires_every_canonical_contract(monkeypatch, missing
     from app.services import grounded_answer
 
     planned = _planned("What is the launch code?", source_text="Launch code: AX-17.", authoritative=True)
+    fallback = build_extractive_fallback_answer(
+        planned.plan.standalone_query,
+        planned.rag_result.surviving_texts,
+        answer_spec=planned.plan.answer_spec,
+        evidence_slot_plan=planned.plan.evidence_slot_plan,
+        source_metadata=planned.rag_result.parent_chunks,
+    )
+    assert fallback is not None
     validated = finalize_grounded_answer_detailed(
-        NO_EVIDENCE_MESSAGE, planned.rag_result.surviving_texts,
+        fallback, planned.rag_result.surviving_texts,
         source_metadata=planned.rag_result.parent_chunks,
         query_text=planned.plan.standalone_query,
         query_intent=planned.plan.effective_intent,
         answer_contract=planned.plan.answer_contract,
         answer_spec=planned.plan.answer_spec,
         evidence_slot_plan=planned.plan.evidence_slot_plan,
+        literal_fallback=True,
     )
     assert validated.answer and validated.canonical_draft and validated.claim_answer
     if missing_contract == "draft":

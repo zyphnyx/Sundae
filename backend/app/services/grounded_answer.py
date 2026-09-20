@@ -10,7 +10,7 @@ from __future__ import annotations
 import re
 import time
 from dataclasses import dataclass, replace
-from typing import Any, Awaitable, Callable, Sequence
+from typing import Any, Awaitable, Callable, Mapping, Sequence
 
 from app.services.answer_acceptance import (
     AnswerAcceptance,
@@ -21,6 +21,7 @@ from app.services.citation_utils import (
     GroundedAnswerStrategy,
     build_extractive_fallback_answer,
     build_structured_table_projection,
+    canonical_candidate_fingerprint,
     finalize_grounded_answer_detailed,
 )
 from app.services.evidence_slots import (
@@ -292,6 +293,7 @@ def finalize_generated_answer(
     planned: PlannedRetrieval,
     *,
     canonical_draft: CanonicalAnswerDraft | dict[str, Any] | None = None,
+    canonical_proof_attempt: Mapping[str, Any] | None = None,
 ) -> FinalizedGeneratedAnswer:
     """Apply the one production grounding policy to generated text.
 
@@ -327,8 +329,21 @@ def finalize_generated_answer(
             ),
         )
 
+    raw_candidate = raw_answer.strip() or FALLBACK_MESSAGE
+    prior_semantic_proof = None
+    if canonical_proof_attempt is not None:
+        proof_fingerprint = str(
+            canonical_proof_attempt.get("candidate_fingerprint") or ""
+        )
+        proof_status = str(canonical_proof_attempt.get("status") or "")
+        if (
+            proof_fingerprint == canonical_candidate_fingerprint(raw_candidate)
+            and proof_status in {"supported", "rejected"}
+        ):
+            prior_semantic_proof = proof_status
+
     answer = normalize_grounded_refusal(
-        raw_answer.strip() or FALLBACK_MESSAGE,
+        raw_candidate,
         citation_count=len(planned.rag_result.surviving_texts),
         query_text=planned.plan.standalone_query,
     )
@@ -421,7 +436,63 @@ def finalize_generated_answer(
             ),
             comparison_trace=getattr(planned.rag_result, "comparison_trace", None),
             canonical_draft=canonical_draft,
+            prior_semantic_proof=prior_semantic_proof,
         )
+
+    used_extractive_fallback = False
+    proof_recovery_reasons = {
+        "canonical_semantic_proof_rejected",
+        "canonical_support_state_unavailable",
+        "claim_not_exactly_grounded",
+        "invalid_canonical_draft",
+        "missing_canonical_proof",
+        "missing_or_invalid_citation",
+    }
+    if (
+        finalization is not None
+        and finalization.answer is None
+        and finalization.rejection_reason in proof_recovery_reasons
+    ):
+        # The generated candidate remains rejected. Recovery selects a new,
+        # bounded source-owned candidate and materializes its literal proof
+        # exactly once; it never retries the rejected semantics under another
+        # support policy.
+        fallback_answer = build_extractive_fallback_answer(
+            planned.plan.standalone_query,
+            finalization_source_texts,
+            answer_spec=getattr(planned.plan, "answer_spec", None),
+            evidence_slot_plan=getattr(
+                planned.plan,
+                "evidence_slot_plan",
+                None,
+            ),
+            source_metadata=finalization_parent_chunks,
+        )
+        if fallback_answer is not None:
+            fallback_finalization = finalize_grounded_answer_detailed(
+                fallback_answer,
+                finalization_source_texts,
+                source_metadata=finalization_parent_chunks,
+                query_text=planned.plan.standalone_query,
+                query_intent=planned.plan.effective_intent,
+                answer_contract=planned.plan.answer_contract,
+                answer_spec=getattr(planned.plan, "answer_spec", None),
+                evidence_slot_plan=getattr(
+                    planned.plan,
+                    "evidence_slot_plan",
+                    None,
+                ),
+                comparison_trace=getattr(
+                    planned.rag_result,
+                    "comparison_trace",
+                    None,
+                ),
+                canonical_draft=None,
+                literal_fallback=True,
+            )
+            if fallback_finalization.answer is not None:
+                finalization = fallback_finalization
+                used_extractive_fallback = not is_refusal
 
     if is_refusal and not (
         finalization is not None
@@ -457,57 +528,6 @@ def finalize_generated_answer(
     # Ordinary answers are always checked; refusals reach here only after
     # passing their stronger recovery contract above.
     assert finalization is not None
-    used_extractive_fallback = False
-    if (
-        not is_refusal
-        and finalization.answer is None
-        and canonical_draft is None
-        and not (
-            getattr(planned.plan, "evidence_slot_plan", None) is not None
-            and getattr(planned.plan.evidence_slot_plan, "required_slots", ())
-        )
-    ):
-        # This is a source-owned candidate lane, not answer repair.  The raw
-        # model answer remains rejected; a bounded unit is selected from the
-        # already-acquired evidence and must pass the same canonical finalizer
-        # before it can be delivered.
-        fallback_answer = build_extractive_fallback_answer(
-            planned.plan.standalone_query,
-            finalization_source_texts,
-            answer_spec=getattr(planned.plan, "answer_spec", None),
-            evidence_slot_plan=getattr(
-                planned.plan,
-                "evidence_slot_plan",
-                None,
-            ),
-            source_metadata=finalization_parent_chunks,
-        )
-        if fallback_answer is not None:
-            fallback_finalization = finalize_grounded_answer_detailed(
-                fallback_answer,
-                finalization_source_texts,
-                source_metadata=finalization_parent_chunks,
-                query_text=planned.plan.standalone_query,
-                query_intent=planned.plan.effective_intent,
-                answer_contract=planned.plan.answer_contract,
-                answer_spec=getattr(planned.plan, "answer_spec", None),
-                evidence_slot_plan=getattr(
-                    planned.plan,
-                    "evidence_slot_plan",
-                    None,
-                ),
-                comparison_trace=getattr(
-                    planned.rag_result,
-                    "comparison_trace",
-                    None,
-                ),
-                # A draft, when present, belongs to the rejected generated
-                # answer. Never reuse it to bless a different candidate.
-                canonical_draft=None,
-            )
-            if fallback_finalization.answer is not None:
-                finalization = fallback_finalization
-                used_extractive_fallback = True
     if finalization.answer is None:
         strategy = finalization.strategy
         reason = finalization.rejection_reason
@@ -720,6 +740,7 @@ async def execute_grounded_turn(
         raw_answer,
         planned,
         canonical_draft=generation_trace.get("canonical_answer_draft"),
+        canonical_proof_attempt=generation_trace.get("canonical_proof_attempt"),
     )
     finished_at = time.perf_counter()
 

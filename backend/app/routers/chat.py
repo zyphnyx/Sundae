@@ -596,6 +596,9 @@ async def _ask_question_stream_legacy(
                 "".join(full_answer).strip() or FALLBACK_MESSAGE,
                 planned,
                 canonical_draft=generation_trace.get("canonical_answer_draft"),
+                canonical_proof_attempt=generation_trace.get(
+                    "canonical_proof_attempt"
+                ),
             )
             answer_text = finalized.answer
             answer_strategy = finalized.strategy
@@ -968,6 +971,9 @@ async def ask_question_stream(
             "".join(full_answer).strip() or FALLBACK_MESSAGE,
             planned,
             canonical_draft=generation_trace.get("canonical_answer_draft"),
+            canonical_proof_attempt=generation_trace.get(
+                "canonical_proof_attempt"
+            ),
         )
         finalization_seconds = perf_counter() - finalization_started_at
         answer_text = finalized.answer

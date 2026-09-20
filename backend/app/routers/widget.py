@@ -423,6 +423,9 @@ async def widget_chat(
             "".join(full_answer).strip() or FALLBACK_MESSAGE,
             planned,
             canonical_draft=generation_trace.get("canonical_answer_draft"),
+            canonical_proof_attempt=generation_trace.get(
+                "canonical_proof_attempt"
+            ),
         )
         answer_text = finalized.answer
         answer_strategy = finalized.strategy
