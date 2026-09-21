@@ -5775,7 +5775,10 @@ def _claim_evidence_answer_from_canonical_draft(
         or ClaimEvidenceAnswer._supported_result_count(answer.claims)
         >= answer.expected_result_count
     )
-    scope_covered = not answer.missing_slot_ids and expected_count_satisfied
+    scope_covered = bool(
+        (not answer.missing_slot_ids and expected_count_satisfied)
+        or answer.partial_delivery_allowed
+    )
     query_contract_satisfied = bool(
         query_contract_validator(canonical_render)
         if query_contract_validator is not None
@@ -6549,7 +6552,6 @@ def _claim_evidence_answer(
         explicit_partial = bool(
             slot_plan.completeness_policy == "explicit_partial_allowed"
             and supported_slot_ids
-            and _EXPLICIT_PARTIAL_NOTICE_RE.search(answer)
         )
         scope_covered = bool(
             (required_slots_satisfied and expected_count_satisfied)
@@ -8585,29 +8587,14 @@ def _acceptance_from_claim_state(
         if not claim_answer.response_bounds_satisfied
         else AnswerPresentationStatus.VALID
     )
-    satisfied_required_slots = set(claim_answer.satisfied_slot_ids).intersection(
-        claim_answer.required_slot_ids
-    )
     query_satisfied = bool(
         claim_answer.query_contract_satisfied
         and scope_covered
-        and not claim_answer.missing_slot_ids
+        and (
+            claim_answer.completeness == "complete"
+            or claim_answer.partial_delivery_allowed
+        )
     )
-    if (
-        claim_answer.query_contract_satisfied
-        and satisfied_required_slots
-        and claim_answer.completeness_policy == "explicit_partial_allowed"
-        and scope_covered
-    ):
-        query_satisfied = True
-    elif (
-        claim_answer.query_contract_satisfied
-        and satisfied_required_slots
-        and grounded
-        and citation_valid
-    ):
-        query_satisfied = True
-        scope_covered = True
 
     failure_reason: str | None = None
     if not citation_valid:
@@ -8753,12 +8740,11 @@ def _scope_projection_from_claim_state(
             if _compact_claim_text(item) not in retained_keys
         )
     )
-    has_grounded_partial = bool(
-        claim_answer.satisfied_slot_ids
-        and claim_answer.supported
-        and claim_answer.citations_valid
+    deliverable_scope = bool(
+        claim_answer.scope_covered
+        or claim_answer.partial_delivery_allowed
     )
-    if not claim_answer.scope_covered and not has_grounded_partial:
+    if not deliverable_scope:
         status = QueryScopeStatus.REJECTED
         reason = "required_evidence_slot_missing"
     elif removed:
@@ -8771,7 +8757,7 @@ def _scope_projection_from_claim_state(
         status=status,
         answer=(
             claim_answer.raw_answer
-            if (claim_answer.scope_covered or has_grounded_partial)
+            if deliverable_scope
             else None
         ),
         reason=reason,

@@ -138,7 +138,7 @@ def test_finalize_generated_answer_fails_closed_and_clears_unused_sources():
     assert result.rejection_reason == "missing_or_invalid_citation"
 
 
-def test_finalize_generated_answer_promotes_bounded_source_owned_fallback():
+def test_finalize_generated_answer_does_not_promote_incomplete_all_required_fallback():
     query = "สามารถ deploy วันศุกร์ได้หรือไม่ และมีข้อยกเว้นอะไร?"
     source = (
         "ข้อ 14. โดยปกติห้าม deploy วันศุกร์ "
@@ -152,11 +152,13 @@ def test_finalize_generated_answer_promotes_bounded_source_owned_fallback():
         planned,
     )
 
-    assert result.strategy is GroundedAnswerStrategy.EXTRACTIVE_FALLBACK
-    assert source in result.answer
-    assert result.parent_chunks
+    assert result.strategy is GroundedAnswerStrategy.INSUFFICIENT_EVIDENCE
+    assert result.answer == INSUFFICIENT_EVIDENCE_MESSAGE
+    assert not result.parent_chunks
     assert result.claim_answer is not None
-    assert result.claim_answer.accepted is True
+    assert result.claim_answer.accepted is False
+    assert result.claim_answer.completeness != "complete"
+    assert result.claim_answer.missing_slot_ids
     assert "ข้อยกเว้นอื่น" not in result.answer
 
 
@@ -505,9 +507,9 @@ def test_refusal_recovery_requires_every_canonical_contract(monkeypatch, missing
         partial = replace(
             validated.claim_answer,
             required_slot_ids=(*validated.claim_answer.required_slot_ids, "missing"),
-            completeness_policy="explicit_partial_allowed",
+            completeness_policy="all_required",
         )
-        assert partial.accepted and partial.missing_slot_ids
+        assert not partial.accepted and partial.missing_slot_ids
         incomplete = replace(validated, claim_answer=partial)
     calls = []
     def finalizer(*args, **kwargs):
@@ -1089,7 +1091,14 @@ async def test_multi_document_ambiguity_names_actual_documents():
     assert "หมวดที่ 2 การอนุมัติ ในไฟล์ policy-b.pdf" in result.answer
 
 
-def test_boundary_honest_grounding_delivers_verified_answer_with_limitation_note():
+@pytest.mark.parametrize(
+    ("completeness_policy", "partial_expected"),
+    [("all_required", False), ("explicit_partial_allowed", True)],
+)
+def test_partial_delivery_requires_explicit_policy(
+    completeness_policy,
+    partial_expected,
+):
     from app.services.evidence_slots import EvidenceSlot, EvidenceSlotPlan, SlotRequirement, SlotEvidenceBinding
 
     slot_a = EvidenceSlot(
@@ -1115,7 +1124,7 @@ def test_boundary_honest_grounding_delivers_verified_answer_with_limitation_note
     slot_plan = EvidenceSlotPlan(
         slots=(slot_a, slot_b),
         operation="extract",
-        completeness_policy="all_required",
+        completeness_policy=completeness_policy,
     )
     source = "นักศึกษาที่มีเกรดเฉลี่ยสะสมต่ำกว่า 1.80 จะพ้นสภาพนักศึกษา"
     planned = _planned(
@@ -1147,17 +1156,22 @@ def test_boundary_honest_grounding_delivers_verified_answer_with_limitation_note
     raw_answer = "- นักศึกษาที่มีเกรดเฉลี่ยสะสมต่ำกว่า 1.80 จะพ้นสภาพนักศึกษา [1]"
     result = finalize_generated_answer(raw_answer, planned)
 
-    assert result.answer != INSUFFICIENT_EVIDENCE_MESSAGE
-    assert "นักศึกษาที่มีเกรดเฉลี่ยสะสมต่ำกว่า 1.80 จะพ้นสภาพนักศึกษา [1]" in result.answer
-    assert "⚠️ ข้อจำกัดของข้อมูล: ในเอกสารที่ค้นพบไม่ปรากฏข้อมูลเกี่ยวกับ" in result.answer
-    assert "ขั้นตอนการขอผ่อนผันค่าธรรมเนียม" in result.answer
-    assert result.parent_chunks == tuple(planned.rag_result.parent_chunks)
     assert result.claim_answer is not None
     assert "slot_academic_status" in result.claim_answer.satisfied_slot_ids
     assert "slot_fee_waiver" in result.claim_answer.missing_slot_ids
+    if partial_expected:
+        assert result.answer != INSUFFICIENT_EVIDENCE_MESSAGE
+        assert "นักศึกษาที่มีเกรดเฉลี่ยสะสมต่ำกว่า 1.80 จะพ้นสภาพนักศึกษา [1]" in result.answer
+        assert "⚠️ ข้อจำกัดของข้อมูล: ในเอกสารที่ค้นพบไม่ปรากฏข้อมูลเกี่ยวกับ" in result.answer
+        assert "ขั้นตอนการขอผ่อนผันค่าธรรมเนียม" in result.answer
+        assert result.parent_chunks == tuple(planned.rag_result.parent_chunks)
+    else:
+        assert result.answer == INSUFFICIENT_EVIDENCE_MESSAGE
+        assert "ข้อจำกัดของข้อมูล" not in result.answer
+        assert not result.parent_chunks
 
 
-def test_boundary_honest_acceptance_from_claim_state_accepts_partial():
+def test_acceptance_projection_rejects_all_required_partial():
     from app.services.citation_utils import _acceptance_from_claim_state
     from app.services.answer_acceptance import AnswerAcceptanceStatus
     from app.services.evidence_slots import (
@@ -1196,9 +1210,9 @@ def test_boundary_honest_acceptance_from_claim_state_accepts_partial():
         ["เกณฑ์พ้นสภาพนักศึกษาคือเกรดต่ำกว่า 1.80"],
     )
 
-    assert acceptance.query_satisfied is True
-    assert acceptance.status is AnswerAcceptanceStatus.PASS
-    assert acceptance.failure_reason is None
+    assert acceptance.query_satisfied is False
+    assert acceptance.status is AnswerAcceptanceStatus.FAIL
+    assert acceptance.failure_reason == "query_not_satisfied"
 
 
 def test_boundary_honest_note_filters_opaque_hashes_and_generic_properties():

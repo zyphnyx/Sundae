@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import re
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Mapping, Sequence
 
 from app.services.answer_acceptance import (
@@ -504,7 +504,6 @@ def finalize_generated_answer(
         and finalization.canonical_draft is not None
         and finalization.claim_answer is not None
         and finalization.claim_answer.accepted
-        and not finalization.claim_answer.missing_slot_ids
     ):
         no_content_answer = getattr(planned.plan, "no_content_answer", None)
         return FinalizedGeneratedAnswer(
@@ -536,52 +535,6 @@ def finalize_generated_answer(
         strategy = finalization.strategy
         reason = finalization.rejection_reason
         acceptance = finalization.acceptance
-        claim_answer = finalization.claim_answer
-        if (
-            not is_refusal
-            and strategy is not GroundedAnswerStrategy.PRESENTATION_REPAIR_REQUIRED
-            and claim_answer is not None
-            and claim_answer.satisfied_slot_ids
-            and claim_answer.supported
-            and claim_answer.citations_valid
-        ):
-            partial_answer = (
-                claim_answer.render()
-                or (claim_answer.raw_answer if claim_answer.citations_valid else "")
-            ).strip()
-            if partial_answer:
-                boundary_note = _format_missing_boundary_note(
-                    claim_answer.missing_slot_ids,
-                    evidence_slot_plan,
-                )
-                if boundary_note and "ข้อจำกัดของข้อมูล" not in partial_answer:
-                    partial_answer = f"{partial_answer}{boundary_note}"
-                return FinalizedGeneratedAnswer(
-                    answer=partial_answer,
-                    parent_chunks=finalization_parent_chunks,
-                    strategy=(
-                        GroundedAnswerStrategy.VALIDATED_MODEL
-                        if strategy in {
-                            GroundedAnswerStrategy.INSUFFICIENT_EVIDENCE,
-                            GroundedAnswerStrategy.NO_EVIDENCE,
-                        }
-                        else strategy
-                    ),
-                    rejection_reason=None,
-                    acceptance=(
-                        replace(
-                            acceptance,
-                            status=AnswerAcceptanceStatus.PASS,
-                            failure_reason=None,
-                            query_satisfied=True,
-                        )
-                        if acceptance is not None and acceptance.status is AnswerAcceptanceStatus.FAIL
-                        else acceptance
-                    ),
-                    claim_answer=claim_answer,
-                    repair_trace=finalization.repair_trace,
-                    canonical_draft=finalization.canonical_draft,
-                )
         if strategy is GroundedAnswerStrategy.SOURCE_QUALITY_DEGRADED:
             rejection_message = SOURCE_QUALITY_DEGRADED_MESSAGE
         elif strategy is GroundedAnswerStrategy.PRESENTATION_REPAIR_REQUIRED:
@@ -622,7 +575,7 @@ def finalize_generated_answer(
     claim_answer = finalization.claim_answer
     if (
         claim_answer is not None
-        and claim_answer.satisfied_slot_ids
+        and claim_answer.partial_delivery_allowed
         and claim_answer.missing_slot_ids
     ):
         boundary_note = _format_missing_boundary_note(

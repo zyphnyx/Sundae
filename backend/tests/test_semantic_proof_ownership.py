@@ -322,7 +322,9 @@ def test_corrupt_ordinary_draft_proof_is_rejected(corruption: str) -> None:
         requirement=SlotRequirement.REQUIRED,
         ordinal=1,
     )
-    slot_plan = EvidenceSlotPlan(slots=(duration_slot, owner_slot))
+    # The baseline proof must satisfy its all-required contract. The owner
+    # slot remains available solely as an invalid replacement ownership value.
+    slot_plan = EvidenceSlotPlan(slots=(duration_slot,))
     plan = build_query_plan(query)
     draft = build_server_validated_canonical_draft(
         answer,

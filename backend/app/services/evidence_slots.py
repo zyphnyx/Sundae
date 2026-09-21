@@ -946,6 +946,11 @@ class ClaimEvidenceAnswer:
         return identity_count + identity_less_count
 
     def __post_init__(self) -> None:
+        supported_result_count = self._supported_result_count(self.claims)
+        result_count_satisfied = bool(
+            self.expected_result_count is None
+            or supported_result_count >= self.expected_result_count
+        )
         supported_slot_ids = tuple(
             dict.fromkeys(
                 slot_id
@@ -962,8 +967,7 @@ class ClaimEvidenceAnswer:
         )
         if (
             self.expected_result_count is not None
-            and self._supported_result_count(self.claims)
-            < self.expected_result_count
+            and not result_count_satisfied
             and self.required_slot_ids
         ):
             missing_slot_ids = tuple(
@@ -973,7 +977,7 @@ class ClaimEvidenceAnswer:
         object.__setattr__(self, "missing_slot_ids", missing_slot_ids)
         completeness = (
             "complete"
-            if self.claims and not missing_slot_ids
+            if self.claims and not missing_slot_ids and result_count_satisfied
             else "partial_supported"
             if any(
                 claim.support_state is ClaimSupportState.SUPPORTED
@@ -991,39 +995,46 @@ class ClaimEvidenceAnswer:
         )
 
     @property
-    def accepted(self) -> bool:
-        required_slot_set = set(self.required_slot_ids)
-        satisfied_required_slots = (
-            required_slot_set.intersection(self.satisfied_slot_ids)
-            if required_slot_set
-            else set(self.satisfied_slot_ids)
+    def result_count_satisfied(self) -> bool:
+        return bool(
+            self.expected_result_count is None
+            or self._supported_result_count(self.claims)
+            >= self.expected_result_count
         )
-        partial_allowed = bool(
-            satisfied_required_slots
-            and (
-                self.completeness_policy == "explicit_partial_allowed"
-                or self.supported
-            )
+
+    @property
+    def partial_delivery_allowed(self) -> bool:
+        """Return whether canonical completeness permits a supported subset."""
+
+        return bool(
+            self.supported
+            and self.completeness == "partial_supported"
+            and self.completeness_policy == "explicit_partial_allowed"
+            and self.satisfied_slot_ids
+        )
+
+    @property
+    def accepted(self) -> bool:
+        completeness_allows_delivery = bool(
+            self.completeness == "complete"
+            or self.partial_delivery_allowed
         )
         return bool(
             self.supported
             and self.citations_valid
             and self.query_contract_satisfied
-            and (self.scope_covered or bool(satisfied_required_slots))
-            and (not self.missing_slot_ids or partial_allowed)
+            and self.scope_covered
+            and completeness_allows_delivery
         )
 
     def render(self) -> str | None:
         """Render validated claims without trusting model-owned citations."""
 
-        partial_allowed = bool(
-            self.satisfied_slot_ids
-            and (
-                self.completeness_policy == "explicit_partial_allowed"
-                or self.supported
-            )
+        completeness_allows_delivery = bool(
+            self.completeness == "complete"
+            or self.partial_delivery_allowed
         )
-        if not self.supported or (self.missing_slot_ids and not partial_allowed):
+        if not self.supported or not completeness_allows_delivery:
             return None
         lines: list[str] = []
         rendered_claims: set[tuple[str, tuple[int, ...]]] = set()
@@ -1064,9 +1075,12 @@ class ClaimEvidenceAnswer:
             "completeness": self.completeness,
             "supported": self.supported,
             "accepted": self.accepted,
+            "partial_delivery_allowed": self.partial_delivery_allowed,
             "raw_answer": self.raw_answer,
             "completeness_policy": self.completeness_policy,
             "expected_result_count": self.expected_result_count,
+            "supported_result_count": self._supported_result_count(self.claims),
+            "result_count_satisfied": self.result_count_satisfied,
             "citations_valid": self.citations_valid,
             "scope_covered": self.scope_covered,
             "query_contract_satisfied": self.query_contract_satisfied,
