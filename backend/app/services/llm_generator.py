@@ -881,7 +881,12 @@ def _required_summary_catalog_groups(
     required_slots = tuple(
         slot
         for slot in (slot_plan.required_slots if slot_plan is not None else ())
-        if slot.obligation_kind in {"summary_collection", "summary_facet"}
+        if slot.obligation_kind in {
+            "summary_collection",
+            "summary_facet",
+            "bounded_summary",
+            "full_summary",
+        }
     )
     if (
         slot_plan is None
@@ -3192,6 +3197,27 @@ def _build_validated_cited_draft(
     for claim_text, source_indices in _rendered_claim_lines(rendered):
         if any(index < 1 or index > len(source_texts) for index in source_indices):
             return None
+        matching_slot_ids: list[str] = []
+        for index in source_indices:
+            if retrieved_sources and 1 <= index <= len(retrieved_sources):
+                parent = retrieved_sources[index - 1]
+                claim_key = _compact_relevance_text(claim_text)
+                for binding in parent.slot_evidence_bindings:
+                    if binding.slot_id:
+                        surf_key = _compact_relevance_text(binding.effective_surface)
+                        if surf_key and (surf_key in claim_key or claim_key in surf_key):
+                            matching_slot_ids.append(binding.slot_id)
+        if not matching_slot_ids:
+            matching_slot_ids = [
+                slot_id
+                for index in source_indices
+                for slot_id in _owned_slots_for_source(
+                    index,
+                    slot_plan,
+                    retrieved_sources,
+                )
+            ]
+        slot_ids = tuple(sorted(dict.fromkeys(matching_slot_ids)))
         edges = tuple(
             _server_evidence_edge(
                 index,
@@ -3200,24 +3226,11 @@ def _build_validated_cited_draft(
                 support_reason=provenance_mode,
                 binding=_binding_for_source_slots(
                     index,
-                    _owned_slots_for_source(index, slot_plan, retrieved_sources),
+                    slot_ids,
                     retrieved_sources,
                 ),
             )
             for index in source_indices
-        )
-        slot_ids = tuple(
-            sorted(
-                {
-                    slot_id
-                    for index in source_indices
-                    for slot_id in _owned_slots_for_source(
-                        index,
-                        slot_plan,
-                        retrieved_sources,
-                    )
-                }
-            )
         )
         if not edges or not slot_ids:
             return None

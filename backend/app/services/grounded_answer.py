@@ -498,6 +498,10 @@ def finalize_generated_answer(
                 finalization = fallback_finalization
                 used_extractive_fallback = not is_refusal
 
+    coverage_mode = (
+        getattr(evidence_slot_plan, "coverage_mode", None)
+        or getattr(planned.rag_result, "coverage_mode", None)
+    )
     if is_refusal and not (
         finalization is not None
         and finalization.answer is not None
@@ -505,6 +509,19 @@ def finalize_generated_answer(
         and finalization.claim_answer is not None
         and finalization.claim_answer.accepted
     ):
+        if coverage_mode == "full_summary":
+            return FinalizedGeneratedAnswer(
+                answer=INSUFFICIENT_EVIDENCE_MESSAGE,
+                parent_chunks=(),
+                strategy=GroundedAnswerStrategy.INSUFFICIENT_EVIDENCE,
+                rejection_reason="query_not_satisfied",
+                acceptance=failed_answer_acceptance("incomplete_unsafe"),
+                canonical_draft=(
+                    canonical_draft
+                    if isinstance(canonical_draft, CanonicalAnswerDraft)
+                    else None
+                ),
+            )
         no_content_answer = getattr(planned.plan, "no_content_answer", None)
         return FinalizedGeneratedAnswer(
             answer=(
@@ -555,12 +572,43 @@ def finalize_generated_answer(
                     getattr(planned.plan, "no_content_answer", None)
                     or NO_EVIDENCE_MESSAGE
                 )
+        if coverage_mode == "full_summary":
+            rejection_message = INSUFFICIENT_EVIDENCE_MESSAGE
+            strategy = GroundedAnswerStrategy.INSUFFICIENT_EVIDENCE
+            reason = "query_not_satisfied"
+            acceptance = failed_answer_acceptance("incomplete_unsafe")
         return FinalizedGeneratedAnswer(
             answer=rejection_message,
             parent_chunks=(),
             strategy=strategy,
             rejection_reason=reason,
             acceptance=acceptance,
+            claim_answer=finalization.claim_answer,
+            repair_trace=finalization.repair_trace,
+            canonical_draft=finalization.canonical_draft,
+        )
+
+    coverage_mode = (
+        getattr(evidence_slot_plan, "coverage_mode", None)
+        or getattr(planned.rag_result, "coverage_mode", None)
+    )
+    omitted_topics = (
+        getattr(evidence_slot_plan, "omitted_topic_ids", ())
+        or getattr(planned.rag_result, "omitted_topic_ids", ())
+    )
+    if (
+        coverage_mode == "full_summary"
+        and (
+            planned.rag_result.decision == "document_coverage_salient_subset"
+            or bool(omitted_topics)
+        )
+    ):
+        return FinalizedGeneratedAnswer(
+            answer=INSUFFICIENT_EVIDENCE_MESSAGE,
+            parent_chunks=(),
+            strategy=GroundedAnswerStrategy.INSUFFICIENT_EVIDENCE,
+            rejection_reason="query_not_satisfied",
+            acceptance=failed_answer_acceptance("incomplete_unsafe"),
             claim_answer=finalization.claim_answer,
             repair_trace=finalization.repair_trace,
             canonical_draft=finalization.canonical_draft,
@@ -580,6 +628,17 @@ def finalize_generated_answer(
     ):
         boundary_note = _format_missing_boundary_note(
             claim_answer.missing_slot_ids,
+            evidence_slot_plan,
+        )
+        if boundary_note and "ข้อจำกัดของข้อมูล" not in delivered_answer:
+            delivered_answer = f"{delivered_answer.rstrip()}{boundary_note}"
+    omitted_topics = (
+        getattr(evidence_slot_plan, "omitted_topic_ids", ())
+        or getattr(planned.rag_result, "omitted_topic_ids", ())
+    )
+    if coverage_mode == "bounded_summary" and omitted_topics:
+        boundary_note = _format_missing_boundary_note(
+            omitted_topics,
             evidence_slot_plan,
         )
         if boundary_note and "ข้อจำกัดของข้อมูล" not in delivered_answer:

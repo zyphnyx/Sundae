@@ -308,6 +308,14 @@ class EvidenceSlotPlan:
     expected_result_count: int | None = None
     overflowed: bool = False
     slot_evidence_bindings: tuple[SlotEvidenceBinding, ...] = ()
+    coverage_mode: str | None = None
+    discovered_topic_ids: tuple[str, ...] = ()
+    selected_topic_ids: tuple[str, ...] = ()
+    omitted_topic_ids: tuple[str, ...] = ()
+
+    @property
+    def omitted_topic_count(self) -> int:
+        return len(self.omitted_topic_ids)
 
     @property
     def required_slots(self) -> tuple[EvidenceSlot, ...]:
@@ -390,6 +398,11 @@ class EvidenceSlotPlan:
             "slot_evidence_bindings": [
                 item.to_dict() for item in self.slot_evidence_bindings
             ],
+            "coverage_mode": self.coverage_mode,
+            "discovered_topic_ids": list(self.discovered_topic_ids),
+            "selected_topic_ids": list(self.selected_topic_ids),
+            "omitted_topic_ids": list(self.omitted_topic_ids),
+            "omitted_topic_count": self.omitted_topic_count,
             "required_slot_ids": list(self.required_slot_ids),
             "acquisition_queries": list(self.acquisition_queries),
             "constraints": [item.to_dict() for item in self.constraints],
@@ -468,6 +481,20 @@ class EvidenceSlotPlan:
                 SlotEvidenceBinding.from_dict(item)
                 for item in payload.get("slot_evidence_bindings", ())
                 if isinstance(item, Mapping)
+            ),
+            coverage_mode=(
+                str(payload["coverage_mode"])
+                if payload.get("coverage_mode") is not None
+                else None
+            ),
+            discovered_topic_ids=tuple(
+                str(item) for item in payload.get("discovered_topic_ids", ())
+            ),
+            selected_topic_ids=tuple(
+                str(item) for item in payload.get("selected_topic_ids", ())
+            ),
+            omitted_topic_ids=tuple(
+                str(item) for item in payload.get("omitted_topic_ids", ())
             ),
         )
 
@@ -4928,13 +4955,23 @@ def build_evidence_slot_plan(
                         "", normalized, flags=re.IGNORECASE,
                     )
                     topic = re.split(
-                        r"\s+\b(?:in|under|from|according\s+to)\b|"
-                        r"(?:ใน|ตาม)\s*(?:นโยบาย|เอกสาร|รายงาน|คู่มือ)",
+                        r"\s+\b(?:in|under|from|according\s+to|of)\b|"
+                        r"(?:ใน|ตาม|ของ)\s*(?:นโยบาย|เอกสาร|รายงาน|คู่มือ|ไฟล์)",
                         topic, maxsplit=1, flags=re.IGNORECASE,
                     )[0].strip(" .?!")
                     if topic:
-                        constraints = tuple(dict.fromkeys((*constraints, SourceConstraint(
-                            kind="scope.topic", request_text=topic, value=topic))))
+                        cleaned_topic = re.sub(r"[^0-9a-z\u0e00-\u0e7f]+", "", topic.casefold())
+                        if cleaned_topic and cleaned_topic not in {
+                            "document", "thisdocument", "thedocument", "all", "everything",
+                            "alldocument", "alltopics", "allsections",
+                            "เอกสาร", "เอกสารนี้", "ในเอกสารนี้", "ของเอกสารนี้",
+                            "เนื้อหาของเอกสารนี้", "เนื้อหาทั้งหมดของเอกสารนี้", "เนื้อหาทั้งหมด",
+                            "ทั้งหมดของเอกสารนี้", "ทุกหัวข้อในเอกสารนี้", "ทุกหัวข้อของเอกสารนี้",
+                            "ทุกส่วนของเอกสารนี้", "ทุกส่วนในเอกสารนี้", "ทั้งหมด", "ทุกหัวข้อ",
+                            "ทุกหมวด", "ทุกส่วน", "ทุกบท", "ครบถ้วน", "ครบทุกหัวข้อ",
+                        }:
+                            constraints = tuple(dict.fromkeys((*constraints, SourceConstraint(
+                                kind="scope.topic", request_text=topic, value=topic))))
                 slots.append(
                     _new_slot(
                         subject=subject,

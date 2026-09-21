@@ -199,7 +199,8 @@ _THAI_DOCUMENT_TERM = r"(?:เอกสาร|ไฟล์(?:\s*(?:pdf|พีด
 # exact family rather than conflating outlines with summaries.
 _THAI_DOCUMENT_SUMMARY_PATTERNS = (
     re.compile(
-        rf"(?:ภาพรวม(?:\s*ของ)?|สรุป(?:\s*เนื้อหา)?(?:\s*ของ)?)"
+        rf"(?:ภาพรวม|สรุป|ย่อความ)"
+        r"(?:\s*(?:เนื้อหา|ประเด็น|หัวข้อ|ข้อมูล|สาระสำคัญ|ทั้งหมด|ทุกหัวข้อ|ทุกหมวด|ทุกส่วน|ครบถ้วน))*(?:\s*(?:ของ|ใน))?"
         rf"\s*{_THAI_DOCUMENT_TERM}",
         re.IGNORECASE,
     ),
@@ -219,6 +220,20 @@ _ENGLISH_DOCUMENT_SUMMARY_PATTERNS = (
     re.compile(r"\b(?:document|file|pdf)\b.*\b(?:overview|summary)\b", re.IGNORECASE),
     re.compile(r"\bsummari[sz]e\b.*\b(?:this|the)?\s*(?:document|file|pdf)\b", re.IGNORECASE),
     re.compile(r"\bwhat\s+is\s+(?:this|the)\s+(?:document|file|pdf)\s+about\b", re.IGNORECASE),
+)
+
+_FULL_DOCUMENT_SUMMARY_PATTERNS = (
+    re.compile(
+        r"ทั้งหมด|ทุกหัวข้อ|สรุปทั้งหมด|ทุกหมวด|ทุกบท|ทุกส่วน|ครบถ้วน|ครบทุกหัวข้อ|ครบทุกส่วน|ครบทุกประเด็น",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:all(?:\s+(?:sections?|topics?|chapters?|parts?|content))?|"
+        r"every\s+(?:section|topic|chapter|part)|"
+        r"complete\s+summary|full\s+summary|entire\s+document|"
+        r"summarize\s+all|summarize\s+everything|all\s+sections|all\s+topics)\b",
+        re.IGNORECASE,
+    ),
 )
 
 _NAMED_DOCUMENT_OUTLINE_RE = re.compile(
@@ -579,6 +594,11 @@ def _is_document_summary(text: str) -> bool:
         text,
         _ENGLISH_DOCUMENT_SUMMARY_PATTERNS,
     )
+
+
+def is_full_document_summary(text: str) -> bool:
+    """Detect whether a query explicitly requests complete whole-document coverage."""
+    return _matches_any(text, _FULL_DOCUMENT_SUMMARY_PATTERNS)
 
 
 def _extract_locators(text: str) -> tuple[QueryLocator, ...]:

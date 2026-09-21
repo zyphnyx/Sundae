@@ -3336,7 +3336,11 @@ def _structural_claim_support_decisions(
             line.strip()
             for line in source_text.splitlines()
             if line.strip()
-            and extract_heading_locators(line)
+            and (
+                extract_heading_locators(line)
+                or bool(re.match(r"^\s*#{1,6}\s+\S", line))
+                or bool(extract_overview_topics(line))
+            )
             and (
                 not query_locators
                 or locator_constraints_match_headings(query_locators, line)
@@ -3372,7 +3376,8 @@ def _structural_claim_support_decisions(
         if not candidate.startswith("- "):
             return None
         claim_text = without_citations[2:].strip()
-        if not (12 <= len(claim_text) <= (800 if synthesis else 1_600)):
+        min_len = 1 if not synthesis else 12
+        if not (min_len <= len(claim_text) <= (800 if synthesis else 1_600)):
             return None
         if _MALFORMED_THAI_GLYPH_SPACING_RE.search(claim_text):
             return None
@@ -4780,6 +4785,32 @@ def _slot_claim_matches(
 
     property_name = str(slot.property or "").strip()
     property_key = _compact_claim_text(property_name.replace("_", " "))
+    obligation_kind = str(getattr(slot, "obligation_kind", "") or "").strip().casefold()
+    if property_name.casefold() == "heading" or obligation_kind == "structural_requirement":
+        render_label = str(getattr(slot, "render_label", "") or "").strip()
+        if render_label and _compact_claim_text(render_label) in claim_key:
+            return True
+        entity_key = str(getattr(slot, "entity_key", "") or "").strip()
+        if entity_key and _compact_claim_text(entity_key) in claim_key:
+            return True
+        for constraint in getattr(slot, "source_constraints", ()):
+            if getattr(constraint, "kind", "").casefold() == "scope.topic":
+                val = str(getattr(constraint, "value", "") or "").strip()
+                if val and _compact_claim_text(val) in claim_key:
+                    return True
+        return subject_matches or not subject_key
+    if obligation_kind in {"bounded_summary", "full_summary"}:
+        render_label = str(getattr(slot, "render_label", "") or "").strip()
+        if render_label and _compact_claim_text(render_label) in claim_key:
+            return True
+        entity_key = str(getattr(slot, "entity_key", "") or "").strip()
+        if entity_key and _compact_claim_text(entity_key) in claim_key:
+            return True
+        for constraint in getattr(slot, "source_constraints", ()):
+            if getattr(constraint, "kind", "").casefold() == "scope.topic":
+                val = str(getattr(constraint, "value", "") or "").strip()
+                if val and _compact_claim_text(val) in claim_key:
+                    return True
     if property_name.casefold() in {
         "count",
         "date",
@@ -5188,6 +5219,7 @@ _AUTHORITATIVE_DRAFT_MODES = frozenset(
         "structured_table_projection",
         "server_validated_ordinary_semantic",
         "server_validated_structural_synthesis",
+        "server_validated_document_summary_synthesis",
         "entity_catalog_selection",
         "summary_catalog_selection",
         "structural_catalog_selection",
@@ -5206,6 +5238,7 @@ _TYPED_EDGE_SUPPORT_REASONS = frozenset(
         "structured_field_validation",
         "validated_record_unit",
         "server_validated_structural_synthesis",
+        "server_validated_document_summary_synthesis",
     }
 )
 _ORDINARY_SEMANTIC_EDGE_SUPPORT_REASONS = frozenset(
@@ -5213,6 +5246,9 @@ _ORDINARY_SEMANTIC_EDGE_SUPPORT_REASONS = frozenset(
         "compositional_semantic_support",
         "canonical_structural_support",
         "canonical_citation_reownership",
+        "server_validated_document_summary_synthesis",
+        "server_validated_structural_synthesis",
+        "specialized_source_ownership",
     }
 )
 
@@ -5500,6 +5536,7 @@ def _canonical_draft_claim_authority(
     if mode in {
         "server_validated_ordinary_semantic",
         "server_validated_structural_synthesis",
+        "server_validated_document_summary_synthesis",
     }:
         # The draft was produced from ClaimEvidence after the canonical
         # support pass. Its edges are the proof carrier: validate their source
@@ -6213,9 +6250,15 @@ def _claim_evidence_answer(
                     continue
                 if (
                     str(getattr(slot, "property", "") or "").casefold()
-                    in {"answer", "extract", "summary"}
+                    in {"answer", "extract", "summary", "heading"}
                     or str(getattr(slot, "obligation_kind", "") or "").casefold()
-                    in {"summary_collection", "summary_facet"}
+                    in {
+                        "summary_collection",
+                        "summary_facet",
+                        "structural_requirement",
+                        "bounded_summary",
+                        "full_summary",
+                    }
                 ) and slot not in matching_slots:
                     matching_slots.append(slot)
         if record_proof is not None:

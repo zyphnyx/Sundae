@@ -53,6 +53,7 @@ from app.utils.query_intent import (
     extract_named_document_subject,
     extract_query_locators,
     is_document_overview_query,
+    is_full_document_summary,
 )
 from app.utils.overview_evidence import (
     extract_overview_topics,
@@ -211,6 +212,14 @@ class RerankedResult:
     slot_acquisition_trace: SlotAcquisitionTrace | None = None
     structural_recovery_status: str = "not_attempted"
     structural_recovery_reason: str | None = None
+    coverage_mode: str | None = None
+    discovered_topic_ids: tuple[str, ...] = ()
+    selected_topic_ids: tuple[str, ...] = ()
+    omitted_topic_ids: tuple[str, ...] = ()
+
+    @property
+    def omitted_topic_count(self) -> int:
+        return len(self.omitted_topic_ids)
 
 
 def _result(
@@ -221,6 +230,10 @@ def _result(
     evidence_count: int,
     comparison_trace: ComparisonEvidenceTrace | None = None,
     slot_acquisition_trace: SlotAcquisitionTrace | None = None,
+    coverage_mode: str | None = None,
+    discovered_topic_ids: tuple[str, ...] = (),
+    selected_topic_ids: tuple[str, ...] = (),
+    omitted_topic_ids: tuple[str, ...] = (),
 ) -> RerankedResult:
     """Build a result whose text and source metadata cannot drift apart."""
 
@@ -261,6 +274,10 @@ def _result(
         evidence_count=evidence_count,
         comparison_trace=comparison_trace,
         slot_acquisition_trace=indexed_trace,
+        coverage_mode=coverage_mode,
+        discovered_topic_ids=discovered_topic_ids,
+        selected_topic_ids=selected_topic_ids,
+        omitted_topic_ids=omitted_topic_ids,
     )
 
 
@@ -6966,6 +6983,15 @@ async def retrieve_and_rerank(
                 evidence_count=0,
             )
         if overview_candidates:
+            is_full = is_full_document_summary(evidence_text)
+            is_summary = intent_name == "DOCUMENT_SUMMARY"
+            coverage_mode = (
+                "full_summary"
+                if (is_summary and is_full)
+                else "bounded_summary"
+                if is_summary
+                else None
+            )
             overview_limit = max(
                 rerank_top_k,
                 64 if intent_name == "DOCUMENT_OUTLINE" else 10,
@@ -6980,26 +7006,84 @@ async def retrieve_and_rerank(
                     selected,
                     limit=overview_limit,
                 )
+            complete_coverage = _has_complete_structural_topic_coverage(
+                overview_candidates,
+                selected,
+            )
+            all_candidates_topics = tuple(
+                dict.fromkeys(
+                    topic
+                    for parent in overview_candidates
+                    for topic in extract_overview_topics(parent.text)
+                )
+            )
+            selected_topics = tuple(
+                dict.fromkeys(
+                    topic
+                    for parent in selected
+                    for topic in extract_overview_topics(parent.text)
+                )
+            )
+            omitted_topics = tuple(
+                t for t in all_candidates_topics if t not in selected_topics
+            )
             if (
                 intent_name in _DOCUMENT_COVERAGE_INTENTS
-                and not _has_complete_structural_topic_coverage(
-                    overview_candidates,
-                    selected,
-                )
+                and not complete_coverage
             ):
-                logger.info(
-                    "Document coverage budget cannot represent every reliable "
-                    "structural topic; selecting salient subset for %s (org=%s, bot=%s)",
-                    intent_name,
-                    organization_id,
-                    bot_id,
-                )
-                return _result(
-                    selected,
-                    decision="document_coverage_salient_subset",
-                    retrieval_count=len(overview_candidates),
-                    evidence_count=len(selected),
-                )
+                if coverage_mode == "full_summary":
+                    logger.info(
+                        "Full document summary requires complete structural topic coverage; "
+                        "selecting salient subset for %s (org=%s, bot=%s)",
+                        intent_name,
+                        organization_id,
+                        bot_id,
+                    )
+                    return _result(
+                        selected,
+                        decision="document_coverage_salient_subset",
+                        retrieval_count=len(overview_candidates),
+                        evidence_count=len(selected),
+                        coverage_mode=coverage_mode,
+                        discovered_topic_ids=all_candidates_topics,
+                        selected_topic_ids=selected_topics,
+                        omitted_topic_ids=omitted_topics,
+                    )
+                elif coverage_mode == "bounded_summary":
+                    logger.info(
+                        "Document summary using bounded representative selection "
+                        "(%d topics selected, %d omitted)",
+                        len(selected_topics),
+                        len(omitted_topics),
+                    )
+                    return _result(
+                        selected,
+                        decision="document_coverage",
+                        retrieval_count=len(overview_candidates),
+                        evidence_count=len(selected),
+                        coverage_mode=coverage_mode,
+                        discovered_topic_ids=all_candidates_topics,
+                        selected_topic_ids=selected_topics,
+                        omitted_topic_ids=omitted_topics,
+                    )
+                else:
+                    logger.info(
+                        "Document coverage budget cannot represent every reliable "
+                        "structural topic; selecting salient subset for %s (org=%s, bot=%s)",
+                        intent_name,
+                        organization_id,
+                        bot_id,
+                    )
+                    return _result(
+                        selected,
+                        decision="document_coverage_salient_subset",
+                        retrieval_count=len(overview_candidates),
+                        evidence_count=len(selected),
+                        coverage_mode=coverage_mode,
+                        discovered_topic_ids=all_candidates_topics,
+                        selected_topic_ids=selected_topics,
+                        omitted_topic_ids=omitted_topics,
+                    )
             logger.info(
                 "Document overview coverage selected %d/%d parent chunks "
                 "(org=%s, bot=%s)",
@@ -7013,6 +7097,10 @@ async def retrieve_and_rerank(
                 decision="document_coverage",
                 retrieval_count=len(overview_candidates),
                 evidence_count=len(overview_candidates),
+                coverage_mode=coverage_mode,
+                discovered_topic_ids=all_candidates_topics,
+                selected_topic_ids=selected_topics,
+                omitted_topic_ids=omitted_topics,
             )
 
     effective_retrieval_top_k = (

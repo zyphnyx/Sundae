@@ -80,6 +80,7 @@ from app.utils.query_intent import (
     QueryLocator,
     classify_query,
     extract_query_locators,
+    is_full_document_summary,
 )
 from app.utils.document_structure import (
     LocatorPlan,
@@ -351,9 +352,34 @@ def _has_explicit_topic_constraint(plan: EvidenceSlotPlan) -> bool:
         "document",
         "thisdocument",
         "thedocument",
+        "all",
+        "everything",
+        "alldocument",
+        "entiredocument",
+        "documentcontent",
+        "allsections",
+        "alltopics",
+        "completesummary",
+        "fullsummary",
         "เอกสาร",
         "เอกสารนี้",
         "ในเอกสารนี้",
+        "ของเอกสารนี้",
+        "เนื้อหาของเอกสารนี้",
+        "เนื้อหาทั้งหมดของเอกสารนี้",
+        "เนื้อหาทั้งหมด",
+        "ทั้งหมดของเอกสารนี้",
+        "ทุกหัวข้อในเอกสารนี้",
+        "ทุกหัวข้อของเอกสารนี้",
+        "ทุกส่วนของเอกสารนี้",
+        "ทุกส่วนในเอกสารนี้",
+        "ทั้งหมด",
+        "ทุกหัวข้อ",
+        "ทุกหมวด",
+        "ทุกส่วน",
+        "ทุกบท",
+        "ครบถ้วน",
+        "ครบทุกหัวข้อ",
     }
     for constraint in plan.constraints:
         if constraint.kind.casefold() != "scope.topic" or constraint.excluded:
@@ -451,30 +477,72 @@ def _materialize_document_coverage_ownership(
             occurrences[identity] = []
         occurrences[identity].append(section)
 
+    is_full = is_full_document_summary(plan.standalone_query)
+    coverage_mode = (
+        "full_summary"
+        if (is_summary and is_full)
+        else "bounded_summary"
+        if is_summary
+        else None
+    )
+
     slots: list[EvidenceSlot] = []
     bindings_by_parent: dict[int, list[SlotEvidenceBinding]] = {}
-    summary_slot = None
-    if is_summary:
-        required_summary_slots = plan.evidence_slot_plan.required_slots
-        if len(required_summary_slots) != 1:
-            return (
-                plan,
-                replace(result, parent_chunks=[], surviving_texts=[]),
-                "document_summary_obligation_unavailable",
-            )
-        summary_slot = required_summary_slots[0]
     for ordinal, representative in enumerate(ordered_sections, start=1):
         identity = (representative.document_id, representative.topic_key)
-        slot_id = (
-            summary_slot.slot_id
-            if summary_slot is not None
-            else _coverage_slot_id(
-                intent=plan.effective_intent,
-                document_id=representative.document_id,
-                topic_key=representative.topic_key,
-            )
+        slot_id = _coverage_slot_id(
+            intent=plan.effective_intent,
+            document_id=representative.document_id,
+            topic_key=representative.topic_key,
         )
-        if not is_summary:
+        selected = representative
+        if is_summary:
+            exact_spans: tuple[tuple[str, int, int], ...] = ()
+            for candidate in occurrences[identity]:
+                parent_text = result.parent_chunks[candidate.parent_position].text
+                exact_spans = _exact_summary_spans(
+                    parent_text,
+                    start=candidate.body_start,
+                    end=candidate.body_end,
+                )
+                if exact_spans:
+                    selected = candidate
+                    break
+            if not exact_spans:
+                continue
+            selected_spans = exact_spans
+            binding_kind = "validated_parent_span"
+            slots.append(
+                EvidenceSlot(
+                    slot_id=slot_id,
+                    subject=None,
+                    property="summary",
+                    request_text=plan.original_query,
+                    retrieval_query=f"{plan.standalone_query} {representative.topic}",
+                    requirement=SlotRequirement.REQUIRED,
+                    ordinal=ordinal,
+                    entity_key=representative.topic_key,
+                    source_constraints=(
+                        SourceConstraint(
+                            kind="scope.topic",
+                            request_text=plan.original_query,
+                            value=representative.topic,
+                        ),
+                    ),
+                    expected_cardinality="one",
+                    obligation_kind=coverage_mode or "bounded_summary",
+                    render_label=representative.topic,
+                )
+            )
+        else:
+            selected_spans = (
+                (
+                    selected.heading_surface,
+                    selected.heading_start,
+                    selected.heading_end,
+                ),
+            )
+            binding_kind = "validated_topic_owned_heading"
             slots.append(
                 EvidenceSlot(
                     slot_id=slot_id,
@@ -497,33 +565,6 @@ def _materialize_document_coverage_ownership(
                     render_label=representative.topic,
                 )
             )
-
-        selected = representative
-        if is_summary:
-            exact_spans: tuple[tuple[str, int, int], ...] = ()
-            for candidate in occurrences[identity]:
-                parent_text = result.parent_chunks[candidate.parent_position].text
-                exact_spans = _exact_summary_spans(
-                    parent_text,
-                    start=candidate.body_start,
-                    end=candidate.body_end,
-                )
-                if exact_spans:
-                    selected = candidate
-                    break
-            if not exact_spans:
-                continue
-            selected_spans = exact_spans
-            binding_kind = "validated_parent_span"
-        else:
-            selected_spans = (
-                (
-                    selected.heading_surface,
-                    selected.heading_start,
-                    selected.heading_end,
-                ),
-            )
-            binding_kind = "validated_topic_owned_heading"
 
         parent = result.parent_chunks[selected.parent_position]
         bindings_by_parent.setdefault(selected.parent_position, []).extend(
@@ -553,19 +594,31 @@ def _materialize_document_coverage_ownership(
             and not constraint.excluded
         )
     )
-    coverage_slot_plan = (
-        plan.evidence_slot_plan
-        if is_summary
-        else EvidenceSlotPlan(
-            slots=tuple(slots),
-            operation=plan.evidence_slot_plan.operation,
-            completeness_policy="all_required",
-            decomposition_reason="structural_requirements",
-            max_subqueries=plan.evidence_slot_plan.max_subqueries,
-            constraints=original_constraints,
-            expected_result_count=len(slots),
-            overflowed=len(slots) > MAX_EVIDENCE_SLOTS,
-        )
+    discovered_topics = tuple(dict.fromkeys(s.topic for s in ordered_sections))
+    selected_topics = tuple(dict.fromkeys(slot.render_label for slot in slots))
+    omitted_topics = tuple(t for t in discovered_topics if t not in selected_topics)
+    if result.omitted_topic_ids:
+        omitted_topics = tuple(dict.fromkeys((*result.omitted_topic_ids, *omitted_topics)))
+    if result.discovered_topic_ids:
+        discovered_topics = tuple(dict.fromkeys((*result.discovered_topic_ids, *discovered_topics)))
+
+    coverage_slot_plan = EvidenceSlotPlan(
+        slots=tuple(slots),
+        operation=plan.evidence_slot_plan.operation,
+        completeness_policy="all_required",
+        decomposition_reason=(
+            "structural_summary_topics"
+            if is_summary
+            else "structural_requirements"
+        ),
+        max_subqueries=plan.evidence_slot_plan.max_subqueries,
+        constraints=original_constraints,
+        expected_result_count=len(slots),
+        overflowed=False,
+        coverage_mode=coverage_mode,
+        discovered_topic_ids=discovered_topics,
+        selected_topic_ids=selected_topics,
+        omitted_topic_ids=omitted_topics,
     )
     bound_parents = [
         replace(
@@ -578,17 +631,25 @@ def _materialize_document_coverage_ownership(
         for position, parent in enumerate(result.parent_chunks)
     ]
     failure_decision = None
-    if (
-        not is_summary
-        and coverage_slot_plan.overflowed
-        and result.decision != "document_coverage_salient_subset"
-    ):
-        failure_decision = "document_coverage_slot_overflow"
-    elif is_summary and not any(bindings_by_parent.values()):
+    if is_summary and not any(bindings_by_parent.values()):
         failure_decision = "document_summary_topic_unavailable"
+
+    decision = result.decision
+    if is_summary and is_full and omitted_topics:
+        decision = "document_coverage_salient_subset"
+
+    updated_result = replace(
+        result,
+        parent_chunks=bound_parents,
+        coverage_mode=coverage_mode,
+        discovered_topic_ids=discovered_topics,
+        selected_topic_ids=selected_topics,
+        omitted_topic_ids=omitted_topics,
+        decision=decision,
+    )
     return (
         replace(plan, evidence_slot_plan=coverage_slot_plan),
-        replace(result, parent_chunks=bound_parents),
+        updated_result,
         failure_decision,
     )
 
