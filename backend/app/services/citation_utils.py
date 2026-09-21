@@ -27,9 +27,10 @@ from typing import Any, Callable, List, Mapping, Optional, Sequence
 from app.services.answer_acceptance import (
     AnswerAcceptance,
     AnswerAcceptanceStatus,
+    AnswerPresentationStatus,
     SourceQuality,
     assess_answer_acceptance,
-    assess_query_satisfaction,
+    assess_answer_coherence,
     assess_source_quality,
     direct_answer_relevance_score,
     extract_query_focus_phrases,
@@ -151,6 +152,7 @@ class GroundedAnswerStrategy(str, Enum):
     VALIDATED_MODEL = "validated_model"
     EXTRACTIVE_FALLBACK = "extractive_fallback"
     INSUFFICIENT_EVIDENCE = "insufficient_evidence"
+    PRESENTATION_REPAIR_REQUIRED = "presentation_repair_required"
     SOURCE_QUALITY_DEGRADED = "source_quality_degraded"
     STRUCTURE_STATUS = "structure_status"
     NO_EVIDENCE = "no_evidence"
@@ -3035,7 +3037,11 @@ def _validate_intent_response_bounds(
     canonical_structural_scope: bool = False,
     structured_projection_expected_count: int | None = None,
 ) -> bool:
-    """Enforce server-owned response size limits after model generation."""
+    """Assess server-owned presentation limits after model generation.
+
+    A false result is repairable presentation state. It is never evidence that
+    a canonically supported claim became unsupported.
+    """
 
     structural_selection = (
         answer_spec is not None
@@ -3081,8 +3087,6 @@ def _validate_intent_response_bounds(
             continue
         if not any(character.isalnum() for character in without_markup):
             continue
-        if _MALFORMED_THAI_GLYPH_SPACING_RE.search(without_markup):
-            return False
         if len(without_markup) > max_chars:
             return False
         units.append(without_markup)
@@ -5571,13 +5575,13 @@ def _canonical_validation_callbacks(
     source_metadata: Sequence[Any] | None,
     structured_projection_expected_count: int | None = None,
 ) -> tuple[Callable[[str], bool], Callable[[str], bool]]:
-    """Build the validators shared by draft production and finalization.
+    """Build presentation and typed query-contract checks.
 
     Canonical drafts may be produced before the finalizer sees the answer,
-    but they must not use a weaker definition of response bounds or query
-    coverage.  Keeping these callbacks in one place prevents a draft from
-    silently dropping an AnswerSpec qualifier while still appearing slot
-    complete.
+    but response shape must remain separate from query correctness. Generic
+    lexical relevance is intentionally absent: required-slot/cardinality state
+    owns coverage, while the second callback preserves only the explicit
+    exclusion constraint encoded by the slot plan.
     """
 
     canonical_scope_sources = resolved_structural_scope_sources(
@@ -5596,40 +5600,26 @@ def _canonical_validation_callbacks(
             )
         )
     )
-    ordinary_scalar_semantic_mode = bool(
-        resolved_spec is not None
-        and resolved_spec.operation.casefold() == "extract"
-        and contract is AnswerContract.DIRECT
-        and intent in {QueryIntent.FACT_QA, QueryIntent.FOLLOW_UP}
-        and not is_record_answer_spec(resolved_spec)
-    )
-    semantic_operation_mode = bool(
-        resolved_spec is not None
-        and resolved_spec.operation.casefold()
-        in {"summarize", "explain", "analyze"}
-        and intent
-        not in {
-            QueryIntent.DOCUMENT_SUMMARY,
-            QueryIntent.DOCUMENT_OUTLINE,
-        }
-        and not structural_selection
-    )
-
     def canonical_response_validator(candidate_text: str) -> bool:
         return bool(
-            (
-                intent is None
-                or _validate_intent_response_bounds(
-                    candidate_text,
-                    intent,
-                    contract,
-                    resolved_spec,
-                    canonical_structural_scope=bool(canonical_scope_sources),
-                    structured_projection_expected_count=(
-                        structured_projection_expected_count
-                    ),
-                )
+            intent is None
+            or _validate_intent_response_bounds(
+                candidate_text,
+                intent,
+                contract,
+                resolved_spec,
+                canonical_structural_scope=bool(canonical_scope_sources),
+                structured_projection_expected_count=(
+                    structured_projection_expected_count
+                ),
             )
+        )
+
+    def canonical_query_contract_validator(candidate_text: str) -> bool:
+        """Preserve an explicit typed exclusion contract, not lexical relevance."""
+
+        return bool(
+            candidate_text.strip()
             and _preserves_excluded_basis_contract(
                 candidate_text,
                 canonical_query_text,
@@ -5637,66 +5627,7 @@ def _canonical_validation_callbacks(
             )
         )
 
-    def canonical_query_coverage_validator(candidate_text: str) -> bool:
-        """Check retained supported prose, never individual claim requiredness."""
-
-        if not candidate_text.strip() or not (
-            ordinary_scalar_semantic_mode or semantic_operation_mode
-        ):
-            return bool(candidate_text.strip())
-        focus_phrases = extract_query_focus_phrases(canonical_query_text)
-        candidate_key = _compact_claim_text(candidate_text)
-        enumerated_ids = _enumerated_source_identifiers(
-            canonical_query_text,
-            source_texts,
-        )
-        if enumerated_ids:
-            candidate_ids = extract_normalized_identifiers(candidate_text)
-            if not enumerated_ids.issubset(candidate_ids) and not (
-                _EXPLICIT_PARTIAL_NOTICE_RE.search(candidate_text)
-            ):
-                # An explicit filtered enumeration is complete only when every
-                # source-owned matching record survives.
-                return False
-        candidate_latin = _semantic_latin_tokens(candidate_text)
-        for focus in focus_phrases:
-            focus_key = _compact_claim_text(focus)
-            if focus_key and focus_key in candidate_key:
-                continue
-            latin_tokens = tuple(
-                token.casefold()
-                for token in _SYNTHESIS_LATIN_TOKEN_RE.findall(focus)
-                if token.casefold() not in _SEMANTIC_LATIN_STOPWORDS
-            )
-            latin_hits = sum(
-                bool(_latin_token_forms(token).intersection(candidate_latin))
-                for token in latin_tokens
-            )
-            if latin_tokens and latin_hits / len(latin_tokens) >= 0.5:
-                continue
-            focus_conditions = {
-                item.casefold() for item in _SEMANTIC_CONDITION_RE.findall(focus)
-            }
-            candidate_conditions = {
-                item.casefold()
-                for item in _SEMANTIC_CONDITION_RE.findall(candidate_text)
-            }
-            if focus_conditions.intersection(candidate_conditions):
-                continue
-            # Relevance remains a retained-answer coverage backstop only; it
-            # never decides whether an individual claim is removable.
-            if (
-                direct_answer_relevance_score(
-                    canonical_query_text,
-                    candidate_text,
-                    require_all=True,
-                )
-                < _QUERY_SCOPE_RELEVANCE_THRESHOLD
-            ):
-                return False
-        return bool(focus_phrases)
-
-    return canonical_response_validator, canonical_query_coverage_validator
+    return canonical_response_validator, canonical_query_contract_validator
 
 
 def _claim_evidence_answer_from_canonical_draft(
@@ -5708,7 +5639,7 @@ def _claim_evidence_answer_from_canonical_draft(
     slot_plan: EvidenceSlotPlan | None,
     source_metadata: Sequence[Any] | None,
     response_bounds_validator: Callable[[str], bool] | None,
-    query_coverage_validator: Callable[[str], bool] | None,
+    query_contract_validator: Callable[[str], bool] | None,
 ) -> ClaimEvidenceAnswer | None:
     """Rebuild canonical state from server-owned draft evidence.
 
@@ -5845,23 +5776,23 @@ def _claim_evidence_answer_from_canonical_draft(
         >= answer.expected_result_count
     )
     scope_covered = not answer.missing_slot_ids and expected_count_satisfied
-    if (
-        scope_covered
-        and draft.pruning_applied
-        and query_coverage_validator is not None
-    ):
-        scope_covered = bool(query_coverage_validator(canonical_render))
+    query_contract_satisfied = bool(
+        query_contract_validator(canonical_render)
+        if query_contract_validator is not None
+        else True
+    )
     # A typed draft carries server-assigned required-slot identity. Once its
     # evidence edges and ordinary semantic support have been revalidated,
-    # AnswerSpec coverage is the rebuilt slot/cardinality state. The shared
-    # retained-answer coverage callback is only a post-rebuild completeness
-    # check; it never re-decides support for an individual claim.
+    # AnswerSpec coverage is the rebuilt slot/cardinality state. The remaining
+    # callback checks only an explicit typed exclusion contract; it never
+    # re-decides support or generic lexical relevance.
     return replace(
         answer,
         raw_answer=canonical_render,
         citations_valid=citations_valid,
         response_bounds_satisfied=response_bounds_satisfied,
         scope_covered=scope_covered,
+        query_contract_satisfied=query_contract_satisfied,
     )
 
 
@@ -5879,7 +5810,7 @@ def _claim_evidence_answer(
     record_validation: Sequence[RenderedRecordProof] = (),
     response_bounds_satisfied: bool = True,
     response_bounds_validator: Callable[[str], bool] | None = None,
-    query_coverage_validator: Callable[[str], bool] | None = None,
+    query_contract_validator: Callable[[str], bool] | None = None,
     broad_scope_operation: bool = False,
     scope_pruning_enabled: bool = False,
     canonical_draft: CanonicalAnswerDraft | Mapping[str, Any] | None = None,
@@ -5900,7 +5831,7 @@ def _claim_evidence_answer(
             slot_plan=slot_plan,
             source_metadata=source_metadata,
             response_bounds_validator=response_bounds_validator,
-            query_coverage_validator=query_coverage_validator,
+            query_contract_validator=query_contract_validator,
         )
     claims: list[ClaimEvidence] = []
     raw_lines_by_claim: dict[str, str] = {}
@@ -6576,8 +6507,6 @@ def _claim_evidence_answer(
 
     def rebuild_claim_answer(
         retained_claims: Sequence[ClaimEvidence],
-        *,
-        enforce_query_coverage: bool,
     ) -> ClaimEvidenceAnswer:
         """Rebuild every derived field from the retained canonical claims."""
 
@@ -6642,10 +6571,11 @@ def _claim_evidence_answer(
             # complete. Do not turn a supported subset into a complete answer
             # unless the answer explicitly discloses partial scope.
             scope_covered = False
-        if enforce_query_coverage and scope_covered and query_coverage_validator is not None:
-            # This is a retained-answer coverage check. It never decides
-            # whether an individual claim is required/removable.
-            scope_covered = bool(query_coverage_validator(supported_answer))
+        query_contract_satisfied = bool(
+            query_contract_validator(supported_answer)
+            if query_contract_validator is not None
+            else True
+        )
         response_bounds = bool(
             response_bounds_validator(answer)
             if response_bounds_validator is not None
@@ -6660,21 +6590,19 @@ def _claim_evidence_answer(
             completeness_policy=slot_plan.completeness_policy,
             citations_valid=validate_citation_coverage(answer, len(source_texts)),
             scope_covered=scope_covered,
+            query_contract_satisfied=query_contract_satisfied,
             response_bounds_satisfied=response_bounds,
         )
 
     # First materialize the unpruned canonical state. A required slot is
     # satisfied only by a supported claim; unsupported prose never satisfies
     # cardinality or AnswerSpec coverage.
-    canonical_claim_answer = rebuild_claim_answer(
-        claims,
-        enforce_query_coverage=False,
-    )
+    canonical_claim_answer = rebuild_claim_answer(claims)
     retained_claim_answer = canonical_claim_answer
     # Pruning is a monotonic cleanup of an otherwise valid generated answer;
-    # it must not become an answer-length repair path.  If the raw answer
-    # already violates server-owned response bounds, fail closed before
-    # considering removal of any claim.
+    # it must not become an answer-length repair path. If the raw answer
+    # violates response bounds, preserve its proof and presentation status
+    # instead of silently deleting claims to make the shape pass.
     if (
         allow_pruning
         and not canonical_claim_answer.missing_slot_ids
@@ -6755,7 +6683,6 @@ def _claim_evidence_answer(
                     for claim in claims
                     if claim.claim_id not in removable_claim_ids
                 ),
-                enforce_query_coverage=True,
             )
             # The candidate must be a complete source-owned answer on its own.
             # If any guard fails, retain the original state and fail closed.
@@ -7007,12 +6934,23 @@ def _binding_satisfies_slot_invariants(
         if kind != "scope.topic":
             continue
         expected = str(getattr(constraint, "value", "") or "").strip()
+        expected_focus_keys = tuple(
+            _compact_claim_text(item)
+            for item in extract_query_focus_phrases(expected)
+            if _compact_claim_text(item)
+        )
         if (
             str(getattr(slot, "obligation_kind", "") or "").casefold() == "scalar"
             and expected
-            and not assess_query_satisfaction(
-                expected, locator_surface, intent=None, answer_spec=None,
-                grounded=True, scope_covered=True, answer_coherent=True,
+            and (
+                not expected_focus_keys
+                or direct_answer_relevance_score(
+                    expected,
+                    locator_surface,
+                    require_all=True,
+                ) < _QUERY_SCOPE_RELEVANCE_THRESHOLD
+                or len(_compact_claim_text(locator_surface))
+                < len(max(expected_focus_keys, key=len)) + 2
             )
         ):
             return False
@@ -8467,7 +8405,7 @@ def build_server_validated_canonical_draft(
                 query_text,
                 classify_query(query_text),
             )
-    response_bounds_validator, query_coverage_validator = (
+    response_bounds_validator, query_contract_validator = (
         _canonical_validation_callbacks(
             canonical_query_text=query_text,
             intent=intent,
@@ -8495,7 +8433,7 @@ def build_server_validated_canonical_draft(
         semantic=True,
         response_bounds_satisfied=response_bounds_validator(candidate),
         response_bounds_validator=response_bounds_validator,
-        query_coverage_validator=query_coverage_validator,
+        query_contract_validator=query_contract_validator,
         scope_pruning_enabled=scope_pruning_enabled,
         allow_pruning=True,
     )
@@ -8571,17 +8509,15 @@ def build_server_validated_canonical_draft(
             )
             if not preserves_surface:
                 return source_owned_fallback()
-    # The rebuilt claim graph owns support and citation authority, but a
-    # bounded model answer that required neither pruning nor semantic repair
-    # keeps its harmless presentation (headings, bullets, and punctuation).
+    # The rebuilt claim graph owns support, citation authority, and typed query
+    # coverage. Harmless presentation (headings, bullets, and punctuation) is
+    # retained even when response bounds mark it repairable downstream.
     # ``raw_answer`` already contains canonical citation reownership when it
     # was necessary, so preserving it does not restore model-owned edges.
     rendered = claim_answer.raw_answer.strip()
     if rendered is None:
         return source_owned_fallback()
-    if not response_bounds_validator(rendered):
-        return source_owned_fallback()
-    if pruning_applied and not query_coverage_validator(rendered):
+    if not claim_answer.query_contract_satisfied:
         return source_owned_fallback()
     return CanonicalAnswerDraft(
         claims=tuple(
@@ -8638,18 +8574,35 @@ def _acceptance_from_claim_state(
     grounded = claim_answer.supported
     citation_valid = claim_answer.citations_valid
     scope_covered = claim_answer.scope_covered
-    coherent = claim_answer.response_bounds_satisfied and bool(
-        claim_answer.raw_answer.strip()
+    coherent = assess_answer_coherence(
+        claim_answer.raw_answer,
+        operation=claim_answer.operation,
     )
-    query_satisfied = scope_covered and not claim_answer.missing_slot_ids
+    presentation_status = (
+        AnswerPresentationStatus.MALFORMED
+        if not coherent
+        else AnswerPresentationStatus.REPAIRABLE
+        if not claim_answer.response_bounds_satisfied
+        else AnswerPresentationStatus.VALID
+    )
+    satisfied_required_slots = set(claim_answer.satisfied_slot_ids).intersection(
+        claim_answer.required_slot_ids
+    )
+    query_satisfied = bool(
+        claim_answer.query_contract_satisfied
+        and scope_covered
+        and not claim_answer.missing_slot_ids
+    )
     if (
-        claim_answer.completeness_policy == "explicit_partial_allowed"
-        and claim_answer.satisfied_slot_ids
+        claim_answer.query_contract_satisfied
+        and satisfied_required_slots
+        and claim_answer.completeness_policy == "explicit_partial_allowed"
         and scope_covered
     ):
         query_satisfied = True
     elif (
-        claim_answer.satisfied_slot_ids
+        claim_answer.query_contract_satisfied
+        and satisfied_required_slots
         and grounded
         and citation_valid
     ):
@@ -8663,8 +8616,8 @@ def _acceptance_from_claim_state(
         failure_reason = "answer_not_grounded"
     elif not scope_covered or not query_satisfied:
         failure_reason = "query_not_satisfied"
-    elif not coherent:
-        failure_reason = "answer_contract_bounds_exceeded"
+    elif presentation_status is AnswerPresentationStatus.MALFORMED:
+        failure_reason = "answer_malformed"
     elif quality.quality is SourceQuality.UNUSABLE:
         failure_reason = "source_quality_unusable"
 
@@ -8673,6 +8626,9 @@ def _acceptance_from_claim_state(
     elif quality.quality is SourceQuality.DEGRADED:
         status = AnswerAcceptanceStatus.DEGRADED
         failure_reason = "source_quality_degraded"
+    elif presentation_status is AnswerPresentationStatus.REPAIRABLE:
+        status = AnswerAcceptanceStatus.DEGRADED
+        failure_reason = "presentation_repairable"
     else:
         status = AnswerAcceptanceStatus.PASS
     return AnswerAcceptance(
@@ -8686,6 +8642,8 @@ def _acceptance_from_claim_state(
         failure_reason=failure_reason,
         source_quality_score=quality.score,
         source_quality_reasons=quality.reasons,
+        presentation_status=presentation_status,
+        response_bounds_satisfied=claim_answer.response_bounds_satisfied,
     )
 
 
@@ -9077,7 +9035,7 @@ def finalize_grounded_answer_detailed(
             slot_plan=resolved_slot_plan,
             source_metadata=source_metadata,
             response_bounds_validator=None,
-            query_coverage_validator=None,
+            query_contract_validator=None,
         ) is not None
     ):
         model_precedence_mode = "server_validated_ordinary_semantic"
@@ -9158,7 +9116,9 @@ def finalize_grounded_answer_detailed(
             if acceptance.status is AnswerAcceptanceStatus.FAIL:
                 return GroundedAnswerFinalization(
                     None,
-                    GroundedAnswerStrategy.INSUFFICIENT_EVIDENCE,
+                    GroundedAnswerStrategy.PRESENTATION_REPAIR_REQUIRED
+                    if acceptance.failure_reason == "answer_malformed"
+                    else GroundedAnswerStrategy.INSUFFICIENT_EVIDENCE,
                     acceptance.failure_reason,
                     acceptance,
                 )
@@ -9202,7 +9162,7 @@ def finalize_grounded_answer_detailed(
         )
         (
             canonical_response_validator,
-            canonical_query_coverage_validator,
+            canonical_query_contract_validator,
         ) = _canonical_validation_callbacks(
             canonical_query_text=canonical_query_text,
             intent=intent,
@@ -9369,7 +9329,7 @@ def finalize_grounded_answer_detailed(
             record_validation=record_validation,
             response_bounds_satisfied=canonical_response_bounds,
             response_bounds_validator=canonical_response_validator,
-            query_coverage_validator=canonical_query_coverage_validator,
+            query_contract_validator=canonical_query_contract_validator,
             scope_pruning_enabled=ordinary_scalar_semantic_mode,
             broad_scope_operation=bool(
                 structural_selection
@@ -9477,7 +9437,7 @@ def finalize_grounded_answer_detailed(
                     if contract is AnswerContract.ENTITY_LIST
                     else GroundedAnswerStrategy.VALIDATED_MODEL
                 )
-                if acceptance.status is AnswerAcceptanceStatus.DEGRADED:
+                if acceptance.source_quality is SourceQuality.DEGRADED:
                     strategy = GroundedAnswerStrategy.SOURCE_QUALITY_DEGRADED
                 return GroundedAnswerFinalization(
                     canonical_output,
@@ -9492,7 +9452,12 @@ def finalize_grounded_answer_detailed(
             return GroundedAnswerFinalization(
                 None,
                 GroundedAnswerStrategy.SOURCE_QUALITY_DEGRADED
-                if acceptance.status is AnswerAcceptanceStatus.DEGRADED
+                if acceptance.source_quality is SourceQuality.DEGRADED
+                else GroundedAnswerStrategy.PRESENTATION_REPAIR_REQUIRED
+                if acceptance.failure_reason in {
+                    "answer_malformed",
+                    "presentation_repairable",
+                }
                 else GroundedAnswerStrategy.INSUFFICIENT_EVIDENCE
                 if acceptance.failure_reason == "query_not_satisfied"
                 else GroundedAnswerStrategy.NO_EVIDENCE,

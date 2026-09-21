@@ -62,6 +62,10 @@ SOURCE_QUALITY_DEGRADED_MESSAGE = (
     "พบขอบเขตข้อมูลในเอกสารแล้ว แต่คุณภาพข้อความต้นฉบับเสื่อมสภาพ"
     "จนไม่สามารถสรุปคำตอบที่น่าเชื่อถือได้"
 )
+PRESENTATION_REPAIR_REQUIRED_MESSAGE = (
+    "ยืนยันข้อมูลจากเอกสารได้แล้ว แต่รูปแบบคำตอบไม่สมบูรณ์ "
+    "จึงยังไม่แสดงคำตอบนี้ กรุณาลองอีกครั้ง"
+)
 SOURCE_QUALITY_WARNING = (
     "สถานะ: ข้อความต้นฉบับมีความคลาดเคลื่อนจากการสกัด/OCR "
     "จึงแสดงตามหลักฐานโดยไม่รับรองความสมบูรณ์ของถ้อยคำ"
@@ -535,6 +539,7 @@ def finalize_generated_answer(
         claim_answer = finalization.claim_answer
         if (
             not is_refusal
+            and strategy is not GroundedAnswerStrategy.PRESENTATION_REPAIR_REQUIRED
             and claim_answer is not None
             and claim_answer.satisfied_slot_ids
             and claim_answer.supported
@@ -579,6 +584,8 @@ def finalize_generated_answer(
                 )
         if strategy is GroundedAnswerStrategy.SOURCE_QUALITY_DEGRADED:
             rejection_message = SOURCE_QUALITY_DEGRADED_MESSAGE
+        elif strategy is GroundedAnswerStrategy.PRESENTATION_REPAIR_REQUIRED:
+            rejection_message = PRESENTATION_REPAIR_REQUIRED_MESSAGE
         elif strategy is GroundedAnswerStrategy.INSUFFICIENT_EVIDENCE:
             rejection_message = INSUFFICIENT_EVIDENCE_MESSAGE
         else:

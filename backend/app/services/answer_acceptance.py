@@ -35,6 +35,15 @@ class AnswerAcceptanceStatus(str, Enum):
     DEGRADED = "degraded"
 
 
+class AnswerPresentationStatus(str, Enum):
+    """Presentation state kept separate from factual and query correctness."""
+
+    VALID = "valid"
+    REPAIRABLE = "repairable"
+    MALFORMED = "malformed"
+    NOT_APPLICABLE = "not_applicable"
+
+
 @dataclass(frozen=True, slots=True)
 class SourceQualityAssessment:
     quality: SourceQuality
@@ -67,6 +76,8 @@ class AnswerAcceptance:
     failure_reason: str | None = None
     source_quality_score: float = 0.0
     source_quality_reasons: tuple[str, ...] = ()
+    presentation_status: AnswerPresentationStatus = AnswerPresentationStatus.VALID
+    response_bounds_satisfied: bool = True
 
     @property
     def passed(self) -> bool:
@@ -79,6 +90,8 @@ class AnswerAcceptance:
             "query_satisfied": self.query_satisfied,
             "scope_covered": self.scope_covered,
             "answer_coherent": self.answer_coherent,
+            "presentation": self.presentation_status.value,
+            "response_bounds_satisfied": self.response_bounds_satisfied,
             "source_quality": self.source_quality.value,
             "source_quality_score": round(self.source_quality_score, 6),
             "source_quality_reasons": list(self.source_quality_reasons),
@@ -610,6 +623,13 @@ def assess_answer_coherence(
     comparison_descriptive: bool = False,
     answer_spec: AnswerSpecification | None = None,
 ) -> bool:
+    """Return whether the answer is structurally usable, not whether it is pretty.
+
+    This compatibility API deliberately excludes bullet-count, response-length,
+    and terminal-punctuation preferences. Those are presentation concerns and
+    cannot overturn factual support or typed query coverage.
+    """
+
     claims = _claim_lines(answer)
     if not claims:
         return False
@@ -634,7 +654,6 @@ def assess_answer_coherence(
             )
             and claim.count("(") == claim.count(")")
             and claim.count("[") == claim.count("]")
-            and not claim.endswith((",", ";", ":", "-", "–", "—", "/", "(", "[", "…"))
             for index, claim in enumerate(claims)
         )
     if structured_record:
@@ -645,12 +664,8 @@ def assess_answer_coherence(
             len(_compact(claim)) >= 2 and not _MALFORMED_BYTE_RE.search(claim)
             for claim in claims
         )
-    max_bullets = getattr(answer_spec, "max_bullets", None) if answer_spec else None
-    max_allowed_claims = 10 if max_bullets is None else max(6, max_bullets)
-    if operation == "extract" and len(claims) > max_allowed_claims:
-        return False
     for claim in claims:
-        if len(claim) < 8 or not any(character.isalpha() for character in claim):
+        if not any(character.isalnum() for character in claim):
             return False
         if _MALFORMED_BYTE_RE.search(claim):
             return False
@@ -662,16 +677,6 @@ def assess_answer_coherence(
             return False
         if claim.count("(") != claim.count(")") or claim.count("[") != claim.count("]"):
             return False
-        if claim.endswith((",", ";", ":", "-", "–", "—", "/", "(", "[", "…")):
-            return False
-    if operation == "compare":
-        # A comparison can be fully answered by two independently grounded
-        # operand descriptions. The comparison finalizer supplies this flag
-        # only after proving operand ownership and evidence support; ordinary
-        # callers still require an explicit relation phrase.
-        return comparison_descriptive or bool(
-            _COMPARISON_RELATION_RE.search(" ".join(claims))
-        )
     return True
 
 
@@ -688,7 +693,10 @@ def assess_query_satisfaction(
     semantic_scope_validated: bool = False,
     comparison_descriptive: bool = False,
 ) -> bool:
-    if not grounded or not answer_coherent:
+    # Presentation validity is evaluated independently. A malformed rendering
+    # may be withheld or repaired, but it cannot make a grounded fact cease to
+    # satisfy a typed query contract.
+    if not grounded:
         return False
     if not query_text.strip():
         return scope_covered
@@ -697,9 +705,12 @@ def assess_query_satisfaction(
     if intent in {QueryIntent.DOCUMENT_OUTLINE, QueryIntent.DOCUMENT_SUMMARY}:
         return scope_covered
     operation = (answer_spec.operation if answer_spec is not None else "extract").casefold()
+    if semantic_scope_validated:
+        # Canonical callers have already assigned supported claims to typed
+        # slots/operands and computed required-slot/cardinality coverage.
+        # Re-reading wording here would create a second query truth model.
+        return scope_covered
     if operation in {"summarize", "explain", "analyze"}:
-        if semantic_scope_validated:
-            return scope_covered
         if intent in {
             QueryIntent.DOCUMENT_OUTLINE,
             QueryIntent.DOCUMENT_SUMMARY,
@@ -721,16 +732,7 @@ def assess_query_satisfaction(
         AnswerShape.RECORD,
         AnswerShape.RECORDS,
     }:
-        return True
-
-    if semantic_scope_validated:
-        relevance = direct_answer_relevance_score(
-            query_text,
-            answer,
-            require_all=not bool(_QUANTITATIVE_QUESTION_RE.search(query_text)),
-        )
-        if relevance >= 0.60:
-            return scope_covered
+        return scope_covered
 
     focuses = extract_query_focus_phrases(query_text)
     if not focuses or direct_answer_relevance_score(query_text, answer) < 0.60:
@@ -761,16 +763,20 @@ def assess_answer_acceptance(
         answer_spec is not None
         and answer_spec.answer_shape in {AnswerShape.RECORD, AnswerShape.RECORDS}
     )
-    coherent = (
-        assess_answer_coherence(
-            answer,
-            operation=operation,
-            literal=literal,
-            structured_record=structured_record,
-            comparison_descriptive=comparison_descriptive,
-            answer_spec=answer_spec,
-        )
-        and response_bounds_satisfied
+    coherent = assess_answer_coherence(
+        answer,
+        operation=operation,
+        literal=literal,
+        structured_record=structured_record,
+        comparison_descriptive=comparison_descriptive,
+        answer_spec=answer_spec,
+    )
+    presentation_status = (
+        AnswerPresentationStatus.MALFORMED
+        if not coherent
+        else AnswerPresentationStatus.REPAIRABLE
+        if not response_bounds_satisfied
+        else AnswerPresentationStatus.VALID
     )
     query_satisfied = assess_query_satisfaction(
         query_text,
@@ -792,23 +798,26 @@ def assess_answer_acceptance(
         failure_reason = "answer_not_grounded"
     elif not scope_covered:
         failure_reason = "scope_not_covered"
-    elif not coherent:
-        failure_reason = "answer_incoherent"
     elif not query_satisfied:
         failure_reason = "query_not_satisfied"
+    elif presentation_status is AnswerPresentationStatus.MALFORMED:
+        failure_reason = "answer_malformed"
     elif source_assessment.quality is SourceQuality.UNUSABLE:
         failure_reason = "source_quality_unusable"
 
     degraded_literal_fragment = bool(
         literal
         and source_assessment.quality is SourceQuality.DEGRADED
-        and failure_reason in {"answer_incoherent", "query_not_satisfied"}
+        and failure_reason in {"answer_malformed", "query_not_satisfied"}
     )
     if failure_reason is not None and not degraded_literal_fragment:
         status = AnswerAcceptanceStatus.FAIL
     elif source_assessment.quality is SourceQuality.DEGRADED:
         status = AnswerAcceptanceStatus.DEGRADED
         failure_reason = "source_quality_degraded"
+    elif presentation_status is AnswerPresentationStatus.REPAIRABLE:
+        status = AnswerAcceptanceStatus.DEGRADED
+        failure_reason = "presentation_repairable"
     else:
         status = AnswerAcceptanceStatus.PASS
 
@@ -823,6 +832,8 @@ def assess_answer_acceptance(
         failure_reason=failure_reason,
         source_quality_score=source_assessment.score,
         source_quality_reasons=source_assessment.reasons,
+        presentation_status=presentation_status,
+        response_bounds_satisfied=response_bounds_satisfied,
     )
 
 
@@ -840,4 +851,6 @@ def failed_answer_acceptance(reason: str) -> AnswerAcceptance:
         failure_reason=reason,
         source_quality_score=1.0,
         source_quality_reasons=("no_accepted_answer",),
+        presentation_status=AnswerPresentationStatus.NOT_APPLICABLE,
+        response_bounds_satisfied=False,
     )

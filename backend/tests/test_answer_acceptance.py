@@ -217,9 +217,9 @@ def test_clean_literal_extract_cannot_pass_with_dangling_list_introduction():
     )
 
     assert result.answer_coherent is False
-    assert result.query_satisfied is False
+    assert result.query_satisfied is True
     assert result.status is AnswerAcceptanceStatus.FAIL
-    assert result.failure_reason == "answer_incoherent"
+    assert result.failure_reason == "answer_malformed"
 
 
 def test_literal_list_introduction_is_complete_when_numbered_items_follow():
@@ -253,7 +253,7 @@ def test_degraded_literal_fragment_remains_degraded_instead_of_clean_pass():
     )
 
     assert result.answer_coherent is False
-    assert result.query_satisfied is False
+    assert result.query_satisfied is True
     assert result.status is AnswerAcceptanceStatus.DEGRADED
     assert result.failure_reason == "source_quality_degraded"
 
@@ -305,7 +305,8 @@ def test_comparison_requires_an_actual_relation_not_excerpt_concatenation():
         intent=QueryIntent.COMPARISON,
     )
 
-    assert failed.answer_coherent is False
+    assert failed.answer_coherent is True
+    assert failed.query_satisfied is False
     assert failed.status is AnswerAcceptanceStatus.FAIL
     assert passed.answer_coherent is True
     assert passed.query_satisfied is True
@@ -327,12 +328,12 @@ def test_phase1_coherence_allows_multibullet_extract():
     )
     assert assess_answer_coherence(ten_bullets, operation="extract")
 
-    # 11 bullets fails default max of 10
+    # Bullet count is presentation policy, not coherence/factual support.
     eleven_bullets = "\n".join(
         f"- ข้อกำหนดที่ {i} ให้ถือปฏิบัติตามระเบียบ [1]"
         for i in range(1, 12)
     )
-    assert not assess_answer_coherence(eleven_bullets, operation="extract")
+    assert assess_answer_coherence(eleven_bullets, operation="extract")
 
     # When answer_spec specifies higher max_bullets, 11 bullets passes
     class MockSpec:
@@ -369,4 +370,3 @@ def test_phase1_acceptance_with_multibullet_spec():
     )
     assert result.answer_coherent is True
     assert result.status is AnswerAcceptanceStatus.PASS
-

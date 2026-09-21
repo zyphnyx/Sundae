@@ -336,7 +336,7 @@ def test_server_owned_draft_rebuilds_supported_state_without_generator_flags(mon
     assert finalized.canonical_draft == draft
     assert len(rebuilds) == 1
     assert callable(rebuilds[0]["response_bounds_validator"])
-    assert callable(rebuilds[0]["query_coverage_validator"])
+    assert callable(rebuilds[0]["query_contract_validator"])
     assert len(decodes) == int(serialized)
 
 
@@ -571,12 +571,11 @@ def test_answer_spec_qualifier_loss_blocks_redundant_claim_pruning() -> None:
         "- Approved Critical Hotfix deployments are exempt on Friday [1].",
         ["Production deployment is prohibited on Friday."],
         query,
-        evidence_slot_plan=_single_required_slot_plan(query),
     )
 
     assert finalized.answer is None
     assert finalized.claim_answer is not None
-    assert finalized.claim_answer.missing_slot_ids == ()
+    assert finalized.claim_answer.missing_slot_ids
     assert finalized.claim_answer.supported is False
     assert len(finalized.claim_answer.claims) == 2
 

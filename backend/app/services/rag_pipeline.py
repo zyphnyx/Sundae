@@ -12,7 +12,10 @@ from typing import Any, List, Sequence
 
 from app.core.config import get_settings
 from app.services.ai_models import get_embedding_service, get_reranker_service
-from app.services.answer_acceptance import assess_query_satisfaction
+from app.services.answer_acceptance import (
+    direct_answer_relevance_score,
+    extract_query_focus_phrases,
+)
 from app.services.evidence_slots import (
     EvidenceSlotPlan,
     application_collection_category,
@@ -1325,12 +1328,23 @@ def _binder_span_has_explicit_proof(
             or local_context_proven
         )
         if obligation_kind == "scalar" and requested_topic:
-            # Scalar ownership uses the existing relevance decision, not the
-            # looser fragment overlap intended for structural acquisition.
-            local_topic_proven = assess_query_satisfaction(
-                requested_topic, local_topic_surface, intent=None,
-                answer_spec=None, grounded=True, scope_covered=True,
-                answer_coherent=True,
+            # This is pre-proof candidate discovery only. Preserve the bounded
+            # lexical ranking behavior without pretending the candidate is a
+            # grounded answer that already satisfies the query.
+            focus_keys = tuple(
+                _binder_compact(item)
+                for item in extract_query_focus_phrases(requested_topic)
+                if _binder_compact(item)
+            )
+            local_topic_proven = bool(
+                focus_keys
+                and direct_answer_relevance_score(
+                    requested_topic,
+                    local_topic_surface,
+                    require_all=True,
+                ) >= 0.60
+                and len(_binder_compact(local_topic_surface))
+                >= len(max(focus_keys, key=len)) + 2
             )
         if obligation_kind == "summary_collection":
             # A named explanation topic must survive as a whole. A shared

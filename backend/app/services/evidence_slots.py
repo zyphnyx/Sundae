@@ -924,6 +924,7 @@ class ClaimEvidenceAnswer:
     expected_result_count: int | None = None
     citations_valid: bool = False
     scope_covered: bool = False
+    query_contract_satisfied: bool = True
     response_bounds_satisfied: bool = False
 
     @staticmethod
@@ -991,8 +992,14 @@ class ClaimEvidenceAnswer:
 
     @property
     def accepted(self) -> bool:
+        required_slot_set = set(self.required_slot_ids)
+        satisfied_required_slots = (
+            required_slot_set.intersection(self.satisfied_slot_ids)
+            if required_slot_set
+            else set(self.satisfied_slot_ids)
+        )
         partial_allowed = bool(
-            self.satisfied_slot_ids
+            satisfied_required_slots
             and (
                 self.completeness_policy == "explicit_partial_allowed"
                 or self.supported
@@ -1001,8 +1008,8 @@ class ClaimEvidenceAnswer:
         return bool(
             self.supported
             and self.citations_valid
-            and (self.scope_covered or bool(self.satisfied_slot_ids))
-            and self.response_bounds_satisfied
+            and self.query_contract_satisfied
+            and (self.scope_covered or bool(satisfied_required_slots))
             and (not self.missing_slot_ids or partial_allowed)
         )
 
@@ -1062,6 +1069,7 @@ class ClaimEvidenceAnswer:
             "expected_result_count": self.expected_result_count,
             "citations_valid": self.citations_valid,
             "scope_covered": self.scope_covered,
+            "query_contract_satisfied": self.query_contract_satisfied,
             "response_bounds_satisfied": self.response_bounds_satisfied,
             "required_slot_ids": list(self.required_slot_ids),
             "satisfied_slot_ids": list(self.satisfied_slot_ids),
