@@ -311,6 +311,7 @@ class EvidenceSlotPlan:
     coverage_mode: str | None = None
     discovered_topic_ids: tuple[str, ...] = ()
     selected_topic_ids: tuple[str, ...] = ()
+    required_topic_ids: tuple[str, ...] = ()
     omitted_topic_ids: tuple[str, ...] = ()
 
     @property
@@ -401,6 +402,7 @@ class EvidenceSlotPlan:
             "coverage_mode": self.coverage_mode,
             "discovered_topic_ids": list(self.discovered_topic_ids),
             "selected_topic_ids": list(self.selected_topic_ids),
+            "required_topic_ids": list(self.required_topic_ids),
             "omitted_topic_ids": list(self.omitted_topic_ids),
             "omitted_topic_count": self.omitted_topic_count,
             "required_slot_ids": list(self.required_slot_ids),
@@ -492,6 +494,9 @@ class EvidenceSlotPlan:
             ),
             selected_topic_ids=tuple(
                 str(item) for item in payload.get("selected_topic_ids", ())
+            ),
+            required_topic_ids=tuple(
+                str(item) for item in payload.get("required_topic_ids", ())
             ),
             omitted_topic_ids=tuple(
                 str(item) for item in payload.get("omitted_topic_ids", ())
@@ -4963,12 +4968,14 @@ def build_evidence_slot_plan(
                         cleaned_topic = re.sub(r"[^0-9a-z\u0e00-\u0e7f]+", "", topic.casefold())
                         if cleaned_topic and cleaned_topic not in {
                             "document", "thisdocument", "thedocument", "all", "everything",
-                            "alldocument", "alltopics", "allsections",
+                            "alldocument", "alltopics", "allsections", "wholedocument", "entiredocument",
+                            "summary", "summarize", "fullsummary", "completesummary",
                             "เอกสาร", "เอกสารนี้", "ในเอกสารนี้", "ของเอกสารนี้",
                             "เนื้อหาของเอกสารนี้", "เนื้อหาทั้งหมดของเอกสารนี้", "เนื้อหาทั้งหมด",
                             "ทั้งหมดของเอกสารนี้", "ทุกหัวข้อในเอกสารนี้", "ทุกหัวข้อของเอกสารนี้",
                             "ทุกส่วนของเอกสารนี้", "ทุกส่วนในเอกสารนี้", "ทั้งหมด", "ทุกหัวข้อ",
                             "ทุกหมวด", "ทุกส่วน", "ทุกบท", "ครบถ้วน", "ครบทุกหัวข้อ",
+                            "สาระสำคัญ", "ภาพรวม", "ย่อความ", "สรุป", "สรุปทั้งหมด",
                         }:
                             constraints = tuple(dict.fromkeys((*constraints, SourceConstraint(
                                 kind="scope.topic", request_text=topic, value=topic))))

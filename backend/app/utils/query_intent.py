@@ -205,6 +205,10 @@ _THAI_DOCUMENT_SUMMARY_PATTERNS = (
         re.IGNORECASE,
     ),
     re.compile(
+        r"^(?:สรุป|ภาพรวม|ย่อความ)\s*(?:ทั้งหมด|ทุกหัวข้อ|ทุกส่วน|ทุกหมวด|สาระสำคัญ)?[?.!]*$",
+        re.IGNORECASE,
+    ),
+    re.compile(
         rf"{_THAI_DOCUMENT_TERM}\s*(?:นี้|ดังกล่าว)?\s*"
         r"(?:เกี่ยวกับอะไร|มีเนื้อหาอะไร(?:บ้าง)?|กล่าวถึงอะไร|ครอบคลุมอะไร)",
         re.IGNORECASE,
@@ -220,6 +224,10 @@ _ENGLISH_DOCUMENT_SUMMARY_PATTERNS = (
     re.compile(r"\b(?:document|file|pdf)\b.*\b(?:overview|summary)\b", re.IGNORECASE),
     re.compile(r"\bsummari[sz]e\b.*\b(?:this|the)?\s*(?:document|file|pdf)\b", re.IGNORECASE),
     re.compile(r"\bwhat\s+is\s+(?:this|the)\s+(?:document|file|pdf)\s+about\b", re.IGNORECASE),
+    re.compile(
+        r"^(?:summarize\s+(?:all|everything|it)|complete\s+summary|full\s+summary|summarize|summary)[?.!]*$",
+        re.IGNORECASE,
+    ),
 )
 
 _FULL_DOCUMENT_SUMMARY_PATTERNS = (
@@ -230,7 +238,7 @@ _FULL_DOCUMENT_SUMMARY_PATTERNS = (
     re.compile(
         r"\b(?:all(?:\s+(?:sections?|topics?|chapters?|parts?|content))?|"
         r"every\s+(?:section|topic|chapter|part)|"
-        r"complete\s+summary|full\s+summary|entire\s+document|"
+        r"complete\s+summary|full\s+summary|entire\s+document|whole\s+document|"
         r"summarize\s+all|summarize\s+everything|all\s+sections|all\s+topics)\b",
         re.IGNORECASE,
     ),

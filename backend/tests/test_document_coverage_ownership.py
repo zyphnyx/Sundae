@@ -118,59 +118,102 @@ class _FakeStreamingClient:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("streaming", [False, True])
-async def test_summary_generation_uses_one_grounded_obligation_for_bounded_selection(streaming):
+async def test_summary_generation_enforces_typed_topic_obligations_for_bounded_selection(streaming):
     planned = await _retrieve_coverage(
         "Summarize this document.",
         "# Storage\nKeep lenses dry; never immerse them.\n"
         "# Cleaning\nUse a soft cloth only.",
     )
+    assert planned.plan.evidence_slot_plan.coverage_mode == "bounded_summary"
+    slots = planned.plan.evidence_slot_plan.required_slots
+    assert len(slots) == 2
+    assert [slot.render_label for slot in slots] == ["Storage", "Cleaning"]
+    assert all(slot.obligation_kind == "bounded_summary" for slot in slots)
+    assert planned.plan.evidence_slot_plan.required_topic_ids == ("Storage", "Cleaning")
+
     settings = MagicMock(llm_model="test-model", ollama_base_url="http://ollama")
     selected = "- Keep lenses dry; never immerse them. [1]\n- Use a soft cloth only. [1]"
     incomplete = "- Keep lenses dry; never immerse them. [1]"
-    client = _FakeStreamingClient(incomplete) if streaming else _mock_ollama_client(incomplete)
-    with patch("app.services.llm_generator.get_settings", return_value=settings), \
-         patch("app.services.llm_generator.httpx.AsyncClient", return_value=client):
-        if streaming:
-            output = [token async for token in generate_response_stream(
-                "Summarize this document.",
-                [parent.text for parent in planned.rag_result.parent_chunks],
-                retrieved_sources=planned.rag_result.parent_chunks,
-                query_intent="DOCUMENT_SUMMARY",
-                evidence_slot_plan=planned.plan.evidence_slot_plan,
-            )]
-            assert output and "Keep lenses dry" in "".join(output)
-        else:
-            output = await generate_response(
-                "Summarize this document.",
-                [parent.text for parent in planned.rag_result.parent_chunks],
-                retrieved_sources=planned.rag_result.parent_chunks,
-                query_intent="DOCUMENT_SUMMARY",
-                evidence_slot_plan=planned.plan.evidence_slot_plan,
-            )
-            assert "Keep lenses dry" in output
 
+    # Incomplete generation fails finalization lifecycle identically for stream & nonstream
+    incomplete_client = _FakeStreamingClient(incomplete) if streaming else _mock_ollama_client(incomplete)
+    incomplete_trace = {}
+    with patch("app.services.llm_generator.get_settings", return_value=settings), \
+         patch("app.services.llm_generator.httpx.AsyncClient", return_value=incomplete_client):
+        if streaming:
+            tokens = [token async for token in generate_response_stream(
+                planned.plan.standalone_query,
+                planned.rag_result.surviving_texts,
+                retrieved_sources=planned.rag_result.parent_chunks,
+                query_intent=planned.plan.effective_intent,
+                answer_contract=planned.plan.answer_contract,
+                answer_spec=planned.plan.answer_spec,
+                evidence_slot_plan=planned.plan.evidence_slot_plan,
+                structured_acquisition_trace=incomplete_trace,
+            )]
+            incomplete_output = "".join(tokens)
+        else:
+            incomplete_output = await generate_response(
+                planned.plan.standalone_query,
+                planned.rag_result.surviving_texts,
+                retrieved_sources=planned.rag_result.parent_chunks,
+                query_intent=planned.plan.effective_intent,
+                answer_contract=planned.plan.answer_contract,
+                answer_spec=planned.plan.answer_spec,
+                evidence_slot_plan=planned.plan.evidence_slot_plan,
+                structured_acquisition_trace=incomplete_trace,
+            )
+        assert "Keep lenses dry" in incomplete_output
+
+    incomplete_finalized = finalize_generated_answer(
+        incomplete_output,
+        planned,
+        canonical_draft=incomplete_trace.get("canonical_answer_draft"),
+    )
+    assert not incomplete_finalized.parent_chunks
+    assert incomplete_finalized.acceptance is not None
+    assert incomplete_finalized.acceptance.status == AnswerAcceptanceStatus.FAIL
+
+    # Complete generation passes finalization lifecycle identically for stream & nonstream
     complete_client = _FakeStreamingClient(selected) if streaming else _mock_ollama_client(selected)
+    complete_trace = {}
     with patch("app.services.llm_generator.get_settings", return_value=settings), \
          patch("app.services.llm_generator.httpx.AsyncClient", return_value=complete_client):
         if streaming:
-            output = [token async for token in generate_response_stream(
-                "Summarize this document.",
-                [parent.text for parent in planned.rag_result.parent_chunks],
+            tokens = [token async for token in generate_response_stream(
+                planned.plan.standalone_query,
+                planned.rag_result.surviving_texts,
                 retrieved_sources=planned.rag_result.parent_chunks,
-                query_intent="DOCUMENT_SUMMARY",
+                query_intent=planned.plan.effective_intent,
+                answer_contract=planned.plan.answer_contract,
+                answer_spec=planned.plan.answer_spec,
                 evidence_slot_plan=planned.plan.evidence_slot_plan,
+                structured_acquisition_trace=complete_trace,
             )]
-            full_out = "".join(output)
-            assert "Keep lenses dry" in full_out and "soft cloth" in full_out
+            complete_output = "".join(tokens)
         else:
-            output = await generate_response(
-                "Summarize this document.",
-                [parent.text for parent in planned.rag_result.parent_chunks],
+            complete_output = await generate_response(
+                planned.plan.standalone_query,
+                planned.rag_result.surviving_texts,
                 retrieved_sources=planned.rag_result.parent_chunks,
-                query_intent="DOCUMENT_SUMMARY",
+                query_intent=planned.plan.effective_intent,
+                answer_contract=planned.plan.answer_contract,
+                answer_spec=planned.plan.answer_spec,
                 evidence_slot_plan=planned.plan.evidence_slot_plan,
+                structured_acquisition_trace=complete_trace,
             )
-            assert "Keep lenses dry" in output and "soft cloth" in output
+        assert "Keep lenses dry" in complete_output and "soft cloth" in complete_output
+
+    complete_finalized = finalize_generated_answer(
+        complete_output,
+        planned,
+        canonical_draft=complete_trace.get("canonical_answer_draft"),
+    )
+    assert complete_finalized.parent_chunks
+    assert "never immerse" in complete_finalized.answer or "Keep lenses dry" in complete_finalized.answer
+    assert "soft cloth" in complete_finalized.answer
+    assert complete_finalized.acceptance is not None
+    assert complete_finalized.acceptance.status != AnswerAcceptanceStatus.FAIL
 
 
 @pytest.mark.asyncio
@@ -207,13 +250,20 @@ async def test_outline_materializes_one_required_exact_heading_slot_per_topic():
 
 
 @pytest.mark.asyncio
-async def test_summary_materializes_all_topics_under_one_summary_obligation():
+async def test_summary_materializes_typed_topic_obligations_for_selected_topics():
     source = (
         "# Storage\nKeep lenses dry; never immerse them.\n"
         "# Cleaning\nUse a soft cloth only."
     )
 
     planned = await _retrieve_coverage("Summarize this document.", source)
+
+    assert planned.plan.evidence_slot_plan.coverage_mode == "bounded_summary"
+    assert planned.plan.evidence_slot_plan.discovered_topic_ids == ("Storage", "Cleaning")
+    assert planned.plan.evidence_slot_plan.selected_topic_ids == ("Storage", "Cleaning")
+    assert planned.plan.evidence_slot_plan.required_topic_ids == ("Storage", "Cleaning")
+    assert planned.plan.evidence_slot_plan.omitted_topic_ids == ()
+    assert planned.plan.evidence_slot_plan.omitted_topic_count == 0
 
     slots = planned.plan.evidence_slot_plan.required_slots
     assert len(slots) == 2
@@ -235,6 +285,8 @@ async def test_summary_materializes_all_topics_under_one_summary_obligation():
     assert finalized.parent_chunks
     assert "never immerse" in finalized.answer
     assert "soft cloth only" in finalized.answer
+    assert finalized.acceptance is not None
+    assert finalized.acceptance.status != AnswerAcceptanceStatus.FAIL
 
 
 @pytest.mark.asyncio
@@ -276,6 +328,25 @@ async def test_nonstream_summary_generation_accepts_a_grounded_bounded_selection
         slot.slot_id in user_prompt
         for slot in planned.plan.evidence_slot_plan.required_slots
     )
+
+    finalized = finalize_generated_answer(
+        answer,
+        planned,
+        canonical_draft=trace.get("canonical_answer_draft"),
+    )
+    assert finalized.parent_chunks
+    assert "Keep lenses dry" in finalized.answer
+    assert "soft cloth" in finalized.answer
+    assert finalized.acceptance is not None
+    assert finalized.acceptance.status != AnswerAcceptanceStatus.FAIL
+
+    incomplete_finalized = finalize_generated_answer(
+        "- Keep lenses dry; never immerse them. [1]",
+        planned,
+    )
+    assert not incomplete_finalized.parent_chunks
+    assert incomplete_finalized.acceptance is not None
+    assert incomplete_finalized.acceptance.status == AnswerAcceptanceStatus.FAIL
 
 
 @pytest.mark.asyncio
@@ -325,6 +396,17 @@ async def test_stream_summary_generation_requires_and_returns_every_topic():
         for slot in planned.plan.evidence_slot_plan.required_slots
     )
 
+    finalized = finalize_generated_answer(
+        answer,
+        planned,
+        canonical_draft=trace.get("canonical_answer_draft"),
+    )
+    assert finalized.parent_chunks
+    assert "never immerse" in finalized.answer
+    assert "soft cloth only" in finalized.answer
+    assert finalized.acceptance is not None
+    assert finalized.acceptance.status != AnswerAcceptanceStatus.FAIL
+
 
 @pytest.mark.asyncio
 async def test_stream_summary_generation_accepts_a_grounded_bounded_selection():
@@ -338,6 +420,7 @@ async def test_stream_summary_generation_accepts_a_grounded_bounded_selection():
         llm_model="test-model",
         ollama_base_url="http://localhost:11434",
     )
+    trace = {}
 
     with patch(
         "app.services.llm_generator.get_settings",
@@ -356,11 +439,30 @@ async def test_stream_summary_generation_accepts_a_grounded_bounded_selection():
                 answer_contract=planned.plan.answer_contract,
                 answer_spec=planned.plan.answer_spec,
                 evidence_slot_plan=planned.plan.evidence_slot_plan,
+                structured_acquisition_trace=trace,
             )
         ]
 
     full_output = "".join(tokens)
     assert full_output and "Keep lenses dry" in full_output
+    assert "soft cloth only" in full_output
+
+    finalized = finalize_generated_answer(
+        full_output,
+        planned,
+        canonical_draft=trace.get("canonical_answer_draft"),
+    )
+    assert finalized.parent_chunks
+    assert finalized.acceptance is not None
+    assert finalized.acceptance.status != AnswerAcceptanceStatus.FAIL
+
+    incomplete_stream_finalized = finalize_generated_answer(
+        "- Keep lenses dry; never immerse them. [1]",
+        planned,
+    )
+    assert not incomplete_stream_finalized.parent_chunks
+    assert incomplete_stream_finalized.acceptance is not None
+    assert incomplete_stream_finalized.acceptance.status == AnswerAcceptanceStatus.FAIL
 
 
 @pytest.mark.asyncio
@@ -717,6 +819,7 @@ async def test_full_summary_detects_completeness_intent_and_requires_all_topics(
     planned = await _retrieve_coverage("สรุปเนื้อหาทั้งหมดของเอกสารนี้", source)
 
     assert planned.plan.evidence_slot_plan.coverage_mode == "full_summary"
+    assert planned.plan.evidence_slot_plan.required_topic_ids == ("Storage", "Cleaning")
     slots = planned.plan.evidence_slot_plan.required_slots
     assert len(slots) == 2
     assert all(slot.obligation_kind == "full_summary" for slot in slots)
@@ -742,6 +845,9 @@ async def test_full_summary_fails_to_salient_subset_when_topics_missing_and_neve
     planned = await _retrieve_coverage("สรุปทุกหัวข้อในเอกสารนี้", source)
 
     assert planned.plan.evidence_slot_plan.coverage_mode == "full_summary"
+    assert planned.plan.evidence_slot_plan.discovered_topic_ids == ("Storage", "Cleaning")
+    assert planned.plan.evidence_slot_plan.selected_topic_ids == ("Storage",)
+    assert planned.plan.evidence_slot_plan.required_topic_ids == ("Storage", "Cleaning")
     # Cleaning has no body, so omitted_topic_ids contains Cleaning
     assert "Cleaning" in planned.plan.evidence_slot_plan.omitted_topic_ids
     assert planned.rag_result.decision == "document_coverage_salient_subset"
@@ -766,6 +872,9 @@ async def test_bounded_summary_boundary_note_exposed_when_topics_omitted():
     planned = await _retrieve_coverage("Summarize this document.", source)
 
     assert planned.plan.evidence_slot_plan.coverage_mode == "bounded_summary"
+    assert planned.plan.evidence_slot_plan.discovered_topic_ids == ("Storage", "Cleaning")
+    assert planned.plan.evidence_slot_plan.selected_topic_ids == ("Storage",)
+    assert planned.plan.evidence_slot_plan.required_topic_ids == ("Storage",)
     assert "Cleaning" in planned.plan.evidence_slot_plan.omitted_topic_ids
     assert planned.rag_result.decision == "document_coverage"
 

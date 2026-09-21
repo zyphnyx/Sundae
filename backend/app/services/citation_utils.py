@@ -3415,9 +3415,10 @@ def _structural_draft_matches_ownership(
     draft: CanonicalAnswerDraft,
     decisions: Sequence[Mapping[str, Any]],
 ) -> bool:
-    """Verify a semantic proof carrier against structural source ownership."""
-
-    if draft.provenance_mode != "server_validated_structural_synthesis":
+    if draft.provenance_mode not in {
+        "server_validated_structural_synthesis",
+        "server_validated_document_summary_synthesis",
+    }:
         return False
     owned = {
         _compact_claim_text(str(item.get("claim") or "")): tuple(
@@ -5562,12 +5563,33 @@ def _canonical_draft_claim_authority(
             subject_ownership_proven = bool(
                 subject_key and subject_key in source_key
             )
-            slot_owned = _slot_claim_matches(
-                slot,
-                claim.text,
-                candidate_count=candidate_count,
-                subject_ownership_proven=subject_ownership_proven,
-            ) or _legacy_claim_mentions_slot_request(slot, claim.text)
+            slot_owned = (
+                (
+                    slot.obligation_kind in {"bounded_summary", "full_summary"}
+                    and any(
+                        _canonical_edge_matches_binding(
+                            edge,
+                            binding,
+                            source_index=edge.source_index,
+                            source_texts=source_texts,
+                        )
+                        for edge in edges
+                        for binding in _canonical_authoritative_bindings(
+                            slot_plan,
+                            source_metadata,
+                            source_index=edge.source_index,
+                            slot_id=slot_id,
+                        )
+                    )
+                )
+                or _slot_claim_matches(
+                    slot,
+                    claim.text,
+                    candidate_count=candidate_count,
+                    subject_ownership_proven=subject_ownership_proven,
+                )
+                or _legacy_claim_mentions_slot_request(slot, claim.text)
+            )
             if (
                 not slot_owned
                 and len(slot_plan.required_slots) == 1

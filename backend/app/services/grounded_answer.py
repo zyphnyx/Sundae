@@ -509,7 +509,7 @@ def finalize_generated_answer(
         and finalization.claim_answer is not None
         and finalization.claim_answer.accepted
     ):
-        if coverage_mode == "full_summary":
+        if coverage_mode in {"bounded_summary", "full_summary"}:
             return FinalizedGeneratedAnswer(
                 answer=INSUFFICIENT_EVIDENCE_MESSAGE,
                 parent_chunks=(),

@@ -477,7 +477,7 @@ def _materialize_document_coverage_ownership(
             occurrences[identity] = []
         occurrences[identity].append(section)
 
-    is_full = is_full_document_summary(plan.standalone_query)
+    is_full = is_full_document_summary(plan.standalone_query) or is_full_document_summary(plan.original_query)
     coverage_mode = (
         "full_summary"
         if (is_summary and is_full)
@@ -601,6 +601,11 @@ def _materialize_document_coverage_ownership(
         omitted_topics = tuple(dict.fromkeys((*result.omitted_topic_ids, *omitted_topics)))
     if result.discovered_topic_ids:
         discovered_topics = tuple(dict.fromkeys((*result.discovered_topic_ids, *discovered_topics)))
+    required_topics = (
+        discovered_topics
+        if coverage_mode == "full_summary"
+        else selected_topics
+    )
 
     coverage_slot_plan = EvidenceSlotPlan(
         slots=tuple(slots),
@@ -618,6 +623,7 @@ def _materialize_document_coverage_ownership(
         coverage_mode=coverage_mode,
         discovered_topic_ids=discovered_topics,
         selected_topic_ids=selected_topics,
+        required_topic_ids=required_topics,
         omitted_topic_ids=omitted_topics,
     )
     bound_parents = [
@@ -644,6 +650,7 @@ def _materialize_document_coverage_ownership(
         coverage_mode=coverage_mode,
         discovered_topic_ids=discovered_topics,
         selected_topic_ids=selected_topics,
+        required_topic_ids=required_topics,
         omitted_topic_ids=omitted_topics,
         decision=decision,
     )

@@ -215,6 +215,7 @@ class RerankedResult:
     coverage_mode: str | None = None
     discovered_topic_ids: tuple[str, ...] = ()
     selected_topic_ids: tuple[str, ...] = ()
+    required_topic_ids: tuple[str, ...] = ()
     omitted_topic_ids: tuple[str, ...] = ()
 
     @property
@@ -233,6 +234,7 @@ def _result(
     coverage_mode: str | None = None,
     discovered_topic_ids: tuple[str, ...] = (),
     selected_topic_ids: tuple[str, ...] = (),
+    required_topic_ids: tuple[str, ...] = (),
     omitted_topic_ids: tuple[str, ...] = (),
 ) -> RerankedResult:
     """Build a result whose text and source metadata cannot drift apart."""
@@ -277,6 +279,7 @@ def _result(
         coverage_mode=coverage_mode,
         discovered_topic_ids=discovered_topic_ids,
         selected_topic_ids=selected_topic_ids,
+        required_topic_ids=required_topic_ids,
         omitted_topic_ids=omitted_topic_ids,
     )
 
@@ -7027,6 +7030,11 @@ async def retrieve_and_rerank(
             omitted_topics = tuple(
                 t for t in all_candidates_topics if t not in selected_topics
             )
+            required_topics = (
+                all_candidates_topics
+                if coverage_mode == "full_summary"
+                else selected_topics
+            )
             if (
                 intent_name in _DOCUMENT_COVERAGE_INTENTS
                 and not complete_coverage
@@ -7047,6 +7055,7 @@ async def retrieve_and_rerank(
                         coverage_mode=coverage_mode,
                         discovered_topic_ids=all_candidates_topics,
                         selected_topic_ids=selected_topics,
+                        required_topic_ids=required_topics,
                         omitted_topic_ids=omitted_topics,
                     )
                 elif coverage_mode == "bounded_summary":
@@ -7064,6 +7073,7 @@ async def retrieve_and_rerank(
                         coverage_mode=coverage_mode,
                         discovered_topic_ids=all_candidates_topics,
                         selected_topic_ids=selected_topics,
+                        required_topic_ids=required_topics,
                         omitted_topic_ids=omitted_topics,
                     )
                 else:
@@ -7082,6 +7092,7 @@ async def retrieve_and_rerank(
                         coverage_mode=coverage_mode,
                         discovered_topic_ids=all_candidates_topics,
                         selected_topic_ids=selected_topics,
+                        required_topic_ids=required_topics,
                         omitted_topic_ids=omitted_topics,
                     )
             logger.info(
@@ -7100,6 +7111,7 @@ async def retrieve_and_rerank(
                 coverage_mode=coverage_mode,
                 discovered_topic_ids=all_candidates_topics,
                 selected_topic_ids=selected_topics,
+                required_topic_ids=required_topics,
                 omitted_topic_ids=omitted_topics,
             )
 

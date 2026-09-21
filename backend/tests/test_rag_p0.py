@@ -1010,17 +1010,34 @@ class TestRerankerPath:
             "app.services.rag_pipeline.search_parent_chunks_hybrid",
             new_callable=AsyncMock,
         ) as mock_hybrid:
-            result = await retrieve_and_rerank(
+            # Full summary explicitly demands all topics and downgrades to salient subset on overflow
+            full_result = await retrieve_and_rerank(
+                query_text="Summarize all sections of this document",
+                query_embedding=[],
+                organization_id="org-1",
+                bot_id="bot-1",
+                query_intent="DOCUMENT_SUMMARY",
+            )
+            assert len(full_result.parent_chunks) == 10
+            assert full_result.decision == "document_coverage_salient_subset"
+            assert full_result.coverage_mode == "full_summary"
+            assert full_result.omitted_topic_count == 1
+            assert full_result.required_topic_ids == full_result.discovered_topic_ids
+
+            # Normal summary uses bounded_summary contract: declared scope is the selected topics
+            bounded_result = await retrieve_and_rerank(
                 query_text="Summarize this document",
                 query_embedding=[],
                 organization_id="org-1",
                 bot_id="bot-1",
                 query_intent="DOCUMENT_SUMMARY",
             )
-
-        assert len(result.parent_chunks) == 10
-        assert result.decision == "document_coverage_salient_subset"
-        mock_hybrid.assert_not_awaited()
+            assert len(bounded_result.parent_chunks) == 10
+            assert bounded_result.decision == "document_coverage"
+            assert bounded_result.coverage_mode == "bounded_summary"
+            assert bounded_result.omitted_topic_count == 1
+            assert bounded_result.required_topic_ids == bounded_result.selected_topic_ids
+            mock_hybrid.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_summary_completeness_includes_unnumbered_headings(self):
@@ -1043,16 +1060,32 @@ class TestRerankerPath:
             new_callable=AsyncMock,
             return_value=coverage_candidates,
         ):
-            result = await retrieve_and_rerank(
+            # Full summary requiring complete coverage downgrades when unnumbered headings exceed budget
+            full_result = await retrieve_and_rerank(
+                query_text="Summarize all sections of this document",
+                query_embedding=[],
+                organization_id="org-1",
+                bot_id="bot-1",
+                query_intent="DOCUMENT_SUMMARY",
+            )
+            assert len(full_result.parent_chunks) == 10
+            assert full_result.decision == "document_coverage_salient_subset"
+            assert full_result.coverage_mode == "full_summary"
+            assert len(full_result.discovered_topic_ids) == 11
+
+            # Normal summary bounds to selected unnumbered headings
+            bounded_result = await retrieve_and_rerank(
                 query_text="Summarize this document",
                 query_embedding=[],
                 organization_id="org-1",
                 bot_id="bot-1",
                 query_intent="DOCUMENT_SUMMARY",
             )
-
-        assert len(result.parent_chunks) == 10
-        assert result.decision == "document_coverage_salient_subset"
+            assert len(bounded_result.parent_chunks) == 10
+            assert bounded_result.decision == "document_coverage"
+            assert bounded_result.coverage_mode == "bounded_summary"
+            assert len(bounded_result.discovered_topic_ids) == 11
+            assert bounded_result.omitted_topic_count == 1
 
 
 # ═══════════════════════════════════════════════════════════════════
