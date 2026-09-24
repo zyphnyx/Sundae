@@ -344,7 +344,7 @@ _SYNTHESIS_NEUTRAL_LATIN_RE = re.compile(
 )
 _INTENT_RESPONSE_LIMITS: dict[QueryIntent, tuple[int, int]] = {
     QueryIntent.DOCUMENT_OUTLINE: (12, 220),
-    QueryIntent.DOCUMENT_SUMMARY: (5, 320),
+    QueryIntent.DOCUMENT_SUMMARY: (12, 420),
     QueryIntent.SECTION_LOOKUP: (5, 320),
     QueryIntent.FACT_QA: (6, 600),
     QueryIntent.COMPARISON: (6, 320),

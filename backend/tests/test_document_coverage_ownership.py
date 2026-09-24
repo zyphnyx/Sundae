@@ -886,3 +886,499 @@ async def test_bounded_summary_boundary_note_exposed_when_topics_omitted():
     assert "Keep lenses dry" in finalized.answer
     assert "ข้อจำกัดของข้อมูล" in finalized.answer
     assert "Cleaning" in finalized.answer
+
+
+@pytest.mark.asyncio
+async def test_summary_gracefully_falls_back_when_documents_lack_structural_headings():
+    source = (
+        "Strategic Analysis: Overview and Objectives\n"
+        "Students will evaluate organizational resources and external environments.\n"
+        "Grading policy: Midterm Exam 30%, Final Project 40%, Quizzes 30%."
+    )
+
+    planned = await _retrieve_coverage("สรุปเอกสาร", source)
+
+    assert planned.rag_result.parent_chunks != []
+    assert len(planned.rag_result.parent_chunks) == 1
+    assert planned.rag_result.parent_chunks[0].text == source
+    assert planned.rag_result.decision == "document_coverage"
+
+    finalized = finalize_generated_answer(
+        "รายวิชานี้ครอบคลุม Strategic Analysis โดยมีการประเมินคะแนนจาก Midterm Exam 30%, Final Project 40%, และ Quizzes 30% [1]",
+        planned,
+    )
+    assert finalized.parent_chunks
+    assert finalized.answer != NO_EVIDENCE_MESSAGE
+    assert "หลักฐานที่มีไม่เพียงพอ" not in finalized.answer
+
+
+@pytest.mark.asyncio
+async def test_multi_document_summary_does_not_wipe_chunks_when_one_document_lacks_headings():
+    parent1 = _coverage_parent(
+        "# Course Syllabus\nIT423 System Administration.\nClass meets every Wednesday.",
+        chunk_id="p-1",
+        document_id="doc-syllabus",
+    )
+    parent2 = _coverage_parent(
+        "Week 1: Strategic Analysis and Frameworks.\nPorter's Five Forces and SWOT Analysis.",
+        chunk_id="p-2",
+        document_id="doc-slides",
+    )
+
+    retrieve = AsyncMock(
+        return_value=RerankedResult(
+            parent_chunks=[parent1, parent2],
+            surviving_texts=[parent1.text, parent2.text],
+            decision="document_coverage",
+            retrieval_count=2,
+            evidence_count=2,
+        )
+    )
+    embedder = MagicMock()
+    embedder.embed_query = AsyncMock()
+    planned = await plan_and_retrieve(
+        user_query="สรุปเอกสาร",
+        organization_id="org-1",
+        bot_id="bot-1",
+        retrieve_fn=retrieve,
+        embedding_service_factory=lambda: embedder,
+        rollout_mode=RetrievalRolloutMode.CANDIDATE,
+        rollout_percent=100,
+    )
+
+    assert len(planned.rag_result.parent_chunks) == 2
+    assert {p.document_id for p in planned.rag_result.parent_chunks} == {"doc-syllabus", "doc-slides"}
+    assert planned.rag_result.decision == "document_coverage"
+
+    finalized = finalize_generated_answer(
+        "- Course Syllabus: IT423 System Administration meets every Wednesday. [1]\n"
+        "- Strategic Analysis: Frameworks include Porter's Five Forces and SWOT Analysis. [2]",
+        planned,
+    )
+    assert finalized.parent_chunks
+    assert finalized.answer != NO_EVIDENCE_MESSAGE
+    assert "หลักฐานที่มีไม่เพียงพอ" not in finalized.answer
+
+
+@pytest.mark.asyncio
+async def test_summary_falls_back_to_presentation_sections_when_structural_missing():
+    source = (
+        "• Introduction to System Architecture\nBasic concepts and network topology.\n"
+        "• Course Policies and Expectations\nAttendance is mandatory for all lab sessions."
+    )
+
+    planned = await _retrieve_coverage("Summarize this document.", source)
+
+    assert planned.rag_result.parent_chunks != []
+    assert planned.plan.evidence_slot_plan.selected_topic_ids
+
+
+@pytest.mark.asyncio
+async def test_multi_document_summary_materializes_document_slots_when_all_documents_have_headings():
+    parent1 = _coverage_parent(
+        "# Course Syllabus\nIT423 System Administration.\nClass meets every Wednesday.",
+        chunk_id="p-1",
+        document_id="doc-syllabus",
+    )
+    parent2 = _coverage_parent(
+        "# Strategic Analysis\nPorter's Five Forces and SWOT Analysis.\n# Market Positioning\nCompetitive positioning matrix.",
+        chunk_id="p-2",
+        document_id="doc-slides",
+    )
+
+    retrieve = AsyncMock(
+        return_value=RerankedResult(
+            parent_chunks=[parent1, parent2],
+            surviving_texts=[parent1.text, parent2.text],
+            decision="document_coverage",
+            retrieval_count=2,
+            evidence_count=2,
+        )
+    )
+    embedder = MagicMock()
+    embedder.embed_query = AsyncMock()
+    planned = await plan_and_retrieve(
+        user_query="สรุปเอกสาร",
+        organization_id="org-1",
+        bot_id="bot-1",
+        retrieve_fn=retrieve,
+        embedding_service_factory=lambda: embedder,
+        rollout_mode=RetrievalRolloutMode.CANDIDATE,
+        rollout_percent=100,
+    )
+
+    # Must materialize exactly 2 document-level summary slots, NOT 3+ granular heading topics
+    assert len(planned.plan.evidence_slot_plan.required_slots) == 2
+    assert all(
+        slot.obligation_kind == "bounded_summary"
+        for slot in planned.plan.evidence_slot_plan.required_slots
+    )
+    assert len(planned.rag_result.parent_chunks) == 2
+    assert {p.document_id for p in planned.rag_result.parent_chunks} == {"doc-syllabus", "doc-slides"}
+    assert planned.rag_result.decision == "document_coverage"
+
+    # Conversational summary with 2 key points (one per document) succeeds completeness
+    finalized = finalize_generated_answer(
+        "- Course Syllabus: IT423 System Administration meets every Wednesday. [1]\n"
+        "- Strategic Analysis: Frameworks include Porter's Five Forces and SWOT Analysis. [2]",
+        planned,
+    )
+    assert finalized.parent_chunks
+    assert finalized.answer != NO_EVIDENCE_MESSAGE
+    assert "หลักฐานที่มีไม่เพียงพอ" not in finalized.answer
+
+
+@pytest.mark.asyncio
+async def test_validated_cited_draft_fallback_slot_preserves_authority_when_chunk_has_multiple_slots():
+    from app.services.llm_generator import _build_validated_cited_draft
+    from app.services.evidence_slots import EvidenceSlot, EvidenceSlotPlan, SlotRequirement
+
+    slot1 = EvidenceSlot(
+        slot_id="slot-1",
+        subject=None,
+        property="summary",
+        request_text="สรุปเอกสาร",
+        retrieval_query="query",
+        requirement=SlotRequirement.REQUIRED,
+        ordinal=1,
+        obligation_kind="bounded_summary",
+        render_label="Topic 1",
+    )
+    slot2 = EvidenceSlot(
+        slot_id="slot-2",
+        subject=None,
+        property="summary",
+        request_text="สรุปเอกสาร",
+        retrieval_query="query",
+        requirement=SlotRequirement.REQUIRED,
+        ordinal=2,
+        obligation_kind="bounded_summary",
+        render_label="Topic 2",
+    )
+    slot_plan = EvidenceSlotPlan(
+        slots=(slot1, slot2),
+        operation="summarize",
+        completeness_policy="all_required",
+        max_subqueries=2,
+    )
+
+    parent = _coverage_parent(
+        "Content with multiple topics.",
+        chunk_id="p-multi",
+        document_id="doc-1",
+    )
+    binding1 = SlotEvidenceBinding(
+        slot_id="slot-1",
+        evidence_id="p-multi",
+        source_unit_id="p-multi:span:0:10",
+        parent_id="p-multi",
+        raw_surface="Content with",
+        document_id="doc-1",
+        binding_kind="validated_parent_span",
+    )
+    binding2 = SlotEvidenceBinding(
+        slot_id="slot-2",
+        evidence_id="p-multi",
+        source_unit_id="p-multi:span:11:20",
+        parent_id="p-multi",
+        raw_surface="multiple topics",
+        document_id="doc-1",
+        binding_kind="validated_parent_span",
+    )
+    parent = replace(
+        parent,
+        evidence_slot_ids=("slot-1", "slot-2"),
+        slot_evidence_bindings=(binding1, binding2),
+    )
+
+    draft = _build_validated_cited_draft(
+        "- สรุปข้อมูลสำคัญจากเอกสาร [1]",
+        slot_plan=slot_plan,
+        retrieved_sources=[parent],
+        source_texts=[parent.text],
+        provenance_mode="server_validated_document_summary_synthesis",
+    )
+    assert draft is not None
+    assert len(draft.claims) == 1
+    assert len(draft.claims[0].slot_ids) == 1
+    assert draft.claims[0].slot_ids[0] in {"slot-1", "slot-2"}
+
+
+@pytest.mark.asyncio
+async def test_multi_document_summary_disambiguates_duplicate_document_names():
+    p1 = RetrievedParentChunk(
+        id="c1",
+        document_id="doc-1",
+        document_name="Report.pdf",
+        text="Financial summary: revenue increased by 15% in Q3.",
+        retrieval_source="document_coverage",
+    )
+    p2 = RetrievedParentChunk(
+        id="c2",
+        document_id="doc-2",
+        document_name="Report.pdf",
+        text="Operational risk: supply chain bottlenecks mitigated.",
+        retrieval_source="document_coverage",
+    )
+    retrieve = AsyncMock(
+        return_value=RerankedResult(
+            parent_chunks=[p1, p2],
+            surviving_texts=[p1.text, p2.text],
+            decision="document_coverage",
+            retrieval_count=2,
+            evidence_count=2,
+        )
+    )
+    embedder = MagicMock()
+    embedder.embed_query = AsyncMock()
+    planned = await plan_and_retrieve(
+        user_query="สรุปเอกสาร",
+        organization_id="org-1",
+        bot_id="bot-1",
+        retrieve_fn=retrieve,
+        embedding_service_factory=lambda: embedder,
+        rollout_mode=RetrievalRolloutMode.CANDIDATE,
+        rollout_percent=100,
+    )
+
+    slots = planned.plan.evidence_slot_plan.required_slots
+    assert len(slots) == 2
+    # Ensure render labels are unique and disambiguated
+    assert slots[0].render_label != slots[1].render_label
+    assert len(planned.plan.evidence_slot_plan.selected_topic_ids) == 2
+    assert len(planned.plan.evidence_slot_plan.required_topic_ids) == 2
+
+    # Verify finalization accepts claims citing each document without collision
+    finalized = finalize_generated_answer(
+        "- Financial report: revenue increased by 15% in Q3. [1]\n"
+        "- Operational report: supply chain bottlenecks mitigated. [2]",
+        planned,
+    )
+    assert finalized.parent_chunks
+    assert finalized.answer != NO_EVIDENCE_MESSAGE
+    assert "หลักฐานที่มีไม่เพียงพอ" not in finalized.answer
+
+
+@pytest.mark.asyncio
+async def test_cross_lingual_multi_document_summary_acceptance():
+    from app.services.llm_generator import _build_validated_cited_draft
+
+    p1 = RetrievedParentChunk(
+        id="p-syllabus",
+        document_id="doc-syllabus",
+        document_name="IT423 Syllabus 1_2569.pdf",
+        text="Course Grading: Midterm Exam 30%, Final Project 40%, Quizzes 30%.",
+        retrieval_source="document_coverage",
+    )
+    p2 = RetrievedParentChunk(
+        id="p-slides",
+        document_id="doc-slides",
+        document_name="Week1-Strategic Analysis.pdf",
+        text="การวิเคราะห์เชิงกลยุทธ์: การประเมินสภาพแวดล้อมภายในและภายนอกองค์กรและกรอบการทำงาน",
+        retrieval_source="document_coverage",
+    )
+    retrieve = AsyncMock(
+        return_value=RerankedResult(
+            parent_chunks=[p1, p2],
+            surviving_texts=[p1.text, p2.text],
+            decision="document_coverage",
+            retrieval_count=2,
+            evidence_count=2,
+        )
+    )
+    embedder = MagicMock()
+    embedder.embed_query = AsyncMock()
+    planned = await plan_and_retrieve(
+        user_query="สรุปเอกสาร",
+        organization_id="org-1",
+        bot_id="bot-1",
+        retrieve_fn=retrieve,
+        embedding_service_factory=lambda: embedder,
+        rollout_mode=RetrievalRolloutMode.CANDIDATE,
+        rollout_percent=100,
+    )
+
+    thai_summary = (
+        "- IT423 Syllabus: การวัดผลประกอบด้วยการสอบกลางภาค 30% โครงงานปลายภาค 40% และควิซ 30% [1]\n"
+        "- Strategic Analysis: สรุปกรอบการวิเคราะห์สภาพแวดล้อมทางธุรกิจและกลยุทธ์องค์กร [2]"
+    )
+    draft = _build_validated_cited_draft(
+        thai_summary,
+        planned.rag_result.surviving_texts,
+        slot_plan=planned.plan.evidence_slot_plan,
+        retrieved_sources=planned.rag_result.parent_chunks,
+        provenance_mode="server_validated_document_summary_synthesis",
+    )
+    assert draft is not None
+    assert len(draft.claims) == 2
+
+    finalized = finalize_generated_answer(
+        thai_summary,
+        planned,
+        canonical_draft=draft.to_dict(),
+    )
+    assert finalized.parent_chunks
+    assert finalized.acceptance is not None
+    assert finalized.acceptance.status == AnswerAcceptanceStatus.PASS
+    assert finalized.answer != NO_EVIDENCE_MESSAGE
+    assert "หลักฐานที่มีไม่เพียงพอ" not in finalized.answer
+
+
+@pytest.mark.asyncio
+async def test_validated_cited_draft_rejects_unbacked_slot_when_edge_binding_missing():
+    from app.services.llm_generator import _build_validated_cited_draft
+    from app.services.evidence_slots import EvidenceSlot, EvidenceSlotPlan, SlotRequirement
+
+    s1 = EvidenceSlot(
+        slot_id="slot-1",
+        subject=None,
+        property="summary",
+        request_text="สรุปเอกสาร",
+        retrieval_query="query",
+        requirement=SlotRequirement.REQUIRED,
+        ordinal=1,
+        obligation_kind="bounded_summary",
+        render_label="Topic 1",
+    )
+    slot_plan = EvidenceSlotPlan(
+        slots=(s1,),
+        operation="summarize",
+        completeness_policy="all_required",
+        max_subqueries=1,
+    )
+
+    # Source has slot_evidence_bindings populated, but NONE for slot-1
+    b_other = SlotEvidenceBinding(
+        slot_id="slot-other",
+        evidence_id="p-other",
+        source_unit_id="p-other:span:0:10",
+        parent_id="p-other",
+        raw_surface="Some surface",
+        document_id="doc-1",
+        binding_kind="validated_parent_span",
+    )
+    parent = _coverage_parent(
+        "Content lacking binding for slot-1.",
+        chunk_id="p-unbacked",
+        document_id="doc-1",
+    )
+    parent = replace(
+        parent,
+        evidence_slot_ids=("slot-other",),
+        slot_evidence_bindings=(b_other,),
+    )
+
+    # Claim cites [1], but source has no binding matching slot-1
+    draft = _build_validated_cited_draft(
+        "- สรุปข้อมูล [1]",
+        slot_plan=slot_plan,
+        retrieved_sources=[parent],
+        source_texts=[parent.text],
+        provenance_mode="server_validated_document_summary_synthesis",
+    )
+    # Must fail closed and return None rather than creating an unbacked claim edge
+    assert draft is None
+
+
+@pytest.mark.asyncio
+async def test_multi_document_summary_prevents_cross_document_slot_binding_and_complete_parent_collapse():
+    """Verify that when a chunk from document A mentions document B's title/keywords,
+
+    it does not steal document B's summary slot or prune document B's chunks via complete_parent_ids.
+    """
+    p1 = RetrievedParentChunk(
+        id="p-syllabus-1",
+        document_id="doc-syllabus",
+        document_name="IT423 Syllabus 1_2569.pdf",
+        text="IT423 Syllabus: หัวข้อสัปดาห์ที่ 1 คือ การวิเคราะห์เชิงกลยุทธ์ (Strategic Analysis) และการวัดผล",
+        retrieval_source="document_coverage",
+    )
+    p2 = RetrievedParentChunk(
+        id="p-strategic-1",
+        document_id="doc-strategic",
+        document_name="Week1-Strategic Analysis.pdf",
+        text="การวิเคราะห์เชิงกลยุทธ์: กรอบแนวคิด SWOT และ Porter's Five Forces สำหรับการประเมินสภาพแวดล้อม",
+        retrieval_source="document_coverage",
+    )
+    retrieve = AsyncMock(
+        return_value=RerankedResult(
+            parent_chunks=[p1, p2],
+            surviving_texts=[p1.text, p2.text],
+            decision="document_coverage",
+            retrieval_count=2,
+            evidence_count=2,
+        )
+    )
+    embedder = MagicMock()
+    embedder.embed_query = AsyncMock()
+    planned = await plan_and_retrieve(
+        user_query="สรุปเอกสาร",
+        organization_id="org-1",
+        bot_id="bot-1",
+        retrieve_fn=retrieve,
+        embedding_service_factory=lambda: embedder,
+        rollout_mode=RetrievalRolloutMode.CANDIDATE,
+        rollout_percent=100,
+    )
+
+    # Both documents must survive in parent_chunks without collapsing to 1 chunk
+    assert len(planned.rag_result.parent_chunks) == 2
+    surviving_doc_ids = {p.document_id for p in planned.rag_result.parent_chunks}
+    assert surviving_doc_ids == {"doc-syllabus", "doc-strategic"}
+
+    # Verify slot bindings are strictly document-scoped
+    slots = planned.plan.evidence_slot_plan.required_slots
+    assert len(slots) == 2
+    slot_by_doc = {slot.entity_key: slot.slot_id for slot in slots}
+
+    syllabus_parent = next(p for p in planned.rag_result.parent_chunks if p.document_id == "doc-syllabus")
+    strategic_parent = next(p for p in planned.rag_result.parent_chunks if p.document_id == "doc-strategic")
+
+    syllabus_bindings = {b.slot_id for b in syllabus_parent.slot_evidence_bindings}
+    strategic_bindings = {b.slot_id for b in strategic_parent.slot_evidence_bindings}
+
+    # Syllabus parent must NOT bind to strategic slot despite mentioning "การวิเคราะห์เชิงกลยุทธ์"
+    assert slot_by_doc["doc-syllabus"] in syllabus_bindings
+    assert slot_by_doc["doc-strategic"] not in syllabus_bindings
+
+    # Strategic parent must only bind to strategic slot
+    assert slot_by_doc["doc-strategic"] in strategic_bindings
+    assert slot_by_doc["doc-syllabus"] not in strategic_bindings
+
+
+@pytest.mark.asyncio
+async def test_bind_parent_slots_prevents_cross_document_binding_with_custom_non_uuid_doc_ids():
+    """Verify that _bind_parent_slots isolates document-scoped slots even with arbitrary non-UUID doc IDs."""
+    from app.services.rag_pipeline import _bind_parent_slots
+    from app.services.evidence_slots import EvidenceSlot, SlotRequirement, SourceConstraint
+
+    p1 = RetrievedParentChunk(
+        id="p-1",
+        document_id="doc-syllabus",
+        document_name="Syllabus.pdf",
+        text="Syllabus: Weekly topics include Strategic Analysis, SWOT, and Final Project.",
+        retrieval_source="document_coverage",
+    )
+    slot_strategic = EvidenceSlot(
+        slot_id="slot-summary-strategic",
+        subject=None,
+        property="summary",
+        request_text="สรุปเอกสาร",
+        retrieval_query="Strategic Analysis",
+        requirement=SlotRequirement.REQUIRED,
+        ordinal=1,
+        entity_key="doc-strategic",
+        obligation_kind="bounded_summary",
+        render_label="Strategic Analysis",
+        source_constraints=(
+            SourceConstraint(
+                kind="scope.topic",
+                request_text="สรุปเอกสาร",
+                value="Strategic Analysis",
+            ),
+        ),
+    )
+    # Direct call to _bind_parent_slots without passing known_document_ids
+    bound = _bind_parent_slots(p1, [slot_strategic])
+    # Must NOT bind slot_strategic to p1 because entity_key ('doc-strategic') != p1.document_id ('doc-syllabus')
+    assert not any(b.slot_id == "slot-summary-strategic" for b in bound.slot_evidence_bindings)

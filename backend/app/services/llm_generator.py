@@ -3197,41 +3197,80 @@ def _build_validated_cited_draft(
     for claim_text, source_indices in _rendered_claim_lines(rendered):
         if any(index < 1 or index > len(source_texts) for index in source_indices):
             return None
+        valid_plan_slot_ids = {
+            s.slot_id
+            for s in (slot_plan.slots if slot_plan else ())
+        }
         matching_slot_ids: list[str] = []
         for index in source_indices:
             if retrieved_sources and 1 <= index <= len(retrieved_sources):
                 parent = retrieved_sources[index - 1]
                 claim_key = _compact_relevance_text(claim_text)
                 for binding in parent.slot_evidence_bindings:
-                    if binding.slot_id:
+                    if binding.slot_id and binding.slot_id in valid_plan_slot_ids:
                         surf_key = _compact_relevance_text(binding.effective_surface)
                         if surf_key and (surf_key in claim_key or claim_key in surf_key):
                             matching_slot_ids.append(binding.slot_id)
         if not matching_slot_ids:
-            matching_slot_ids = [
-                slot_id
-                for index in source_indices
-                for slot_id in _owned_slots_for_source(
-                    index,
-                    slot_plan,
-                    retrieved_sources,
+            for index in source_indices:
+                owned = tuple(
+                    sid
+                    for sid in _owned_slots_for_source(
+                        index,
+                        slot_plan,
+                        retrieved_sources,
+                    )
+                    if sid in valid_plan_slot_ids
                 )
-            ]
+                if len(owned) == 1:
+                    matching_slot_ids.append(owned[0])
+                elif len(owned) > 1:
+                    claim_key = _compact_relevance_text(claim_text)
+                    slots_by_id = {
+                        s.slot_id: s
+                        for s in (slot_plan.slots if slot_plan else ())
+                    }
+                    picked = None
+                    for sid in owned:
+                        slot = slots_by_id.get(sid)
+                        if slot and slot.render_label:
+                            label_key = _compact_relevance_text(slot.render_label)
+                            if label_key and (label_key in claim_key or claim_key in label_key):
+                                picked = sid
+                                break
+                    matching_slot_ids.append(picked or owned[0])
         slot_ids = tuple(sorted(dict.fromkeys(matching_slot_ids)))
+        resolved_bindings = [
+            _binding_for_source_slots(
+                index,
+                slot_ids,
+                retrieved_sources,
+            )
+            for index in source_indices
+        ]
         edges = tuple(
             _server_evidence_edge(
                 index,
                 source_texts[index - 1],
                 retrieved_sources,
                 support_reason=provenance_mode,
-                binding=_binding_for_source_slots(
-                    index,
-                    slot_ids,
-                    retrieved_sources,
-                ),
+                binding=binding,
             )
-            for index in source_indices
+            for index, binding in zip(source_indices, resolved_bindings)
         )
+        has_metadata_bindings = any(
+            bool(getattr(source, "slot_evidence_bindings", None))
+            for source in (retrieved_sources or ())
+        )
+        edge_bound_slots = {
+            binding.slot_id
+            for binding in resolved_bindings
+            if binding and binding.slot_id
+        }
+        if has_metadata_bindings:
+            slot_ids = tuple(sid for sid in slot_ids if sid in edge_bound_slots)
+        elif edge_bound_slots:
+            slot_ids = tuple(sid for sid in slot_ids if sid in edge_bound_slots)
         if not edges or not slot_ids:
             return None
         claims.append(

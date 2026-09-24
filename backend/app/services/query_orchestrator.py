@@ -80,6 +80,7 @@ from app.utils.query_intent import (
     QueryLocator,
     classify_query,
     extract_query_locators,
+    is_document_overview_query,
     is_full_document_summary,
 )
 from app.utils.document_structure import (
@@ -394,6 +395,124 @@ def _has_explicit_topic_constraint(plan: EvidenceSlotPlan) -> bool:
     return False
 
 
+def _synthesize_document_level_summary_slots(
+    plan: QueryPlan,
+    result: RerankedResult,
+    document_ids: set[str],
+) -> tuple[QueryPlan, RerankedResult, str | None]:
+    slots: list[EvidenceSlot] = []
+    bindings_by_parent: dict[int, list[SlotEvidenceBinding]] = {}
+    seen_labels: set[str] = set()
+    for ordinal, doc_id in enumerate(sorted(document_ids), start=1):
+        doc_parents = [
+            (pos, parent)
+            for pos, parent in enumerate(result.parent_chunks)
+            if str(parent.document_id).strip() == doc_id
+        ]
+        first_parent = doc_parents[0][1] if doc_parents else None
+        raw_name = str(getattr(first_parent, "document_name", "") or "").strip()
+        clean_name = re.sub(r"\.[a-zA-Z0-9]+$", "", raw_name).strip() if raw_name else doc_id
+        base_label = clean_name or doc_id
+        if base_label in seen_labels:
+            render_label = f"{base_label} ({doc_id})"
+        else:
+            render_label = base_label
+        seen_labels.add(render_label)
+        slot_id = f"slot-summary-{hashlib.sha256(doc_id.encode('utf-8')).hexdigest()[:12]}"
+        slot = EvidenceSlot(
+            slot_id=slot_id,
+            subject=None,
+            property="summary",
+            request_text=plan.original_query,
+            retrieval_query=f"{plan.standalone_query} {render_label}".strip(),
+            requirement=SlotRequirement.REQUIRED,
+            ordinal=ordinal,
+            entity_key=doc_id,
+            source_constraints=(
+                SourceConstraint(
+                    kind="scope.topic",
+                    request_text=plan.original_query,
+                    value=render_label,
+                ),
+            ),
+            expected_cardinality="one",
+            obligation_kind="bounded_summary",
+            render_label=render_label,
+        )
+        slots.append(slot)
+        for pos, parent in doc_parents:
+            parent_text = str(parent.text or "")
+            spans = _exact_summary_spans(parent_text, start=0, end=len(parent_text))
+            if not spans and parent_text.strip():
+                spans = ((parent_text.strip(), 0, len(parent_text)),)
+            elif not spans:
+                spans = ()
+            bindings_by_parent.setdefault(pos, []).extend(
+                SlotEvidenceBinding(
+                    slot_id=slot_id,
+                    evidence_id=parent.id,
+                    source_unit_id=f"{parent.id}:span:{start}:{end}",
+                    parent_id=parent.id,
+                    raw_surface=surface,
+                    document_id=doc_id,
+                    page_start=parent.page_start,
+                    page_end=parent.page_end,
+                    start_offset=start,
+                    end_offset=end,
+                    entity_key=doc_id,
+                    binding_kind="validated_parent_span",
+                    structural_scope_surface=render_label,
+                )
+                for surface, start, end in spans
+            )
+
+    original_constraints = tuple(
+        constraint
+        for constraint in plan.evidence_slot_plan.constraints
+        if not (
+            constraint.kind.casefold() == "scope.topic"
+            and not constraint.excluded
+        )
+    )
+    selected_topics = tuple(dict.fromkeys(slot.render_label for slot in slots))
+    is_full = is_full_document_summary(plan.standalone_query) or is_full_document_summary(plan.original_query)
+    coverage_slot_plan = EvidenceSlotPlan(
+        slots=tuple(slots),
+        operation=plan.evidence_slot_plan.operation,
+        completeness_policy="all_required" if (is_full or len(slots) <= 1) else "explicit_partial_allowed",
+        decomposition_reason="content_grounded_summary",
+        max_subqueries=plan.evidence_slot_plan.max_subqueries,
+        constraints=original_constraints,
+        expected_result_count=len(slots),
+        overflowed=False,
+        coverage_mode="bounded_summary",
+        discovered_topic_ids=selected_topics,
+        selected_topic_ids=selected_topics,
+        required_topic_ids=selected_topics,
+        omitted_topic_ids=(),
+    )
+    bound_parents = [
+        replace(
+            parent,
+            evidence_slot_ids=tuple(
+                binding.slot_id for binding in bindings_by_parent.get(position, ())
+            ),
+            slot_evidence_bindings=tuple(bindings_by_parent.get(position, ())),
+        )
+        for position, parent in enumerate(result.parent_chunks)
+    ]
+    updated_result = replace(
+        result,
+        parent_chunks=bound_parents,
+        coverage_mode="bounded_summary",
+        discovered_topic_ids=selected_topics,
+        selected_topic_ids=selected_topics,
+        required_topic_ids=selected_topics,
+        omitted_topic_ids=(),
+    )
+    return replace(plan, evidence_slot_plan=coverage_slot_plan), updated_result, None
+
+
 def _materialize_document_coverage_ownership(
     plan: QueryPlan,
     result: RerankedResult,
@@ -438,30 +557,102 @@ def _materialize_document_coverage_ownership(
             structural_boundaries_only=is_summary,
         )
     )
+    document_ids = {
+        str(parent.document_id).strip()
+        for parent in result.parent_chunks
+    }
+    documents_with_topics = {section.document_id for section in sections}
+
     if is_summary:
-        presentation_topics = {
-            (section.document_id, section.topic_key)
+        # For multi-document summaries, compile document-level obligations rather than
+        # decomposing into granular topic slots across multiple distinct documents.
+        if len(document_ids) > 1:
+            logger.info(
+                "Multi-document summary coverage detected (documents=%s); "
+                "materializing document-level summary slots for %d chunks.",
+                document_ids,
+                len(result.parent_chunks),
+            )
+            return _synthesize_document_level_summary_slots(plan, result, document_ids)
+
+        presentation_sections = tuple(
+            section
             for position, parent in enumerate(result.parent_chunks)
             for section in _coverage_sections(
                 parent,
                 parent_position=position,
                 structural_boundaries_only=False,
             )
+        )
+        presentation_docs_with_topics = {
+            section.document_id for section in presentation_sections
+        }
+        presentation_topics = {
+            (section.document_id, section.topic_key)
+            for section in presentation_sections
         }
         structural_topics = {
             (section.document_id, section.topic_key) for section in sections
         }
-        if presentation_topics != structural_topics:
+
+        # If structural boundaries alone do not cover all documents, attempt presentation fallback
+        if (not sections or document_ids != documents_with_topics) and (
+            presentation_sections and document_ids == presentation_docs_with_topics
+        ):
+            sections = presentation_sections
+            documents_with_topics = presentation_docs_with_topics
+            logger.info(
+                "Falling back to presentation topic boundaries for document summary."
+            )
+        elif presentation_topics != structural_topics and sections:
             logger.info(
                 "Presentation topics diverged from structural boundaries; "
                 "proceeding with surviving structural boundaries."
             )
-    document_ids = {
-        str(parent.document_id).strip()
-        for parent in result.parent_chunks
-    }
-    documents_with_topics = {section.document_id for section in sections}
-    if not sections or document_ids != documents_with_topics:
+
+        # If topics still do not cover all documents (e.g. lecture slides, unstructured text, or mixed multi-doc),
+        # gracefully synthesize document-level summary slots and bind all retrieved chunks
+        # instead of destructively wiping parent_chunks to [].
+        if not sections or document_ids != documents_with_topics:
+            logger.info(
+                "Document coverage topic boundaries unavailable for all retrieved documents "
+                "(documents=%s, documents_with_topics=%s); materializing content-grounded document slots for %d chunks.",
+                document_ids,
+                documents_with_topics,
+                len(result.parent_chunks),
+            )
+            return _synthesize_document_level_summary_slots(plan, result, document_ids)
+
+        ordered_sections_check: list[_DocumentCoverageSection] = []
+        for section in sections:
+            identity = (section.document_id, section.topic_key)
+            if not any((s.document_id, s.topic_key) == identity for s in ordered_sections_check):
+                ordered_sections_check.append(section)
+
+        is_full = is_full_document_summary(plan.standalone_query) or is_full_document_summary(plan.original_query)
+        has_markdown_headings = any(
+            re.fullmatch(r"#{1,6}\s+\S.*", s.heading_surface)
+            for s in sections
+        )
+
+        # General summary handling:
+        # 1. Multi-document summaries always synthesize document-level obligations.
+        # 2. Documents without explicit full scope or markdown structural boundaries synthesize document-level slots.
+        if (
+            len(document_ids) > 1
+            or (not is_full and not has_markdown_headings)
+        ):
+            logger.info(
+                "Document summary coverage: materializing content-grounded document slots for %d chunks "
+                "(documents=%d, ordered_sections=%d, is_full=%s, has_markdown_headings=%s).",
+                len(result.parent_chunks),
+                len(document_ids),
+                len(ordered_sections_check),
+                is_full,
+                has_markdown_headings,
+            )
+            return _synthesize_document_level_summary_slots(plan, result, document_ids)
+    elif not sections or document_ids != documents_with_topics:
         return (
             plan,
             replace(result, parent_chunks=[], surviving_texts=[]),
@@ -1328,6 +1519,28 @@ async def build_semantic_query_plan(
         decision = replace(
             decision,
             intent="fact_qa",
+            clarification_reason=None,
+        )
+    elif (
+        decision.intent == "document_overview"
+        and decision.operation == "extract"
+        and decision.answer_shape == "scalar"
+    ):
+        decision = replace(
+            decision,
+            intent="fact_qa",
+        )
+    elif (
+        is_document_overview_query(user_query)
+        and decision.intent in {"fact_qa", "clarify"}
+        and not extract_query_locators(user_query)
+    ):
+        decision = replace(
+            decision,
+            intent="document_overview",
+            operation="summarize",
+            answer_shape="bullet_list",
+            evidence_domains=("document_content",),
             clarification_reason=None,
         )
     classification = _semantic_classification(decision)

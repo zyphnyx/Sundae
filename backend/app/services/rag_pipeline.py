@@ -50,6 +50,7 @@ from app.utils.document_structure import (
 from app.utils.query_intent import (
     ComparisonPlan,
     ComparisonPlanStatus,
+    QueryIntent,
     extract_named_document_subject,
     extract_query_locators,
     is_document_overview_query,
@@ -4026,17 +4027,50 @@ def _inline_collection_slot_bindings(parent: RetrievedParentChunk, slot: Any) ->
 
 
 
+def _is_document_scoped_slot(
+    slot: Any,
+    known_document_ids: set[str] | None = None,
+) -> bool:
+    """Return True when a slot targets an entire document rather than an internal topic."""
+    slot_id = str(getattr(slot, "slot_id", "") or "")
+    if slot_id.startswith("slot-summary-"):
+        return True
+    slot_entity_key = str(getattr(slot, "entity_key", "") or "").strip()
+    if not slot_entity_key:
+        return False
+    if (
+        getattr(slot, "property", None) == "summary"
+        or getattr(slot, "obligation_kind", None) in {"bounded_summary", "summary_collection"}
+    ):
+        if known_document_ids is not None and slot_entity_key in known_document_ids:
+            return True
+        if re.match(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", slot_entity_key, re.IGNORECASE):
+            return True
+        if re.match(r"^[0-9a-f]{12,64}$", slot_entity_key, re.IGNORECASE):
+            return True
+        if re.match(r"^doc[-_][0-9a-zA-Z_-]+$", slot_entity_key, re.IGNORECASE):
+            return True
+    return False
+
+
 def _slot_binding_for_parent(
     parent: RetrievedParentChunk,
     slot: Any,
     *,
     allow_parent_compatibility: bool = False,
+    known_document_ids: set[str] | None = None,
 ) -> tuple[SlotEvidenceBinding, ...]:
     """Attach one slot to one matched child/source unit.
 
     This helper only uses acquisition output already present on the parent; it
     never creates a provenance identifier from model text or expected facts.
     """
+
+    if _is_document_scoped_slot(slot, known_document_ids=known_document_ids):
+        parent_doc_id = str(getattr(parent, "document_id", "") or "").strip()
+        slot_entity_key = str(getattr(slot, "entity_key", "") or "").strip()
+        if parent_doc_id != slot_entity_key:
+            return ()
 
     if application_collection_category(slot) is not None:
         # Application collections require a cross-parent completeness proof
@@ -4807,9 +4841,31 @@ def _bind_parent_slots(
     slots: Sequence[Any],
     *,
     allow_parent_compatibility: bool = False,
+    known_document_ids: set[str] | None = None,
 ) -> RetrievedParentChunk:
+    effective_known_doc_ids: set[str] = (
+        set(known_document_ids) if known_document_ids is not None else set()
+    )
+    parent_doc_id = str(getattr(parent, "document_id", "") or "").strip()
+    if parent_doc_id:
+        effective_known_doc_ids.add(parent_doc_id)
+    for s in slots:
+        slot_id = str(getattr(s, "slot_id", "") or "")
+        if slot_id.startswith("slot-summary-") and getattr(s, "entity_key", None):
+            effective_known_doc_ids.add(str(s.entity_key).strip())
+
     bindings = list(parent.slot_evidence_bindings)
     for slot in slots:
+        if _is_document_scoped_slot(slot, known_document_ids=effective_known_doc_ids):
+            slot_entity_key = str(getattr(slot, "entity_key", "") or "").strip()
+            if parent_doc_id != slot_entity_key:
+                slot_id = getattr(slot, "slot_id", None)
+                bindings = [
+                    binding
+                    for binding in bindings
+                    if binding.slot_id != slot_id
+                ]
+                continue
         structural_bindings = _structural_slice_slot_bindings(parent, slot)
         if structural_bindings:
             # A later navigation pass can expand a previously bound semantic
@@ -4838,6 +4894,7 @@ def _bind_parent_slots(
             parent,
             slot,
             allow_parent_compatibility=allow_parent_compatibility,
+            known_document_ids=effective_known_doc_ids,
         )
         bindings.extend(new_bindings)
     return replace(
@@ -5196,6 +5253,11 @@ def annotate_result_with_slot_plan(
         for slot in plan.required_slots
         if application_collection_category(slot) is not None
     }
+    known_doc_ids = {
+        str(getattr(parent, "document_id", "") or "").strip()
+        for parent in candidate_parents
+        if getattr(parent, "document_id", None)
+    }
     if result.slot_acquisition_trace is None:
         for parent in candidate_parents:
             # Legacy parent evidence_slot_ids are diagnostic only. Every
@@ -5204,6 +5266,7 @@ def annotate_result_with_slot_plan(
                 parent,
                 plan.required_slots,
                 allow_parent_compatibility=False,
+                known_document_ids=known_doc_ids,
             )
             preserves_application_proof = bool(
                 application_slot_ids.intersection(bound_parent.evidence_slot_ids)
@@ -5245,29 +5308,47 @@ def annotate_result_with_slot_plan(
     # documents.  This is especially important for record lookups with a
     # non-unique filter (for example two unrelated registers both containing
     # ``Pending``): fields must remain paired to one validated row/record.
-    required_slot_ids = {
-        slot.slot_id
-        for slot in plan.required_slots
-        if getattr(slot, "slot_id", None)
-    }
-    complete_parent_ids = {
-        parent.id
-        for parent in parent_chunks
-        if required_slot_ids
-        and required_slot_ids.issubset(
-            {
-                binding.slot_id
-                for binding in _authoritative_parent_bindings(parent)
-            }
+    # In document summary / document coverage, complete_parent_ids single-record
+    # pruning must never discard other documents' chunks.
+    is_document_coverage_or_summary = bool(
+        result.decision in {"document_coverage", "document_coverage_salient_subset"}
+        or getattr(plan, "coverage_mode", None) in {"bounded_summary", "full_summary"}
+        or getattr(result, "coverage_mode", None) in {"bounded_summary", "full_summary"}
+        or getattr(plan, "effective_intent", None) in {
+            QueryIntent.DOCUMENT_SUMMARY,
+            QueryIntent.DOCUMENT_SUMMARY.value,
+            "DOCUMENT_SUMMARY",
+        }
+        or any(getattr(s, "property", None) == "summary" for s in plan.required_slots)
+        or any(
+            getattr(s, "obligation_kind", None) in {"bounded_summary", "summary_collection"}
+            for s in plan.required_slots
         )
-    }
-    if complete_parent_ids:
-        parent_chunks = [
-            parent
+    )
+    if not is_document_coverage_or_summary:
+        required_slot_ids = {
+            slot.slot_id
+            for slot in plan.required_slots
+            if getattr(slot, "slot_id", None)
+        }
+        complete_parent_ids = {
+            parent.id
             for parent in parent_chunks
-            if parent.id in complete_parent_ids
-            or application_slot_ids.intersection(parent.evidence_slot_ids)
-        ]
+            if required_slot_ids
+            and required_slot_ids.issubset(
+                {
+                    binding.slot_id
+                    for binding in _authoritative_parent_bindings(parent)
+                }
+            )
+        }
+        if complete_parent_ids:
+            parent_chunks = [
+                parent
+                for parent in parent_chunks
+                if parent.id in complete_parent_ids
+                or application_slot_ids.intersection(parent.evidence_slot_ids)
+            ]
 
     states: list[SlotEvidenceState] = []
     for slot in plan.required_slots:
@@ -6220,8 +6301,17 @@ async def _retrieve_comparison_evidence(
                 if slot_id in slot_by_id
             )
             grounded_pool: list[RetrievedParentChunk] = []
+            temporal_known_doc_ids = {
+                str(getattr(p, "document_id", "") or "").strip()
+                for p in temporal_candidates
+                if getattr(p, "document_id", None)
+            }
             for parent in temporal_candidates:
-                bound_parent = _bind_parent_slots(parent, acquire_slots)
+                bound_parent = _bind_parent_slots(
+                    parent,
+                    acquire_slots,
+                    known_document_ids=temporal_known_doc_ids,
+                )
                 bound_slot_ids = {
                     binding.slot_id
                     for binding in _authoritative_parent_bindings(bound_parent)
@@ -6303,10 +6393,16 @@ async def _retrieve_comparison_evidence(
             evidence_slot_plan.required_slots,
         )
         shared_bound: list[RetrievedParentChunk] = []
+        shared_known_doc_ids = {
+            str(getattr(p, "document_id", "") or "").strip()
+            for p in shared_candidates
+            if getattr(p, "document_id", None)
+        }
         for parent in shared_candidates:
             bound_parent = _bind_parent_slots(
                 parent,
                 evidence_slot_plan.required_slots,
+                known_document_ids=shared_known_doc_ids,
             )
             authoritative_bindings = _authoritative_parent_bindings(bound_parent)
             if authoritative_bindings:
@@ -6558,8 +6654,17 @@ async def _retrieve_planned_slot_evidence(
             gated_parents_by_slot.setdefault(slot.slot_id, []).extend(
                 result.parent_chunks
             )
+        pool_known_doc_ids = {
+            str(getattr(p, "document_id", "") or "").strip()
+            for p in result.parent_chunks
+            if getattr(p, "document_id", None)
+        }
         for parent in result.parent_chunks:
-            bound_parent = _bind_parent_slots(parent, query_slots)
+            bound_parent = _bind_parent_slots(
+                parent,
+                query_slots,
+                known_document_ids=pool_known_doc_ids,
+            )
             bound_for_query = tuple(
                 binding
                 for binding in _authoritative_parent_bindings(bound_parent)
@@ -6612,10 +6717,16 @@ async def _retrieve_planned_slot_evidence(
         evidence_slot_plan.required_slots,
     )
     shared_bound: list[RetrievedParentChunk] = []
+    shared_known_doc_ids = {
+        str(getattr(p, "document_id", "") or "").strip()
+        for p in shared_candidates
+        if getattr(p, "document_id", None)
+    }
     for parent in shared_candidates:
         bound_parent = _bind_parent_slots(
             parent,
             evidence_slot_plan.required_slots,
+            known_document_ids=shared_known_doc_ids,
         )
         authoritative_bindings = _authoritative_parent_bindings(bound_parent)
         if authoritative_bindings:
