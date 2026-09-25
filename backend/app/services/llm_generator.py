@@ -4516,6 +4516,7 @@ async def generate_response(
                 else temperature
             ),
             "num_predict": output_budget,
+            "num_ctx": int(getattr(settings, "ollama_num_ctx", 8192)),
         },
         "keep_alive": "4h",
     }
@@ -5141,6 +5142,7 @@ async def generate_response_stream(
                 else temperature
             ),
             "num_predict": output_budget,
+            "num_ctx": int(getattr(settings, "ollama_num_ctx", 8192)),
         },
         "keep_alive": "4h",
     }

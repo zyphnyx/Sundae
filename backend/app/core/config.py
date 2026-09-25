@@ -76,6 +76,10 @@ class Settings(BaseSettings):
         default="qwen3.5:9b",
         description="Ollama model tag for generation",
     )
+    ollama_num_ctx: int = Field(
+        default=8192,
+        description="Context window size in tokens for Ollama models.",
+    )
 
     # ── Embedding ────────────────────────────────────────────────
     embedding_model: str = Field(

@@ -230,8 +230,13 @@ AS $$
         SELECT
             merged.*,
             (
-                0.65 * merged.vector_similarity
-                + 0.35 * merged.lexical_score
+                CASE
+                    WHEN merged.vector_similarity > 0 AND merged.lexical_score > 0
+                        THEN (0.65 * merged.vector_similarity + 0.35 * merged.lexical_score)
+                    WHEN merged.vector_similarity > 0
+                        THEN merged.vector_similarity
+                    ELSE merged.lexical_score
+                END
             )::FLOAT AS hybrid_score,
             CASE
                 WHEN merged.vector_similarity > 0

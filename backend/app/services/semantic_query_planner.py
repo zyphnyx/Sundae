@@ -388,7 +388,11 @@ async def plan_semantic_query(
         # meaningful bound for the user-facing request.
         "think": False,
         "format": "json",
-        "options": {"temperature": 0, "num_predict": 480},
+        "options": {
+            "temperature": 0,
+            "num_predict": 480,
+            "num_ctx": int(getattr(settings, "ollama_num_ctx", 8192)),
+        },
         "keep_alive": "4h",
     }
     try:
