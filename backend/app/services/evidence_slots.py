@@ -1224,6 +1224,8 @@ _PROPERTY_ALIASES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("identifier", ("identifier", "record id", "item id", "รหัส", "เลขประจำตัว")),
     ("code", ("code", "รหัส")),
     ("approval", ("approval", "approved", "อนุมัติ", "ผู้อนุมัติ")),
+    ("proposer", ("proposer", "proposed by", "ผู้เสนอเรื่อง", "ผู้เสนอ")),
+    ("signatory", ("signatory", "signed by", "ผู้ลงนาม", "ลงนาม")),
     ("owner", ("delivery owner", "owner", "ผู้รับผิดชอบ", "เจ้าของ")),
     ("exception", ("exception", "ข้อยกเว้น", "ยกเว้น")),
     ("channel", ("channel", "channels", "ช่องทาง")),
@@ -1239,6 +1241,7 @@ _NUMERIC_PROPERTIES = frozenset(
     {
         "quota",
         "budget",
+        "total_budget",
         "price",
         "duration",
         "delivery_window",
@@ -1316,6 +1319,10 @@ _TEMPORAL_VALUE_SURFACE_RE = re.compile(
     r"(?:minutes?|hours?|days?|weeks?|months?|years?)\b|"
     r"ภายใน\s*\d+(?:[.,]\d+)?\s*(?:นาที|ชั่วโมง|วัน|สัปดาห์|เดือน|ปี)",
     re.IGNORECASE,
+)
+_THAI_SPELLED_DURATION_RE = re.compile(
+    r"(?:(?:ศูนย์|หนึ่ง|สอง|สาม|สี่|ห้า|หก|เจ็ด|แปด|เก้า|สิบ|ร้อย|พัน|หมื่น|แสน|ล้าน)\s*){1,12}"
+    r"(?:นาที|ชั่วโมง|วัน|สัปดาห์|เดือน|ปี)"
 )
 
 
@@ -1467,14 +1474,12 @@ def source_surface_matches_value_types(
     """Return whether a source unit has the requested answer-bearing shape."""
 
     property_name = str(getattr(slot, "property", "") or "").casefold()
+    # A coordinated retrieval query covers every slot. Inferring this slot's
+    # value shape from it would, for example, require a project-budget value
+    # to also contain the duration requested by a sibling slot.
+    request_text = str(getattr(slot, "request_text", "") or "").strip()
     types = _requested_value_types(
-        " ".join(
-            str(value or "")
-            for value in (
-                getattr(slot, "request_text", ""),
-                getattr(slot, "retrieval_query", ""),
-            )
-        ),
+        request_text or str(getattr(slot, "retrieval_query", "") or ""),
         property_name,
     )
     declared_types = tuple(
@@ -1492,6 +1497,7 @@ def source_surface_matches_value_types(
         re.search(r"(?<![A-Za-z])[-+]?\d+(?:[.,]\d+)*(?![A-Za-z])", surface)
         or re.search(r"\b(?:one|two|three|four|five|six|seven|eight|nine|ten)\b", surface, re.IGNORECASE)
         or re.search(r"[๐๑๒๓๔๕๖๗๘๙]", surface)
+        or _THAI_SPELLED_DURATION_RE.search(surface)
     )
     has_quantity_unit = bool(_QUANTITY_UNIT_RE.search(surface))
     for value_type in types:
@@ -1509,6 +1515,7 @@ def source_surface_matches_value_types(
                 )
             )
             or (has_number and bool(re.search(r"duration|period|window|ระยะเวลา|กรอบเวลา", context, re.IGNORECASE)))
+            or bool(_THAI_SPELLED_DURATION_RE.search(surface))
         ):
             return False
         if value_type == "time" and not (
@@ -5135,12 +5142,15 @@ def build_semantic_evidence_slot_plan(
     subject = (
         answer_spec.scope.get("entity")
         or answer_spec.scope.get("subject")
-        or answer_spec.scope.get("topic")
     )
     slots = tuple(
         _new_slot(
             subject=subject,
-            property_name=field.key,
+            property_name=(
+                field.key
+                if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", field.key)
+                else _canonicalize_requested_property(field.key, field.description)
+            ),
             request_text=field.description or request_text,
             retrieval_query=retrieval_query,
             ordinal=index,

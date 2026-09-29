@@ -11,8 +11,10 @@ from app.services.citation_utils import (
     build_server_validated_canonical_draft,
     canonical_candidate_fingerprint,
     finalize_grounded_answer_detailed,
+    project_source_owned_reason,
+    repair_cited_enumeration_modality,
 )
-from app.services.evidence_slots import SlotEvidenceBinding
+from app.services.evidence_slots import EvidenceSlot, EvidenceSlotPlan, SlotEvidenceBinding, SlotRequirement
 from app.services.grounded_answer import (
     INSUFFICIENT_EVIDENCE_MESSAGE,
     finalize_generated_answer,
@@ -91,6 +93,52 @@ def _proof_attempt(candidate: str, status: str) -> dict[str, str]:
         "candidate_fingerprint": canonical_candidate_fingerprint(candidate),
         "status": status,
     }
+
+
+def test_legal_enumeration_repair_requires_matching_cited_article() -> None:
+    source = (
+        "ข้อ ๑๑ มาตรการทางปกครองภายในอาจประกอบด้วย\n"
+        "- การตักเตือนเป็นลายลักษณ์อักษร"
+    )
+    answer = "มาตรการทางปกครองภายในตามข้อ ๑๑ ประกอบด้วยการตักเตือน [1]"
+    assert repair_cited_enumeration_modality(answer, [source]) == (
+        "มาตรการทางปกครองภายในตามข้อ ๑๑ อาจประกอบด้วยการตักเตือน [1]"
+    )
+    assert repair_cited_enumeration_modality(answer, [source.replace("๑๑", "๑๒")]) is None
+    assert repair_cited_enumeration_modality(answer.replace("[1]", "[2]"), [source]) is None
+
+
+def test_reason_projection_requires_adjacent_source_cause_and_passes_final_proof() -> None:
+    request = (
+        "เหตุผลที่ระบบ LLM ในบริบทของภาครัฐต้องให้ความสำคัญกับ"
+        "ความถูกต้องและการตรวจสอบย้อนกลับได้เป็นพิเศษ"
+    )
+    plan = EvidenceSlotPlan(slots=(EvidenceSlot(
+        slot_id="reason-slot",
+        subject="LLM",
+        property="เหตุผล",
+        request_text=request,
+        retrieval_query=request,
+        requirement=SlotRequirement.REQUIRED,
+        ordinal=0,
+    ),))
+    source = (
+        "ปัญหานี้สำคัญในภาครัฐเนื่องจาก คำตอบที่คลาดเคลื่อนอาจกระทบสิทธิ"
+        "ของประชาชนและการตัดสินใจของเจ้าหน้าที่ระบบ ที่ใช้LLMในบริบทนี้"
+        "จึงต้องให้ความสำคัญกับความถูกต้องการตรวจ สอบย้อนกลับได้"
+    )
+    projected = project_source_owned_reason((source,), plan)
+    assert projected is not None
+    assert "คำตอบที่คลาดเคลื่อน" in projected
+    finalized = finalize_grounded_answer_detailed(
+        projected, [source], query_text=request, evidence_slot_plan=plan,
+    )
+    assert finalized.answer is not None
+    assert finalized.claim_answer is not None
+    assert finalized.claim_answer.accepted
+    assert project_source_owned_reason(
+        (source.replace("เนื่องจาก", ""),), plan,
+    ) is None
 
 
 def test_rejected_candidate_and_literal_replacement_each_materialize_once(

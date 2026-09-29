@@ -29,6 +29,90 @@ def _spec(query: str):
     return build_answer_spec(query, classification)
 
 
+def test_author_count_is_derived_only_from_the_cited_complete_byline() -> None:
+    title = "การประยุกต์ใช้โมเดลภาษาขนาดใหญ่ในระบบบริการภาครัฐ"
+    printed_title = title.replace("ใหญ่ใน", "ใหญ่(LLM)ใน")
+    byline = "กิตติพงศ์ ศรีนวัตกรรม1,พิมพ์ชนก วัฒนดิจิทัล1และ ธนกฤต อนันต์ระบบ2"
+    source = f"{printed_title}\n{byline}"
+    spec = AnswerSpecification(
+        answer_shape=AnswerShape.RECORD,
+        operation="extract",
+        cardinality="one",
+        requested_fields=(
+            RequestedField("จำนวนผู้เขียน", "จำนวนผู้เขียน", True),
+            RequestedField("ชื่อผู้เขียน", "ชื่อผู้เขียน", True),
+        ),
+        scope={"subject": f"บทความวิชาการเรื่อง{title}"},
+    )
+    record = {
+        "fields": {
+            "จำนวนผู้เขียน": "3",
+            "ชื่อผู้เขียน": "กิตติพงศ์ ศรีนวัตกรรม, พิมพ์ชนก วัฒนดิจิทัล, ธนกฤต อนันต์ระบบ",
+        },
+        "evidence": {
+            field: {"source": 1, "quote": byline}
+            for field in ("จำนวนผู้เขียน", "ชื่อผู้เขียน")
+        },
+        "semantic_evidence": {
+            "scope.subject": {"source": 1, "quote": printed_title}
+        },
+    }
+    accepted = parse_and_validate_records(
+        json.dumps({"records": [record]}, ensure_ascii=False), spec, [source]
+    )
+    assert accepted.status == "complete"
+    assert "จำนวนผู้เขียน: 3 คน" in render_structured_records(accepted, spec)
+
+    wrong_count = json.loads(json.dumps(record, ensure_ascii=False))
+    wrong_count["fields"]["จำนวนผู้เขียน"] = "4"
+    rejected = parse_and_validate_records(
+        json.dumps({"records": [wrong_count]}, ensure_ascii=False), spec, [source]
+    )
+    assert "ungrounded_field:จำนวนผู้เขียน" in rejected.errors
+
+    wrong_title = source.replace(printed_title, "บทความอื่น")
+    rejected_scope = parse_and_validate_records(
+        json.dumps({"records": [record]}, ensure_ascii=False), spec, [wrong_title]
+    )
+    assert rejected_scope.status != "complete"
+
+
+def test_announcement_date_and_signer_share_only_adjacent_legal_block():
+    issuer = "สถาบันส่งเสริมเทคโนโลยีปัญญาประดิษฐ์แห่งชาติ"
+    date = "ประกาศ ณ วันที่ ๑ ตุลาคม พ.ศ.๒๕68"
+    signature = f"(ศาสตราจารย์ดร.ตัวอย่าง ปัญญาประดิษฐ์) ประธานกรรมการ {issuer}"
+    source = f"บทเฉพาะกาล\n{date}\n\nบทเฉพาะกาล\n{signature}"
+    spec = AnswerSpecification(
+        answer_shape=AnswerShape.RECORD,
+        requested_fields=(
+            RequestedField(key="ผู้ลงนาม", description="ผู้ลงนามประกาศ"),
+            RequestedField(key="วันที่ประกาศ", description="วันที่ประกาศข้อบังคับ"),
+        ),
+        scope={"subject": issuer},
+        unsupported_qualifier_policy="refusal",
+    )
+    payload = json.dumps({
+        "records": [{
+            "fields": {
+                "ผู้ลงนาม": "ศาสตราจารย์ดร.ตัวอย่าง ปัญญาประดิษฐ์",
+                "วันที่ประกาศ": "๑ ตุลาคม พ.ศ.๒๕68",
+            },
+            "evidence": {
+                "ผู้ลงนาม": {"source": 1, "quote": signature},
+                "วันที่ประกาศ": {"source": 1, "quote": date},
+            },
+            "semantic_evidence": {
+                "scope.subject": {"source": 1, "quote": issuer},
+            },
+        }],
+        "unpaired_values": [],
+    }, ensure_ascii=False)
+    assert parse_and_validate_records(payload, spec, [source]).status == "complete"
+    interrupted = source.replace("\n\nบทเฉพาะกาล\n", "\nข้อ ๑๖ เริ่มเรื่องใหม่\n")
+    invalid = parse_and_validate_records(payload, spec, [interrupted])
+    assert "cross_column_or_row_pairing" in invalid.errors
+
+
 @pytest.mark.parametrize(
     "query",
     [

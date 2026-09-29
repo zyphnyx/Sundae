@@ -19,9 +19,10 @@ from app.services.llm_generator import (
     generate_response_stream,
 )
 from app.services.query_orchestrator import plan_and_retrieve
-from app.services.rag_pipeline import RerankedResult
+from app.services.rag_pipeline import RerankedResult, retrieve_and_rerank
 from app.services.retrieval_rollout import RetrievalRolloutMode
 from app.services.vector_search import RetrievedParentChunk
+from app.utils.query_intent import QueryIntent
 
 
 def _coverage_parent(
@@ -568,6 +569,67 @@ async def test_real_coverage_selector_proof_is_materialized_after_fetch(monkeypa
         slot.render_label for slot in planned.plan.evidence_slot_plan.required_slots
     ] == ["Storage", "Cleaning"]
     assert planned.rag_result.slot_acquisition_trace.all_required_acquired is True
+
+
+@pytest.mark.asyncio
+async def test_named_document_summary_excludes_other_files_before_topic_discovery(monkeypatch):
+    slide = _coverage_parent(
+        "# AI Strategy\nBuild a secure enterprise knowledge platform.",
+        chunk_id="slide-parent",
+        document_id="slide-document",
+    )
+    unrelated = _coverage_parent(
+        "# Merger Meeting\nApprove the telecom company merger.",
+        chunk_id="other-parent",
+        document_id="other-document",
+    )
+    fetch = AsyncMock(return_value=[slide, unrelated])
+    monkeypatch.setattr(
+        "app.services.rag_pipeline.fetch_document_overview_chunks", fetch
+    )
+
+    result = await retrieve_and_rerank(
+        query_text="Summarize the slide deck.",
+        query_embedding=[],
+        organization_id="org-1",
+        bot_id="bot-1",
+        query_intent=QueryIntent.DOCUMENT_SUMMARY,
+        document_scope_ids=("slide-document",),
+    )
+
+    assert [parent.id for parent in result.parent_chunks] == ["slide-parent"]
+    assert all("Merger Meeting" not in topic for topic in result.discovered_topic_ids)
+    assert all("Merger Meeting" not in topic for topic in result.omitted_topic_ids)
+
+
+@pytest.mark.asyncio
+async def test_summary_subject_scopes_content_named_document_before_topic_discovery(monkeypatch):
+    legal = _coverage_parent(
+        "ข้อบังคับสถาบันปัญญาประดิษฐ์แห่งชาติ\n# มาตรการเยียวยา\nให้ทบทวนผลกระทบ",
+        chunk_id="legal-parent",
+        document_id="legal-document",
+    )
+    unrelated = _coverage_parent(
+        "# Merger Meeting\nApprove a telecom merger.",
+        chunk_id="other-parent",
+        document_id="other-document",
+    )
+    monkeypatch.setattr(
+        "app.services.rag_pipeline.fetch_document_overview_chunks",
+        AsyncMock(return_value=[legal, unrelated]),
+    )
+
+    result = await retrieve_and_rerank(
+        query_text="สรุปภาพรวมของเอกสารข้อบังคับสถาบันปัญญาประดิษฐ์แห่งชาติ",
+        query_embedding=[],
+        organization_id="org-1",
+        bot_id="bot-1",
+        query_intent=QueryIntent.DOCUMENT_SUMMARY,
+        named_document_subject="ข้อบังคับสถาบันปัญญาประดิษฐ์แห่งชาติ",
+    )
+
+    assert [parent.document_id for parent in result.parent_chunks] == ["legal-document"]
+    assert all("Merger Meeting" not in topic for topic in result.omitted_topic_ids)
 
 
 @pytest.mark.asyncio

@@ -133,7 +133,9 @@ def _merge_parent_metadata(
     if "semantic" in provenance and any(
         item.startswith("structural_") for item in provenance
     ):
-        provenance = _ordered_unique(list(provenance) + ["both"])
+        provenance = _ordered_unique(
+            [item for item in provenance if item != "semantic"] + ["both"]
+        )
     group_ids = _ordered_unique(
         list(existing.structural_group_ids) + list(incoming.structural_group_ids)
     )
@@ -898,12 +900,18 @@ def merge_structural_evidence(
     """Merge required groups before optional semantic evidence by run identity."""
 
     if navigation.status is not StructuralNavigationStatus.SUFFICIENT:
-        return RerankedResult(
-            parent_chunks=[],
-            surviving_texts=[],
-            decision=f"locator_{navigation.status.value}",
-            retrieval_count=semantic.retrieval_count,
-            evidence_count=0,
+        budgeted = apply_context_budget(
+            semantic,
+            context_budget_chars=context_budget_chars,
+        )
+        return replace(
+            budgeted,
+            decision=(
+                budgeted.decision
+                if budgeted.parent_chunks
+                else f"locator_{navigation.status.value}"
+            ),
+            evidence_count=len(budgeted.parent_chunks),
             structural_navigation_status=navigation.status.value,
             structural_reason_code=navigation.reason_code.value,
             structural_generation_strategy=navigation.generation_strategy,
@@ -915,7 +923,8 @@ def merge_structural_evidence(
             context_budget_status=(
                 "structural_too_broad"
                 if navigation.status is StructuralNavigationStatus.CONTEXT_TOO_BROAD
-                else "not_assembled"
+                and not budgeted.parent_chunks
+                else budgeted.context_budget_status
             ),
             context_budget_chars=max(0, int(context_budget_chars)),
         )

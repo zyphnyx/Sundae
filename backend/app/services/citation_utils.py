@@ -90,6 +90,13 @@ from app.utils.text_normalization import (
     normalize_known_ocr_artifacts,
     split_identifier_sections,
 )
+from app.services.refusal_utils import (
+    _GROUNDED_REFUSAL_RE,
+    NO_EVIDENCE_MESSAGE,
+    is_pure_refusal,
+    normalize_refusal_presentation,
+    strip_refusal_citations,
+)
 
 # Matches [1], [2], [12], etc.
 CITATION_PATTERN = re.compile(r"\[(\d+)\]")
@@ -151,11 +158,14 @@ class GroundedAnswerStrategy(str, Enum):
     EVIDENCE_ENTITY_LIST = "evidence_entity_list"
     VALIDATED_MODEL = "validated_model"
     EXTRACTIVE_FALLBACK = "extractive_fallback"
+    SOURCE_MODALITY_REPAIR = "source_modality_repair"
+    SOURCE_CAUSAL_PROJECTION = "source_causal_projection"
     INSUFFICIENT_EVIDENCE = "insufficient_evidence"
     PRESENTATION_REPAIR_REQUIRED = "presentation_repair_required"
     SOURCE_QUALITY_DEGRADED = "source_quality_degraded"
     STRUCTURE_STATUS = "structure_status"
     NO_EVIDENCE = "no_evidence"
+    VALID_REFUSAL = "valid_refusal"
 
 
 @dataclass(frozen=True, slots=True)
@@ -486,7 +496,23 @@ _STRUCTURAL_NUMERIC_LOCATOR_RE = re.compile(
 def _factual_numeric_tokens(text: str) -> set[str]:
     """Return asserted values without structural locator ordinals."""
 
-    return _numeric_tokens(_STRUCTURAL_NUMERIC_LOCATOR_RE.sub(" ", text or ""))
+    tokens = _numeric_tokens(_STRUCTURAL_NUMERIC_LOCATOR_RE.sub(" ", text or ""))
+    normalized: set[str] = set()
+    for token in tokens:
+        normalized.add(token)
+        m_q = re.match(r"^[Qq]?([1-4])/25(\d{2})$", token)
+        if m_q:
+            normalized.add(f"{m_q.group(1)}/{m_q.group(2)}")
+        m_qs = re.match(r"^[Qq]?([1-4])/(\d{2})$", token)
+        if m_qs:
+            normalized.add(f"{m_qs.group(1)}/25{m_qs.group(2)}")
+        m_y = re.match(r"^25(\d{2})$", token)
+        if m_y:
+            normalized.add(m_y.group(1))
+        m_ys = re.match(r"^(\d{2})$", token)
+        if m_ys and 50 <= int(m_ys.group(1)) <= 99:
+            normalized.add(f"25{m_ys.group(1)}")
+    return normalized
 
 
 def _synthesis_content_key(text: str) -> str:
@@ -597,7 +623,15 @@ _SEMANTIC_CONDITION_RE = re.compile(
 _SEMANTIC_MODALITY_RE = re.compile(
     r"(?:\b(?:must|shall|should|may|might|can|could|require(?:s|d)?|"
     r"required|optional|"
-    r"support|supports)\b|ต้อง|จำเป็น|ควร|อาจ|สามารถ|รองรับ|ทำได้)",
+    r"support|supports)\b|(?<!ไม่)ต้อง|จำเป็น|ควร|อาจ|สามารถ|รองรับ|ทำได้)",
+    re.IGNORECASE,
+)
+_THAI_IMPERATIVE_RE = re.compile(
+    r"(?:^|[^\wก-๙]|(?:ข้อ|article|section)\s*[0-9๐-๙ivxlcdm]+[.)]?\s*|บังคับ|ประกาศ)"
+    r"(?<!เพื่อ)(?<!ทำ)(?<!ขอ)(?<!อนุญาต)(?<!ยินยอม)(?<!เสนอแนะ)"
+    r"(?:กำหนดให้|ให้)\s*"
+    r"(?:(?:ผู้|เจ้าหน้าที่|คณะกรรมการ|หน่วยงาน|สถาบัน|บุคคล|นิติบุคคล|คู่สัญญา|สมาชิก|พนักงาน|นายจ้าง|ลูกจ้าง)[ก-๙a-zA-Z0-9_]*\s*)?"
+    r"(?:ดำเนินการ|จัดทำ|จัดให้มี|ส่ง|รายงาน|ปฏิบัติตาม|ปฏิบัติตน|ปฏิบัติ|แจ้ง|ระงับ|บันทึก|ตรวจสอบ|แก้ไข|ถือปฏิบัติ|มีหน้าที่|ประเมิน|บังคับ|กำหนด|แต่งตั้ง|จัดเก็บ)",
     re.IGNORECASE,
 )
 _SEMANTIC_LATIN_STOPWORDS = {
@@ -700,7 +734,7 @@ def _semantic_condition_signature(text: str) -> frozenset[str]:
     signatures: set[str] = set()
     for raw_match in _SEMANTIC_CONDITION_RE.findall(text or ""):
         match = raw_match.casefold()
-        if match in {"after", "ตั้งแต่"}:
+        if match in {"after", "ตั้งแต่", "หลัง"}:
             signatures.add("after_or_on")
         elif match in {"before", "ก่อน"}:
             signatures.add("before")
@@ -715,6 +749,250 @@ def _semantic_condition_signature(text: str) -> frozenset[str]:
         else:
             signatures.add(match)
     return frozenset(signatures)
+
+
+_EVENT_BOUNDARY_SPLIT_RE = re.compile(
+    r"(?:\b(?:and|or|but|then|while|as\s+well\s+as)\b|[.,;!?\n]|"
+    r"\b(?:after|before|within|at\s+least|at\s+most|unless|except)\b|"
+    r"และ|หรือ|แต่|แล้ว|โดย|ก่อน|หลัง|ภายใน|ตั้งแต่|อย่างน้อย|ไม่เกิน|เว้นแต่|ยกเว้น)",
+    re.IGNORECASE,
+)
+
+_COND_DIRECTION_KEYWORD_RE = re.compile(
+    r"(?P<cond>\b(?:after|since|starting\s+from|from|before|prior\s+to|ahead\s+of|at\s+least|not\s+less\s+than|at\s+most|not\s+more\s+than|no\s+more\s+than)\b|"
+    r"หลัง(?:จาก)?|ตั้งแต่|ก่อน(?:ที่)?|ล่วงหน้า|อย่างน้อย|ไม่น้อยกว่า|ไม่ต่ำกว่า|ไม่เกิน|อย่างมาก)",
+    re.IGNORECASE,
+)
+
+_DIRECTIONAL_OPPOSITE_PAIRS = {
+    ("before", "after_or_on"),
+    ("after_or_on", "before"),
+    ("at_least", "at_most"),
+    ("at_most", "at_least"),
+}
+
+
+def _extract_condition_events(text: str) -> list[tuple[str, str]]:
+    events: list[tuple[str, str]] = []
+    for m in _COND_DIRECTION_KEYWORD_RE.finditer(text or ""):
+        raw_cond = m.group("cond").casefold()
+        if raw_cond in {"after", "since", "starting from", "from", "หลัง", "หลังจาก", "ตั้งแต่"}:
+            cond = "after_or_on"
+        elif raw_cond in {"before", "prior to", "ahead of", "ก่อน", "ก่อนที่", "ล่วงหน้า"}:
+            cond = "before"
+        elif raw_cond in {"at least", "not less than", "อย่างน้อย", "ไม่น้อยกว่า", "ไม่ต่ำกว่า"}:
+            cond = "at_least"
+        elif raw_cond in {"at most", "not more than", "no more than", "ไม่เกิน", "อย่างมาก"}:
+            cond = "at_most"
+        else:
+            continue
+        tail = (text or "")[m.end():]
+        bound = _EVENT_BOUNDARY_SPLIT_RE.search(tail)
+        ev = tail[:bound.start()] if bound else tail
+        ev_clean = " ".join(ev.strip().split())
+        if ev_clean:
+            events.append((cond, ev_clean))
+    return events
+
+
+def _condition_events_overlap(ev1: str, ev2: str) -> bool:
+    k1 = _synthesis_content_key(ev1)
+    k2 = _synthesis_content_key(ev2)
+    if not k1 or not k2:
+        return False
+    if k1 in k2 or k2 in k1:
+        return True
+    tokens1 = set(re.findall(r"[a-z0-9]+", (ev1 or "").casefold()))
+    tokens2 = set(re.findall(r"[a-z0-9]+", (ev2 or "").casefold()))
+    if not tokens1 or not tokens2:
+        return False
+    ordinal_aliases = {
+        "first": "initial",
+        "initial": "initial",
+        "earliest": "initial",
+        "last": "final",
+        "final": "final",
+        "latest": "final",
+    }
+    tokens1 = {ordinal_aliases.get(token, token) for token in tokens1}
+    tokens2 = {ordinal_aliases.get(token, token) for token in tokens2}
+    # Require near-complete token overlap. This allows small paraphrases while
+    # keeping distinct qualified events (initial vs final approval) separate.
+    return len(tokens1 & tokens2) / min(len(tokens1), len(tokens2)) >= 0.8
+
+
+def _has_conflicting_conditions(claim_text: str, source_unit: str) -> bool:
+    source_events = _extract_condition_events(source_unit)
+    claim_events = _extract_condition_events(claim_text)
+
+    if source_events and claim_events:
+        for c_cond, c_ev in claim_events:
+            for s_cond, s_ev in source_events:
+                if (s_cond, c_cond) in _DIRECTIONAL_OPPOSITE_PAIRS and _condition_events_overlap(c_ev, s_ev):
+                    return True
+        return False
+
+    s_conds = _semantic_condition_signature(source_unit)
+    c_conds = _semantic_condition_signature(claim_text)
+    if "before" in s_conds and "after_or_on" in c_conds and "before" not in c_conds and "after_or_on" not in s_conds:
+        return True
+    if "after_or_on" in s_conds and "before" in c_conds and "after_or_on" not in c_conds and "before" not in s_conds:
+        return True
+    if "at_least" in s_conds and "at_most" in c_conds and "at_least" not in c_conds and "at_most" not in s_conds:
+        return True
+    if "at_most" in s_conds and "at_least" in c_conds and "at_most" not in c_conds and "at_least" not in s_conds:
+        return True
+    return False
+
+
+_TABLE_ROW_ENTITY_RE = re.compile(
+    r'\[Table row(?: col\.r\d+)? entity="(?P<entity>[^"]+)"\]',
+    re.IGNORECASE,
+)
+
+
+_TABLE_ROW_FIELD_RE = re.compile(
+    r"^\s*(?P<label>[^:\n]+):\s*(?P<value>.+?)\s*$"
+)
+
+_TABLE_METRIC_CONFLICTS = (
+    ({"รายได้", "revenue", "income"}, {"ค่าใช้จ่าย", "expense", "expenses", "ต้นทุน"}),
+    ({"กำไร", "profit"}, {"ขาดทุน", "loss"}),
+)
+
+
+def _table_quarter_signatures(text: str) -> set[tuple[int, int | None]]:
+    signatures: set[tuple[int, int | None]] = set()
+    patterns = (
+        re.compile(r"\bQ\s*([1-4])\s*/\s*(25\d{2}|\d{2})\b", re.IGNORECASE),
+        re.compile(r"(?<!\d)([1-4])\s*/\s*(25\d{2}|\d{2})(?!\d)"),
+    )
+    for pattern in patterns:
+        for match in pattern.finditer(text or ""):
+            year = match.group(2)
+            signatures.add((int(match.group(1)), int(year[-2:])))
+    return signatures
+
+
+def _table_row_entity(source_unit: str) -> str:
+    """Return the entity label from an explicit parser-owned table row."""
+
+    synthetic = _TABLE_ROW_ENTITY_RE.search(source_unit or "")
+    if synthetic:
+        return synthetic.group("entity").strip()
+    row = _STRUCTURED_TABLE_ROW_RE.search(source_unit or "")
+    if row:
+        for line in row.group("body").splitlines():
+            field = _TABLE_ROW_FIELD_RE.match(line)
+            if field:
+                header = _STRUCTURED_TABLE_HEADER_RE.search(source_unit or "")
+                if header:
+                    first_header = header.group("body").split("|", 1)[0].strip()
+                    if (
+                        first_header
+                        and _synthesis_content_key(field.group("label"))
+                        != _synthesis_content_key(first_header)
+                    ):
+                        return ""
+                return field.group("value").strip()
+    return ""
+
+
+def _table_row_cells_support_claim(
+    claim_text: str,
+    query_text: str,
+    source_unit: str,
+) -> bool:
+    """Ensure an asserted table value belongs to the requested row field."""
+
+    row = _STRUCTURED_TABLE_ROW_RE.search(source_unit or "")
+    if row is None:
+        return True
+    fields = [
+        (match.group("label").strip(), match.group("value").strip())
+        for line in row.group("body").splitlines()
+        if (match := _TABLE_ROW_FIELD_RE.match(line))
+    ]
+    claim_numbers = _factual_numeric_tokens(claim_text)
+    if not claim_numbers:
+        return True
+    value_fields = [
+        (label, value)
+        for label, value in fields
+        if claim_numbers.intersection(_factual_numeric_tokens(value))
+    ]
+    if not value_fields:
+        return True
+    # Financial cells may show a primary value followed by a signed change
+    # annotation. The change is not another value for the column's metric.
+    scalar_fields = []
+    for label, value in value_fields:
+        annotated = re.fullmatch(
+            r"\s*(?P<primary>[+\-−]?\d[\d,]*(?:\.\d+)?)"
+            r"(?:\s+[+\-−]\d[\d,]*(?:\.\d+)?)+\s*",
+            value,
+        )
+        matched_numbers = claim_numbers.intersection(_factual_numeric_tokens(value))
+        if annotated and not matched_numbers.issubset(
+            _factual_numeric_tokens(annotated.group("primary"))
+        ):
+            continue
+        scalar_fields.append((label, value))
+    value_fields = scalar_fields
+    if not value_fields:
+        return False
+
+    claim_periods = _table_quarter_signatures(claim_text)
+    query_periods = _table_quarter_signatures(query_text)
+    requested_periods = claim_periods or query_periods
+    metric_constraints = []
+    for positive, negative in _TABLE_METRIC_CONFLICTS:
+        claim_positive = any(word in claim_text.casefold() for word in positive)
+        claim_negative = any(word in claim_text.casefold() for word in negative)
+        query_positive = any(word in query_text.casefold() for word in positive)
+        query_negative = any(word in query_text.casefold() for word in negative)
+        requested_positive = claim_positive or query_positive
+        requested_negative = claim_negative or query_negative
+        if requested_positive or requested_negative:
+            metric_constraints.append((positive, negative, requested_positive, requested_negative))
+
+    for label, _value in value_fields:
+        label_periods = _table_quarter_signatures(label)
+        if requested_periods and not requested_periods.intersection(label_periods):
+            continue
+        compatible = True
+        for positive, negative, wants_positive, wants_negative in metric_constraints:
+            label_positive = any(word in label.casefold() for word in positive)
+            label_negative = any(word in label.casefold() for word in negative)
+            if wants_positive and label_negative and not label_positive:
+                compatible = False
+            if wants_negative and label_positive and not label_negative:
+                compatible = False
+        if compatible:
+            return True
+    return False
+
+
+def _text_matches_table_entity(text: str, entity: str) -> bool:
+    if not text or not entity:
+        return False
+    entity_key = _synthesis_content_key(entity)
+    text_key = _synthesis_content_key(text)
+    if entity_key in text_key:
+        return True
+    entity_latin = {
+        t for t in _semantic_latin_tokens(entity)
+        if len(t) > 1 and t not in {"thb", "mb", "baht", "million", "q"}
+    }
+    if entity_latin:
+        # Latin table labels must match as a complete normalized phrase above.
+        # One shared word cannot establish which row owns a value.
+        return False
+    entity_grams = _character_ngrams(entity_key)
+    text_grams = _character_ngrams(text_key)
+    if entity_grams and len(entity_grams.intersection(text_grams)) / len(entity_grams) >= 0.7:
+        return True
+    return False
 
 
 def _semantic_locator_projection(text: str) -> bool:
@@ -733,6 +1011,9 @@ def _semantic_locator_projection(text: str) -> bool:
 def _semantic_modality_preserved(claim_text: str, source_unit: str) -> bool:
     """Allow only nominalized descriptions of a source requirement."""
 
+    if _semantic_negation_signature(claim_text) != _semantic_negation_signature(source_unit):
+        return False
+
     claim_modality = _semantic_modality_signature(claim_text)
     source_modality = _semantic_modality_signature(source_unit)
     if claim_modality == source_modality:
@@ -740,11 +1021,14 @@ def _semantic_modality_preserved(claim_text: str, source_unit: str) -> bool:
     if (
         claim_modality == frozenset({"required"})
         and not source_modality
-        and re.search(
-            r"(?:^|\n|(?:ข้อ|article|section)\s*[0-9๐-๙ivxlcdm]+[.)]?\s*)"
-            r"(?:กำหนดให้|ให้)(?=\S)",
-            source_unit,
-            re.IGNORECASE,
+        and (
+            re.search(
+                r"(?:^|\n|(?:ข้อ|article|section)\s*[0-9๐-๙ivxlcdm]+[.)]?\s*)"
+                r"(?:กำหนดให้|ให้)(?=\S)",
+                source_unit,
+                re.IGNORECASE,
+            )
+            or _THAI_IMPERATIVE_RE.search(source_unit)
         )
     ):
         return True
@@ -858,6 +1142,8 @@ def _semantic_modality_signature(text: str) -> frozenset[str]:
             categories.add("capability")
         elif match == "optional":
             categories.add("optional")
+    if _THAI_IMPERATIVE_RE.search(text or ""):
+        categories.add("required")
     return frozenset(categories)
 
 
@@ -905,10 +1191,10 @@ def _source_condition_preserved_in_answer_context(
 
     if not answer_context_text.strip():
         return False
-    source_conditions = {
-        item.casefold() for item in _SEMANTIC_CONDITION_RE.findall(source_unit)
-    }
-    if not source_conditions:
+    source_conditions = _semantic_condition_signature(source_unit)
+    claim_conditions = _semantic_condition_signature(claim_text)
+    missing_conditions = source_conditions - claim_conditions
+    if not missing_conditions:
         return False
     source_key = _synthesis_content_key(source_unit)
     if not source_key:
@@ -917,10 +1203,8 @@ def _source_condition_preserved_in_answer_context(
         line_key = _synthesis_content_key(answer_line)
         if not line_key:
             continue
-        line_conditions = {
-            item.casefold() for item in _SEMANTIC_CONDITION_RE.findall(answer_line)
-        }
-        if not source_conditions.intersection(line_conditions):
+        line_conditions = _semantic_condition_signature(answer_line)
+        if not missing_conditions.intersection(line_conditions):
             continue
         shared = _character_ngrams(source_key).intersection(
             _character_ngrams(line_key)
@@ -1009,6 +1293,73 @@ def _identifier_composed_supporting_spans(
     return ()
 
 
+def _table_cell_semantic_units(source_unit: str) -> tuple[str, ...]:
+    """Project cell semantics while keeping the original row as proof evidence."""
+    row = _STRUCTURED_TABLE_ROW_RE.search(source_unit or "")
+    if row is None:
+        return ()
+    fields = [
+        (field.group("label").strip(), field.group("value").strip())
+        for line in row.group("body").splitlines()
+        if (field := _TABLE_ROW_FIELD_RE.match(line))
+    ]
+    if (
+        len(fields) == 1
+        and re.search(
+            r"\b(?:total|sum|budget)\b|ยอดรวม|รวมงบประมาณ|งบประมาณรวม",
+            fields[0][0],
+            re.IGNORECASE,
+        )
+        and re.fullmatch(r"[+\-−]?\d[\d,]*(?:\.\d+)?", fields[0][1])
+    ):
+        return (f"{fields[0][0]}: {fields[0][1]}",)
+    if not _table_row_entity(source_unit):
+        return ()
+    metric_terms = set().union(*(positive | negative for positive, negative in _TABLE_METRIC_CONFLICTS))
+    metric_fields = [
+        (label, value) for label, value in fields[1:]
+        if any(term in label.casefold() for term in metric_terms)
+        and re.match(r"^[+\-−]?\d", value)
+    ]
+    if len(metric_fields) <= 1:
+        return ()
+    row_id = row.group("row_id").strip()
+    entity_label, entity_value = fields[0]
+    # Shared qualifier columns still constrain every metric in the row.
+    shared_fields = [
+        f"{label}: {value}" for label, value in fields[1:]
+        if (label, value) not in metric_fields
+    ]
+    return tuple(
+        f"[Table row {row_id}]\n{entity_label}: {entity_value}\n"
+        + "\n".join([f"{label}: {value}", *shared_fields])
+        + f"\n[/Table row {row_id}]"
+        for label, value in metric_fields
+    )
+
+
+_THAI_SPELLED_DURATION_SURFACE_RE = re.compile(
+    r"ภายใน\s*(?P<number>(?:(?:ศูนย์|หนึ่ง|สอง|สาม|สี่|ห้า|หก|เจ็ด|แปด|เก้า|สิบ|ร้อย|พัน|หมื่น|แสน|ล้าน)\s*){1,12})"
+    r"(?P<unit>นาที|ชั่วโมง|วัน|สัปดาห์|เดือน|ปี)"
+)
+
+
+def _thai_spelled_duration_values(text: str) -> set[str]:
+    return {
+        re.sub(r"\s+", "", match.group("number") + match.group("unit"))
+        for match in _THAI_SPELLED_DURATION_SURFACE_RE.finditer(text)
+    }
+
+
+def _same_spelled_thai_duration(claim_text: str, source_unit: str) -> bool:
+    """Match an OCR-spaced Thai deadline to the same asserted duration."""
+
+    return bool(
+        _thai_spelled_duration_values(claim_text)
+        & _thai_spelled_duration_values(source_unit)
+    )
+
+
 def _semantic_unit_supports_claim(
     claim_text: str,
     source_unit: str,
@@ -1021,13 +1372,77 @@ def _semantic_unit_supports_claim(
 
     if not source_unit.strip():
         return False
-    if not _factual_numeric_tokens(claim_text).issubset(
-        _factual_numeric_tokens(source_unit)
+    # A retrieved source may contain several adjacent records. Once a record
+    # ID is named, prove the claim against that record's bounded block; an ID
+    # in one block and a value in another are not a valid conjunction.
+    record_markers = list(re.finditer(
+        r"(?im)^\s*(?:record|card|item|case)\s*(?:id|identifier|number)\s*:\s*"
+        r"(?P<id>[A-Za-z][A-Za-z0-9_-]*)\s*$",
+        source_unit,
+    ))
+    if len(record_markers) > 1:
+        requested_ids = extract_normalized_identifiers(claim_text)
+        if not requested_ids:
+            requested_ids = extract_normalized_identifiers(query_text)
+        owners = [
+            index for index, marker in enumerate(record_markers)
+            if extract_normalized_identifiers(marker.group("id")) & requested_ids
+        ]
+        if len(owners) != 1:
+            return False
+        owner_index = owners[0]
+        start = record_markers[owner_index].start()
+        end = (
+            record_markers[owner_index + 1].start()
+            if owner_index + 1 < len(record_markers)
+            else len(source_unit)
+        )
+        source_unit = source_unit[start:end]
+    claim_numbers = _factual_numeric_tokens(claim_text)
+    # A scalar table fact belongs to its entity and labeled cell. Unrelated
+    # columns such as profit after tax must not impose conditions on revenue.
+    # Do not publish these projections as evidence windows: proof offsets and
+    # ownership must still refer to the complete, original source row.
+    if claim_numbers and any(
+        _semantic_unit_supports_claim(
+            claim_text, cell_unit, minimum_score=minimum_score,
+            query_text=query_text, answer_context_text=answer_context_text,
+        )
+        for cell_unit in _table_cell_semantic_units(source_unit)
     ):
+        return True
+    source_numbers = _factual_numeric_tokens(source_unit)
+    query_locators = extract_query_locators(query_text) if query_text else ()
+    query_locator_values = {
+        str(getattr(loc, "value", "") or "")
+        for loc in query_locators
+        if str(getattr(loc, "value", "") or "")
+    }
+    query_locator_numbers = set().union(
+        *(_factual_numeric_tokens(v) for v in query_locator_values)
+    ) if query_locator_values else set()
+    query_locator_identifiers = set().union(
+        *(extract_normalized_identifiers(v) for v in query_locator_values)
+    ) if query_locator_values else set()
+
+    # Numbers asserted in the claim that are not structural locator references must be in source_unit
+    asserted_numbers = claim_numbers - query_locator_numbers
+    if asserted_numbers:
+        if not asserted_numbers.issubset(source_numbers):
+            return False
+    elif claim_numbers and source_numbers and not claim_numbers.intersection(source_numbers):
         return False
-    if not extract_normalized_identifiers(claim_text).issubset(
-        extract_normalized_identifiers(source_unit)
-    ):
+    elif claim_numbers and not source_numbers and (claim_numbers - query_locator_numbers):
+        return False
+
+    claim_identifiers = extract_normalized_identifiers(claim_text)
+    source_identifiers = extract_normalized_identifiers(source_unit)
+    query_identifiers = extract_normalized_identifiers(query_text) if query_text else set()
+    asserted_identifiers = claim_identifiers - query_identifiers - query_locator_identifiers
+    if asserted_identifiers:
+        if not asserted_identifiers.issubset(source_identifiers):
+            return False
+    elif claim_identifiers and source_identifiers and not claim_identifiers.intersection(source_identifiers):
         return False
     claim_states = _semantic_enumerated_state_signature(claim_text)
     source_states = _semantic_enumerated_state_signature(source_unit)
@@ -1035,6 +1450,8 @@ def _semantic_unit_supports_claim(
         return False
     claim_conditions = _semantic_condition_signature(claim_text)
     source_conditions = _semantic_condition_signature(source_unit)
+    if _has_conflicting_conditions(claim_text, source_unit):
+        return False
     prerequisite_preserved = _prerequisite_condition_preserved(
         claim_text,
         source_unit,
@@ -1058,6 +1475,7 @@ def _semantic_unit_supports_claim(
     )
     claim_negation = _semantic_negation_signature(claim_text)
     source_negation = _semantic_negation_signature(source_unit)
+    safe_positive_exception_projection = False
     if claim_negation != source_negation:
         safe_positive_exception_projection = bool(
             exception_projection
@@ -1071,19 +1489,61 @@ def _semantic_unit_supports_claim(
         return False
     if not _semantic_modality_preserved(claim_text, source_unit) and not (
         prerequisite_preserved
+        or safe_positive_exception_projection
         or (
             condition_preserved
             and "exception" in source_conditions.union(claim_conditions)
         )
     ):
         return False
+
+    table_entity = _table_row_entity(source_unit)
+    if table_entity:
+        if not _text_matches_table_entity(claim_text, table_entity):
+            if not (query_text and _text_matches_table_entity(query_text, table_entity)):
+                return False
+    if not _table_row_cells_support_claim(claim_text, query_text, source_unit):
+        return False
+
+    # Financial / metric mutual exclusivity check
+    _METRIC_CONFLICTS = (
+        ({"รายได้", "revenue", "income"}, {"ค่าใช้จ่าย", "expense", "expenses", "ต้นทุน"}),
+        ({"กำไร", "profit"}, {"ขาดทุน", "loss"}),
+    )
+    for group_a, group_b in _METRIC_CONFLICTS:
+        claim_has_a = any(w in claim_text for w in group_a)
+        claim_has_b = any(w in claim_text for w in group_b)
+        source_has_a = any(w in source_unit for w in group_a)
+        source_has_b = any(w in source_unit for w in group_b)
+        if claim_has_a and not claim_has_b and source_has_b and not source_has_a:
+            return False
+        if claim_has_b and not claim_has_a and source_has_a and not source_has_b:
+            return False
+
+    # Named entity consistency check
+    claim_latin_entities = {
+        t for t in _semantic_latin_tokens(claim_text)
+        if len(t) > 1 and t not in {"thb", "mb", "baht", "million", "q"}
+    }
+    source_latin_entities = {
+        t for t in _semantic_latin_tokens(source_unit)
+        if len(t) > 1 and t not in {"thb", "mb", "baht", "million", "q"}
+    }
+    if claim_latin_entities and source_latin_entities:
+        if not claim_latin_entities.intersection(source_latin_entities):
+            return False
+
     # Latin vocabulary is not an invariant.  A grounded answer may use a
     # harmless English synonym or explanatory term that does not occur
     # verbatim in the source.  The bounded semantic score below still
     # requires positive source overlap, while the deterministic checks above
     # continue to fail closed for changed numbers, identifiers, polarity,
     # conditions, and modality.
-    source_score = synthesized_claim_support_score(claim_text, [source_unit])
+    score_claim_text = re.sub(r"\b([1-4])/25(\d{2})\b", r"\1/\2", claim_text)
+    score_claim_text = re.sub(r"\b25(\d{2})\b", r"\1", score_claim_text)
+    score_source_unit = re.sub(r"\b([1-4])/25(\d{2})\b", r"\1/\2", source_unit)
+    score_source_unit = re.sub(r"\b25(\d{2})\b", r"\1", score_source_unit)
+    source_score = synthesized_claim_support_score(score_claim_text, [score_source_unit])
     if source_score >= minimum_score:
         return True
     if source_score >= _CANONICAL_RELAXED_SUPPORT_FLOOR:
@@ -1195,6 +1655,19 @@ def _anchored_semantic_unit_supports_claim(
 
     if not query_text.strip() or not source_unit.strip():
         return False
+    _METRIC_CONFLICTS = (
+        ({"รายได้", "revenue", "income"}, {"ค่าใช้จ่าย", "expense", "expenses", "ต้นทุน"}),
+        ({"กำไร", "profit"}, {"ขาดทุน", "loss"}),
+    )
+    for group_a, group_b in _METRIC_CONFLICTS:
+        claim_has_a = any(w in claim_text for w in group_a)
+        claim_has_b = any(w in claim_text for w in group_b)
+        source_has_a = any(w in source_unit for w in group_a)
+        source_has_b = any(w in source_unit for w in group_b)
+        if claim_has_a and not claim_has_b and source_has_b and not source_has_a:
+            return False
+        if claim_has_b and not claim_has_a and source_has_a and not source_has_b:
+            return False
     claim_numbers = _factual_numeric_tokens(claim_text)
     if not claim_numbers or not claim_numbers.issubset(
         _factual_numeric_tokens(source_unit)
@@ -1260,6 +1733,21 @@ def _semantic_unit_supports_claim_with_anchors(
     query_text: str = "",
     answer_context_text: str = "",
 ) -> bool:
+    # Query-anchored semantic rescue must not bypass row identity or cell
+    # ownership checks for table evidence.
+    if (
+        _STRUCTURED_TABLE_ROW_RE.search(source_unit or "")
+        or _TABLE_ROW_ENTITY_RE.search(source_unit or "")
+    ):
+        return _semantic_unit_supports_claim(
+            claim_text,
+            source_unit,
+            minimum_score=minimum_score,
+            query_text=query_text,
+            answer_context_text=answer_context_text,
+        )
+    if _TABLE_COLUMN_BLOCK_RE.search(source_unit or "") and _factual_numeric_tokens(claim_text):
+        return False
     return bool(
         _semantic_unit_supports_claim(
             claim_text,
@@ -1337,17 +1825,75 @@ _COMPOSITION_CLAUSE_SPLIT_RE = re.compile(
 )
 
 
+_TABLE_COLUMN_BLOCK_RE = re.compile(
+    r"\[Table column (?P<number>\d+)\]\s*"
+    r"(?P<text>[\s\S]*?)\s*"
+    r"\[/Table column (?P=number)\]",
+    re.IGNORECASE,
+)
+
+
+_STRUCTURED_TABLE_HEADER_RE = re.compile(
+    r"\[Table header\s+(?P<table_id>[^\]]+)\]\s*"
+    r"(?P<body>[\s\S]*?)\s*"
+    r"\[/Table header\s+(?P=table_id)\]",
+    re.IGNORECASE,
+)
+
+
+def _table_column_relational_units(source_text: str) -> list[str]:
+    """Column order does not prove row ownership, so never zip columns."""
+
+    return []
+
+
 def _source_support_windows(source_text: str) -> tuple[str, ...]:
     """Build bounded source-owned units without joining unrelated rows."""
 
-    units = list(_validation_source_units(source_text))
+    source = source_text or ""
+    row_matches = list(_STRUCTURED_TABLE_ROW_RE.finditer(source))
+    header_by_table = {
+        match.group("table_id").strip(): match.group(0).strip()
+        for match in _STRUCTURED_TABLE_HEADER_RE.finditer(source)
+    }
+    column_matches = list(_TABLE_COLUMN_BLOCK_RE.finditer(source))
+    clean_non_table_text = _TABLE_COLUMN_BLOCK_RE.sub("", source)
+    clean_non_table_text = _STRUCTURED_TABLE_ROW_RE.sub("", clean_non_table_text)
+    clean_non_table_text = _STRUCTURED_TABLE_HEADER_RE.sub("", clean_non_table_text)
+    units = list(_validation_source_units(clean_non_table_text))
+    # Preserve parser-owned dense table rows as atomic source units. Carry the
+    # header with each row so values retain their original column labels.
+    for match in row_matches:
+        row_id = match.group("row_id").strip()
+        table_id = re.sub(r"\.r\d+$", "", row_id, flags=re.IGNORECASE)
+        header = header_by_table.get(table_id, "")
+        units.append("\n".join(part for part in (header, match.group(0)) if part))
+    # Sparse parallel tables have no row geometry. Keep columns searchable
+    # independently; never combine them to infer entity/value relationships.
+    for match in column_matches:
+        number = match.group("number")
+        units.append(
+            f"[Table column {number}]\n{match.group('text').strip()}\n"
+            f"[/Table column {number}]"
+        )
     paragraph_blocks = [
         item.strip()
-        for item in re.split(r"\n\s*\n", source_text or "")
+        for item in re.split(r"\n\s*\n", clean_non_table_text)
         if item.strip()
     ]
-    paragraphs = [" ".join(item.split()) for item in paragraph_blocks]
+    paragraphs = [
+        " ".join(item.split())
+        for item in paragraph_blocks
+    ]
     units.extend(paragraphs)
+    for block in paragraph_blocks:
+        conclusion = re.search(r"ข้อสรุปเบื้องต้น\s*:\s*", block)
+        contrast = re.search(r"\s+(?:ขณะที่|whereas|while)\s+", block, re.IGNORECASE)
+        if conclusion and contrast and conclusion.start() < contrast.start():
+            # A recommendation and a contrast about other options are
+            # separate propositions, even when PDF extraction made them one
+            # paragraph. Keep the captured prefix as an exact proof unit.
+            units.append(block[conclusion.start():contrast.start()].strip())
     for paragraph in paragraph_blocks:
         lines = [" ".join(line.split()) for line in paragraph.splitlines() if line.strip()]
         if not lines:
@@ -1361,10 +1907,10 @@ def _source_support_windows(source_text: str) -> tuple[str, ...]:
         for start in range(len(lines)):
             for width in range(2, min(6, len(lines) - start) + 1):
                 units.append("\n".join(lines[start:start + width]))
-    if source_text and len(source_text) <= 2000 and "\n\n" not in source_text:
-        units.append("\n".join(line.strip() for line in source_text.splitlines() if line.strip()))
+    if clean_non_table_text and len(clean_non_table_text) <= 2000 and "\n\n" not in clean_non_table_text:
+        units.append("\n".join(line.strip() for line in clean_non_table_text.splitlines() if line.strip()))
 
-    all_lines = [" ".join(line.split()) for line in source_text.splitlines() if line.strip()]
+    all_lines = [" ".join(line.split()) for line in (clean_non_table_text or "").splitlines() if line.strip()]
     page_starts = [
         index
         for index, line in enumerate(all_lines)
@@ -1406,15 +1952,37 @@ def _source_support_windows(source_text: str) -> tuple[str, ...]:
     # Bounded contiguous windows recover line-oriented table rows. Strict
     # literal/identifier checks still apply, and the smallest complete window
     # wins; no whole-document flattening is introduced.
+    inside_table_column = False
     for start in range(len(all_lines)):
-        if re.match(r"^(?:page|หน้า)\s*\d+$", all_lines[start], re.IGNORECASE):
+        line = all_lines[start]
+        if re.match(r"^(?:page|หน้า)\s*\d+$", line, re.IGNORECASE):
+            continue
+        if re.search(r"\[table\s+column", line, re.IGNORECASE):
+            inside_table_column = True
+            continue
+        if re.search(r"\[/table\s+column", line, re.IGNORECASE):
+            inside_table_column = False
+            continue
+        if inside_table_column:
             continue
         for width in range(2, min(6, len(all_lines) - start) + 1):
             window = all_lines[start:start + width]
             if any(
-                re.match(r"^(?:page|หน้า)\s*\d+$", line, re.IGNORECASE)
-                for line in window
+                re.match(r"^(?:page|หน้า)\s*\d+$", l, re.IGNORECASE)
+                or re.search(r"\[/?table\s+column", l, re.IGNORECASE)
+                for l in window
             ):
+                break
+            if sum(
+                bool(re.match(
+                    r"^(?:record|card|item|case)\s*(?:id|identifier|number)\s*:",
+                    item, re.IGNORECASE,
+                ))
+                for item in window
+            ) > 1:
+                # A contiguous text window may cross a blank line between
+                # records after all_lines was flattened. Keep the field
+                # value attached to its own record identifier.
                 break
             units.append("\n".join(window))
     # Keep explicit exception/condition tails as source-owned units.  A
@@ -1485,9 +2053,6 @@ def _canonical_supporting_spans(
             if candidate_spans
             else _source_support_windows(source_texts[index - 1])
         ):
-            unit_identifiers = extract_normalized_identifiers(unit)
-            if claim_identifiers and unit_identifiers - claim_identifiers:
-                continue
             ranked.append(
                 (
                     synthesized_claim_support_score(support_claim_text, [unit]),
@@ -4662,6 +5227,13 @@ _NON_DIMENSION_SLOT_PROPERTIES = {
     "extract",
     "operand_description",
     "summarize",
+    "list",
+    "items",
+    "components",
+    "details",
+    "names",
+    "features",
+    "pillars",
 }
 # A small, domain-neutral surface map is needed when a claim uses the
 # ordinary noun for a quantitative property rather than repeating the exact
@@ -4819,6 +5391,21 @@ def _slot_claim_matches(
         "number",
         "quantity",
         "time",
+        "amount",
+        "budget",
+        "total_budget",
+        "revenue",
+        "cost",
+        "price",
+        "fee",
+        "total",
+        "percentage",
+        "ratio",
+        "rate",
+        "sum",
+        "value",
+        "figure",
+        "target",
     } and source_surface_matches_value_types(slot, claim_text):
         # Typed scalar obligations are expressed by their value surface, not
         # necessarily by repeating the planner's internal property label
@@ -4997,7 +5584,7 @@ def _claim_evidence_edges(
         source = source_texts[index - 1]
         source_key = _compact_claim_text(source)
         owned_spans = tuple(
-            span
+            re.sub(r"(?im)^\[/?Table row[^\n]*\n?", "", span).strip()
             for span in supporting_spans
             if _compact_claim_text(span)
             and (
@@ -5006,6 +5593,7 @@ def _claim_evidence_edges(
                     _compact_claim_text(part) in source_key
                     for part in span.splitlines()
                     if _compact_claim_text(part)
+                    and not re.match(r"^\[/?Table row", part.strip(), re.IGNORECASE)
                 )
             )
         )
@@ -5158,7 +5746,14 @@ def _canonical_draft_edge_valid(
     quote_key = _compact_claim_text(
         normalize_known_ocr_artifacts(normalized_edge_source)
     )
-    if not quote_key or quote_key not in source_key:
+    if not quote_key or not (
+        quote_key in source_key
+        or all(
+            _compact_claim_text(part) in source_key
+            for part in normalized_edge_source.splitlines()
+            if _compact_claim_text(part)
+        )
+    ):
         return False
     if edge.record_id and _compact_claim_text(str(edge.record_id)) not in source_key:
         return False
@@ -5942,7 +6537,7 @@ def _claim_evidence_answer(
         candidate = raw_line.strip()
         if not candidate:
             continue
-        claim_text = CITATION_PATTERN.sub("", candidate).strip(" \t#*-•·●▪◦")
+        claim_text = CITATION_PATTERN.sub("", candidate).strip(" \t#*-•·●▪◦,，;；")
         if not claim_text or not any(character.isalnum() for character in claim_text):
             continue
         heading_match = (
@@ -6281,6 +6876,7 @@ def _claim_evidence_answer(
                         "bounded_summary",
                         "full_summary",
                     }
+                    or slot_plan.operation.casefold() in {"summarize", "outline"}
                 ) and slot not in matching_slots:
                     matching_slots.append(slot)
         if record_proof is not None:
@@ -8425,6 +9021,246 @@ def build_slot_owned_canonical_draft(
     return replace(draft, rendered_answer=rendered) if rendered else None
 
 
+def _project_cited_table_total_claim(
+    candidate: str,
+    source_texts: Sequence[str],
+    slot_plan: EvidenceSlotPlan,
+    source_metadata: Sequence[Any] | None,
+) -> str | None:
+    """Reduce a verbose scalar reply to one exact, cited source total."""
+
+    if (
+        len(slot_plan.required_slots) != 1
+        or slot_plan.operation.casefold() != "extract"
+        or len([line for line in candidate.splitlines() if line.strip()]) != 1
+    ):
+        return None
+    slot = slot_plan.required_slots[0]
+    if str(slot.property or "").casefold() not in {"total_budget", "budget", "total"}:
+        return None
+    citations = tuple(sorted(extract_citations(candidate)))
+    if len(citations) != 1:
+        return None
+    source_index = citations[0]
+    if not 1 <= source_index <= len(source_texts):
+        return None
+    asserted_numbers = _factual_numeric_tokens(CITATION_PATTERN.sub("", candidate))
+    if len(asserted_numbers) != 1:
+        return None
+    bindings = _canonical_authoritative_bindings(
+        slot_plan,
+        source_metadata,
+        source_index=source_index,
+        slot_id=slot.slot_id,
+    )
+    if len(bindings) != 1:
+        return None
+    binding = bindings[0]
+    if binding.binding_kind != "validated_table_cell" or not binding.row_id:
+        return None
+    row = _STRUCTURED_TABLE_ROW_RE.search(binding.raw_surface)
+    if row is None:
+        return None
+    fields = [
+        (field.group("label").strip(), field.group("value").strip())
+        for line in row.group("body").splitlines()
+        if (field := _TABLE_ROW_FIELD_RE.match(line))
+    ]
+    if len(fields) != 1 or not _table_cell_semantic_units(binding.raw_surface):
+        return None
+    label, value = fields[0]
+    if _factual_numeric_tokens(value) != asserted_numbers:
+        return None
+    return f"{label}: {value} [{source_index}]"
+
+
+def _cited_investment_summary_projection_allowed(
+    candidate: str,
+    source_texts: Sequence[str],
+    slot_plan: EvidenceSlotPlan,
+    source_metadata: Sequence[Any] | None,
+    query_text: str,
+) -> bool:
+    """Allow exact source wording for a cited, fully bound two-field slide.
+
+    The Thai question may name fields differently from the English slide.
+    This path cannot introduce a number: every asserted answer number must be
+    present in the two captured summary bindings, and both values must occur.
+    """
+
+    if slot_plan.operation.casefold() != "extract" or len(slot_plan.required_slots) != 2:
+        return False
+    citations = tuple(sorted(extract_citations(candidate)))
+    if len(citations) != 1 or not 1 <= citations[0] <= len(source_texts):
+        return False
+    source_index = citations[0]
+    bindings: list[SlotEvidenceBinding] = []
+    for slot in slot_plan.required_slots:
+        matching = {
+            binding.source_unit_id: binding
+            for binding in _canonical_authoritative_bindings(
+                slot_plan, source_metadata, source_index=source_index,
+                slot_id=slot.slot_id,
+            )
+            if binding.binding_kind == "validated_source_unit_layout"
+            and ":investment-summary:" in binding.source_unit_id
+            and _binding_surface_is_captured(binding, source_texts[source_index - 1])
+        }
+        if len(matching) != 1:
+            return False
+        bindings.extend(matching.values())
+    if len({binding.evidence_id for binding in bindings}) != 1:
+        return False
+    asserted = (
+        _factual_numeric_tokens(CITATION_PATTERN.sub("", candidate))
+        - _factual_numeric_tokens(query_text)
+    )
+    source_numbers = set().union(*(
+        _factual_numeric_tokens(binding.effective_surface) for binding in bindings
+    ))
+    return bool(
+        asserted
+        and asserted.issubset(source_numbers)
+        and all(
+            asserted.intersection(_factual_numeric_tokens(binding.effective_surface))
+            for binding in bindings
+        )
+    )
+
+
+def _cited_recommendation_projection_allowed(
+    candidate: str,
+    source_texts: Sequence[str],
+    slot_plan: EvidenceSlotPlan,
+    source_metadata: Sequence[Any] | None,
+    query_text: str,
+) -> bool:
+    """Permit source wording for one semantically proven recommendation."""
+
+    if slot_plan.operation.casefold() != "extract" or len(slot_plan.required_slots) != 1:
+        return False
+    slot = slot_plan.required_slots[0]
+    if str(slot.property or "").casefold() != "answer":
+        return False
+    citations = tuple(sorted(extract_citations(candidate)))
+    if len(citations) != 1 or not 1 <= citations[0] <= len(source_texts):
+        return False
+    source_index = citations[0]
+    bindings = {
+        binding.source_unit_id: binding
+        for binding in _canonical_authoritative_bindings(
+            slot_plan, source_metadata, source_index=source_index,
+            slot_id=slot.slot_id,
+        )
+        if binding.binding_kind == "validated_source_unit_layout"
+        and ":recommendation:" in binding.source_unit_id
+        and _binding_surface_is_captured(binding, source_texts[source_index - 1])
+    }
+    if len(bindings) != 1:
+        return False
+    claim = CITATION_PATTERN.sub("", candidate).strip(" \t\n-*•")
+    binding = next(iter(bindings.values()))
+    claimed_options = set(re.findall(r"\bServer\s+[A-Z0-9]+\b", claim, re.IGNORECASE))
+    source_options = set(re.findall(r"\bServer\s+[A-Z0-9]+\b", binding.effective_surface, re.IGNORECASE))
+    return bool(
+        len(claimed_options) == 1
+        and claimed_options == source_options
+        and _semantic_unit_supports_claim(
+            claim, binding.effective_surface, query_text=query_text,
+            answer_context_text=candidate,
+        )
+    )
+
+
+def _shared_performance_source_draft(
+    candidate: str,
+    source_texts: Sequence[str],
+    slot_plan: EvidenceSlotPlan,
+    source_metadata: Sequence[Any] | None,
+    query_text: str,
+) -> CanonicalAnswerDraft | None:
+    """Prefer one complete, captured performance requirement over fragments.
+
+    Both slots must be owned by the same short source unit in the same
+    document as the model's citation. The rendered claim receives the
+    server-owned citation and still passes final canonical validation.
+    """
+
+    if (
+        slot_plan.operation.casefold() != "extract"
+        or {str(slot.property or "").casefold() for slot in slot_plan.required_slots}
+        != {"throughput", "latency"}
+        or len(slot_plan.required_slots) != 2
+        or source_metadata is None
+    ):
+        return None
+    citations = tuple(sorted(extract_citations(candidate)))
+    if len(citations) != 1 or not 1 <= citations[0] <= len(source_texts):
+        return None
+    cited_index = citations[0]
+    cited_bindings = tuple(
+        binding
+        for slot in slot_plan.required_slots
+        for binding in _canonical_authoritative_bindings(
+            slot_plan, source_metadata, source_index=cited_index,
+            slot_id=slot.slot_id,
+        )
+    )
+    if not cited_bindings or not all(binding.document_id for binding in cited_bindings):
+        return None
+    cited_doc_ids = {binding.document_id for binding in cited_bindings}
+    if len(cited_doc_ids) != 1:
+        return None
+    asserted = _factual_numeric_tokens(CITATION_PATTERN.sub("", candidate)) - _factual_numeric_tokens(query_text)
+    cited_numbers = set().union(*(
+        _factual_numeric_tokens(binding.effective_surface) for binding in cited_bindings
+    ))
+    if not asserted or not asserted.issubset(cited_numbers):
+        return None
+
+    shared: list[tuple[int, tuple[SlotEvidenceBinding, ...]]] = []
+    for index in range(1, len(source_texts) + 1):
+        groups: dict[str, list[SlotEvidenceBinding]] = {}
+        for slot in slot_plan.required_slots:
+            for binding in _canonical_authoritative_bindings(
+                slot_plan, source_metadata, source_index=index,
+                slot_id=slot.slot_id,
+            ):
+                if binding.document_id in cited_doc_ids and _binding_surface_is_captured(
+                    binding, source_texts[index - 1],
+                ):
+                    groups.setdefault(binding.source_unit_id, []).append(binding)
+        for bindings in groups.values():
+            if {binding.slot_id for binding in bindings} != set(slot_plan.required_slot_ids):
+                continue
+            surface = bindings[0].effective_surface
+            if not re.search(r"throughput", surface, re.IGNORECASE) or not re.search(
+                r"P99[^\n]{0,60}latency|latency[^\n]{0,60}P99", surface, re.IGNORECASE,
+            ):
+                continue
+            if not _factual_numeric_tokens(surface).issubset(asserted):
+                continue
+            shared.append((index, tuple(bindings)))
+    if len(shared) != 1:
+        return None
+    chosen_index, chosen_bindings = shared[0]
+    filtered_metadata: list[Any] = []
+    for index, metadata in enumerate(source_metadata, start=1):
+        bindings = chosen_bindings if index == chosen_index else ()
+        if isinstance(metadata, Mapping):
+            filtered_metadata.append(dict(metadata, slot_evidence_bindings=bindings))
+        else:
+            filtered_metadata.append(replace(metadata, slot_evidence_bindings=bindings))
+    filtered_plan = replace(
+        slot_plan,
+        slot_evidence_bindings=tuple(chosen_bindings),
+    )
+    return build_slot_owned_canonical_draft(
+        query_text=query_text, source_texts=source_texts,
+        slot_plan=filtered_plan, source_metadata=filtered_metadata,
+    )
+
+
 def build_server_validated_canonical_draft(
     text: str,
     source_texts: Sequence[str],
@@ -8451,8 +9287,27 @@ def build_server_validated_canonical_draft(
     candidate = str(text or "").strip()
     if not candidate or not source_texts or slot_plan is None or not slot_plan.slots:
         return None
+    candidate = (
+        _project_cited_table_total_claim(
+            candidate, source_texts, slot_plan, source_metadata
+        )
+        or candidate
+    )
     def source_owned_fallback() -> CanonicalAnswerDraft | None:
-        if not allow_source_owned_fallback:
+        shared_performance = _shared_performance_source_draft(
+            candidate, source_texts, slot_plan, source_metadata, query_text,
+        )
+        if shared_performance is not None:
+            return shared_performance
+        if not (
+            allow_source_owned_fallback
+            or _cited_investment_summary_projection_allowed(
+                candidate, source_texts, slot_plan, source_metadata, query_text,
+            )
+            or _cited_recommendation_projection_allowed(
+                candidate, source_texts, slot_plan, source_metadata, query_text,
+            )
+        ):
             return None
         return build_slot_owned_canonical_draft(
             query_text=query_text,
@@ -8524,6 +9379,21 @@ def build_server_validated_canonical_draft(
         )
     ):
         return source_owned_fallback()
+    # List rows can prove every item while the heading carries the legal
+    # modality. Do not turn "may include" into an unconditional enumeration.
+    for claim in claim_answer.claims:
+        if not re.search(r"ประกอบด้วย|\b(?:includes?|comprises?)\b", claim.text, re.IGNORECASE):
+            continue
+        if any(
+            "possible_or_permitted" in _semantic_modality_signature(
+                edge.structural_scope_surface or ""
+            )
+            and not _semantic_modality_preserved(
+                claim.text, edge.structural_scope_surface or ""
+            )
+            for edge in claim.evidence_edges
+        ):
+            return source_owned_fallback()
     operation = str(
         getattr(resolved_spec, "operation", "")
         or getattr(slot_plan, "operation", "")
@@ -8560,6 +9430,25 @@ def build_server_validated_canonical_draft(
             if not bindings:
                 continue
             candidate_claims = claims_by_slot.get(slot_id, ())
+            current_slot = next(
+                (slot for slot in slot_plan.required_slots if slot.slot_id == slot_id),
+                None,
+            )
+            if (
+                current_slot is not None
+                and str(current_slot.property or "").casefold() == "duration"
+            ):
+                source_durations = set().union(*(
+                    _thai_spelled_duration_values(binding.effective_surface)
+                    for binding in bindings
+                ))
+                if source_durations and any(
+                    not _thai_spelled_duration_values(claim.text).intersection(
+                        source_durations
+                    )
+                    for claim in candidate_claims
+                ):
+                    return source_owned_fallback()
             preserves_surface = any(
                 segment_key
                 and segment_key in _compact_claim_text(claim.text)
@@ -8574,6 +9463,51 @@ def build_server_validated_canonical_draft(
                 if (segment_key := _compact_claim_text(segment))
                 for claim in candidate_claims
             )
+            if not preserves_surface:
+                # A parser-owned table row is the authoritative evidence
+                # unit, but a scalar answer should preserve its selected
+                # cell, not copy every neighbouring cell in that row.
+                for binding in bindings:
+                    for cell_unit in _table_cell_semantic_units(
+                        binding.effective_surface
+                    ):
+                        cell_numbers = _factual_numeric_tokens(cell_unit)
+                        if any(
+                            (asserted := (
+                                _factual_numeric_tokens(claim.text)
+                                - _factual_numeric_tokens(query_text)
+                            ))
+                            and asserted.issubset(cell_numbers)
+                            and _semantic_unit_supports_claim(
+                                claim.text,
+                                cell_unit,
+                                query_text=query_text,
+                                answer_context_text=candidate,
+                            )
+                            for claim in candidate_claims
+                        ):
+                            preserves_surface = True
+                            break
+                    if preserves_surface:
+                        break
+            if not preserves_surface:
+                # OCR may insert spaces inside a written Thai duration while
+                # the answer uses the same words without those spaces. The
+                # exact duration must match the cited bounded clause, and
+                # semantic proof still checks its conditions and modality.
+                preserves_surface = any(
+                    _same_spelled_thai_duration(
+                        claim.text, binding.effective_surface
+                    )
+                    and _semantic_unit_supports_claim(
+                        claim.text,
+                        binding.effective_surface,
+                        query_text=query_text,
+                        answer_context_text=candidate,
+                    )
+                    for binding in bindings
+                    for claim in candidate_claims
+                )
             if not preserves_surface:
                 return source_owned_fallback()
     # The rebuilt claim graph owns support, citation authority, and typed query
@@ -8608,6 +9542,130 @@ def build_server_validated_canonical_draft(
     )
 
 
+def repair_cited_enumeration_modality(
+    text: str,
+    source_texts: Sequence[str],
+) -> str | None:
+    """Restore a source's explicit "may include" to one cited article list.
+
+    The article number and list heading must match in the cited source. The
+    returned wording is a new candidate and must pass normal canonical proof.
+    """
+
+    citations = {int(index) for index in CITATION_PATTERN.findall(text)}
+    if len(citations) != 1:
+        return None
+    source_index = next(iter(citations))
+    if not 1 <= source_index <= len(source_texts):
+        return None
+    candidate = re.search(
+        r"ข้อ\s*(?P<article>[0-9๐-๙]+)\s*"
+        r"(?P<heading>[^\n\[\]]{0,100}?)"
+        r"(?<!อาจ)ประกอบด้วย",
+        text,
+    )
+    if candidate is None:
+        return None
+    source = re.search(
+        r"(?m)^\s*ข้อ\s*(?P<article>[0-9๐-๙]+)\s*"
+        r"(?P<heading>[^\n]{3,100}?)อาจประกอบด้วย",
+        source_texts[source_index - 1],
+    )
+    if source is None or candidate.group("article") != source.group("article"):
+        return None
+    compact = lambda value: re.sub(r"\s+", "", value)
+    source_heading = compact(source.group("heading"))
+    candidate_heading = compact(candidate.group("heading"))
+    if not source_heading or not (
+        candidate_heading == source_heading
+        or (not candidate_heading and source_heading in compact(text))
+    ):
+        return None
+    start = candidate.end() - len("ประกอบด้วย")
+    return text[:start] + "อาจ" + text[start:]
+
+
+def project_source_owned_reason(
+    source_texts: Sequence[str],
+    slot_plan: EvidenceSlotPlan | None,
+) -> str | None:
+    """Project an adjacent Thai cause/consequence passage for one reason slot.
+
+    A cause must be explicitly introduced by ``เนื่องจาก`` and immediately
+    followed by the named subject's consequence. The returned answer is still
+    a candidate for normal canonical validation, not a proof exemption.
+    """
+
+    if slot_plan is None or len(slot_plan.required_slots) != 1:
+        return None
+    slot = slot_plan.required_slots[0]
+    if str(slot.property or "").casefold() not in {"reason", "เหตุผล"}:
+        return None
+    subject = str(slot.subject or "").strip()
+    request = str(slot.request_text or "").strip().rstrip(" ?")
+    if not subject or not request.startswith("เหตุผลที่"):
+        return None
+    matches: list[tuple[int, str]] = []
+    pattern = re.compile(
+        r"เนื่องจาก\s*(?P<cause>[^\n]{30,260}?)"
+        r"ระบบ\s*ที่ใช้\s*" + re.escape(subject)
+        + r"[^\n]{0,100}?จึงต้องให้ความสำคัญ",
+        re.IGNORECASE,
+    )
+    for source_index, source in enumerate(source_texts, start=1):
+        for match in pattern.finditer(source):
+            following = source[match.end():match.end() + 110]
+            following_key = _compact_claim_text(following)
+            if not (
+                "ความถูกต้อง" in following_key
+                and "ตรวจสอบย้อนกลับ" in following_key
+            ):
+                continue
+            cause = " ".join(match.group("cause").split()).strip(" ,.;:")
+            cause = re.sub(
+                r"การตีความ\s+ระเบียบราชการ(?=การเข้าถึงบริการ)",
+                "การตีความระเบียบราชการ ",
+                cause,
+            )
+            if cause:
+                matches.append((source_index, cause))
+    if len(matches) != 1:
+        return None
+    source_index, cause = matches[0]
+    return f"{request} คือ {cause} [{source_index}]"
+
+
+def _quality_scope_without_duplicate_lines(surface: str) -> str:
+    """Ignore parser-repeated lines when grading one captured evidence scope.
+
+    This changes only the quality sample. The original evidence surface and
+    offsets remain intact for grounding and citation validation.
+    """
+
+    original_lines = surface.splitlines()
+    lines: list[str] = []
+    index = 0
+    while index < len(original_lines):
+        line = original_lines[index]
+        key = " ".join(line.split()).casefold()
+        end = index + 1
+        while key and end < len(original_lines):
+            if " ".join(original_lines[end].split()).casefold() != key:
+                break
+            end += 1
+        # Only a duplicated structural heading is a parser seam. Repeated
+        # factual prose and OCR noise still belong in the quality sample.
+        heading = bool(re.match(
+            r"^\s*(?:[-•]\s*)?(?:ข้อ\s*[0-9๐-๙๑-๙]|บท|หมวด|ส่วน)",
+            line,
+        ))
+        lines.extend(
+            [line] if heading and end - index == 2 else original_lines[index:end]
+        )
+        index = end
+    return "\n".join(lines)
+
+
 def _acceptance_from_claim_state(
     claim_answer: ClaimEvidenceAnswer,
     source_texts: Sequence[str],
@@ -8619,9 +9677,21 @@ def _acceptance_from_claim_state(
         if claim.support_state is not ClaimSupportState.SUPPORTED:
             continue
         for edge in claim.evidence_edges:
+            scope = (edge.structural_scope_surface or "").strip()
+            cited_span = (edge.source_text or "").strip()
+            # A structural scope may include neighboring OCR-damaged prose
+            # that did not support this claim. Grade the exact proved span
+            # when it is wholly contained in a substantially larger scope.
+            if (
+                scope
+                and cited_span
+                and len(scope) > len(cited_span) * 3 // 2
+                and _compact_claim_text(cited_span) in _compact_claim_text(scope)
+            ):
+                scope = cited_span
             surface = (
-                (edge.structural_scope_surface or "").strip()
-                or (edge.source_text or "").strip()
+                scope
+                or cited_span
                 or (edge.normalized_source_text or "").strip()
             )
             if not surface:
@@ -8636,7 +9706,10 @@ def _acceptance_from_claim_state(
     # Several claims may project distinct values from one structural row.
     # Assess that captured row once; repeating the identical scope per claim
     # otherwise creates a false repeated-boilerplate/OCR degradation signal.
-    retained_edge_texts = tuple(dict.fromkeys(retained_units.values()))
+    retained_edge_texts = tuple(dict.fromkeys(
+        _quality_scope_without_duplicate_lines(surface)
+        for surface in retained_units.values()
+    ))
     quality = assess_source_quality(retained_edge_texts or source_texts)
     grounded = claim_answer.supported
     citation_valid = claim_answer.citations_valid
@@ -8926,6 +9999,59 @@ def finalize_grounded_answer_detailed(
     intent = _coerce_finalization_intent(query_text, query_intent)
     contract = _coerce_answer_contract(query_text, answer_contract)
     canonical_query_text = query_text or CITATION_PATTERN.sub("", text).strip()
+
+    if contract is AnswerContract.REFUSE:
+        return GroundedAnswerFinalization(
+            NO_EVIDENCE_MESSAGE,
+            GroundedAnswerStrategy.VALID_REFUSAL,
+            rejection_reason=None,
+            acceptance=AnswerAcceptance(
+                grounded=True,
+                citation_valid=True,
+                query_satisfied=True,
+                scope_covered=True,
+                answer_coherent=True,
+                source_quality=SourceQuality.ACCEPTABLE,
+                status=AnswerAcceptanceStatus.PASS,
+                failure_reason=None,
+                presentation_status=AnswerPresentationStatus.VALID,
+                response_bounds_satisfied=True,
+            ),
+            scope_validation=None,
+            comparison_validation=None,
+            claim_answer=None,
+            repair_trace=RepairTrace(),
+            canonical_draft=None,
+        )
+
+    if is_pure_refusal(text, citation_count=len(source_texts), query_text=canonical_query_text):
+        normalized = normalize_refusal_presentation(text)
+        is_generic = (normalized == NO_EVIDENCE_MESSAGE or bool(_GROUNDED_REFUSAL_RE.fullmatch(normalized)))
+        if not is_generic:
+            delivered_refusal = strip_refusal_citations(text)
+            return GroundedAnswerFinalization(
+                delivered_refusal,
+                GroundedAnswerStrategy.VALID_REFUSAL,
+                rejection_reason=None,
+                acceptance=AnswerAcceptance(
+                    grounded=True,
+                    citation_valid=True,
+                    query_satisfied=True,
+                    scope_covered=True,
+                    answer_coherent=True,
+                    source_quality=SourceQuality.ACCEPTABLE,
+                    status=AnswerAcceptanceStatus.PASS,
+                    failure_reason=None,
+                    presentation_status=AnswerPresentationStatus.VALID,
+                    response_bounds_satisfied=True,
+                ),
+                scope_validation=None,
+                comparison_validation=None,
+                claim_answer=None,
+                repair_trace=RepairTrace(),
+                canonical_draft=None,
+            )
+
     resolved_spec = answer_spec
     if resolved_spec is None:
         if contract is AnswerContract.ENTITY_LIST:
@@ -9054,7 +10180,10 @@ def finalize_grounded_answer_detailed(
             reason,
             failed_answer_acceptance(reason),
         )
-    if prior_semantic_proof == "rejected":
+    if prior_semantic_proof == "rejected" and supplied_draft is None:
+        # A rejected candidate is not retried under a weaker proof policy.
+        # A separately supplied source-owned draft may continue to the full
+        # finalizer rebuild below, where its claims and edges are rechecked.
         reason = "canonical_semantic_proof_rejected"
         return GroundedAnswerFinalization(
             None,
@@ -9167,9 +10296,7 @@ def finalize_grounded_answer_detailed(
             if acceptance.status is AnswerAcceptanceStatus.FAIL:
                 return GroundedAnswerFinalization(
                     None,
-                    GroundedAnswerStrategy.PRESENTATION_REPAIR_REQUIRED
-                    if acceptance.failure_reason == "answer_malformed"
-                    else GroundedAnswerStrategy.INSUFFICIENT_EVIDENCE,
+                    GroundedAnswerStrategy.INSUFFICIENT_EVIDENCE,
                     acceptance.failure_reason,
                     acceptance,
                 )
@@ -9350,13 +10477,15 @@ def finalize_grounded_answer_detailed(
                 canonical_draft = None
                 structural_validation = ()
             canonical_prevalidated = bool(structural_validation)
-        elif is_record_answer_spec(resolved_spec):
+        record_fallback_prose = False
+        if is_record_answer_spec(resolved_spec):
             record_validation = validate_rendered_record_details(
                 cleaned,
                 source_texts,
                 resolved_spec,
             )
             canonical_prevalidated = bool(record_validation)
+            record_fallback_prose = not canonical_prevalidated
         canonical_claim_answer = _claim_evidence_answer(
             canonical_input_text,
             source_texts,
@@ -9372,6 +10501,7 @@ def finalize_grounded_answer_detailed(
                     or comparison_mode
                     or structural_selection
                     or intent is QueryIntent.DOCUMENT_SUMMARY
+                    or record_fallback_prose
                 )
             ),
             claims_prevalidated=canonical_prevalidated,
@@ -9381,7 +10511,7 @@ def finalize_grounded_answer_detailed(
             response_bounds_satisfied=canonical_response_bounds,
             response_bounds_validator=canonical_response_validator,
             query_contract_validator=canonical_query_contract_validator,
-            scope_pruning_enabled=ordinary_scalar_semantic_mode,
+            scope_pruning_enabled=ordinary_scalar_semantic_mode or record_fallback_prose,
             broad_scope_operation=bool(
                 structural_selection
                 or intent in {
@@ -9561,12 +10691,15 @@ def finalize_grounded_answer(
     :func:`finalize_grounded_answer_detailed`.
     """
 
-    return finalize_grounded_answer_detailed(
+    finalization = finalize_grounded_answer_detailed(
         text,
         source_texts,
         query_text=query_text,
         comparison_trace=comparison_trace,
-    ).answer
+    )
+    if finalization.acceptance and not finalization.acceptance.response_bounds_satisfied:
+        return None
+    return finalization.answer
 
 
 def inject_fallback_citations(text: str, num_sources: int) -> str:

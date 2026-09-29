@@ -16,6 +16,7 @@ from app.services.answer_acceptance import (
     direct_answer_relevance_score,
     extract_query_focus_phrases,
 )
+from app.services.answer_spec import parse_author_byline
 from app.services.evidence_slots import (
     EvidenceSlotPlan,
     application_collection_category,
@@ -298,6 +299,13 @@ def _canonical_parent_context(
             # matching lines again would turn a whole-clause request into an
             # arbitrary fragment and can reintroduce neighboring headings.
             return binding.raw_surface
+        if binding.binding_kind == "validated_author_byline":
+            # Scope validation needs the printed article title as well as
+            # the adjacent byline. Both were captured and paired above.
+            return "\n".join((
+                str(binding.structural_scope_surface or "").strip(),
+                binding.raw_surface,
+            ))
         surfaces = tuple(
             value
             for value in (
@@ -420,6 +428,15 @@ _PARENT_BINDER_STOPWORDS = frozenset(
     }
 )
 _PARENT_BINDER_PROPERTY_ALIASES = {
+    "revenue": ("revenue", "income", "รายได้"),
+    "budget": ("budget", "งบประมาณ", "วงเงิน"),
+    "total_budget": (
+        "total budget", "overall budget", "งบประมาณรวม",
+        "งบประมาณทั้งสิ้น", "จำนวนเงินรวม", "วงเงินรวม",
+    ),
+    "server_model": ("server model", "รุ่นเซิร์ฟเวอร์", "รุ่นของเซิร์ฟเวอร์"),
+    "reason": ("reason", "rationale", "เหตุผล", "เนื่องจาก", "เพราะ"),
+    "เหตุผล": ("เหตุผล", "เนื่องจาก", "เพราะ", "reason", "rationale"),
     "status": ("status", "state", "สถานะ"),
     "policy": (
         "policy",
@@ -558,6 +575,31 @@ _PARENT_BINDER_PROPERTY_ALIASES = {
     "identifier": ("identifier", "record id", "item id", "id", "รหัส"),
     "code": ("code", "รหัส"),
     "approval": ("approval", "approved", "อนุมัติ", "ผู้อนุมัติ"),
+    "proposer": ("proposer", "proposed by", "ผู้เสนอเรื่อง", "ผู้เสนอ"),
+    "connected_channels": (
+        "connected channels",
+        "communication channels",
+        "channels",
+        "ช่องทางที่เชื่อมต่อ",
+        "ช่องทางการสื่อสาร",
+        "ช่องทาง",
+    ),
+    "มาตรฐาน": ("standard", "standards", "specification", "specifications", "มาตรฐาน"),
+    "ระบบยืนยันตัวตน": (
+        "authentication",
+        "authentication method",
+        "identity verification",
+        "ระบบยืนยันตัวตน",
+    ),
+    "งบประมาณ": (
+        "budget",
+        "estimated budget",
+        "budget allocation",
+        "วงเงิน",
+        "งบประมาณ",
+    ),
+    "กิจกรรม": ("activity", "activities", "workstream", "task", "tasks", "กิจกรรม"),
+    "signatory": ("signatory", "signed by", "ผู้ลงนาม", "ลงนาม"),
     "owner": ("delivery owner", "owner", "ผู้รับผิดชอบ", "เจ้าของ"),
     "exception": ("exception", "ข้อยกเว้น", "ยกเว้น"),
     "response_time": ("response time", "response-time", "เวลาตอบรับ", "เวลาตอบสนอง"),
@@ -1090,50 +1132,54 @@ def _binder_source_scope_proven(slot: Any, text: str, scope_text: str) -> bool:
 def _binder_property_anchors(slot: Any) -> tuple[str, ...]:
     property_name = str(getattr(slot, "property", "") or "").casefold()
     aliases = _PARENT_BINDER_PROPERTY_ALIASES.get(property_name, ())
-    if aliases:
-        return tuple(dict.fromkeys(_binder_compact(alias) for alias in aliases))
-    if property_name in {"answer", "extract", "comparison", "summary"}:
+    request_text = str(getattr(slot, "request_text", "") or "").strip()
+    if not aliases and property_name in {"answer", "extract", "comparison", "summary"}:
         # Generic operations still need a deterministic focus anchor.  Strip
         # contextual document/policy tails first; query relevance alone is
         # never sufficient source proof.
-        request_text = " ".join(
+        generic_request_text = " ".join(
             str(value or "")
             for value in (
-                getattr(slot, "request_text", ""),
+                request_text,
                 getattr(slot, "retrieval_query", ""),
             )
         )
         context_match = re.search(
             r"\b(?:according\s+to|under|per|based\s+on|as\s+stated\s+in)\b|"
             r"ตาม|ภายใต้|อ้างอิง",
-            request_text,
+            generic_request_text,
             re.IGNORECASE,
         )
         if context_match is not None:
-            request_text = request_text[: context_match.start()]
+            generic_request_text = generic_request_text[: context_match.start()]
         tokens = [
             token.casefold()
-            for token in re.findall(r"[A-Za-z][A-Za-z0-9_-]{2,}|[\u0e00-\u0e7f]{2,}", request_text)
+            for token in re.findall(r"[A-Za-z][A-Za-z0-9_-]{2,}|[\u0e00-\u0e7f]{2,}", generic_request_text)
             if token.casefold() not in _PARENT_BINDER_STOPWORDS
         ]
         aliases = tuple(dict.fromkeys(tokens[-4:]))
-        return tuple(_binder_compact(alias) for alias in aliases if alias)
-    if property_name != "rule":
+    elif not aliases and property_name != "rule":
         aliases = (property_name.replace("_", " "),)
-    else:
-        request_text = " ".join(
+    elif not aliases:
+        rule_request_text = " ".join(
             str(value or "")
             for value in (
-                getattr(slot, "request_text", ""),
+                request_text,
                 getattr(slot, "retrieval_query", ""),
             )
         )
         tokens = [
             token.casefold()
-            for token in re.findall(r"[A-Za-z][A-Za-z0-9_-]{2,}", request_text)
+            for token in re.findall(r"[A-Za-z][A-Za-z0-9_-]{2,}", rule_request_text)
             if token.casefold() not in _PARENT_BINDER_STOPWORDS
         ]
         aliases = tuple(tokens[:4])
+    # The requested field label can be more precise than a canonical property
+    # name (and can be in a different language from the source).  Use its
+    # complete surface phrase as an additional anchor; never promote query
+    # keywords or a retrieved value to property evidence.
+    if request_text:
+        aliases = (*aliases, request_text)
     return tuple(dict.fromkeys(_binder_compact(alias) for alias in aliases if alias))
 
 
@@ -3357,6 +3403,269 @@ def _vertical_layout_slot_bindings(
     return tuple(unique)
 
 
+def _investment_summary_layout_slot_bindings(
+    parent: RetrievedParentChunk,
+    slot: Any,
+) -> tuple[SlotEvidenceBinding, ...]:
+    """Bind the total and timeline on a captured vertical investment slide.
+
+    The project title can be a footer, while later stage budgets are separate
+    rows. Only the values directly under the summary heading are eligible.
+    """
+
+    request = " ".join(
+        str(value or "")
+        for value in (getattr(slot, "property", ""), getattr(slot, "request_text", ""))
+    )
+    wants_total = bool(re.search(r"(?:total|overall)\s+(?:budget|investment)|งบประมาณรวม|วงเงินรวม", request, re.IGNORECASE))
+    wants_timeline = bool(re.search(r"\b(?:timeline|duration)\b|ระยะเวลา", request, re.IGNORECASE))
+    if wants_total == wants_timeline:
+        return ()
+    units = _parent_line_units(parent)
+    headings = [i for i, (line, *_rest) in enumerate(units) if _binder_compact(line) == "programinvestmentsummary"]
+    if len(headings) != 1:
+        return ()
+    subject = str(getattr(slot, "subject", "") or getattr(slot, "entity_key", "") or "").strip()
+    if not subject:
+        return ()
+    title_lines = [
+        line for line, *_rest in units
+        if _binder_compact(subject) in _binder_compact(line)
+        and _binder_source_identity_proven(subject, line)
+    ]
+    if len(title_lines) != 1:
+        return ()
+    title = title_lines[0]
+    for constraint in tuple(getattr(slot, "source_constraints", ()) or ()):
+        kind = str(getattr(constraint, "kind", "") or "").casefold()
+        value = str(getattr(constraint, "value", "") or "").strip()
+        if kind.startswith("scope.") or not value or _binder_compact(subject) not in _binder_compact(value):
+            continue
+        if _binder_compact(value) not in _binder_compact(title):
+            return ()
+    label = "IMPLEMENTATION" if wants_total else "TIMELINE"
+    heading_index = headings[0]
+    summary_end = next(
+        (i for i in range(heading_index + 1, len(units)) if _binder_compact(units[i][0]) in {"target", "stage1", "estimatedbudget"}),
+        min(len(units), heading_index + 8),
+    )
+    matching = [i for i in range(heading_index + 1, summary_end - 1) if units[i][0].strip().upper() == label]
+    if len(matching) != 1:
+        return ()
+    label_index = matching[0]
+    value, _value_start, end, _ = units[label_index + 1]
+    if wants_total:
+        typed_value = bool(re.fullmatch(r"(?:฿|THB\s*)\s*\d+(?:[.,]\d+)?\s*(?:M|million|ล้าน)?(?:\s*THB)?", value, re.IGNORECASE))
+    else:
+        typed_value = bool(re.fullmatch(r"\d+(?:[.,]\d+)?\s*(?:months?|เดือน)", value, re.IGNORECASE))
+    if not typed_value:
+        return ()
+    start = units[label_index][1]
+    pair = f"{label}: {value}"
+    scope = f"Program Investment Summary\n{title}"
+    if not _binder_span_has_explicit_proof(
+        slot, pair, scope_text=scope, source_scope_text=scope,
+        structured_field_label=label,
+    ):
+        return ()
+    return (
+        _binding_for_parent_span(
+            parent, slot, pair, start, end,
+            source_unit_id=f"{parent.id}:investment-summary:{start}:{end}",
+            binding_kind="validated_source_unit_layout", scope_text=scope,
+        ),
+    )
+
+
+def _recommendation_conclusion_slot_bindings(
+    parent: RetrievedParentChunk,
+    slot: Any,
+) -> tuple[SlotEvidenceBinding, ...]:
+    """Keep the chosen option and rationale separate from contrasting options."""
+
+    if (
+        str(getattr(slot, "property", "") or "").casefold() != "answer"
+        or str(getattr(slot, "obligation_kind", "") or "").casefold() != "scalar"
+        or not re.search(r"แนะนำ|recommend", str(getattr(slot, "request_text", "") or ""), re.IGNORECASE)
+        or not re.search(r"เหตุผล|why|reason", str(getattr(slot, "request_text", "") or ""), re.IGNORECASE)
+    ):
+        return ()
+    source = parent.text or ""
+    conclusions = list(re.finditer(r"ข้อสรุปเบื้องต้น\s*:\s*", source))
+    if len(conclusions) != 1:
+        return ()
+    start = conclusions[0].start()
+    tail = source[conclusions[0].end():]
+    boundary = re.search(r"\s+(?:ขณะที่|whereas|while)\s+", tail, re.IGNORECASE)
+    if boundary is None:
+        return ()
+    end = conclusions[0].end() + boundary.start()
+    surface = source[start:end].strip()
+    if not re.search(r"\bServer\s+[A-Z0-9]+\b|การเลือก|recommended", surface, re.IGNORECASE):
+        return ()
+    scope = _parent_collection_scope(parent)
+    if not _binder_span_has_explicit_proof(
+        slot, surface, scope_text=surface, source_scope_text=scope,
+    ):
+        return ()
+    return (
+        _binding_for_parent_span(
+            parent, slot, surface, start, end,
+            source_unit_id=f"{parent.id}:recommendation:{start}:{end}",
+            binding_kind="validated_source_unit_layout", scope_text=surface,
+        ),
+    )
+
+
+def _legal_announcement_field_bindings(
+    parent: RetrievedParentChunk,
+    slot: Any,
+) -> tuple[SlotEvidenceBinding, ...]:
+    """Bind announcement date and signer only when their local block agrees."""
+
+    property_name = str(getattr(slot, "property", "") or "").casefold()
+    if property_name not in {"signatory", "date"}:
+        return ()
+    issuer = str(getattr(slot, "subject", "") or "").strip()
+    if not issuer or not re.fullmatch(r"[ก-๙]{8,90}", issuer):
+        return ()
+    source = parent.text or ""
+    announcements = list(re.finditer(r"ประกาศ\s*ณ\s*วันที่\s*[^\n]{8,80}", source))
+    if len(announcements) != 1:
+        return ()
+    after = source[announcements[0].end():announcements[0].end() + 300]
+    signatures = list(re.finditer(
+        r"\([^()\n]{8,100}\)\s*"
+        r"(?:ประธานกรรมการ|กรรมการ|ผู้อำนวยการ|เลขาธิการ)\s*"
+        + re.escape(issuer),
+        after,
+    ))
+    if len(signatures) != 1:
+        return ()
+    signature = signatures[0]
+    bridge = after[:signature.start()]
+    bridge_lines = [line.strip() for line in bridge.splitlines() if line.strip()]
+    if len(bridge_lines) > 1 or any(line != "บทเฉพาะกาล" for line in bridge_lines):
+        return ()
+    if property_name == "date":
+        start, end = announcements[0].span()
+    else:
+        start = announcements[0].end() + signature.start()
+        end = announcements[0].end() + signature.end()
+    surface = source[start:end]
+    scope = source[announcements[0].start():announcements[0].end() + signature.end()]
+    return (
+        _binding_for_parent_span(
+            parent, slot, surface, start, end,
+            source_unit_id=f"{parent.id}:announcement-{property_name}:{start}:{end}",
+            binding_kind="validated_source_unit_layout", scope_text=scope,
+        ),
+    )
+
+
+def _academic_byline_slot_bindings(
+    parent: RetrievedParentChunk,
+    slot: Any,
+) -> tuple[SlotEvidenceBinding, ...]:
+    """Bind a named article's author fields to its adjacent printed byline."""
+
+    if (
+        str(getattr(slot, "obligation_kind", "") or "").casefold() != "record_field"
+        or str(getattr(slot, "property", "") or "").casefold() not in {"count", "name"}
+        or not re.search(
+            r"ผู้เขียน|authors?|byline",
+            str(getattr(slot, "request_text", "") or ""),
+            re.IGNORECASE,
+        )
+    ):
+        return ()
+    subject = str(getattr(slot, "subject", "") or "").strip()
+    title = re.sub(r"^(?:บทความวิชาการ|บทความ|งานวิจัย)เรื่อง\s*", "", subject)
+    title_key = _binder_compact(title)
+    if len(title_key) < 12:
+        return ()
+    source = parent.text or ""
+    lines = source.splitlines(keepends=True)
+    offset = 0
+    for index, raw_line in enumerate(lines):
+        line = raw_line.strip()
+        clean_title = re.sub(r"\(\s*[A-Z]{2,12}\s*\)", "", line)
+        if title_key not in _binder_compact(clean_title):
+            offset += len(raw_line)
+            continue
+        # The byline must immediately follow this exact article title. A
+        # later paragraph's list of names cannot satisfy author ownership.
+        next_index = index + 1
+        while next_index < len(lines) and not lines[next_index].strip():
+            next_index += 1
+        if next_index >= len(lines) or next_index > index + 2:
+            offset += len(raw_line)
+            continue
+        byline = lines[next_index].strip()
+        if not parse_author_byline(byline):
+            offset += len(raw_line)
+            continue
+        start = offset + sum(len(item) for item in lines[index:next_index])
+        start += len(lines[next_index]) - len(lines[next_index].lstrip())
+        end = start + len(byline)
+        return (
+            _binding_for_parent_span(
+                parent, slot, byline, start, end,
+                source_unit_id=f"{parent.id}:byline:{start}:{end}",
+                binding_kind="validated_author_byline",
+                scope_text=line,
+                entity_key_override=subject,
+            ),
+        )
+    return ()
+
+
+def _legal_article_list_bindings(
+    parent: RetrievedParentChunk,
+    slot: Any,
+) -> tuple[SlotEvidenceBinding, ...]:
+    """Capture one requested article and its own list, stopping at the next article."""
+
+    if str(getattr(slot, "obligation_kind", "") or "").casefold() != "structural_locator":
+        return ()
+    locators = tuple(getattr(slot, "locator_constraints", ()) or ())
+    if len(locators) != 1 or locators[0].kind != "article" or not locators[0].ordinal:
+        return ()
+    topics = tuple(
+        str(constraint.value or "").strip()
+        for constraint in tuple(getattr(slot, "source_constraints", ()) or ())
+        if constraint.kind == "scope.topic"
+    )
+    if len(topics) != 1 or len(topics[0]) < 8:
+        return ()
+    source = parent.text or ""
+    article_heads = list(re.finditer(r"(?m)^[ \t]*ข้อ[ \t]*([0-9๐-๙]+)[ \t]*([^\n]*)", source))
+    normalized_ordinal = str(locators[0].ordinal).translate(
+        str.maketrans("๐๑๒๓๔๕๖๗๘๙", "0123456789")
+    )
+    matching = [
+        (index, head)
+        for index, head in enumerate(article_heads)
+        if head.group(1).translate(str.maketrans("๐๑๒๓๔๕๖๗๘๙", "0123456789"))
+        == normalized_ordinal
+        and _binder_compact(topics[0]) in _binder_compact(head.group(2))
+    ]
+    if len(matching) != 1:
+        return ()
+    index, head = matching[0]
+    end = article_heads[index + 1].start() if index + 1 < len(article_heads) else len(source)
+    surface = source[head.start():end].strip()
+    if len(re.findall(r"(?m)^\s*[-•]\s*(?:\(?[0-9๐-๙]+\)?|\))?\s*\S", surface)) < 2:
+        return ()
+    return (
+        _binding_for_parent_span(
+            parent, slot, surface, head.start(), head.start() + len(surface),
+            source_unit_id=f"{parent.id}:article-list:{normalized_ordinal}:{head.start()}:{end}",
+            binding_kind="validated_source_unit_layout", scope_text=head.group(0),
+        ),
+    )
+
+
 def _pipe_cells(
     line: str,
     line_start: int,
@@ -3372,6 +3681,187 @@ def _pipe_cells(
     return tuple(cells)
 
 
+def _quarter_keys(text: str) -> set[tuple[str, str]]:
+    return {
+        (match.group(1), match.group(2)[-2:])
+        for match in re.finditer(
+            r"(?:\bQ\s*|ไตรมาส\s*)?([1-4])\s*/\s*(25\d{2}|\d{2})\b",
+            text or "",
+            re.IGNORECASE,
+        )
+    }
+
+
+def _parser_table_cell_slot_bindings(
+    parent: RetrievedParentChunk,
+    slot: Any,
+) -> tuple[SlotEvidenceBinding, ...]:
+    """Bind a named parser-owned row to one labeled period cell.
+
+    Hybrid search may match a page heading while the exact row survives as
+    an active child. Selecting a value from the whole parent would conflate
+    Q2, Q3, expense and revenue cells, so only an unambiguous field label in
+    the requested row and period can establish ownership.
+    """
+
+    subject = str(getattr(slot, "subject", None) or getattr(slot, "entity_key", None) or "")
+    if not subject:
+        return ()
+    target_quarters = _quarter_keys(
+        " ".join(
+            str(value or "")
+            for value in (slot.request_text, slot.retrieval_query)
+        )
+    )
+    if len(target_quarters) > 1:
+        return ()
+    anchors = _binder_property_anchors(slot)
+    candidates: list[SlotEvidenceBinding] = []
+    table_rows = re.finditer(
+        r"\[Table row (?P<id>[^\]\r\n]+)\]\s*"
+        r"(?P<body>[\s\S]*?)\s*\[/Table row (?P=id)\]",
+        parent.text or "",
+        re.IGNORECASE,
+    )
+    for row in table_rows:
+        lines = list(re.finditer(r"[^\r\n]+", row.group("body")))
+        if not lines:
+            continue
+        entity_line = lines[0].group().strip()
+        entity_value = entity_line.partition(":")[2].strip()
+        if not entity_value or _binder_compact(subject) not in _binder_compact(entity_value):
+            continue
+        for line in lines[1:]:
+            field_line = line.group().strip()
+            label, separator, value = field_line.partition(":")
+            if not separator or not value.strip():
+                continue
+            metric_head = label.split("/", 1)[0]
+            if not any(anchor and anchor in _binder_compact(metric_head) for anchor in anchors):
+                continue
+            field_quarters = _quarter_keys(label)
+            if target_quarters and not target_quarters.intersection(field_quarters):
+                continue
+            # A period-free scalar request cannot choose one of several
+            # period-labeled cells merely from retrieval rank.
+            local_scope = f"{entity_line}\n{field_line}"
+            if not _binder_span_has_explicit_proof(
+                slot,
+                field_line,
+                scope_text=local_scope,
+                source_scope_text=f"{_parent_collection_scope(parent)}\n{local_scope}",
+                invariant_scope_text=local_scope,
+            ):
+                continue
+            # The complete parser row is the source unit. The cell selection
+            # above decides whether it can bind this slot; retaining the row
+            # lets canonical citation proof verify the entity and reject a
+            # claim about a neighboring metric or period.
+            row_surface = row.group(0).strip()
+            start = row.start() + row.group(0).find(row_surface)
+            end = start + len(row_surface)
+            active_child_id = next(
+                (
+                    child.id
+                    for child in (*parent.matched_children, *parent.source_children)
+                    if str(child.text or "").strip() == row_surface
+                ),
+                None,
+            )
+            candidates.append(
+                _binding_for_parent_span(
+                    parent,
+                    slot,
+                    row_surface,
+                    start,
+                    end,
+                    source_unit_id=(
+                        active_child_id
+                        or f"{parent.id}:table-row:{row.group('id')}:{start}"
+                    ),
+                    binding_kind="validated_table_cell",
+                    scope_text=entity_line,
+                    row_id=row.group("id"),
+                    entity_key_override=entity_value,
+                )
+            )
+    return tuple(candidates) if len(candidates) == 1 else ()
+
+
+def _parser_table_total_footer_slot_bindings(
+    parent: RetrievedParentChunk,
+    slot: Any,
+) -> tuple[SlotEvidenceBinding, ...]:
+    """Bind one numeric total footer under two explicit document scopes."""
+
+    if getattr(slot, "subject", None) or getattr(slot, "entity_key", None):
+        return ()
+    scope_kinds = {
+        str(getattr(item, "kind", "") or "").casefold()
+        for item in tuple(getattr(slot, "source_constraints", ()) or ())
+    }
+    if not {"scope.document_type", "scope.topic"}.issubset(scope_kinds):
+        return ()
+    anchors = _binder_property_anchors(slot)
+    candidates: list[SlotEvidenceBinding] = []
+    for row in re.finditer(
+        r"\[Table row (?P<id>[^\]\r\n]+)\]\s*"
+        r"(?P<body>[\s\S]*?)\s*\[/Table row (?P=id)\]",
+        parent.text or "",
+        re.IGNORECASE,
+    ):
+        lines = [line.strip() for line in row.group("body").splitlines() if line.strip()]
+        if len(lines) != 1:
+            continue
+        label, separator, value = lines[0].partition(":")
+        if (
+            not separator
+            or not re.fullmatch(r"[+\-−]?\d[\d,]*(?:\.\d+)?", value.strip())
+            or not any(anchor and anchor in _binder_compact(label) for anchor in anchors)
+        ):
+            continue
+        row_surface = row.group(0).strip()
+        active_child = next(
+            (
+                child
+                for child in (*parent.matched_children, *parent.source_children)
+                if str(child.text or "").strip() == row_surface
+            ),
+            None,
+        )
+        if active_child is None:
+            continue
+        context = _source_context_for_raw(
+            parent,
+            row_surface,
+            chunk_index=active_child.chunk_index,
+        )
+        source_scope = f"{_parent_collection_scope(parent)}\n{context}"
+        if not _binder_span_has_explicit_proof(
+            slot,
+            row_surface,
+            scope_text=context,
+            source_scope_text=source_scope,
+            invariant_scope_text=context,
+        ):
+            continue
+        start = row.start() + row.group(0).find(row_surface)
+        candidates.append(
+            _binding_for_parent_span(
+                parent,
+                slot,
+                row_surface,
+                start,
+                start + len(row_surface),
+                source_unit_id=active_child.id,
+                binding_kind="validated_table_cell",
+                scope_text=context,
+                row_id=row.group("id"),
+            )
+        )
+    return tuple(candidates) if len(candidates) == 1 else ()
+
+
 def _structured_record_slot_bindings(
     parent: RetrievedParentChunk,
     slot: Any,
@@ -3381,6 +3871,9 @@ def _structured_record_slot_bindings(
     obligation_kind = str(
         getattr(slot, "obligation_kind", "") or ""
     ).casefold()
+    footer_bindings = _parser_table_total_footer_slot_bindings(parent, slot)
+    if footer_bindings:
+        return footer_bindings
     if obligation_kind != "record_field" and not (
         getattr(slot, "subject", None)
         or getattr(slot, "entity_key", None)
@@ -3389,6 +3882,9 @@ def _structured_record_slot_bindings(
     text = parent.text or ""
     line_matches = list(re.finditer(r"[^\r\n]+", text))
     bindings: list[SlotEvidenceBinding] = []
+    parser_cell_bindings = _parser_table_cell_slot_bindings(parent, slot)
+    if parser_cell_bindings:
+        return parser_cell_bindings
     collection_scope = _parent_collection_scope(parent)
     comparison_binding = obligation_kind in {
         "comparison_operand_property",
@@ -4098,6 +4594,26 @@ def _slot_binding_for_parent(
     if topic_heading_bindings:
         return topic_heading_bindings
 
+    investment_summary_bindings = _investment_summary_layout_slot_bindings(parent, slot)
+    if investment_summary_bindings:
+        return investment_summary_bindings
+
+    recommendation_bindings = _recommendation_conclusion_slot_bindings(parent, slot)
+    if recommendation_bindings:
+        return recommendation_bindings
+
+    legal_announcement_bindings = _legal_announcement_field_bindings(parent, slot)
+    if legal_announcement_bindings:
+        return legal_announcement_bindings
+
+    author_byline_bindings = _academic_byline_slot_bindings(parent, slot)
+    if author_byline_bindings:
+        return author_byline_bindings
+
+    legal_article_bindings = _legal_article_list_bindings(parent, slot)
+    if legal_article_bindings:
+        return legal_article_bindings
+
     candidates: list[SlotEvidenceBinding] = []
     matched_child_priorities = {
         str(getattr(child, "id", "") or ""): (
@@ -4503,6 +5019,11 @@ def _slot_binding_for_parent(
     structured_candidates = _structured_record_slot_bindings(parent, slot)
     if structured_candidates:
         if _slot_requests_aggregate_value(slot):
+            source_owned_totals = [
+                binding
+                for binding in structured_candidates
+                if binding.binding_kind == "validated_table_cell" and binding.row_id
+            ]
             aggregate_candidates = [
                 binding
                 for binding in candidates
@@ -4513,7 +5034,9 @@ def _slot_binding_for_parent(
                     re.IGNORECASE,
                 )
             ]
-            if aggregate_candidates:
+            if source_owned_totals:
+                candidates = source_owned_totals
+            elif aggregate_candidates:
                 candidates = aggregate_candidates
             else:
                 candidates = list(structured_candidates)
@@ -5390,23 +5913,131 @@ def annotate_result_with_slot_plan(
             for binding in _authoritative_parent_bindings(parent)
         )
     }
-    if plan.overflowed or missing_ids:
+    if plan.overflowed:
+        states = [
+            replace(
+                state,
+                status=SlotStatus.UNAVAILABLE,
+                evidence_ids=(),
+            )
+            for state in states
+        ]
+        return replace(
+            result,
+            parent_chunks=[],
+            surviving_texts=[],
+            decision="required_slot_unavailable",
+            slot_acquisition_trace=SlotAcquisitionTrace(
+                states=tuple(states),
+                acquisition_path="required_slot_unavailable",
+                deduplicated_evidence_ids=tuple(parent.id for parent in indexed),
+                canonical_evidence_slices=tuple(
+                    binding
+                    for parent in indexed
+                    for binding in _authoritative_parent_bindings(parent)
+                ),
+                **lineage,
+            ),
+        )
+    if missing_ids:
         states = [
             replace(
                 state,
                 status=(
                     SlotStatus.UNAVAILABLE
-                    if state.slot_id in missing_ids or plan.overflowed
+                    if state.slot_id in missing_ids
                     else state.status
                 ),
                 evidence_ids=(
                     ()
-                    if state.slot_id in missing_ids or plan.overflowed
+                    if state.slot_id in missing_ids
                     else state.evidence_ids
                 ),
             )
             for state in states
         ]
+        is_summary_coverage = bool(
+            plan.operation == "summarize"
+            and plan.completeness_policy == "all_required"
+            and not any(
+                str(getattr(s, "obligation_kind", "") or "").casefold()
+                in {"structural_locator", "summary_facet", "summary_collection"}
+                or bool(getattr(s, "locator_constraints", ()))
+                for s in plan.required_slots
+            )
+            and (
+                getattr(plan, "coverage_mode", None)
+                in {
+                    "summary_topic_salient_coverage",
+                    "salient_coverage",
+                    "document_coverage_salient_subset",
+                }
+                or getattr(plan, "decomposition_reason", None)
+                == "summary_topic_salient_coverage"
+                or (
+                    len(plan.required_slots) >= 2
+                    and all(
+                        str(getattr(s, "property", "") or "").casefold()
+                        in {
+                            "summary",
+                            "details",
+                            "ภาพรวม",
+                            "รายละเอียด",
+                            "overview",
+                            "content",
+                            "extract",
+                        }
+                        for s in plan.required_slots
+                    )
+                )
+            )
+        )
+        if is_summary_coverage:
+            # Keep only sources that already proved ownership of at least one
+            # requested slot. Unbound retrieval candidates cannot establish
+            # coverage for missing summary topics.
+            surviving = parent_chunks
+            if not surviving:
+                return replace(
+                    result,
+                    parent_chunks=[],
+                    surviving_texts=[],
+                    decision="required_slot_unavailable",
+                    slot_acquisition_trace=SlotAcquisitionTrace(
+                        states=tuple(states),
+                        acquisition_path="required_slot_unavailable",
+                        deduplicated_evidence_ids=tuple(parent.id for parent in indexed),
+                        canonical_evidence_slices=tuple(
+                            binding
+                            for parent in indexed
+                            for binding in _authoritative_parent_bindings(parent)
+                        ),
+                        **lineage,
+                    ),
+                )
+            new_surviving = list(surviving)
+            indexed = _index_slot_bindings(new_surviving)
+            surviving_texts = [
+                _canonical_parent_context(parent, require_authoritative=True)
+                for parent in indexed
+            ]
+            return replace(
+                result,
+                parent_chunks=new_surviving,
+                surviving_texts=surviving_texts,
+                decision="summary_partial_coverage",
+                slot_acquisition_trace=SlotAcquisitionTrace(
+                    states=tuple(states),
+                    acquisition_path="summary_partial_coverage",
+                    deduplicated_evidence_ids=tuple(parent.id for parent in indexed),
+                    canonical_evidence_slices=tuple(
+                        binding
+                        for parent in indexed
+                        for binding in _authoritative_parent_bindings(parent)
+                    ),
+                    **lineage,
+                ),
+            )
         return replace(
             result,
             parent_chunks=[],
@@ -6923,6 +7554,8 @@ async def retrieve_and_rerank(
     comparison_terms: Sequence[str] = (),
     comparison_plan: ComparisonPlan | None = None,
     evidence_slot_plan: EvidenceSlotPlan | None = None,
+    document_scope_ids: Sequence[str] | None = None,
+    named_document_subject: str | None = None,
 ) -> RerankedResult:
     """Retrieve document evidence, gate it, then use BGE only for ordering.
 
@@ -7051,7 +7684,14 @@ async def retrieve_and_rerank(
                     exc,
                 )
 
-        named_document_subject = (
+        if document_scope_ids is not None:
+            allowed_document_ids = set(document_scope_ids)
+            overview_candidates = [
+                parent for parent in overview_candidates
+                if parent.document_id in allowed_document_ids
+            ]
+
+        named_document_subject = named_document_subject or (
             extract_named_document_subject(evidence_text)
             if intent_name == "DOCUMENT_OUTLINE"
             else None

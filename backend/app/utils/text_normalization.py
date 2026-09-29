@@ -90,7 +90,10 @@ _MIXED_SCRIPT_TOKEN_RE = re.compile(
     r"(?=[A-Za-z_\u0E00-\u0E7F]*[\u0E00-\u0E7F])"
     r"[A-Za-z_\u0E00-\u0E7F]+"
 )
-_KNOWN_TECHNICAL_TERMS = ("Sundae", "Source", "citation", "chunk_id")
+_KNOWN_TECHNICAL_TERMS = (
+    "Sundae", "Source", "citation", "chunk_id",
+    "Document", "Inference", "Interconnect",
+)
 
 
 def _bounded_edit_distance(left: str, right: str, *, limit: int) -> int:
@@ -261,6 +264,14 @@ def extract_normalized_identifiers(text: str) -> set[str]:
         identifiers.add(f"{prefix}{_compact_digits(match.group('digits'))}")
 
     for match in _CANONICAL_THAI_RE.finditer(normalized):
+        # The era suffix in พ.ศ. / ค.ศ. is a calendar year, not a document
+        # code. The code regex otherwise sees only "ศ.2568" and imposes a
+        # fictitious identifier invariant on Thai legal questions.
+        if (
+            match.group("prefix") == "ศ"
+            and normalized[max(0, match.start() - 2):match.start()] in {"พ.", "ค."}
+        ):
+            continue
         identifiers.add(f"{match.group('prefix')}.{match.group('digits')}")
     return identifiers
 

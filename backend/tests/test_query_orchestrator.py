@@ -8,10 +8,12 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from app.services.query_orchestrator import (
+    _require_content_for_byline_query,
     build_query_plan,
     load_previous_user_query,
     plan_and_retrieve,
 )
+from app.services.semantic_query_planner import SemanticDecision
 from app.services.locator_navigation import (
     StructuralNavigationResult,
     StructuralNavigationStatus,
@@ -41,6 +43,22 @@ def _transformed(query: str) -> TransformedQuery:
         used_llm=False,
         transform_reason="test",
     )
+
+
+def test_author_query_cannot_keep_a_metadata_only_evidence_domain() -> None:
+    query = "บทความนี้มีผู้เขียนกี่คน และมีใครบ้าง"
+    decision = SemanticDecision(
+        intent="fact_qa",
+        operation="extract",
+        answer_shape="record",
+        cardinality="one",
+        evidence_domains=("document_metadata",),
+        retrieval_query=query,
+        standalone_query=query,
+    )
+    corrected = _require_content_for_byline_query(decision, query)
+    assert corrected.intent == "fact_qa"
+    assert corrected.evidence_domains == ("document_content",)
 
 
 def _locator_parent(
@@ -362,7 +380,7 @@ async def test_locator_resolver_error_fails_closed_before_models_or_retrieval():
 
 
 @pytest.mark.asyncio
-async def test_ambiguous_locator_requires_clarification_before_retrieval():
+async def test_ambiguous_locator_recovers_through_hybrid_retrieval():
     parents = [
         _locator_parent("ข้อ 2 นิยาม", parent_id="article-2", chunk_index=2),
         _locator_parent(
@@ -375,10 +393,19 @@ async def test_ambiguous_locator_requires_clarification_before_retrieval():
     async def resolve(plan, **_kwargs):
         return resolve_locator_plan_against_parents(plan, parents)
 
-    transform = AsyncMock()
+    transform = AsyncMock(return_value=_transformed("สรุปข้อกำหนดที่ 2"))
     embedder = MagicMock()
-    embedder.embed_query = AsyncMock()
-    retrieve = AsyncMock()
+    embedder.embed_query = AsyncMock(return_value=[0.1, 0.2])
+    hybrid_parent = _locator_parent("ข้อ 2 รายละเอียดข้อกำหนด", parent_id="hybrid-1")
+    retrieve = AsyncMock(
+        return_value=RerankedResult(
+            parent_chunks=[hybrid_parent],
+            surviving_texts=[hybrid_parent.text],
+            decision="reranked",
+            retrieval_count=1,
+            evidence_count=1,
+        )
+    )
 
     result = await plan_and_retrieve(
         user_query="สรุปข้อกำหนดที่ 2",
@@ -391,12 +418,11 @@ async def test_ambiguous_locator_requires_clarification_before_retrieval():
     )
 
     assert result.locator_plan.status is LocatorResolutionStatus.AMBIGUOUS
-    assert result.plan.answer_contract is AnswerContract.CLARIFY
-    assert result.rag_result.decision == "locator_ambiguous"
-    assert result.rag_result.parent_chunks == []
-    transform.assert_not_awaited()
-    embedder.embed_query.assert_not_awaited()
-    retrieve.assert_not_awaited()
+    assert result.plan.answer_contract is not AnswerContract.CLARIFY
+    retrieve.assert_awaited_once()
+    assert len(result.rag_result.parent_chunks) > 0
+    assert result.rag_result.parent_chunks[0].id == "hybrid-1"
+
 
 
 @pytest.mark.asyncio

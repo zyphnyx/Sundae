@@ -92,6 +92,7 @@ from app.utils.overview_evidence import (
 )
 from app.utils.context_budget import assemble_context_with_budget
 from app.utils.document_structure import LocatorPlan, LocatorResolutionStatus
+from app.services.refusal_utils import is_pure_refusal
 
 logger = logging.getLogger(__name__)
 
@@ -141,6 +142,8 @@ SUMMARY_RESPONSE_FORMAT_RULES = (
     "- ขึ้นต้นด้วยหัวข้อสรุปที่ลงท้ายด้วยโคลอน ':' (เช่น 'สรุปสาระสำคัญ:')\n"
     "- ตอบเป็นข้อๆ โดยขึ้นต้นแต่ละข้อด้วย '- '\n"
     "- สรุป 3-6 ข้อ แต่ละข้อต้องยาวไม่เกิน 420 ตัวอักษร และเป็นประโยคที่สมบูรณ์\n"
+    "- เมื่อสรุปทั้งเอกสาร ให้ระบุชื่อเอกสารจากหลักฐานหนึ่งครั้ง และครอบคลุมประเด็นต้น กลาง และท้ายเอกสาร\n"
+    "- หากมีข้อกำหนดช่วงเปลี่ยนผ่านหรือกำหนดเวลาที่เป็นสาระสำคัญ ให้คงจำนวนและเงื่อนไขไว้ในสรุป\n"
     "- ทุกข้อต้องใส่อ้างอิง [1], [2] ในบรรทัดเดียวกันตามหมายเลข [เอกสารอ้างอิง X] ที่ใช้\n"
     "- ห้ามใส่คำเกริ่นนำ (เช่น 'จากเอกสาร...') และห้ามนำ metadata เช่น เลขหน้า ลายเซ็น มาแสดง\n"
 )
@@ -230,13 +233,11 @@ SYSTEM_PROMPT_ENTITY_OVERVIEW = (
 
 SYSTEM_PROMPT_STRUCTURED_RECORDS = (
     "You extract structured records from document evidence.\n"
-    "Return exactly one JSON object with this shape:\n"
-    '{"records":[{"fields":{"field_key":"exact source text or null"},'
-    '"evidence":{"field_key":{"source":1,"quote":"exact source text"}},'
-    '"semantic_evidence":{"scope.organization":{"source":1,"quote":"exact source text"},'
-    '"qualifier.role_type":{"source":1,"quote":"exact source text"},'
-    '"relation.participation":{"source":1,"quote":"exact source text"}}}],'
-    '"unpaired_values":[]}\n'
+    "Return exactly one JSON object using the concrete field keys in the supplied schema.\n"
+    "Never output a literal placeholder key such as field_key.\n"
+    "For one entity, put every requested field in the same record.\n"
+    "Every populated evidence or semantic_evidence value must be an object "
+    "with numeric source and exact source-text quote; never use a plain string.\n"
     "- Follow the supplied Answer Specification exactly; do not invent fields.\n"
     "- Include every matching record supported by the evidence, up to the requested limit.\n"
     "- Every non-null field must have its own evidence source and exact quote.\n"
@@ -399,13 +400,116 @@ def _record_prompt(
     because the query takes the structured-record path.
     """
     prefix = (custom_prompt.strip() + "\n\n") if custom_prompt and custom_prompt.strip() else ""
+    field_keys = tuple(field.key for field in spec.requested_fields)
+    constraint_keys = tuple(
+        dict.fromkeys((
+            *(f"scope.{key}" for key, value in spec.scope.items() if str(value).strip()),
+            *(f"{item.kind}.{item.key}" for item in (*spec.qualifiers, *spec.relations)),
+        ))
+    )
+    concrete_schema = {
+        "records": [{
+            "fields": {key: None for key in field_keys},
+            "evidence": {
+                key: {"source": None, "quote": None} for key in field_keys
+            },
+            "semantic_evidence": {
+                key: {"source": None, "quote": None}
+                for key in constraint_keys
+            },
+        }],
+        "unpaired_values": [],
+    }
     return (
         prefix
         + SYSTEM_PROMPT_STRUCTURED_RECORDS
+        + "\n[Concrete output schema: replace null only with source-supported values and quotes]\n"
+        + json.dumps(concrete_schema, ensure_ascii=False)
         + "\n[Answer Specification]\n"
         + spec.to_json()
         + "\n"
     )
+
+
+def _record_output_schema(spec: AnswerSpecification) -> dict[str, Any] | str:
+    """Constrain record evidence to typed source/quote objects at decoding."""
+
+    field_keys = tuple(dict.fromkeys(field.key for field in spec.requested_fields))
+    if not field_keys:
+        return "json"
+    constraint_keys = tuple(dict.fromkeys((
+        *(f"scope.{key}" for key, value in spec.scope.items() if str(value).strip()),
+        *(f"{item.kind}.{item.key}" for item in (*spec.qualifiers, *spec.relations)),
+    )))
+    evidence_value: dict[str, Any] = {
+        "anyOf": [
+            {
+                "type": "object",
+                "properties": {
+                    "source": {"type": "integer", "minimum": 1},
+                    "quote": {"type": "string", "minLength": 1},
+                },
+                "required": ["source", "quote"],
+                "additionalProperties": False,
+            },
+            {"type": "null"},
+        ],
+    }
+    return {
+        "type": "object",
+        "properties": {
+            "records": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "fields": {
+                            "type": "object",
+                            "properties": {
+                                key: {"type": ["string", "null"]}
+                                for key in field_keys
+                            },
+                            "required": list(field_keys),
+                            "additionalProperties": False,
+                        },
+                        "evidence": {
+                            "type": "object",
+                            "properties": {
+                                key: evidence_value for key in field_keys
+                            },
+                            "required": list(field_keys),
+                            "additionalProperties": False,
+                        },
+                        "semantic_evidence": {
+                            "type": "object",
+                            "properties": {
+                                key: evidence_value for key in constraint_keys
+                            },
+                            "required": list(constraint_keys),
+                            "additionalProperties": False,
+                        },
+                    },
+                    "required": ["fields", "evidence", "semantic_evidence"],
+                    "additionalProperties": False,
+                },
+            },
+            "unpaired_values": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "field": {"type": "string"},
+                        "value": {"type": "string"},
+                        "source": {"type": "integer", "minimum": 1},
+                    },
+                    "required": ["field", "value", "source"],
+                    "additionalProperties": False,
+                },
+            },
+        },
+        "required": ["records", "unpaired_values"],
+        "additionalProperties": False,
+    }
 
 
 def _prompt_for_intent(
@@ -1687,11 +1791,42 @@ def _focus_record_contexts(
     user_query: str,
     retrieved_contexts: List[str],
     answer_spec: AnswerSpecification | None = None,
+    evidence_slot_plan: EvidenceSlotPlan | None = None,
+    retrieved_sources: Sequence[RetrievedParentChunk] | None = None,
 ) -> List[str]:
     """Focus rank-1 table evidence while retaining semantic constraint columns."""
 
     if not retrieved_contexts:
         return []
+    if evidence_slot_plan is not None and len(evidence_slot_plan.required_slots) > 1:
+        required_ids = set(evidence_slot_plan.required_slot_ids)
+        if (
+            retrieved_sources is not None
+            and len(retrieved_sources) == len(retrieved_contexts)
+            and required_ids
+        ):
+            selected: list[str] = []
+            bound_ids: set[str] = set()
+            for context, source in zip(retrieved_contexts, retrieved_sources):
+                source_slot_ids = {
+                    str(getattr(binding, "slot_id", "") or "")
+                    for binding in tuple(
+                        getattr(source, "slot_evidence_bindings", ()) or ()
+                    )
+                    if str(getattr(binding, "slot_id", "") or "") in required_ids
+                }
+                if source_slot_ids:
+                    selected.append(context)
+                    bound_ids.update(source_slot_ids)
+            if selected and required_ids.issubset(bound_ids):
+                # These parent contexts carry server-created bindings for all
+                # required fields, so they can be focused without dropping a
+                # requested field based on a single query/header score.
+                return selected
+        # If the binding map is incomplete, keep all candidates so generation
+        # can inspect surviving evidence. Finalization still requires the
+        # source-owned proof for every required slot.
+        return retrieved_contexts
     columns = list(_TABLE_COLUMN_RE.finditer(retrieved_contexts[0]))
     if len(columns) < 2:
         return retrieved_contexts
@@ -1714,7 +1849,7 @@ def _focus_record_contexts(
     # but do not require the abbreviated query to cover half the full header.
     if best_score < 0.30 or best_score - second_score < 0.12:
         return retrieved_contexts
-    selected_matches = [best_match]
+    selected_matches = [columns[0], best_match] if columns[0] != best_match else [best_match]
     if answer_spec is not None:
         semantic_values = [
             *answer_spec.scope.values(),
@@ -2293,6 +2428,98 @@ def normalize_grounded_refusal(
     return NO_EVIDENCE_MESSAGE
 
 
+def _is_raw_json(text: str) -> bool:
+    """Check if the text represents a raw JSON payload rather than readable prose."""
+    stripped = text.strip()
+    if not stripped:
+        return False
+    if stripped.startswith(("{", "[")):
+        try:
+            parsed = json.loads(stripped)
+            if isinstance(parsed, (dict, list)):
+                return True
+        except Exception:
+            if stripped.endswith(("}", "]")) or re.search(r'^\s*[\{\[]\s*".*":', stripped):
+                return True
+    return False
+
+
+def _resolve_record_mode_candidate(
+    assistant_message: str,
+    validation: Any,
+    spec: Any,
+    retrieved_contexts: Sequence[str],
+    user_query: str,
+    structured_acquisition_trace: MutableMapping[str, Any] | None,
+    evidence_slot_plan: Any,
+    retrieved_sources: Sequence[Any] | None,
+    target_model: str,
+) -> str:
+    """Resolve record output preferring valid records, then cited prose / refusal fallback."""
+    rendered_records = render_structured_records(validation, spec)
+    if rendered_records is not None:
+        if structured_acquisition_trace is not None:
+            structured_acquisition_trace["structured_validation"] = (
+                _structured_acquisition_trace_validation(validation)
+            )
+            draft = _build_structured_record_draft(
+                rendered_records,
+                validation,
+                answer_spec=spec,
+                slot_plan=evidence_slot_plan,
+                retrieved_sources=retrieved_sources,
+            )
+            if draft is not None:
+                structured_acquisition_trace["canonical_answer_draft"] = (
+                    draft.to_dict()
+                )
+        return rendered_records
+
+    logger.warning(
+        "Structured record rendering failed (model=%s, status=%s)",
+        target_model,
+        getattr(validation, "status", "unknown"),
+    )
+
+    if not _is_raw_json(assistant_message):
+        # 1. Recognized pure refusal
+        if is_pure_refusal(
+            assistant_message,
+            citation_count=len(retrieved_contexts),
+            query_text=user_query,
+        ):
+            if structured_acquisition_trace is not None:
+                structured_acquisition_trace["structured_validation"] = (
+                    _structured_acquisition_trace_validation(validation)
+                )
+                structured_acquisition_trace["record_fallback_selected"] = True
+                structured_acquisition_trace["record_fallback_reason"] = "valid_refusal"
+            return assistant_message
+
+        # 2. Readable prose with in-range citations
+        citations = [int(m) for m in re.findall(r"\[(\d+)\]", assistant_message)]
+        if citations and all(1 <= c <= len(retrieved_contexts) for c in citations):
+            if structured_acquisition_trace is not None:
+                structured_acquisition_trace["structured_validation"] = (
+                    _structured_acquisition_trace_validation(validation)
+                )
+                structured_acquisition_trace["record_fallback_selected"] = True
+                structured_acquisition_trace["record_fallback_reason"] = getattr(
+                    validation, "status", "fallback_prose"
+                )
+            return assistant_message
+
+    if structured_acquisition_trace is not None:
+        structured_acquisition_trace["structured_validation"] = (
+            _structured_acquisition_trace_validation(validation)
+        )
+        structured_acquisition_trace["record_fallback_selected"] = False
+        structured_acquisition_trace["record_fallback_reason"] = getattr(
+            validation, "status", "validation_failed"
+        )
+    return NO_EVIDENCE_MESSAGE
+
+
 # ═══════════════════════════════════════════════════════════════════
 # Context Assembly
 # ═══════════════════════════════════════════════════════════════════
@@ -2500,6 +2727,9 @@ async def _post_ollama_json(
         data = response.json()
         raw = str(data.get("message", {}).get("content", "") or "").strip()
         return re.sub(r"<think>[\s\S]*?</think>\s*", "", raw).strip() or None
+    except (httpx.ConnectError, httpx.TimeoutException) as exc:
+        logger.error("Structural %s transport failed: %s", purpose, exc)
+        raise
     except Exception as exc:
         logger.error("Structural %s generation failed: %s", purpose, exc)
         return None
@@ -3304,6 +3534,7 @@ def _build_structured_record_draft(
     rendered: str,
     validation: Any,
     *,
+    answer_spec: AnswerSpecification | None = None,
     slot_plan: EvidenceSlotPlan | None,
     retrieved_sources: Sequence[RetrievedParentChunk] | None,
     record_candidates: Sequence[StructuredRecordCandidate] | None = None,
@@ -3362,6 +3593,22 @@ def _build_structured_record_draft(
                 for slot in (slot_plan.required_slots if slot_plan is not None else ())
                 if slot.property.casefold() == str(field_key).casefold()
             }
+            if not field_slot_ids and answer_spec is not None and slot_plan is not None:
+                # Semantic planning canonicalizes non-ASCII field keys (for
+                # example "จำนวนผู้เขียน" -> "count"). Rejoin by the
+                # planner-owned field ordinal and its original label, rather
+                # than treating the model's field key as a slot identifier.
+                for field_ordinal, field in enumerate(answer_spec.requested_fields):
+                    if field.key != field_key:
+                        continue
+                    field_slot_ids = {
+                        slot.slot_id
+                        for slot in slot_plan.required_slots
+                        if slot.ordinal == field_ordinal
+                        and (slot.render_label or slot.request_text).casefold()
+                        == (field.description or field.key).casefold()
+                    }
+                    break
             binding, authoritative_bindings_present = (
                 _binding_for_structured_record_field(
                     source_index,
@@ -3499,6 +3746,7 @@ async def _acquire_structured_records(
     accepted_records: list[StructuredRecord] = []
     batch_trace: list[dict[str, Any]] = []
     batch_errors: list[str] = []
+    raw_model_responses: list[str] = []
     call_count = 0
     retry_count = 0
 
@@ -3534,18 +3782,24 @@ async def _acquire_structured_records(
                     "temperature": 0.0,
                     "num_predict": 1024,
                 },
-                "format": "json",
+                "format": _record_output_schema(spec),
                 "keep_alive": "4h",
             }
             call_count += 1
             if retry:
                 retry_count += 1
-            raw = await _post_ollama_json(
-                base_url=base_url,
-                timeout=timeout,
-                payload=payload,
-                purpose=("structured_record_acquisition_retry" if retry else "structured_record_acquisition"),
-            )
+            try:
+                raw = await _post_ollama_json(
+                    base_url=base_url,
+                    timeout=timeout,
+                    payload=payload,
+                    purpose=("structured_record_acquisition_retry" if retry else "structured_record_acquisition"),
+                )
+            except (httpx.ConnectError, httpx.TimeoutException):
+                batch_errors.append("transport_failure")
+                raw = None
+            if raw is not None:
+                raw_model_responses.append(raw)
             raw_records = _raw_structured_records_for_trace(raw)
             batch_validation = parse_and_validate_records(
                 raw or "",
@@ -3557,11 +3811,13 @@ async def _acquire_structured_records(
                 "candidate_ids": [candidate.candidate_id for candidate in batch],
                 "candidate_boundaries": [candidate.to_dict() for candidate in batch],
                 "raw_records": raw_records,
+                "raw_response": raw,
                 "validation": _structured_acquisition_trace_validation(batch_validation),
                 "covered_candidate_ids": [],
             }
             if raw is None:
-                batch_errors.append("empty_model_output")
+                if "transport_failure" not in batch_errors:
+                    batch_errors.append("empty_model_output")
             elif not raw_records:
                 batch_errors.append("empty_or_malformed_records")
 
@@ -3689,6 +3945,7 @@ async def _acquire_structured_records(
         draft = _build_structured_record_draft(
             rendered,
             final_validation,
+            answer_spec=spec,
             slot_plan=slot_plan,
             retrieved_sources=retrieved_sources,
             record_candidates=(
@@ -3700,9 +3957,63 @@ async def _acquire_structured_records(
         if draft is not None:
             trace["canonical_answer_draft"] = draft.to_dict()
 
-    if rendered is None:
-        return NO_EVIDENCE_MESSAGE
-    return rendered
+    # Determine structured acquisition outcome
+    if rendered is not None:
+        acquisition_outcome = "success"
+    else:
+        # Check reasons for non-rendering
+        if any(
+            is_pure_refusal(r, citation_count=len(record_contexts), query_text=user_query)
+            for r in raw_model_responses
+            if r
+        ):
+            acquisition_outcome = "model_refusal"
+        elif any("transport_failure" in err for err in batch_errors):
+            acquisition_outcome = "transport_failure"
+        elif any("malformed" in err for err in batch_errors) or (
+            not accepted_records and not any(r for r in raw_model_responses if r)
+        ):
+            acquisition_outcome = "malformed_records"
+        elif uncovered or (
+            final_validation and getattr(final_validation, "status", None) == "incomplete"
+        ):
+            acquisition_outcome = "incomplete_acquisition"
+        else:
+            acquisition_outcome = "validation_rejection"
+
+    if trace is not None:
+        trace["structured_acquisition_outcome"] = acquisition_outcome
+        if raw_model_responses:
+            trace["raw_model_response"] = raw_model_responses[0]
+            trace["raw_model_responses"] = raw_model_responses
+
+    if rendered is not None:
+        return rendered
+
+    # Route eligible acquired prose through the shared fallback while
+    # preserving source ownership and completeness. Do not turn failed JSON
+    # into displayed prose.
+    for raw_candidate in raw_model_responses:
+        if raw_candidate and not _is_raw_json(raw_candidate):
+            prose_answer = _resolve_record_mode_candidate(
+                assistant_message=raw_candidate,
+                validation=final_validation,
+                spec=spec,
+                retrieved_contexts=retrieved_contexts,
+                user_query=user_query,
+                structured_acquisition_trace=trace,
+                evidence_slot_plan=slot_plan,
+                retrieved_sources=retrieved_sources,
+                target_model=target_model,
+            )
+            if prose_answer != NO_EVIDENCE_MESSAGE:
+                logger.info(
+                    "Resolved eligible acquired prose from batch acquisition (reason=%s)",
+                    (trace or {}).get("record_fallback_reason", "prose_fallback"),
+                )
+                return prose_answer
+
+    return NO_EVIDENCE_MESSAGE
 
 
 def _structural_catalog_user_message(
@@ -4224,7 +4535,13 @@ async def generate_response(
             return section_answer
 
     generation_contexts = (
-        _focus_record_contexts(user_query, retrieved_contexts, spec)
+        _focus_record_contexts(
+            user_query,
+            retrieved_contexts,
+            spec,
+            evidence_slot_plan,
+            retrieved_sources,
+        )
         if record_mode
         else retrieved_contexts
     )
@@ -4531,7 +4848,9 @@ async def generate_response(
         or contract is AnswerContract.ENTITY_OVERVIEW
         or record_mode
     ):
-        payload["format"] = "json"
+        payload["format"] = (
+            _record_output_schema(spec) if record_mode else "json"
+        )
 
     try:
         async with httpx.AsyncClient(timeout=timeout) as client:
@@ -4562,6 +4881,9 @@ async def generate_response(
             r"<think>[\s\S]*?</think>\s*", "", raw
         ).strip()
 
+        if structured_acquisition_trace is not None:
+            structured_acquisition_trace["raw_model_response"] = assistant_message
+
         if not assistant_message:
             logger.warning(
                 "Ollama returned empty response for model=%s", target_model
@@ -4583,29 +4905,19 @@ async def generate_response(
                 spec,
                 retrieved_contexts,
             )
-            rendered_records = render_structured_records(validation, spec)
-            if rendered_records is None:
-                logger.warning(
-                    "Ollama returned no valid structured records (model=%s, status=%s)",
-                    target_model,
-                    validation.status,
-                )
+            assistant_message = _resolve_record_mode_candidate(
+                assistant_message=assistant_message,
+                validation=validation,
+                spec=spec,
+                retrieved_contexts=retrieved_contexts,
+                user_query=user_query,
+                structured_acquisition_trace=structured_acquisition_trace,
+                evidence_slot_plan=evidence_slot_plan,
+                retrieved_sources=retrieved_sources,
+                target_model=target_model,
+            )
+            if assistant_message == NO_EVIDENCE_MESSAGE:
                 return NO_EVIDENCE_MESSAGE
-            assistant_message = rendered_records
-            if structured_acquisition_trace is not None:
-                structured_acquisition_trace["structured_validation"] = (
-                    _structured_acquisition_trace_validation(validation)
-                )
-                draft = _build_structured_record_draft(
-                    assistant_message,
-                    validation,
-                    slot_plan=evidence_slot_plan,
-                    retrieved_sources=retrieved_sources,
-                )
-                if draft is not None:
-                    structured_acquisition_trace["canonical_answer_draft"] = (
-                        draft.to_dict()
-                    )
         elif contract is AnswerContract.ENTITY_OVERVIEW:
             rendered_entity = _render_entity_selection(
                 assistant_message,
@@ -4939,7 +5251,13 @@ async def generate_response_stream(
         return
 
     generation_contexts = (
-        _focus_record_contexts(user_query, retrieved_contexts, spec)
+        _focus_record_contexts(
+            user_query,
+            retrieved_contexts,
+            spec,
+            evidence_slot_plan,
+            retrieved_sources,
+        )
         if record_mode
         else retrieved_contexts
     )
@@ -5157,7 +5475,9 @@ async def generate_response_stream(
         or contract is AnswerContract.ENTITY_OVERVIEW
         or record_mode
     ):
-        payload["format"] = "json"
+        payload["format"] = (
+            _record_output_schema(spec) if record_mode else "json"
+        )
 
     try:
         in_think = False
@@ -5218,27 +5538,29 @@ async def generate_response_stream(
                         continue
 
         if record_mode:
+            raw = "".join(summary_parts)
+            stream_assistant_message = re.sub(
+                r"<think>[\s\S]*?</think>\s*", "", raw
+            ).strip()
+            if structured_acquisition_trace is not None:
+                structured_acquisition_trace["raw_model_response"] = stream_assistant_message
             validation = parse_and_validate_records(
-                "".join(summary_parts),
+                stream_assistant_message,
                 spec,
                 retrieved_contexts,
             )
-            rendered_records = render_structured_records(validation, spec)
-            if structured_acquisition_trace is not None:
-                structured_acquisition_trace["structured_validation"] = (
-                    _structured_acquisition_trace_validation(validation)
-                )
-                draft = _build_structured_record_draft(
-                    rendered_records or "",
-                    validation,
-                    slot_plan=evidence_slot_plan,
-                    retrieved_sources=retrieved_sources,
-                )
-                if draft is not None:
-                    structured_acquisition_trace["canonical_answer_draft"] = (
-                        draft.to_dict()
-                    )
-            yield rendered_records or NO_EVIDENCE_MESSAGE
+            final_record_answer = _resolve_record_mode_candidate(
+                assistant_message=stream_assistant_message,
+                validation=validation,
+                spec=spec,
+                retrieved_contexts=retrieved_contexts,
+                user_query=user_query,
+                structured_acquisition_trace=structured_acquisition_trace,
+                evidence_slot_plan=evidence_slot_plan,
+                retrieved_sources=retrieved_sources,
+                target_model=target_model,
+            )
+            yield final_record_answer
             return
 
         if contract is AnswerContract.ENTITY_OVERVIEW:

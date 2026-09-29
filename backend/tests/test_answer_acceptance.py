@@ -8,7 +8,25 @@ from app.services.answer_acceptance import (
     extract_query_focus_phrases,
 )
 from app.services.answer_spec import AnswerShape, build_answer_spec
+from app.services.citation_utils import _quality_scope_without_duplicate_lines
 from app.utils.query_intent import QueryIntent, classify_query
+
+
+def test_parser_repeated_scope_line_is_not_a_source_quality_failure() -> None:
+    article = "- ข้อ ๑ข้อบังคับนี้เรียกว่าข้อบังคับสถาบันส่งเสริมเทคโนโลยีปัญญาประดิษฐ์แห่งชาติ"
+    captured_scope = f"{article}\n{article}\nบททั่วไป"
+
+    assert assess_source_quality((captured_scope,)).quality is SourceQuality.DEGRADED
+    clean_scope = _quality_scope_without_duplicate_lines(captured_scope)
+    assert assess_source_quality((clean_scope,)).quality is SourceQuality.ACCEPTABLE
+    assert clean_scope.count(article) == 1
+
+
+def test_repeated_ocr_prose_remains_visible_to_source_quality() -> None:
+    artifact = "Sc4n artifact line 2 3 Q.A. 2041"
+    captured_scope = f"Relay Orion beacon code is QN-88.\n{artifact}\n{artifact}"
+
+    assert _quality_scope_without_duplicate_lines(captured_scope) == captured_scope
 
 
 def _assessment(

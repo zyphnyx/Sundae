@@ -113,11 +113,30 @@ qualifiers/relations items:
 scope is an object whose keys and values are strings; use {} when empty.
 filters is an array of short strings; use [] when empty.
 
+Separate the entity, requested property, and conditions. subject names only
+the entity being asked about; never copy the entire question, requested
+property, period, or alternatives into subject. requested_fields[].key names
+the actual property (for example "รายได้" or "revenue"), never generic
+"value". Put periods and other conditions in qualifiers. evidence_domains
+must be an array, even when it contains only one domain. Example:
+"What was the revenue of Cloud Group in Q3?" -> subject="Cloud Group",
+requested_fields=[{"key":"revenue","description":"Q3 revenue","required":true}],
+qualifiers=[{"kind":"period","key":"quarter","value":"Q3",
+"description":"Q3","excluded":false}].
+Keep standalone_query and subject in the user's language. Preserve named
+entity spans exactly as written in the user query; do not translate or add
+generic nouns to them. A relative clause such as "ที่เปิดใช้งานอยู่ก่อน..."
+is a condition, not part of subject. If the user asks for "A or B" as one
+value, list both candidate properties but do not invent a third property.
+
 Rules:
 - Preserve every requested condition, exclusion, comparison side and output.
 - comparison_terms contains the two or three explicit comparison operands.
 - Use document_metadata for questions about which documents are attached,
   their names or processing status.
+- Authors, signatories, dates, budgets, specifications and other facts printed
+  inside a document require document_content, even when they look like
+  bibliographic metadata. Do not answer those questions by listing files.
 - Use document_content for facts, summaries and topics found inside documents.
 - For a request for both identity and content, use both domains.
 - "เอกสารที่ผูกอยู่นี้คืออะไร" and "Which document is attached?" ask for
@@ -130,6 +149,15 @@ Rules:
   plus its subject also require both metadata and content.
 - "เอกสารนี้เกี่ยวกับอะไร" and "What is this document about?" ask for a
   content overview: intent=document_overview and document_content.
+- For a document overview, standalone_query must keep the full resolved
+  content question, never only a file name. retrieval_query must describe
+  the requested summary. Use document_ids to scope a named file. subject is
+  a content topic, not the file name; use null for an overall summary.
+  "What is this deck about? Summarize it" is one summary obligation:
+  requested_fields=[{"key":"summary","description":"key points","required":true}]
+  and evidence_domains=["document_content"].
+  Include document_metadata only when the user also asks for the file name,
+  linked status, or document identity.
 - A request for one fact or value, including a date, period, amount, deadline,
   status or requirement, uses intent=fact_qa, operation=extract and
   answer_shape=scalar. Do not classify it as document_overview merely because
@@ -235,6 +263,10 @@ def parse_semantic_decision(
         raise SemanticPlannerError("invalid_cardinality")
 
     raw_domains = payload.get("evidence_domains")
+    # Ollama JSON mode can emit a single allowed domain as a scalar. Treat it
+    # as the one-element collection it represents without inferring a domain.
+    if isinstance(raw_domains, str):
+        raw_domains = [raw_domains]
     if not isinstance(raw_domains, list) or not raw_domains:
         raise SemanticPlannerError("missing_evidence_domains")
     domains = tuple(dict.fromkeys(_bounded_text(item, field="evidence_domain").casefold() for item in raw_domains))
@@ -390,7 +422,7 @@ async def plan_semantic_query(
         "format": "json",
         "options": {
             "temperature": 0,
-            "num_predict": 480,
+            "num_predict": 1024,
             "num_ctx": int(getattr(settings, "ollama_num_ctx", 8192)),
         },
         "keep_alive": "4h",

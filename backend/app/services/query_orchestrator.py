@@ -39,6 +39,7 @@ from app.services.evidence_slots import (
     EvidenceSlotPlan,
     SlotEvidenceBinding,
     SlotRequirement,
+    SlotStatus,
     SourceConstraint,
     application_collection_category,
     application_collection_source_proof,
@@ -63,6 +64,7 @@ from app.services.locator_resolver import (
     resolve_locator_plan_with_kind_relaxation_against_parents,
 )
 from app.services.rag_pipeline import (
+    _PARENT_BINDER_PROPERTY_ALIASES,
     RerankedResult,
     annotate_result_with_slot_plan,
     retrieve_and_rerank,
@@ -92,6 +94,7 @@ from app.utils.document_structure import (
 from app.services.semantic_query_planner import (
     SEMANTIC_PLAN_VERSION,
     AuthorizedDocument,
+    PlannedField,
     SemanticDecision,
     SemanticPlanFn,
     SemanticPlannerError,
@@ -1263,6 +1266,38 @@ def _semantic_classification(decision: SemanticDecision) -> QueryClassification:
     )
 
 
+_IN_DOCUMENT_BYLINE_QUERY_RE = re.compile(
+    r"\b(?:author(?:s|ship)?|byline|authored\s+by)\b|ผู้เขียน|ผู้แต่ง",
+    re.IGNORECASE,
+)
+
+
+def _require_content_for_byline_query(
+    decision: SemanticDecision,
+    user_query: str,
+) -> SemanticDecision:
+    """Keep authorship questions on the document-content evidence path."""
+
+    if (
+        not _IN_DOCUMENT_BYLINE_QUERY_RE.search(user_query)
+        or (
+            decision.intent != "document_metadata"
+            and "document_content" in decision.evidence_domains
+        )
+    ):
+        return decision
+    # A planner metadata classification would otherwise bypass slot planning
+    # and answer with the attached-file inventory. The authors printed inside
+    # a document are content facts; preserve the planner's parsed fields and
+    # output shape while correcting only that domain decision.
+    return replace(
+        decision,
+        intent="fact_qa",
+        operation="extract",
+        evidence_domains=("document_content",),
+    )
+
+
 def _semantic_answer_spec(decision: SemanticDecision) -> AnswerSpecification:
     shape = AnswerShape(decision.answer_shape)
     qualifiers = tuple(
@@ -1298,7 +1333,11 @@ def _semantic_answer_spec(decision: SemanticDecision) -> AnswerSpecification:
         cardinality=decision.cardinality,
         requested_fields=tuple(
             RequestedField(
-                key=item.key,
+                # A Thai day-count label is the same typed duration field.
+                # Keeping the literal label made source acquisition and
+                # claim assignment disagree even when both saw the same
+                # source-owned deadline clause.
+                key=("duration" if item.key.strip() == "จำนวนวัน" else item.key),
                 description=item.description,
                 required=item.required,
             )
@@ -1319,6 +1358,195 @@ def _semantic_answer_spec(decision: SemanticDecision) -> AnswerSpecification:
             else "semantic"
         ),
     )
+
+
+def _source_compatible_semantic_subject(
+    decision: SemanticDecision,
+    user_query: str,
+) -> SemanticDecision:
+    """Keep planner entity identity separate from translated/descriptive prose.
+
+    The planner may add an English generic noun to a Thai named entity, or
+    append a relative condition to a Thai subject. Neither is an exact source
+    identity. Only recover a shorter span already present in the user query;
+    all source ownership and value checks still run during slot acquisition.
+    """
+
+    subject = str(decision.subject or "").strip()
+    if not subject or not _thai(user_query):
+        return decision
+    normalized = subject
+    context_topic = None
+    if not _thai(subject):
+        latin_spans = re.findall(
+            r"[A-Za-z][A-Za-z0-9]*(?:[\s&/+\-]+[A-Za-z][A-Za-z0-9]*)+",
+            user_query,
+        )
+        matching = [
+            span.strip()
+            for span in latin_spans
+            if span.strip().casefold() in subject.casefold()
+            and ("&" in span or len(re.findall(r"[A-Za-z0-9]+", span)) >= 3)
+        ]
+        if matching:
+            normalized = max(matching, key=len)
+    else:
+        relative = re.match(
+            r"^(?P<entity>[ก-๙]{8,60}?)(?:ที่|ซึ่ง)"
+            r"(?P<condition>เปิด|มี|ใช้|อยู่|เกิด)",
+            subject,
+        )
+        if relative and relative.group("entity") in user_query:
+            normalized = relative.group("entity")
+        elif (contextual_system := re.match(
+            r"^ระบบ\s+(?P<name>[A-Za-z][A-Za-z0-9_-]{1,})\s+ในบริบท",
+            subject, re.IGNORECASE,
+        )) and contextual_system.group("name") in user_query:
+            # "system X in the government context" describes the use case;
+            # X is the stable source identity. The context remains in the
+            # requested property, whose bounded evidence must prove it.
+            normalized = contextual_system.group("name")
+            context = re.search(r"ในบริบทของ(?P<topic>[ก-๙]{3,30})", subject)
+            if context:
+                context_topic = context.group("topic")
+        elif re.match(r"^ระบบ\s+", subject) and re.search(r"\sตาม\s+", subject):
+            # A named system followed by a document qualifier is not one
+            # literal entity name. Keep the longest user-stated system name;
+            # the requested fields and document retrieval still have to
+            # prove each value from their own source units.
+            names = [
+                span.strip()
+                for span in re.findall(
+                    r"[A-Za-z][A-Za-z0-9]*(?:[\s&/+-]+[A-Za-z][A-Za-z0-9]*)+",
+                    subject,
+                )
+                if span.strip() in user_query
+                and len(re.findall(r"[A-Za-z0-9]+", span)) >= 2
+            ]
+            if names:
+                normalized = max(names, key=len)
+    if normalized == subject:
+        return decision
+    scope = dict(decision.scope)
+    if scope.get("subject") == subject:
+        scope["subject"] = normalized
+    if context_topic:
+        scope["topic"] = context_topic
+    return replace(decision, subject=normalized, scope=scope)
+
+
+def _source_compatible_legal_reference(
+    decision: SemanticDecision,
+    user_query: str,
+) -> SemanticDecision:
+    """Separate a legal document reference from its local answer topic."""
+
+    subject = str(decision.subject or "").strip()
+    match = re.match(
+        r"^(?:ประกาศ)?ข้อบังคับ(?P<issuer>[ก-๙]{8,90}?)\s*"
+        r"พ\.\s*ศ\.\s*[0-9๐-๙]{4}(?:\s|$)",
+        subject,
+    )
+    if not match or subject not in user_query:
+        return decision
+    scope = dict(decision.scope)
+    if extract_query_locators(decision.standalone_query):
+        topics = [
+            re.sub(r"\s*ตามข้อ\s*[0-9๐-๙]+.*$", "", field.description).strip()
+            for field in decision.requested_fields
+        ]
+        topics = [topic for topic in topics if len(topic) >= 8 and topic in user_query]
+        if not topics:
+            return decision
+        if scope.get("subject") == subject:
+            scope.pop("subject")
+        scope["topic"] = max(topics, key=len)
+        return replace(decision, subject=None, scope=scope)
+    issuer = match.group("issuer").strip()
+    if scope.get("subject") == subject:
+        scope["subject"] = issuer
+    return replace(decision, subject=issuer, scope=scope)
+
+
+def _recommendation_reason_as_proposition(
+    decision: SemanticDecision,
+    user_query: str,
+) -> SemanticDecision:
+    """Keep a recommendation and its rationale as one source proposition.
+
+    A use-case description is a topic, not a record ID. Splitting "which
+    server and why" into synthetic record columns requires field labels that
+    a recommendation sentence need not contain.
+    """
+
+    fields = tuple(decision.requested_fields)
+    field_keys = {item.key.casefold() for item in fields}
+    if not (
+        decision.intent == "fact_qa"
+        and decision.answer_shape in {"record", "records"}
+        and decision.subject
+        and {"server_model", "reason"}.issubset(field_keys)
+        and re.search(r"แนะนำ|recommend", user_query, re.IGNORECASE)
+        and re.search(r"เหตุผล|why|reason", user_query, re.IGNORECASE)
+    ):
+        return decision
+    subject = decision.subject.strip()
+    topic = re.split(r"ที่เน้น|\b(?:focused on|emphasizing)\b", subject, maxsplit=1, flags=re.IGNORECASE)[0].strip()
+    topic = re.sub(r"^(?:เซิร์ฟเวอร์สำหรับ|server\s+for\s+)", "", topic, flags=re.IGNORECASE).strip()
+    requested_topic = re.search(r"สำหรับ(?P<topic>ระบบ\s+[^\n]{3,80}?)ที่เน้น", user_query)
+    if requested_topic:
+        topic = requested_topic.group("topic").strip()
+    if not topic or topic not in user_query:
+        return decision
+    scope = dict(decision.scope)
+    for key in ("subject", "entity"):
+        if scope.get(key) == subject:
+            scope.pop(key)
+    scope["topic"] = topic
+    return replace(
+        decision,
+        subject=None,
+        scope=scope,
+        answer_shape="scalar",
+        cardinality="one",
+        requested_fields=(PlannedField(key="answer", description=user_query),),
+    )
+
+
+def _explicit_document_context_scope(
+    decision: SemanticDecision,
+    user_query: str,
+) -> SemanticDecision:
+    """Treat a named memo and its topic as source scope, not row identity.
+
+    OCR table totals often omit the document's prose subject from the total
+    line. The user can still identify the source with an explicit document
+    type and a distinctive topic. Both must be proven against the bounded
+    source context before a scalar value can bind.
+    """
+
+    if (
+        decision.intent != "fact_qa"
+        or decision.answer_shape != "scalar"
+        or not re.search(r"บันทึกข้อความ", user_query)
+    ):
+        return decision
+    spans = re.findall(
+        r"[A-Za-z][A-Za-z0-9]*(?:[\s&/+\-]+[A-Za-z][A-Za-z0-9]*)+",
+        user_query,
+    )
+    topics = [
+        span.strip()
+        for span in spans
+        if len(re.findall(r"[A-Za-z0-9]+", span)) >= 2
+    ]
+    if not topics:
+        return decision
+    scope = dict(decision.scope)
+    scope.pop("subject", None)
+    scope["document_type"] = "บันทึกข้อความ"
+    scope["topic"] = max(topics, key=len)
+    return replace(decision, subject=None, scope=scope)
 
 
 def _thai(text: str) -> bool:
@@ -1478,6 +1706,35 @@ async def build_semantic_query_plan(
         previous_query=previous_query,
         authorized_documents=documents,
     )
+    decision = _source_compatible_semantic_subject(decision, user_query)
+    decision = _source_compatible_legal_reference(decision, user_query)
+    decision = _recommendation_reason_as_proposition(decision, user_query)
+    decision = _explicit_document_context_scope(decision, user_query)
+    if decision.intent == "document_overview" and decision.document_ids:
+        selected_names = {
+            name.casefold()
+            for document in documents
+            if document.id in decision.document_ids
+            for name in (
+                document.name.strip(),
+                re.sub(r"\.[^./\\]+$", "", document.name.strip()),
+            )
+            if name
+        }
+        if decision.subject and decision.subject.strip().casefold() in selected_names:
+            # The selected document id already owns file identity. A file
+            # name is not a content topic that every paragraph must repeat.
+            decision = replace(decision, subject=None)
+        if decision.standalone_query.strip().casefold() in selected_names:
+            decision = replace(
+                decision,
+                standalone_query=user_query,
+                retrieval_query=(
+                    user_query
+                    if decision.retrieval_query.strip().casefold() in selected_names
+                    else decision.retrieval_query
+                ),
+            )
     # The planner proposes semantic scope, while the server owns inventory
     # facts. A one-document inventory cannot be ambiguous for the reason
     # "multiple_documents"; normalize that contradiction without inspecting
@@ -1543,6 +1800,7 @@ async def build_semantic_query_plan(
             evidence_domains=("document_content",),
             clarification_reason=None,
         )
+    decision = _require_content_for_byline_query(decision, user_query)
     classification = _semantic_classification(decision)
     answer_spec = _semantic_answer_spec(decision)
     locator_plan = build_locator_plan(decision.standalone_query)
@@ -1801,6 +2059,78 @@ async def load_previous_user_query(
             exc,
         )
         return None
+
+
+def _source_proven_scalar_alternative(
+    plan: QueryPlan,
+    result: RerankedResult,
+) -> QueryPlan | None:
+    """Narrow an explicit property disjunction to a source-acquired option."""
+
+    spec = plan.answer_spec
+    slots = plan.evidence_slot_plan.slots
+    trace = result.slot_acquisition_trace
+    if (
+        plan.plan_version != SEMANTIC_PLAN_VERSION
+        or spec is None
+        or spec.answer_shape is not AnswerShape.SCALAR
+        or result.decision != "required_slot_unavailable"
+        or trace is None
+        or not 2 <= len(slots) <= 3
+        or len(spec.requested_fields) != len(slots)
+        or any(slot.requirement is not SlotRequirement.REQUIRED for slot in slots)
+        or len({(slot.subject, slot.entity_key) for slot in slots}) != 1
+    ):
+        return None
+
+    query = plan.original_query.casefold()
+    positions: list[tuple[int, int]] = []
+    for slot in slots:
+        property_name = slot.property.strip().casefold()
+        if not property_name:
+            return None
+        # The semantic planner may use an English field key for a Thai
+        # question. Match the explicit user-side disjunction using the same
+        # bounded property vocabulary used by source-unit acquisition.
+        spans = [
+            (match.start(), match.end())
+            for alias in (
+                property_name,
+                *_PARENT_BINDER_PROPERTY_ALIASES.get(property_name, ()),
+            )
+            if len(alias.strip()) >= 3
+            for match in re.finditer(re.escape(alias.casefold()), query)
+        ]
+        if not spans:
+            return None
+        positions.append(max(spans, key=lambda span: (span[1] - span[0], -span[0])))
+    positions.sort()
+    if any(
+        re.fullmatch(r"\s*(?:หรือ|or)\s*", query[end:next_start]) is None
+        for (_start, end), (next_start, _next_end) in zip(positions, positions[1:])
+    ):
+        return None
+
+    acquired_ids = {
+        state.slot_id
+        for state in trace.states
+        if state.status is SlotStatus.ACQUIRED and state.evidence_ids
+    }
+    selected = tuple(slot for slot in slots if slot.slot_id in acquired_ids)
+    if not selected or len(selected) == len(slots):
+        return None
+    selected_properties = {slot.property.casefold() for slot in selected}
+    selected_fields = tuple(
+        field for field in spec.requested_fields
+        if field.key.casefold() in selected_properties
+    )
+    if len(selected_fields) != len(selected):
+        return None
+    return replace(
+        plan,
+        answer_spec=replace(spec, requested_fields=selected_fields),
+        evidence_slot_plan=replace(plan.evidence_slot_plan, slots=selected),
+    )
 
 
 async def plan_and_retrieve(
@@ -2067,19 +2397,14 @@ async def plan_and_retrieve(
                     organization_id,
                     bot_id,
                 )
+            elif status is StructuralNavigationStatus.AMBIGUOUS:
+                logger.info(
+                    "Initial locator navigation ambiguous; continuing through hybrid retrieval "
+                    "(org=%s, bot=%s)",
+                    organization_id,
+                    bot_id,
+                )
             else:
-                if status is StructuralNavigationStatus.AMBIGUOUS:
-                    plan = replace(
-                        plan,
-                        effective_classification=replace(
-                            plan.effective_classification,
-                            answer_contract=AnswerContract.CLARIFY,
-                            reason=(
-                                f"{plan.effective_classification.reason}:"
-                                "locator_ambiguous"
-                            ),
-                        ),
-                    )
                 decision = f"locator_{status.value}"
                 transformed = fallback_transformed_query(plan.standalone_query, decision)
                 rag_result = RerankedResult(
@@ -2176,7 +2501,7 @@ async def plan_and_retrieve(
 
     await _emit_status(status_callback, "retrieving")
     retrieval_started_at = perf_counter()
-    rag_result = await retrieve_impl(
+    retrieval_kwargs = dict(
         query_text=transformed.canonical_query,
         query_embedding=query_embedding,
         organization_id=organization_id,
@@ -2194,7 +2519,34 @@ async def plan_and_retrieve(
         comparison_plan=plan.comparison_plan,
         evidence_slot_plan=plan.evidence_slot_plan,
     )
-    retrieval_seconds = perf_counter() - retrieval_started_at
+    if (
+        retrieve_impl is retrieve_and_rerank
+        and plan.plan_version == SEMANTIC_PLAN_VERSION
+        and plan.effective_intent in {
+            QueryIntent.DOCUMENT_SUMMARY,
+            QueryIntent.DOCUMENT_OUTLINE,
+        }
+    ):
+        # Scope coverage before topic discovery. Filtering selected parents
+        # afterward leaves omitted-topic diagnostics from unrelated files.
+        retrieval_kwargs["document_scope_ids"] = tuple(
+            document.id for document in plan.resolved_documents
+        )
+        if plan.effective_intent is QueryIntent.DOCUMENT_SUMMARY:
+            named_subjects = tuple(dict.fromkeys(
+                str(slot.subject).strip()
+                for slot in plan.evidence_slot_plan.required_slots
+                if slot.subject
+                and len(str(slot.subject).strip()) >= 12
+                and re.search(
+                    r"(?:เอกสาร|ไฟล์)(?:เรื่อง|ชื่อ)?\s*"
+                    + re.escape(str(slot.subject).strip()),
+                    plan.standalone_query,
+                )
+            ))
+            if len(named_subjects) == 1:
+                retrieval_kwargs["named_document_subject"] = named_subjects[0]
+    rag_result = await retrieve_impl(**retrieval_kwargs)
     rag_result, _ = _filter_semantic_document_scope(plan, rag_result)
     plan, rag_result, coverage_failure_decision = (
         _materialize_document_coverage_ownership(plan, rag_result)
@@ -2216,6 +2568,47 @@ async def plan_and_retrieve(
             surviving_texts=[],
             decision=ownership_failure_decision,
         )
+
+    # Slot acquisition runs during annotation, after the initial hybrid
+    # search. Only then is an explicit "A or B" choice source-proven.
+    alternative_plan = _source_proven_scalar_alternative(plan, rag_result)
+    if alternative_plan is not None:
+        retry_result = await retrieve_impl(
+            **{
+                **retrieval_kwargs,
+                "evidence_slot_plan": alternative_plan.evidence_slot_plan,
+            }
+        )
+        retry_result, _ = _filter_semantic_document_scope(
+            alternative_plan, retry_result
+        )
+        alternative_plan, retry_result, retry_coverage_failure = (
+            _materialize_document_coverage_ownership(
+                alternative_plan, retry_result
+            )
+        )
+        alternative_plan, retry_result, retry_application_failure = (
+            _materialize_application_collection_ownership(
+                alternative_plan, retry_result
+            )
+        )
+        retry_result = annotate_result_with_slot_plan(
+            retry_result, alternative_plan.evidence_slot_plan
+        )
+        if (
+            retry_coverage_failure is None
+            and retry_application_failure is None
+            and retry_result.parent_chunks
+            and retry_result.surviving_texts
+        ):
+            logger.info(
+                "Source-proven scalar alternative acquired org=%s bot=%s",
+                organization_id,
+                bot_id,
+            )
+            plan = alternative_plan
+            rag_result = retry_result
+    retrieval_seconds = perf_counter() - retrieval_started_at
 
     if structural_recovery_pending:
         recovered_plan = resolve_locator_plan_with_kind_relaxation_against_parents(
@@ -2256,6 +2649,21 @@ async def plan_and_retrieve(
             )
             logger.info(
                 "Structural locator recovered from one semantic candidate "
+                "(org=%s, bot=%s)",
+                organization_id,
+                bot_id,
+            )
+        elif recovered_navigation.status is StructuralNavigationStatus.AMBIGUOUS:
+            structural_navigation = recovered_navigation
+            locator_plan = replace(recovered_plan, shadow_mode=False)
+            plan = replace(plan, locator_plan=locator_plan)
+            rag_result = replace(
+                rag_result,
+                structural_recovery_status="ambiguous",
+                structural_recovery_reason=recovered_navigation.reason,
+            )
+            logger.info(
+                "Structural semantic recovery ambiguous; falling through to hybrid candidates "
                 "(org=%s, bot=%s)",
                 organization_id,
                 bot_id,
@@ -2367,7 +2775,11 @@ async def plan_and_retrieve(
             bot_id,
         )
     elif rollout_decision.candidate_enabled:
-        rag_result = candidate_result
+        rag_result = (
+            candidate_result
+            if candidate_result.parent_chunks
+            else legacy_result
+        )
     else:
         rag_result = legacy_result
 

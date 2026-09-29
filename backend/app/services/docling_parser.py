@@ -744,6 +744,83 @@ def _native_table_rows(
     return extracted
 
 
+def _native_table_hierarchical_rows(
+    page: Any, table: Any,
+) -> list[tuple[tuple[float, float, float, float], tuple[str, ...]]]:
+    """Keep spanning header cells attached to their geometry-owned body fields.
+
+    Reading a merged header through body-column bands splits its words and
+    loses the parent metric. Read each complete header cell instead, then
+    inherit it only into columns fully contained by that cell.
+    """
+    header = getattr(table, "header", None)
+    header_bbox = tuple(getattr(header, "bbox", ()) or ())
+    if len(header_bbox) != 4 or getattr(header, "external", False):
+        return []
+    header_bottom = float(header_bbox[3])
+    rows = list(getattr(table, "rows", ()) or ())
+    header_cells = sorted({
+        tuple(float(value) for value in cell)
+        for row in rows
+        for cell in (getattr(row, "cells", ()) or ())
+        if cell is not None and len(cell) == 4
+        and float(cell[3]) <= header_bottom + 0.5
+    }, key=lambda cell: (cell[1], cell[0]))
+    # Ordinary one-level tables and parallel lists retain the existing path.
+    if len({round(cell[1], 1) for cell in header_cells}) < 2:
+        return []
+    body = [
+        row for row in rows
+        if len(getattr(row, "bbox", ()) or ()) == 4
+        and float(row.bbox[1]) >= header_bottom - 0.5
+    ]
+    if len(body) < 2:
+        return []
+    first_cells = [cell for cell in body[0].cells if cell is not None]
+    columns = sorted({(float(cell[0]), float(cell[2])) for cell in first_cells})
+    if len(columns) < 2 or any(
+        right > next_left + 0.5
+        for (_, right), (next_left, _) in zip(columns, columns[1:])
+    ):
+        return []
+
+    def read_cell(cell: tuple[float, ...]) -> str:
+        left, top, right, bottom = cell
+        text, _ = _normalize_native_block_text(str(page.get_textbox(
+            (left + 0.2, top + 0.2, right - 0.2, bottom - 0.2)
+        ) or ""))
+        return text
+
+    labels = []
+    for left, right in columns:
+        parts = [
+            " / ".join(read_cell(cell).splitlines())
+            for cell in header_cells
+            if cell[0] <= left + 0.5 and cell[2] >= right - 0.5
+        ]
+        labels.append(" / ".join(dict.fromkeys(part for part in parts if part)))
+    if not all(labels):
+        return []
+    result = [(tuple(float(value) for value in header_bbox), tuple(labels))]
+    minimum_fields = max(2, (len(columns) * 3 + 3) // 4)
+    for row in body:
+        values = []
+        for left, right in columns:
+            matches = [
+                tuple(float(value) for value in cell)
+                for cell in row.cells if cell is not None
+                and abs(float(cell[0]) - left) <= 0.5
+                and abs(float(cell[2]) - right) <= 0.5
+                and float(cell[1]) >= float(row.bbox[1]) - 0.5
+                and float(cell[3]) <= float(row.bbox[3]) + 0.5
+            ]
+            values.append(read_cell(matches[0]) if len(matches) == 1 else "")
+        if sum(bool(value) for value in values) < minimum_fields:
+            return []
+        result.append((tuple(float(value) for value in row.bbox), tuple(values)))
+    return result
+
+
 def _native_table_relational_prefix(
     rows: list[tuple[tuple[float, float, float, float], tuple[str, ...]]],
 ) -> list[tuple[tuple[float, float, float, float], tuple[str, ...]]]:
@@ -754,10 +831,18 @@ def _native_table_relational_prefix(
     column_count = max((len(values) for _, values in rows), default=0)
     if column_count < 2:
         return []
+    # Find the first row that represents a multi-column table header
+    # (skipping single-cell title rows or decorative labels at the top of the table).
+    search_limit = min(len(rows), 6)
     header_index = next(
-        (index for index, (_bbox, values) in enumerate(rows) if any(values)), None
+        (
+            index
+            for index, (_bbox, values) in enumerate(rows[:search_limit])
+            if sum(bool(str(value or "").strip()) for value in values) >= 2
+        ),
+        None,
     )
-    if header_index is None or sum(bool(value) for value in rows[header_index][1]) < 2:
+    if header_index is None:
         return []
 
     minimum_fields = max(2, (column_count * 3 + 3) // 4)
@@ -766,12 +851,39 @@ def _native_table_relational_prefix(
         values = row[1]
         if not any(values):
             continue
-        if sum(bool(value) for value in values) < minimum_fields:
+        if sum(bool(str(value or "").strip()) for value in values) < minimum_fields:
+            if len(body) >= 2 and _native_table_total_footer(values):
+                body.append(row)
             break
         body.append(row)
     if len(body) < 2:
         return []
     return [rows[header_index], *body]
+
+
+def _native_table_total_footer(values: tuple[str, ...]) -> tuple[str, str] | None:
+    """Recognize a numeric grand-total row without pairing arbitrary columns."""
+
+    if len(values) < 2:
+        return None
+    amount = str(values[-1] or "").strip()
+    if not re.fullmatch(r"[+\-−]?\d[\d,]*(?:\.\d+)?", amount):
+        return None
+    parts = [" ".join(str(part or "").split()) for part in values[:-1] if str(part or "").strip()]
+    if not parts:
+        return None
+    label = (
+        "".join(parts)
+        if all(re.search(r"[ก-๙]", part) for part in parts)
+        else " ".join(parts)
+    )
+    compact = re.sub(r"\s+", "", label).casefold()
+    if not (
+        re.search(r"รวม.*(?:งบ|เงิน|ทั้งสิ้น|ยอด)", compact)
+        or re.search(r"\b(?:grand)?total\b", label, re.IGNORECASE)
+    ):
+        return None
+    return label, amount
 
 
 def _native_table_is_row_relational(
@@ -818,16 +930,23 @@ def _render_native_table_rows(
         start=header_index + 2,
     ):
         fields: list[str] = []
-        for column_index, value in enumerate(values):
-            if not value:
-                continue
-            header = headers[column_index] if column_index < len(headers) else ""
-            label = " / ".join(header.splitlines()).strip()
-            fields.append(
-                f"{label}: {value}"
-                if label
-                else f"Table column {column_index + 1}: {value}"
-            )
+        footer = _native_table_total_footer(values)
+        if footer and sum(bool(value) for value in values) < max(
+            2, (len(headers) * 3 + 3) // 4
+        ):
+            fields.append(f"{footer[0]}: {footer[1]}")
+        else:
+            for column_index, value in enumerate(values):
+                if not value:
+                    continue
+                header = headers[column_index] if column_index < len(headers) else ""
+                label = " / ".join(header.splitlines()).strip()
+                value = " ".join(value.splitlines())
+                fields.append(
+                    f"{label}: {value}"
+                    if label
+                    else f"Table column {column_index + 1}: {value}"
+                )
         if not fields:
             continue
         marker_id = f"{table_id}.r{row_index}"
@@ -857,6 +976,17 @@ def _extract_native_table_layouts(
     if not callable(find_tables):
         return []
     try:
+        # Filled title/background rectangles can connect unrelated page areas
+        # into one detector envelope. Explicit borders preserve the table grid.
+        detected = find_tables(strategy="lines_strict")
+        strict_tables = tuple(getattr(detected, "tables", ()) or ())
+        if not strict_tables or not any(
+            _logical_table_dividers(table)
+            or _native_table_hierarchical_rows(page, table)
+            for table in strict_tables
+        ):
+            detected = find_tables()
+    except TypeError:
         detected = find_tables()
     except Exception as exc:
         logger.debug("Native table detection was unavailable: %s", exc)
@@ -866,6 +996,12 @@ def _extract_native_table_layouts(
     for table_index, table in enumerate(getattr(detected, "tables", ()) or ()):
         bbox = tuple(float(value) for value in getattr(table, "bbox", ()) or ())
         if len(bbox) != 4:
+            continue
+        hierarchical_rows = _native_table_hierarchical_rows(page, table)
+        if hierarchical_rows:
+            layouts.extend(_render_native_table_rows(
+                table_index, hierarchical_rows, page_number=page_number,
+            ))
             continue
         dividers = _logical_table_dividers(table)
         if not dividers:
@@ -880,6 +1016,32 @@ def _extract_native_table_layouts(
                 )
             )
             continue
+
+        # Some slide cards look like a table to PyMuPDF, but the proposed
+        # dividers cut through intact text spans (including currency values).
+        # Column extraction then invents broken tokens. Keep the original
+        # bounded region text when multiple spans cross those dividers.
+        crossing_spans = 0
+        for block in page.get_text("dict", sort=True).get("blocks", ()):
+            if int(block.get("type", 0)) != 0:
+                continue
+            for line in block.get("lines", ()):
+                for span in line.get("spans", ()):
+                    span_bbox = tuple(float(v) for v in span.get("bbox", ()))
+                    if len(span_bbox) != 4 or not _rectangle_intersection(bbox, span_bbox):
+                        continue
+                    if any(
+                        span_bbox[0] + 1.0 < divider < span_bbox[2] - 1.0
+                        for divider in dividers
+                    ):
+                        crossing_spans += 1
+        if crossing_spans >= 2:
+            region_text, _ = _normalize_native_block_text(
+                str(page.get_textbox(bbox) or "")
+            )
+            if region_text:
+                layouts.append((bbox, region_text))
+                continue
 
         rendered_columns: list[str] = []
         for column_index, (left, right) in enumerate(

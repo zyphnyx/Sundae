@@ -41,6 +41,12 @@ def test_normalization_never_joins_across_lines():
     assert normalize_identifier_spacing("AB\n12") == "AB\n12"
 
 
+@pytest.mark.parametrize("era", ["พ.ศ. ๒๕๖๘", "พ.ศ. 2568", "ค.ศ. 2026"])
+def test_calendar_era_is_not_an_identifier(era: str):
+    assert extract_normalized_identifiers(era) == set()
+    assert extract_normalized_identifiers(f"ประกาศ {era} ตามหลักสูตร ศท. 014") == {"ศท.014"}
+
+
 @pytest.mark.parametrize(
     ("raw", "expected"),
     [
@@ -94,6 +100,9 @@ def test_normalize_known_ocr_artifacts_repairs_only_bounded_domain_terms():
     )
     assert normalize_known_ocr_artifacts("chนทk_idสำหรับตรวจย้อนกลับ") == (
         "chunk_idสำหรับตรวจย้อนกลับ"
+    )
+    assert normalize_known_ocr_artifacts("Documeทt AI, LLM Infereทce, GPU Intercoททect") == (
+        "Document AI, LLM Inference, GPU Interconnect"
     )
 
 

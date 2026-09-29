@@ -6,6 +6,7 @@ import asyncio
 import logging
 import os
 import time
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -28,6 +29,8 @@ from app.services.docling_parser import (
     _has_incomplete_thai_section_heading,
     _extract_native_table_layouts,
     _logical_table_dividers,
+    _native_table_relational_prefix,
+    _render_native_table_rows,
     _native_text_layer_is_suspicious,
     _native_text_layer_is_safely_repairable,
     _normalize_corrupted_thai_section_markers,
@@ -193,6 +196,118 @@ def test_native_table_layout_preserves_repeated_body_columns_from_source_geometr
     assert "Person A" in layouts[0][1]
     assert "[Table column 2]" in layouts[0][1]
     assert "Dr. Person B\nPresident" in layouts[0][1]
+    assert "[Table row" not in layouts[0][1]
+
+
+def test_slide_card_dividers_do_not_split_currency_and_titles():
+    slide = (
+        Path(__file__).resolve().parents[1]
+        / "evaluation"
+        / "test_docs"
+        / "slide-deck.pdf"
+    )
+    with fitz.open(slide) as pdf:
+        layouts = _extract_native_table_layouts(pdf[2], page_number=3)
+    text = "\n".join(surface for _bbox, surface in layouts)
+    assert "Program Investment Summary" in text
+    assert "IMPLEMENTATION\n฿5.50M" in text
+    assert "TIMELINE\n6 Months" in text
+    assert "Knowledge graph construction" in text
+    assert "[Table column" not in text
+
+
+def _hierarchical_financial_pdf() -> bytes:
+    """Build a real PDF grid with row-spanning and column-spanning headers."""
+
+    pdf = fitz.open()
+    try:
+        page = pdf.new_page(width=595, height=842)
+
+        # A filled title panel must not become part of the explicitly bordered
+        # table below when strict-line detection is available.
+        page.draw_rect(
+            fitz.Rect(50, 55, 540, 105),
+            color=None,
+            fill=(0.88, 0.90, 0.94),
+        )
+        page.insert_text((65, 85), "Quarterly operating report")
+
+        x = (50.0, 180.0, 270.0, 360.0, 450.0, 540.0)
+        y = (140.0, 170.0, 200.0, 235.0, 270.0, 305.0)
+        page.draw_rect(fitz.Rect(x[0], y[0], x[-1], y[-1]), width=0.8)
+        page.draw_line((x[1], y[0]), (x[1], y[-1]), width=0.8)
+        page.draw_line((x[3], y[0]), (x[3], y[-1]), width=0.8)
+        page.draw_line((x[2], y[1]), (x[2], y[-1]), width=0.8)
+        page.draw_line((x[4], y[1]), (x[4], y[-1]), width=0.8)
+        page.draw_line((x[1], y[1]), (x[-1], y[1]), width=0.8)
+        for row_bottom in y[2:-1]:
+            page.draw_line((x[0], row_bottom), (x[-1], row_bottom), width=0.8)
+
+        page.insert_text((62, 176), "Business segment")
+        page.insert_text((234, 160), "Revenue")
+        page.insert_text((411, 160), "Expenses")
+        page.insert_text((205, 191), "Q2/68")
+        page.insert_text((295, 191), "Q3/68")
+        page.insert_text((385, 191), "Q2/68")
+        page.insert_text((475, 191), "Q3/68")
+
+        body = (
+            ("Cloud & AI\nInfrastructure", "1,284.50", "1,463.75", "842.35", "931.42"),
+            ("Enterprise Software", "976.20", "1,024.65", "611.44", "648.83"),
+            ("Digital Platform", "742.80", "819.30", "501.63", "548.56"),
+        )
+        baselines = (222.0, 257.0, 292.0)
+        starts = (58.0, 195.0, 285.0, 375.0, 465.0)
+        for baseline, values in zip(baselines, body):
+            for left, value in zip(starts, values):
+                page.insert_text((left, baseline), value, fontsize=8.5)
+        return pdf.tobytes()
+    finally:
+        pdf.close()
+
+
+def test_native_hierarchical_table_uses_merged_headers_and_row_owned_values():
+    pdf = fitz.open(stream=_hierarchical_financial_pdf(), filetype="pdf")
+    try:
+        layouts = _extract_native_table_layouts(pdf.load_page(0), page_number=1)
+    finally:
+        pdf.close()
+
+    rendered = "\n\n".join(text for _bbox, text in layouts)
+    assert "Quarterly operating report" not in rendered
+    assert "[Table header p1.t1]" in rendered
+    assert "Business segment | Revenue / Q2/68 | Revenue / Q3/68" in rendered
+    assert "Expenses / Q2/68 | Expenses / Q3/68" in rendered
+
+    cloud_row = next(
+        text for _bbox, text in layouts if "Cloud & AI Infrastructure" in text
+    )
+    assert "[Table row p1.t1.r2]" in cloud_row
+    assert "Revenue / Q2/68: 1,284.50" in cloud_row
+    assert "Revenue / Q3/68: 1,463.75" in cloud_row
+    assert "Expenses / Q3/68: 931.42" in cloud_row
+    assert "1,024.65" not in cloud_row
+
+    enterprise_row = next(
+        text for _bbox, text in layouts if "Enterprise Software" in text
+    )
+    assert "Revenue / Q3/68: 1,024.65" in enterprise_row
+    assert "1,463.75" not in enterprise_row
+
+
+def test_native_table_preserves_sparse_numeric_grand_total_footer():
+    rows = [
+        ((0.0, 0.0, 500.0, 20.0), ("ลำดับ", "รายการ", "จำนวน", "ราคาต่อหน่วย", "รวมเป็นเงิน")),
+        ((0.0, 20.0, 500.0, 40.0), ("๑", "Cloud GPU", "720 ชม.", "185.00", "133,200.00")),
+        ((0.0, 40.0, 500.0, 60.0), ("๒", "Storage", "4 TB", "4,800.00", "19,200.00")),
+        ((0.0, 60.0, 500.0, 80.0), ("", "", "รวมงบ", "ประมาณทั้งสิ้น", "179,600.00")),
+        ((0.0, 80.0, 500.0, 100.0), ("Unrelated prose", "", "", "", "")),
+    ]
+    relational = _native_table_relational_prefix(rows)
+    rendered = [text for _bbox, text in _render_native_table_rows(0, relational, page_number=1)]
+    assert len(relational) == 4
+    assert "รวมงบประมาณทั้งสิ้น: 179,600.00" in rendered[-1]
+    assert "Unrelated prose" not in "\n".join(rendered)
 
 
 def test_native_dense_table_layout_preserves_source_row_relationships():
@@ -272,6 +387,24 @@ def test_native_dense_table_layout_preserves_source_row_relationships():
     ]
     assert len(matching_children) == 1
     assert "ประเมินผลลัพธ์การเรียนรู้ ครั้งที่ 2" in matching_children[0]
+
+
+def test_native_merged_headers_keep_metric_period_and_wrapped_entity_together():
+    """Use actual PDF geometry: merged headers must survive into citation proof."""
+    from app.services.citation_utils import finalize_grounded_answer_detailed
+    from app.utils.query_intent import AnswerContract, QueryIntent
+
+    with fitz.open(stream=_hierarchical_financial_pdf(), filetype="pdf") as pdf:
+        layouts = _extract_native_table_layouts(pdf[0], page_number=1)
+    rendered = "\n\n".join(text for _, text in layouts)
+    query = "What is Cloud & AI Infrastructure revenue for Q3/2568?"
+    for value, accepted in (("1,463.75", True), ("1,024.65", False), ("931.42", False), ("1,284.50", False)):
+        final = finalize_grounded_answer_detailed(
+            f"Cloud & AI Infrastructure revenue for Q3/2568 is {value} million [1]",
+            [rendered], query_text=query,
+            query_intent=QueryIntent.FACT_QA, answer_contract=AnswerContract.DIRECT,
+        )
+        assert bool(final.answer and value in final.answer) is accepted
 
 
 def test_native_table_discards_envelope_row_and_stops_before_full_width_prose():

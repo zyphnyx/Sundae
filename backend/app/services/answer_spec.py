@@ -1815,6 +1815,18 @@ def _semantic_match_status(
     requested = _compact(constraint.value)
     if requested and requested in quote_compact:
         return "supported"
+    if constraint.kind == "scope" and constraint.key == "subject":
+        # A title may print a parenthetical acronym between two words that
+        # the user omitted ("โมเดลภาษาขนาดใหญ่(LLM)ใน..."). Keep every other
+        # title character exact rather than using a fuzzy subject match.
+        without_acronyms = re.sub(r"\(\s*[A-Z]{2,12}\s*\)", "", quote)
+        title = re.sub(
+            r"^(?:บทความวิชาการ|บทความ|งานวิจัย)เรื่อง\s*",
+            "",
+            constraint.value.strip(),
+        )
+        if _compact(title) and _compact(title) in _compact(without_acronyms):
+            return "supported"
     for alias in constraint.aliases:
         alias_compact = _compact(alias)
         if alias_compact and alias_compact in quote_compact:
@@ -1822,11 +1834,46 @@ def _semantic_match_status(
     return "unsupported"
 
 
+def parse_author_byline(quote: str) -> tuple[str, ...]:
+    """Read a bounded author list from one quoted byline, without OCR footnotes."""
+
+    if "\n" in quote or not re.search(r",|\b(?:and)\b|และ", quote, re.IGNORECASE):
+        return ()
+    parts = re.split(r"\s*(?:,|\band\b|และ)\s*", quote, flags=re.IGNORECASE)
+    names = tuple(
+        re.sub(r"(?<=[A-Za-z\u0e00-\u0e7f])[0-9\u0e50-\u0e59]+$", "", part.strip()).strip()
+        for part in parts
+    )
+    if len(names) < 2 or any(not name or len(_record_skeleton(name)) < 3 for name in names):
+        return ()
+    return names
+
+
+def _derived_author_field_supported(
+    value: str,
+    quote: str,
+    field: RequestedField,
+) -> bool:
+    label = f"{field.key} {field.description}".casefold()
+    if not re.search(r"ผู้เขียน|authors?|byline", label):
+        return False
+    names = parse_author_byline(quote)
+    if not names:
+        return False
+    if re.search(r"จำนวน|กี่คน|count|number|how many", label):
+        return bool(re.fullmatch(r"[0-9\u0e50-\u0e59]+", value.strip())) and int(value) == len(names)
+    value_names = parse_author_byline(value)
+    return bool(value_names) and tuple(map(_record_skeleton, value_names)) == tuple(
+        map(_record_skeleton, names)
+    )
+
+
 def _value_supported(
     value: str,
     evidence: FieldEvidence,
     source_texts: list[str],
     spec: AnswerSpecification,
+    field: RequestedField | None = None,
 ) -> bool:
     """Validate one field against its declared source and evidence quote.
 
@@ -1843,11 +1890,9 @@ def _value_supported(
         return False
     if not _record_text_supported(source, evidence.quote, reject_negated=False):
         return False
-    if not _record_text_supported(evidence.quote, value):
-        return False
-    if not _record_text_supported(source, value):
-        return False
-    return True
+    if _record_text_supported(evidence.quote, value) and _record_text_supported(source, value):
+        return True
+    return bool(field and _derived_author_field_supported(value, evidence.quote, field))
 
 
 _PAIRING_MARKERS = (
@@ -1884,6 +1929,57 @@ def _match_is_between(
     lower = min(left.end, right.end)
     upper = max(left.start, right.start)
     return lower <= candidate.start < upper
+
+
+def _adjacent_legal_announcement_pairing(
+    record: StructuredRecord,
+    source: str,
+    spec: AnswerSpecification,
+) -> bool:
+    """Prove an announcement date and signer across one repeated page heading."""
+
+    issuer = str(spec.scope.get("subject") or "").strip()
+    if not issuer or len(spec.requested_fields) != 2:
+        return False
+    signatory_key = next((
+        field.key for field in spec.requested_fields
+        if re.search(r"signatory|signed by|ผู้ลงนาม", f"{field.key} {field.description}", re.IGNORECASE)
+    ), None)
+    date_key = next((
+        field.key for field in spec.requested_fields
+        if field.key != signatory_key
+        and re.search(r"date|วันที่ประกาศ", f"{field.key} {field.description}", re.IGNORECASE)
+    ), None)
+    if not signatory_key or not date_key:
+        return False
+    signer_evidence = record.evidence.get(signatory_key)
+    date_evidence = record.evidence.get(date_key)
+    if not signer_evidence or not date_evidence:
+        return False
+    announcements = list(re.finditer(r"ประกาศ[ \t]*ณ[ \t]*วันที่[^\n]{8,80}", source))
+    if len(announcements) != 1:
+        return False
+    announcement = announcements[0]
+    tail = source[announcement.end():announcement.end() + 300]
+    signatures = list(re.finditer(
+        r"\([^()\n]{8,100}\)[ \t]*"
+        r"(?:ประธานกรรมการ|กรรมการ|ผู้อำนวยการ|เลขาธิการ)[ \t]*"
+        + re.escape(issuer),
+        tail,
+    ))
+    if len(signatures) != 1:
+        return False
+    signature = signatures[0]
+    bridge = tail[:signature.start()]
+    bridge_lines = [line.strip() for line in bridge.splitlines() if line.strip()]
+    if len(bridge_lines) > 1 or any(line != "บทเฉพาะกาล" for line in bridge_lines):
+        return False
+    return bool(
+        _record_text_supported(announcement.group(0), date_evidence.quote, reject_negated=False)
+        and _record_text_supported(signature.group(0), signer_evidence.quote, reject_negated=False)
+        and _record_text_supported(signature.group(0), record.fields.get(signatory_key) or "", reject_negated=False)
+        and _record_text_supported(announcement.group(0), record.fields.get(date_key) or "", reject_negated=False)
+    )
 
 
 def _record_pairing_supported(
@@ -1983,6 +2079,15 @@ def _record_pairing_supported(
     }
     if any(not matches for matches in matches_by_key.values()):
         return False
+
+    if (
+        re.search(r"ประกาศ[ \t]*ณ[ \t]*วันที่", source)
+        and any(re.search(r"signatory|signed by|ผู้ลงนาม", f"{field.key} {field.description}", re.IGNORECASE)
+                for field in spec.requested_fields)
+        and any(re.search(r"date|วันที่ประกาศ", f"{field.key} {field.description}", re.IGNORECASE)
+                for field in spec.requested_fields)
+    ):
+        return _adjacent_legal_announcement_pairing(record, source, spec)
 
     anchor_key, anchor_value, anchor_evidence = populated[0]
     anchor_matches = _record_find_matches(source, anchor_value or "")
@@ -3375,7 +3480,7 @@ def parse_and_validate_records(
                 continue
             quote = " ".join(str(raw_quote or value).split())
             field_evidence = FieldEvidence(source=source_index, quote=quote)
-            if not _value_supported(value, field_evidence, source_texts, spec):
+            if not _value_supported(value, field_evidence, source_texts, spec, field_spec):
                 record_invalid = True
                 errors.append(f"ungrounded_field:{key}")
                 field_decisions.append(
@@ -3673,6 +3778,22 @@ def _render_field_label(field: RequestedField) -> str:
     return field.description.rstrip(" :：")
 
 
+def _render_record_field_value(
+    field: RequestedField,
+    value: str,
+    evidence: FieldEvidence | None,
+) -> str:
+    label = f"{field.key} {field.description}".casefold()
+    if (
+        evidence is not None
+        and re.search(r"ผู้เขียน", label)
+        and re.search(r"จำนวน|กี่คน|count|number", label)
+        and _derived_author_field_supported(value, evidence.quote, field)
+    ):
+        return f"{value} คน"
+    return value
+
+
 def render_structured_records(
     validation: StructuredValidationResult,
     spec: AnswerSpecification,
@@ -3720,8 +3841,8 @@ def render_structured_records(
             values = next(value for _, value, _ in populated if value)
         else:
             values = "; ".join(
-                f"{_render_field_label(field)}: {value}"
-                for field, value, _ in populated
+                f"{_render_field_label(field)}: {_render_record_field_value(field, value, evidence)}"
+                for field, value, evidence in populated
                 if value
             )
         lines.append(f"- {values} [{source_index}]")

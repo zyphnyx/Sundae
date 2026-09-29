@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Mapping, Sequence
 
 from app.services.answer_acceptance import (
@@ -23,6 +23,8 @@ from app.services.citation_utils import (
     build_structured_table_projection,
     canonical_candidate_fingerprint,
     finalize_grounded_answer_detailed,
+    project_source_owned_reason,
+    repair_cited_enumeration_modality,
 )
 from app.services.evidence_slots import (
     CanonicalAnswerDraft,
@@ -36,6 +38,7 @@ from app.services.llm_generator import (
     generate_response,
     normalize_grounded_refusal,
 )
+from app.services.refusal_utils import is_pure_refusal, strip_refusal_citations
 from app.services.query_orchestrator import (
     PlannedRetrieval,
     QueryPlan,
@@ -132,6 +135,8 @@ class GroundedTurnResult:
     claim_answer: ClaimEvidenceAnswer | None = None
     repair_trace: RepairTrace = RepairTrace()
     canonical_draft: CanonicalAnswerDraft | None = None
+    raw_answer: str | None = None
+    generation_trace: dict[str, Any] = field(default_factory=dict)
 
     @property
     def surviving_texts(self) -> list[str]:
@@ -171,6 +176,10 @@ def grounded_trace_metadata(
             if comparison_trace is not None
             else None
         ),
+        "structural_navigation": {
+            "status": getattr(rag_result, "structural_navigation_status", None),
+            "reason_code": getattr(rag_result, "structural_reason_code", None),
+        },
         "structural_recovery": {
             "status": rag_result.structural_recovery_status,
             "reason": rag_result.structural_recovery_reason,
@@ -397,7 +406,14 @@ def finalize_generated_answer(
                 canonical_draft = scoped_projection.draft
                 answer = scoped_projection.draft.rendered_answer
 
-    is_refusal = answer in {NO_EVIDENCE_MESSAGE, FALLBACK_MESSAGE}
+    is_refusal = (
+        answer in {NO_EVIDENCE_MESSAGE, FALLBACK_MESSAGE}
+        or is_pure_refusal(
+            answer,
+            citation_count=len(planned.rag_result.surviving_texts),
+            query_text=planned.plan.standalone_query,
+        )
+    )
     evidence_slot_plan = getattr(planned.plan, "evidence_slot_plan", None)
     if is_refusal:
         structural_failure = _proven_structure_failure(planned)
@@ -416,34 +432,38 @@ def finalize_generated_answer(
                 ),
             )
 
-    # Both ordinary prose and eligible refusals use the same canonical check.
-    # Refusals additionally require a complete accepted draft before delivery.
-    can_finalize_refusal = bool(
-        evidence_slot_plan is not None
-        and evidence_slot_plan.required_slots
-        and finalization_source_texts
+    finalization = finalize_grounded_answer_detailed(
+        answer,
+        finalization_source_texts,
+        source_metadata=finalization_parent_chunks,
+        query_text=planned.plan.standalone_query,
+        query_intent=planned.plan.effective_intent,
+        answer_contract=planned.plan.answer_contract,
+        answer_spec=getattr(planned.plan, "answer_spec", None),
+        evidence_slot_plan=getattr(
+            planned.plan,
+            "evidence_slot_plan",
+            None,
+        ),
+        comparison_trace=getattr(planned.rag_result, "comparison_trace", None),
+        canonical_draft=canonical_draft,
+        prior_semantic_proof=prior_semantic_proof,
     )
-    finalization = None
-    if not is_refusal or can_finalize_refusal:
-        finalization = finalize_grounded_answer_detailed(
-            answer,
-            finalization_source_texts,
-            source_metadata=finalization_parent_chunks,
-            query_text=planned.plan.standalone_query,
-            query_intent=planned.plan.effective_intent,
-            answer_contract=planned.plan.answer_contract,
-            answer_spec=getattr(planned.plan, "answer_spec", None),
-            evidence_slot_plan=getattr(
-                planned.plan,
-                "evidence_slot_plan",
-                None,
-            ),
-            comparison_trace=getattr(planned.rag_result, "comparison_trace", None),
-            canonical_draft=canonical_draft,
-            prior_semantic_proof=prior_semantic_proof,
+    if finalization.strategy is GroundedAnswerStrategy.VALID_REFUSAL:
+        return FinalizedGeneratedAnswer(
+            answer=finalization.answer,
+            parent_chunks=(),
+            strategy=GroundedAnswerStrategy.VALID_REFUSAL,
+            rejection_reason=None,
+            acceptance=finalization.acceptance,
+            claim_answer=None,
+            repair_trace=RepairTrace(),
+            canonical_draft=None,
         )
 
     used_extractive_fallback = False
+    used_modality_repair = False
+    used_causal_projection = False
     proof_recovery_reasons = {
         "canonical_semantic_proof_rejected",
         "canonical_support_state_unavailable",
@@ -497,6 +517,51 @@ def finalize_generated_answer(
             if fallback_finalization.answer is not None:
                 finalization = fallback_finalization
                 used_extractive_fallback = not is_refusal
+
+        if finalization.answer is None and not is_refusal:
+            repaired_answer = repair_cited_enumeration_modality(
+                answer, finalization_source_texts,
+            )
+            if repaired_answer is not None:
+                repaired_finalization = finalize_grounded_answer_detailed(
+                    repaired_answer,
+                    finalization_source_texts,
+                    source_metadata=finalization_parent_chunks,
+                    query_text=planned.plan.standalone_query,
+                    query_intent=planned.plan.effective_intent,
+                    answer_contract=planned.plan.answer_contract,
+                    answer_spec=getattr(planned.plan, "answer_spec", None),
+                    evidence_slot_plan=evidence_slot_plan,
+                    comparison_trace=getattr(planned.rag_result, "comparison_trace", None),
+                )
+                if repaired_finalization.answer is not None:
+                    finalization = repaired_finalization
+                    used_modality_repair = True
+
+        if finalization.answer is None and not is_refusal:
+            projected_reason = project_source_owned_reason(
+                finalization_source_texts, evidence_slot_plan,
+            )
+            if projected_reason is not None:
+                projected_finalization = finalize_grounded_answer_detailed(
+                    projected_reason,
+                    finalization_source_texts,
+                    source_metadata=finalization_parent_chunks,
+                    query_text=planned.plan.standalone_query,
+                    query_intent=planned.plan.effective_intent,
+                    answer_contract=planned.plan.answer_contract,
+                    answer_spec=getattr(planned.plan, "answer_spec", None),
+                    evidence_slot_plan=evidence_slot_plan,
+                    comparison_trace=getattr(planned.rag_result, "comparison_trace", None),
+                )
+                if (
+                    projected_finalization.answer is not None
+                    and projected_finalization.acceptance is not None
+                    and projected_finalization.acceptance.status
+                    is AnswerAcceptanceStatus.PASS
+                ):
+                    finalization = projected_finalization
+                    used_causal_projection = True
 
     coverage_mode = (
         getattr(evidence_slot_plan, "coverage_mode", None)
@@ -645,10 +710,20 @@ def finalize_generated_answer(
             delivered_answer = f"{delivered_answer.rstrip()}{boundary_note}"
     return FinalizedGeneratedAnswer(
         answer=delivered_answer,
-        parent_chunks=finalization_parent_chunks,
+        parent_chunks=(
+            ()
+            if finalization.strategy is GroundedAnswerStrategy.VALID_REFUSAL
+            else finalization_parent_chunks
+        ),
         strategy=(
-            GroundedAnswerStrategy.EXTRACTIVE_FALLBACK
+            finalization.strategy
+            if finalization.strategy is GroundedAnswerStrategy.VALID_REFUSAL
+            else GroundedAnswerStrategy.EXTRACTIVE_FALLBACK
             if used_extractive_fallback
+            else GroundedAnswerStrategy.SOURCE_MODALITY_REPAIR
+            if used_modality_repair
+            else GroundedAnswerStrategy.SOURCE_CAUSAL_PROJECTION
+            if used_causal_projection
             else finalization.strategy
         ),
         rejection_reason=finalization.rejection_reason,
@@ -779,4 +854,6 @@ async def execute_grounded_turn(
         claim_answer=finalized.claim_answer,
         repair_trace=finalized.repair_trace,
         canonical_draft=finalized.canonical_draft,
+        raw_answer=raw_answer,
+        generation_trace=generation_trace,
     )
