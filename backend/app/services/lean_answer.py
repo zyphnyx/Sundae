@@ -66,6 +66,7 @@ class LeanAnswerResult:
     rejection_reason: str | None = None
     refused: bool = False
     partial: bool = False
+    dropped: tuple[tuple[str, str], ...] = ()
 
 
 _GENERATION_PROMPT = (
@@ -99,7 +100,20 @@ _REVIEW_PROMPT = (
 )
 _THAI_DIGITS = str.maketrans("๐๑๒๓๔๕๖๗๘๙", "0123456789")
 _NUMBER = re.compile(r"(?<![A-Za-z0-9_])[-+]?\d+(?:,\d{3})*(?:\.\d+)?(?![A-Za-z0-9_])")
-_CITATION = re.compile(r"\[\d+\]")
+
+_CITATION_WITH_SPACE = re.compile(r"\s*\[\d+\]")
+_ZERO_WIDTH = re.compile(r"[​-‍⁠﻿]")
+_QUOTE_AND_DASH = str.maketrans({
+    "“": '"', "”": '"', "„": '"', "‟": '"', "«": '"', "»": '"',
+    "‘": "'", "’": "'", "‚": "'", "‛": "'",
+    "–": "-", "—": "-", "−": "-", "‐": "-",
+})
+_THOUSANDS_GROUP = re.compile(r"(?<![\d,.])\d{1,3}(?:,\d{3})+(?![\d,])")
+_THAI_NUMBER_WORD = re.compile(
+    r"(?:ศูนย์|หนึ่ง|เอ็ด|สอง|ยี่|สาม|สี่|ห้า|หก|เจ็ด|แปด|เก้า|สิบ|ร้อย|พัน|หมื่น|แสน|ล้าน)+"
+)
+_THAI_CHAR = re.compile(r"[฀-๿]")
+_STRICT_OPERATIONS = {"compare", "count", "calculate"}
 
 
 def _surface(text: str) -> str:
@@ -121,13 +135,14 @@ def _partial_allowed(planned: Any) -> bool:
         return True
     cardinality = spec.cardinality.casefold()
     if (
-        spec.operation.casefold() in {"compare", "count", "calculate"}
+        spec.operation.casefold() in _STRICT_OPERATIONS
         or spec.answer_shape.value in {"comparison", "quotation"}
         or cardinality == "all"
         or cardinality.startswith("exact:")
     ):
         return False
     return spec.allow_partial or spec.answer_shape.value in {"scalar", "summary"}
+
 
 
 def _user_payload(planned: Any, parents: list | tuple) -> str:
@@ -236,12 +251,13 @@ async def _chat(messages: list[dict], schema: dict, *, output_tokens: int,
     return content.strip()
 
 
-def _generation_schema() -> dict:
+def _generation_schema(field_keys: tuple[str, ...] = ()) -> dict:
     """Keep server length limits out of Ollama's bounded-repeat grammar.
 
     Large maxLength values can exceed the runtime's grammar repetition limit.
     The output token budget bounds decoding; LeanDraft still enforces every
     original length limit before any claim or quote reaches the client.
+    ``missing_fields`` is constrained to the requested keys during decoding.
     """
     schema = LeanDraft.model_json_schema()
 
@@ -256,7 +272,13 @@ def _generation_schema() -> dict:
                 visit(value)
 
     visit(schema)
+    missing = schema["properties"]["missing_fields"]
+    if field_keys:
+        missing["items"] = {"type": "string", "enum": list(dict.fromkeys(field_keys))}
+    else:
+        missing["maxItems"] = 0
     return schema
+
 
 
 async def generate_lean_response(planned: Any, *, system_prompt: str | None = None,
@@ -268,8 +290,8 @@ async def generate_lean_response(planned: Any, *, system_prompt: str | None = No
         return await _chat([
             {"role": "system", "content": prompt},
             {"role": "user", "content": _user_payload(planned, planned.rag_result.parent_chunks)},
-        ], _generation_schema(), output_tokens=get_settings().rag_lean_output_tokens,
-           trace=trace, stage="generation")
+        ], _generation_schema(_requested_field_keys(planned)),
+            output_tokens=get_settings().rag_lean_output_tokens, trace=trace, stage="generation")
     except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
         if trace is not None:
             trace["lean_error"] = "generation_failed"
@@ -277,6 +299,7 @@ async def generate_lean_response(planned: Any, *, system_prompt: str | None = No
             if isinstance(exc, ValueError) and str(exc).startswith("lean_"):
                 trace["lean_error_code"] = str(exc)
         return ""
+
 
 
 async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str, Any] | None = None) -> SupportReview:
@@ -289,6 +312,108 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
         {"role": "user", "content": content},
     ], SupportReview.model_json_schema(), output_tokens=256, trace=trace, stage="review")
     return SupportReview.model_validate_json(raw)
+
+
+def _quote_key(text: str) -> str:
+    """Normalize presentation-only differences before a verbatim containment check.
+
+    Thai OCR spacing may be repaired between Thai letters. Latin word and
+    numeric boundaries remain intact, including list values and decimal points.
+    """
+
+    value = unicodedata.normalize("NFC", text or "")
+    value = _ZERO_WIDTH.sub("", value)
+    value = value.replace("เเ", "แ").replace("ํา", "ำ")
+    value = value.translate(_THAI_DIGITS).translate(_QUOTE_AND_DASH)
+    value = _THOUSANDS_GROUP.sub(lambda match: match.group().replace(",", ""), value)
+    value = " ".join(value.split())
+    value = re.sub(r"(?<=[\u0e01-\u0e4e]) (?=[\u0e01-\u0e4e])", "", value)
+    return value.casefold()
+
+
+def _thai_word_numbers(text: str) -> set[str]:
+    """Values of Thai numbers written as words (หนึ่งร้อยแปดสิบ -> 180)."""
+
+    if not _THAI_NUMBER_WORD.search(text or ""):
+        return set()
+    from pythainlp.tokenize import word_tokenize
+    from pythainlp.util import thaiword_to_num
+
+    found: set[str] = set()
+    run: list[str] = []
+    for token in [*word_tokenize(text, engine="newmm", keep_whitespace=True), ""]:
+        if token and _THAI_NUMBER_WORD.fullmatch(token):
+            run.append(token)
+            continue
+        if run:
+            try:
+                found.add(str(Decimal(thaiword_to_num("".join(run))).normalize()))
+            except (ValueError, KeyError, IndexError):
+                pass
+            run = []
+    return found
+
+
+def _is_thai(text: str) -> bool:
+    return bool(_THAI_CHAR.search(text or ""))
+
+
+def _requested_field_keys(planned: Any) -> tuple[str, ...]:
+    spec = planned.plan.answer_spec
+    return tuple(field.key for field in spec.requested_fields) if spec else ()
+
+
+def _check_claim(
+    claim: LeanClaim,
+    draft: LeanDraft,
+    valid_quotes: set[int],
+    parents: list[RetrievedParentChunk] | tuple[RetrievedParentChunk, ...],
+    question_numbers: set[str],
+    planned_question: str = "",
+) -> tuple[LeanClaim | None, str | None]:
+    """Return a presentation-cleaned claim, or the reason it must be dropped."""
+
+    text = _CITATION_WITH_SPACE.sub("", claim.text).strip()
+    if not text:
+        return None, "invalid_claim_presentation"
+    if any(index < 1 or index > len(draft.evidence) for index in claim.evidence):
+        return None, "invalid_evidence_link"
+    links = [index for index in claim.evidence if index in valid_quotes]
+    if not links:
+        return None, "quote_not_in_source"
+    quotes = [draft.evidence[index - 1].quote for index in links]
+    source_text = "\n".join(quotes)
+    allowed_numbers = _numbers(source_text) | _thai_word_numbers(source_text)
+    # A value restated from the question (for example the year being asked
+    # about) is allowed only when the cited source unit itself contains it.
+    # A premise value that the source never states still fails.
+    cited_text = "\n".join(parents[draft.evidence[index - 1].source - 1].text for index in links)
+    allowed_numbers |= question_numbers & (_numbers(cited_text) | _thai_word_numbers(cited_text))
+    if claim.derivation is not None:
+        items = [_quote_key(item) for item in claim.derivation.items]
+        if any(not item for item in items) or len(set(items)) != len(items) or any(
+            not any(item in _quote_key(quote) for quote in quotes) for item in items
+        ):
+            return None, "invalid_count_derivation"
+        allowed_numbers.add(str(Decimal(len(items)).normalize()))
+    allowed_identifiers = extract_normalized_identifiers(source_text) | (
+        extract_normalized_identifiers(planned_question) & extract_normalized_identifiers(cited_text)
+    )
+    if not set(extract_normalized_identifiers(text)).issubset(allowed_identifiers):
+        return None, "unsupported_identifier"
+    if not _numbers(text).issubset(allowed_numbers):
+        return None, "unsupported_number"
+    return claim.model_copy(update={"text": text, "evidence": links}), None
+
+
+def _compact_review_draft(draft: LeanDraft, claims: list[LeanClaim]) -> LeanDraft:
+    used = sorted({index for claim in claims for index in claim.evidence})
+    remap = {index: position for position, index in enumerate(used, 1)}
+    return draft.model_copy(update={
+        "evidence": [draft.evidence[index - 1] for index in used],
+        "claims": [claim.model_copy(update={"evidence": [remap[index] for index in claim.evidence]})
+                   for claim in claims],
+    })
 
 
 async def finalize_lean_response(
@@ -308,63 +433,104 @@ async def finalize_lean_response(
         return LeanAnswerResult(None, refused=True)
     if not draft.claims or len(draft.claims) > get_settings().rag_lean_max_claims:
         return LeanAnswerResult(None, rejection_reason="lean_claim_limit")
-    parents = planned.rag_result.parent_chunks
-    for quote in draft.evidence:
-        if quote.source > len(parents) or _surface(quote.quote) not in _surface(parents[quote.source - 1].text):
-            return LeanAnswerResult(None, rejection_reason="lean_quote_not_in_source")
-        if not quote.quote.strip():
-            return LeanAnswerResult(None, rejection_reason="lean_empty_quote")
-    for claim in draft.claims:
-        if _CITATION.search(claim.text) or not claim.text.strip():
-            return LeanAnswerResult(None, rejection_reason="lean_invalid_claim_presentation")
-        if any(index < 1 or index > len(draft.evidence) for index in claim.evidence):
-            return LeanAnswerResult(None, rejection_reason="lean_invalid_evidence_link")
-        quotes = [draft.evidence[index - 1].quote for index in claim.evidence]
-        source_text = "\n".join(quotes)
-        allowed_numbers = _numbers(source_text)
-        if claim.derivation is not None:
-            items = [_surface(item) for item in claim.derivation.items]
-            if any(not item for item in items) or len(set(items)) != len(items) or any(
-                not any(item in _surface(quote) for quote in quotes) for item in items
-            ):
-                return LeanAnswerResult(None, rejection_reason="lean_invalid_count_derivation")
-            allowed_numbers.add(str(Decimal(len(items)).normalize()))
-        if not set(extract_normalized_identifiers(claim.text)).issubset(extract_normalized_identifiers(source_text)):
-            return LeanAnswerResult(None, rejection_reason="lean_unsupported_identifier")
-        if not _numbers(claim.text).issubset(allowed_numbers):
-            return LeanAnswerResult(None, rejection_reason="lean_unsupported_number")
     field_labels = {field.key: field.description or field.key for field in (
         planned.plan.answer_spec.requested_fields if planned.plan.answer_spec else ()
     )}
     if any(key not in field_labels for key in draft.missing_fields):
         return LeanAnswerResult(None, rejection_reason="lean_unknown_missing_field")
-    try:
-        review = await (review_fn or review_lean_claims)(planned, draft)
-    except (httpx.HTTPError, ValidationError, ValueError, KeyError, TypeError):
-        return LeanAnswerResult(None, rejection_reason="lean_support_review_failed")
-    if trace is not None:
-        trace["lean_support"] = review.model_dump()
-    if len(review.supported) != len(draft.claims) or not all(review.supported):
-        return LeanAnswerResult(None, rejection_reason="lean_claim_unsupported")
-    if not review.query_satisfied:
-        return LeanAnswerResult(None, rejection_reason="lean_query_unsatisfied")
-    partial = draft.status == "partial" or bool(draft.missing_fields) or not review.scope_complete
+
+    parents = planned.rag_result.parent_chunks
+    valid_quotes = {
+        index for index, quote in enumerate(draft.evidence, 1)
+        if quote.source <= len(parents)
+        and _quote_key(quote.quote)
+        and _quote_key(quote.quote) in _quote_key(parents[quote.source - 1].text)
+    }
+    question_numbers = _numbers(planned.plan.standalone_query) | _thai_word_numbers(planned.plan.standalone_query)
+    kept: list[LeanClaim] = []
+    dropped: list[tuple[str, str]] = []
+    for claim in draft.claims:
+        checked, reason = _check_claim(
+            claim, draft, valid_quotes, parents, question_numbers, planned.plan.standalone_query,
+        )
+        if checked is None:
+            dropped.append((claim.text, reason or "unverified"))
+        else:
+            kept.append(checked)
+    if not kept:
+        if trace is not None:
+            trace["lean_dropped_claims"] = dropped
+        return LeanAnswerResult(None, rejection_reason=f"lean_{dropped[0][1]}", dropped=tuple(dropped))
+
+    # The reviewer sees only the claims that passed the deterministic checks.
+    # Remove unreferenced/invalid quotes and renumber links before review.
+    reviewed = _compact_review_draft(draft, kept)
+    draft = reviewed
+    kept = list(reviewed.claims)
+    if get_settings().rag_lean_semantic_review:
+        try:
+            if review_fn is not None:
+                review = await review_fn(planned, reviewed)
+            else:
+                review = await review_lean_claims(planned, reviewed, trace=trace)
+        except (httpx.HTTPError, ValidationError, ValueError, KeyError, TypeError) as exc:
+            if trace is not None and isinstance(exc, ValueError) and str(exc).startswith("lean_"):
+                trace["lean_error_code"] = str(exc)
+            return LeanAnswerResult(None, rejection_reason="lean_support_review_failed")
+        if trace is not None:
+            trace["lean_support"] = review.model_dump()
+        if len(review.supported) != len(kept):
+            return LeanAnswerResult(None, rejection_reason="lean_claim_unsupported")
+        dropped.extend((claim.text, "claim_unsupported") for claim, ok in zip(kept, review.supported) if not ok)
+        kept = [claim for claim, ok in zip(kept, review.supported) if ok]
+        if not kept:
+            if trace is not None:
+                trace["lean_dropped_claims"] = dropped
+            return LeanAnswerResult(None, rejection_reason="lean_claim_unsupported", dropped=tuple(dropped))
+        if not review.query_satisfied:
+            return LeanAnswerResult(None, rejection_reason="lean_query_unsatisfied")
+        scope_complete = review.scope_complete
+    else:
+        if trace is not None:
+            trace["lean_support"] = "skipped"
+        scope_complete = (draft.status == "answered" and not draft.missing_fields
+                          and planned.rag_result.context_budget_status != "lean_whole_units_selected")
+
+    partial = draft.status == "partial" or bool(draft.missing_fields) or not scope_complete or bool(dropped)
     partial = partial or planned.rag_result.coverage_mode == "bounded_summary"
     if partial and not _partial_allowed(planned):
-        return LeanAnswerResult(None, rejection_reason="lean_required_scope_incomplete")
-    used = sorted({draft.evidence[index - 1].source for claim in draft.claims for index in claim.evidence})
+        return LeanAnswerResult(None, rejection_reason="lean_required_scope_incomplete", dropped=tuple(dropped))
+
+    used = sorted({draft.evidence[index - 1].source for claim in kept for index in claim.evidence})
     source_map = {source: index for index, source in enumerate(used, 1)}
     lines = []
-    for claim in draft.claims:
+    for claim in kept:
         citations = sorted({source_map[draft.evidence[index - 1].source] for index in claim.evidence})
         lines.append("- " + claim.text.strip() + " " + " ".join(f"[{index}]" for index in citations))
+    thai = _is_thai(planned.plan.standalone_query)
     if partial:
         labels = [field_labels[key] for key in dict.fromkeys(draft.missing_fields)]
         if labels:
-            lines.append("\nข้อจำกัดของข้อมูล: ยังยืนยันข้อมูลเกี่ยวกับ " + ", ".join(labels) + " ไม่ได้")
+            lines.append(
+                "\nข้อจำกัดของข้อมูล: ยังยืนยันข้อมูลเกี่ยวกับ " + ", ".join(labels) + " ไม่ได้"
+                if thai else "\nLimitation: the documents do not confirm " + ", ".join(labels) + "."
+            )
+        elif dropped:
+            lines.append(
+                "\nข้อจำกัดของข้อมูล: บางส่วนของคำตอบยืนยันจากเอกสารไม่ได้ จึงไม่แสดง"
+                if thai else "\nLimitation: part of the answer could not be verified in the documents and is omitted."
+            )
         else:
-            lines.append("\nข้อจำกัดของข้อมูล: คำตอบครอบคลุมเฉพาะหลักฐานในส่วนของเอกสารที่ค้นได้")
+            lines.append(
+                "\nข้อจำกัดของข้อมูล: คำตอบครอบคลุมเฉพาะหลักฐานในส่วนของเอกสารที่ค้นได้"
+                if thai else "\nLimitation: the answer covers only the retrieved parts of the documents."
+            )
     if trace is not None:
-        trace["lean_claim_count"] = len(draft.claims)
+        trace["lean_claim_count"] = len(kept)
         trace["lean_partial"] = partial
-    return LeanAnswerResult("\n".join(lines), tuple(parents[source - 1] for source in used), partial=partial)
+        trace["lean_dropped_claims"] = dropped
+    return LeanAnswerResult(
+        "\n".join(lines), tuple(parents[source - 1] for source in used),
+        partial=partial, dropped=tuple(dropped),
+    )
+

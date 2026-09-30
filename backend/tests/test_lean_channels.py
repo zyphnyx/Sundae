@@ -24,7 +24,7 @@ async def test_all_channels_use_lean_and_withhold_unverified_json(monkeypatch, c
     monkeypatch.setattr("app.services.lean_answer.generate_lean_response", AsyncMock(return_value=draft(source, source)))
     review_state = {"started": False, "done": False}
 
-    async def delayed_review(*_args):
+    async def delayed_review(*_args, **_kwargs):
         review_state["started"] = True
         await asyncio.sleep(0.02)
         review_state["done"] = True

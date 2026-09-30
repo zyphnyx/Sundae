@@ -56,7 +56,6 @@ async def test_quote_and_claim_keep_source_metadata_and_server_citations():
     (draft("Capacity is 7 litres.", "Capacity is 2 litres."), "Capacity is 2 litres.", "lean_unsupported_number"),
     (draft("Capacity is 75 litres.", "Capacity is 20 litres."), "Capacity is 20 litres.", "lean_unsupported_number"),
     (draft("ZX-43 has 7 litres.", "ZX-42 has 7 litres."), "ZX-42 has 7 litres.", "lean_unsupported_identifier"),
-    (draft("Capacity is 2 litres [1].", "Capacity is 2 litres."), "Capacity is 2 litres.", "lean_invalid_claim_presentation"),
     (draft("Capacity is 2 litres.", "Capacity is 2 litres.", source=8), "Capacity is 2 litres.", "lean_quote_not_in_source"),
     (draft("Capacity is 2 litres.", "Capacity is 2 litres.", status="not_found"), "Capacity is 2 litres.", "lean_refusal_contains_claims"),
 ])
@@ -130,7 +129,7 @@ async def test_partial_answer_is_labeled_and_comparison_stays_strict():
     p = planned(source)
     result = await finalize_lean_response(draft(source, source, status="partial"), p,
                                           review_fn=reviewer(True, complete=False))
-    assert result.partial and "ข้อจำกัดของข้อมูล" in result.answer
+    assert result.partial and "Limitation" in result.answer
     p = replace(p, plan=replace(p.plan, answer_spec=AnswerSpecification(AnswerShape.COMPARISON, operation="compare")))
     assert (await finalize_lean_response(draft(source, source, status="partial"), p,
                                          review_fn=reviewer(True, complete=False))).rejection_reason == "lean_required_scope_incomplete"
