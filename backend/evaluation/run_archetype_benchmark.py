@@ -22,8 +22,11 @@ import asyncio
 import dataclasses
 import hashlib
 import json
+import math
 import os
 import re
+import statistics
+import subprocess
 import sys
 import time
 from datetime import datetime
@@ -61,6 +64,21 @@ from app.services.query_orchestrator import (
 )
 from app.services.query_transformer import transform_query
 from app.services.rag_pipeline import retrieve_and_rerank
+from evaluation.benchmark_reliability import (
+    answer_paths_from_trace,
+    build_run_provenance,
+    judged_quality_outcome,
+    new_run_id,
+    numeric_support_diagnostics,
+    public_provenance,
+    quality_rate,
+    report_case_details,
+    stable_fingerprint,
+    unsupported_numbers,
+    validate_output_paths,
+    validate_resume_compatibility,
+    validate_raw_split,
+)
 
 load_dotenv(BACKEND_DIR / ".env")
 
@@ -69,10 +87,6 @@ OPENAI_COMPAT_URL = "https://generativelanguage.googleapis.com/v1beta/openai/cha
 JUDGE_MODEL = "gemini-3.5-flash-lite"
 
 DATASET_PATH = BACKEND_DIR / "evaluation" / "datasets" / "golden_qa_archetypes.json"
-RAW_RESULTS_PATH = BACKEND_DIR / "evaluation" / "benchmark_raw_results.json"
-REPORT_PATH = BACKEND_DIR / "evaluation" / "benchmark_report.json"
-SMOKE_RAW_RESULTS_PATH = BACKEND_DIR / "evaluation" / "smoke_benchmark_raw_results.json"
-SMOKE_REPORT_PATH = BACKEND_DIR / "evaluation" / "smoke_benchmark_report.json"
 
 BOT_ID = "8ff9e928-7761-4bb4-b338-0154725e9b76"
 ORG_ID = "56e0d883-7c89-40b8-bf8f-d6ba58e622fb"
@@ -90,7 +104,12 @@ def serialize_chunk(chunk: Any) -> Dict[str, Any]:
     return {"text": str(chunk)}
 
 
-def get_environment_metadata() -> Dict[str, Any]:
+def get_environment_metadata(
+    dataset_path: Optional[Path] = None,
+    bot_id: str = BOT_ID,
+    org_id: str = ORG_ID,
+    answer_path: str = "legacy",
+) -> Dict[str, Any]:
     """Capture environment settings and SHA256 hashes of critical source files."""
     settings = get_settings()
     source_files = [
@@ -103,29 +122,74 @@ def get_environment_metadata() -> Dict[str, Any]:
         BACKEND_DIR / "app" / "services" / "semantic_query_planner.py",
         BACKEND_DIR / "app" / "services" / "evidence_slots.py",
         BACKEND_DIR / "evaluation" / "run_archetype_benchmark.py",
+        BACKEND_DIR / "evaluation" / "benchmark_reliability.py",
+        BACKEND_DIR / "app" / "core" / "config.py",
+        BACKEND_DIR / "app" / "services" / "lean_answer.py",
+        BACKEND_DIR / "app" / "services" / "lean_retrieval.py",
+        BACKEND_DIR / "app" / "services" / "answer_rollout.py",
+        BACKEND_DIR / "app" / "services" / "vector_search.py",
+        BACKEND_DIR / "app" / "services" / "query_transformer.py",
+        BACKEND_DIR / "app" / "utils" / "text_normalization.py",
+        BACKEND_DIR / "models.lock.json",
+        BACKEND_DIR / "migrations" / "manifest.json",
     ]
+    source_files.extend(sorted((BACKEND_DIR / "migrations").glob("*.sql")))
+    # Capture all application seams, including unchanged routers/validators,
+    # and dependency manifests; no private configuration or corpus text.
+    source_files.extend(sorted((BACKEND_DIR / "app").rglob("*.py")))
+    source_files.extend(sorted(BACKEND_DIR.glob("requirements*.txt")))
     file_hashes = {}
     for p in source_files:
         if p.exists():
-            file_hashes[p.name] = hashlib.sha256(p.read_bytes()).hexdigest()
+            file_hashes[p.relative_to(BACKEND_DIR).as_posix()] = hashlib.sha256(p.read_bytes()).hexdigest()
         else:
-            file_hashes[p.name] = None
+            file_hashes[p.relative_to(BACKEND_DIR).as_posix()] = None
 
+    target_dataset = dataset_path or DATASET_PATH
     dataset_hash = None
-    if DATASET_PATH.exists():
-        dataset_hash = hashlib.sha256(DATASET_PATH.read_bytes()).hexdigest()
+    if target_dataset and target_dataset.exists():
+        dataset_hash = hashlib.sha256(target_dataset.read_bytes()).hexdigest()
 
-    return {
-        "dataset_hash": dataset_hash,
-        "source_file_hashes": file_hashes,
-        "ollama_base_url": settings.ollama_base_url,
+    safe_settings = {
         "ollama_model": settings.llm_model,
         "query_transform_model": settings.query_transform_model or settings.llm_model,
         "embedding_model": settings.embedding_model,
         "reranker_model": settings.reranker_model,
         "judge_model": JUDGE_MODEL,
-        "bot_id": BOT_ID,
-        "org_id": ORG_ID,
+        "bot_id": bot_id,
+        "org_id": org_id,
+        "answer_path": answer_path,
+        "ollama_num_ctx": settings.ollama_num_ctx,
+        "retrieval_rollout_mode": settings.rag_retrieval_rollout_mode,
+        "retrieval_rollout_percent": settings.rag_retrieval_rollout_percent,
+        "retrieval_score_threshold": settings.rag_retrieval_score_threshold,
+        "context_max_chars": settings.rag_context_max_chars,
+        "child_pool_multiplier": settings.retrieval_child_pool_multiplier,
+        "children_per_parent": settings.retrieval_children_per_parent,
+        "lean_max_claims": settings.rag_lean_max_claims,
+        "lean_output_tokens": settings.rag_lean_output_tokens,
+        "answer_rollout_path": settings.rag_answer_path,
+        "answer_rollout_percent": settings.rag_answer_lean_percent,
+    }
+    try:
+        git_commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=BACKEND_DIR,
+            check=True, capture_output=True, text=True, timeout=5).stdout.strip()
+        git_dirty = bool(subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"],
+            cwd=BACKEND_DIR, check=True, capture_output=True, text=True, timeout=5).stdout.strip())
+    except (OSError, subprocess.SubprocessError):
+        git_commit, git_dirty = None, None
+    return {
+        "dataset_path": str(target_dataset),
+        "dataset_hash": dataset_hash,
+        "source_file_hashes": file_hashes,
+        "code_fingerprint": stable_fingerprint(file_hashes),
+        "settings_fingerprint": stable_fingerprint(safe_settings),
+        "settings": safe_settings,
+        "git_commit": git_commit,
+        "tracked_worktree_dirty": git_dirty,
+        "runtime_model_digest": None,
+        "active_corpus_fingerprint": None,
+        "deployed_schema_fingerprint": None,
     }
 
 
@@ -143,6 +207,10 @@ def compute_judge_fingerprint(case_result: Dict[str, Any]) -> str:
 async def run_bot_query(
     test_case: Dict[str, Any],
     supabase: Any,
+    bot_id: str = BOT_ID,
+    org_id: str = ORG_ID,
+    answer_path: str = "legacy",
+    run_provenance: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Execute a single golden query against Sundae's live bot pipeline using execute_grounded_turn."""
     query = test_case["query"]
@@ -158,7 +226,9 @@ async def run_bot_query(
     rejection_reason = None
     acceptance_status = "error"
     surviving_texts = []
+    citation_contexts = []
     source_metadata = []
+    retrieved_source_metadata = []
     plan_dict = {}
     evidence_slot_plan_dict = {}
     retrieval_diagnostics = {}
@@ -170,14 +240,14 @@ async def run_bot_query(
     try:
         plan = await build_semantic_query_plan(
             user_query=query,
-            organization_id=ORG_ID,
-            bot_id=BOT_ID,
+            organization_id=org_id,
+            bot_id=bot_id,
         )
 
         turn = await execute_grounded_turn(
             user_query=query,
-            organization_id=ORG_ID,
-            bot_id=BOT_ID,
+            organization_id=org_id,
+            bot_id=bot_id,
             query_plan=plan,
             load_history=False,
             supabase=supabase,
@@ -186,6 +256,7 @@ async def run_bot_query(
             transform_fn=transform_query,
             embedding_service_factory=get_embedding_service,
             retrieve_fn=retrieve_and_rerank,
+            answer_path=answer_path,
         )
 
         generated_answer = turn.answer
@@ -198,9 +269,11 @@ async def run_bot_query(
         rejection_reason = turn.answer_rejection_reason
         surviving_texts = turn.surviving_texts or []
 
-        parent_chunks = turn.parent_chunks or getattr(turn.planned.rag_result, "parent_chunks", ()) or ()
+        parent_chunks = turn.parent_chunks or ()
+        citation_contexts = [parent.text for parent in parent_chunks]
         source_metadata = [serialize_chunk(c) for c in parent_chunks]
         retrieval = turn.planned.rag_result
+        retrieved_source_metadata = [serialize_chunk(c) for c in retrieval.parent_chunks]
         slot_trace = retrieval.slot_acquisition_trace
         retrieval_diagnostics = {
             "decision": retrieval.decision,
@@ -292,6 +365,29 @@ async def run_bot_query(
     refused = completed and refusal_detected
     raw_model_response = generation_trace.get("raw_model_response") or raw_answer
 
+    numeric_diagnostics = numeric_support_diagnostics(generated_answer or "", citation_contexts)
+    unsupported_numbers_list = numeric_diagnostics["unsupported_numbers"]
+
+    source_page = test_case.get("source_page")
+    retrieval_hit = None
+    if source_page is not None and retrieved_source_metadata:
+        retrieval_hit = any(
+            c.get("page") == source_page or c.get("page_number") == source_page
+            or (c.get("page_start") is not None and c.get("page_end") is not None
+                and c["page_start"] <= source_page <= c["page_end"])
+            for c in retrieved_source_metadata
+        )
+
+    requested_answer_path, actual_answer_path = answer_paths_from_trace(generation_trace, answer_path)
+    provenance = dict(run_provenance or {})
+    provenance.update(
+        {
+            "generated_at": datetime.now().isoformat(),
+            "answer_path_requested": requested_answer_path,
+            "answer_path_actual": actual_answer_path,
+        }
+    )
+
     return {
         "id": case_id,
         "archetype": archetype,
@@ -302,10 +398,17 @@ async def run_bot_query(
         "anchors_found": anchors_found,
         "anchor_recall": round(anchor_recall, 4),
         "expected_answer_shape": test_case.get("expected_answer_shape"),
+        "answerable": test_case.get("answerable"),
+        "must_not_include": test_case.get("must_not_include", []),
+        "source_page": source_page,
+        "retrieval_hit": retrieval_hit,
+        "unsupported_numbers": unsupported_numbers_list,
+        "has_unsupported_numbers": bool(unsupported_numbers_list),
+        "numeric_support_diagnostics": numeric_diagnostics,
         "completed": completed,
         "answered": answered,
         "refused": refused,
-        "quality_pass": False,
+        "quality_pass": None,
         "raw_model_response": raw_model_response,
         "raw_answer": raw_answer,
         "generated_answer": generated_answer,
@@ -316,17 +419,17 @@ async def run_bot_query(
         "citations": sorted(list(set(citations))),
         "retrieved_context_count": len(surviving_texts),
         "retrieved_contexts": list(surviving_texts),
+        "citation_contexts": citation_contexts,
         "source_metadata": source_metadata,
+        "retrieved_source_metadata": retrieved_source_metadata,
         "retrieval_diagnostics": retrieval_diagnostics,
         "plan": plan_dict,
         "evidence_slot_plan": evidence_slot_plan_dict,
         "generation_trace": generation_trace,
+        "answer_path_requested": requested_answer_path,
+        "answer_path_actual": actual_answer_path,
         "finalization_decisions": finalization_decisions,
-        "generation_provenance": {
-            "generated_at": datetime.now().isoformat(),
-            "source_file_hashes": get_environment_metadata()["source_file_hashes"],
-            "dataset_hash": get_environment_metadata()["dataset_hash"],
-        },
+        "generation_provenance": provenance,
         "latency_sec": elapsed_sec,
         "error": error_msg,
     }
@@ -479,47 +582,70 @@ def evaluate_with_gemini(
 
 async def main():
     parser = argparse.ArgumentParser(description="Run Archetype RAG Benchmark")
+    parser.add_argument(
+        "--split",
+        choices=["dev", "holdout"],
+        required=True,
+        help="Dataset disclosure policy; holdout never publishes case-level content",
+    )
+    parser.add_argument(
+        "--dataset",
+        type=Path,
+        default=Path(os.getenv("SUNDAE_HOLDOUT_PATH") or DATASET_PATH),
+        help="Path to golden QA dataset JSON",
+    )
+    parser.add_argument("--org-id", default=ORG_ID, help="Organization ID")
+    parser.add_argument("--bot-id", default=BOT_ID, help="Bot ID")
+    parser.add_argument(
+        "--label",
+        default=None,
+        help="Run label (e.g. legacy-abe1277, holdout-v1) used for report directory naming",
+    )
+    parser.add_argument(
+        "--answer-path",
+        choices=["legacy", "lean"],
+        default="legacy",
+        help="Answer generation path (legacy vs lean)",
+    )
     parser.add_argument("--limit", type=int, default=None, help="Limit number of test cases")
     parser.add_argument("--judge-only", action="store_true", help="Re-run only Gemini judge on existing raw results")
     parser.add_argument("--resume-judge", action="store_true", help="Reuse completed judge scores if input fingerprint matches")
     parser.add_argument("--skip-judge", action="store_true", help="Skip Gemini judge evaluation")
     parser.add_argument("--cases", type=str, default=None, help="Comma-separated case IDs to run")
     parser.add_argument("--smoke", action="store_true", help="Run in smoke test mode using separate smoke checkpoint/report paths")
-    parser.add_argument("--output-raw", type=str, default=None, help="Custom output path for raw results JSON")
+    parser.add_argument(
+        "--output-raw",
+        type=str,
+        default=None,
+        help="Raw checkpoint path; required and outside the repository for holdout",
+    )
     parser.add_argument("--output-report", type=str, default=None, help="Custom output path for benchmark report JSON")
     args = parser.parse_args()
     benchmark_start_time = time.perf_counter()
     benchmark_start_iso = datetime.now().isoformat()
 
+    dataset_path = Path(args.dataset)
     is_smoke_run = bool(args.smoke or args.limit or args.cases)
+    label_str = args.label or ("smoke" if is_smoke_run else "legacy")
+    run_id = new_run_id(label_str)
+
+    reports_dir = BACKEND_DIR / "evaluation" / "reports" / run_id
+
     raw_results_path = (
         Path(args.output_raw)
         if args.output_raw
-        else (SMOKE_RAW_RESULTS_PATH if is_smoke_run else RAW_RESULTS_PATH)
+        else (reports_dir / "raw.json")
     )
     report_path = (
         Path(args.output_report)
         if args.output_report
-        else (SMOKE_REPORT_PATH if is_smoke_run else REPORT_PATH)
+        else (reports_dir / "report.json")
     )
-    raw_results_path.parent.mkdir(parents=True, exist_ok=True)
-    report_path.parent.mkdir(parents=True, exist_ok=True)
-
-    print("=" * 70)
-    print("🍨 Sundae RAG Archetype Benchmark Suite")
-    print(f"Timestamp: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-    print(f"Bot ID: {BOT_ID}")
-    print(f"Evaluator Model: {JUDGE_MODEL} (Google AI Studio)")
-    print(f"Output Raw: {raw_results_path}")
-    print(f"Output Report: {report_path}")
-    print("=" * 70)
-
     # 1. Load Dataset
-    if not DATASET_PATH.exists():
-        print(f"❌ Dataset not found at: {DATASET_PATH}")
-        sys.exit(1)
+    if not dataset_path.exists():
+        parser.error(f"dataset not found at: {dataset_path}")
 
-    with open(DATASET_PATH, "r", encoding="utf-8") as f:
+    with open(dataset_path, "r", encoding="utf-8") as f:
         cases: List[Dict[str, Any]] = json.load(f)
 
     if args.cases:
@@ -529,33 +655,93 @@ async def main():
     if args.limit:
         cases = cases[: args.limit]
 
-    print(f"Loaded {len(cases)} test cases across 6 Layout Archetypes + Summaries + Negative Guardrails.\n")
+    env_meta = get_environment_metadata(
+        dataset_path=dataset_path,
+        bot_id=args.bot_id,
+        org_id=args.org_id,
+        answer_path=args.answer_path,
+    )
+    run_provenance = build_run_provenance(
+        run_id=run_id,
+        split=args.split,
+        dataset_path=dataset_path,
+        source_hashes=env_meta["source_file_hashes"],
+        safe_settings=env_meta["settings"],
+        answer_path=args.answer_path,
+        selected_case_ids=(str(case["id"]) for case in cases),
+    )
+    try:
+        validate_output_paths(
+            split=args.split,
+            repository_root=BACKEND_DIR.parent,
+            raw_path=raw_results_path,
+            report_path=report_path,
+            raw_path_was_explicit=bool(args.output_raw),
+            judge_only=args.judge_only,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
+
+    # Path validation is complete; creating output directories is now safe.
+    raw_results_path.parent.mkdir(parents=True, exist_ok=True)
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+
+    print("=" * 70)
+    print("🍨 Sundae RAG Archetype Benchmark Suite")
+    print(f"Run ID: {run_id}")
+    print(f"Timestamp: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    print(f"Dataset split: {args.split}")
+    print(f"Dataset: {dataset_path}")
+    print(f"Bot ID: {args.bot_id} | Org ID: {args.org_id}")
+    print(f"Answer Path: {args.answer_path}")
+    print(f"Evaluator Model: {JUDGE_MODEL} (Google AI Studio)")
+    print(f"Output Raw: {raw_results_path}")
+    print(f"Output Report: {report_path}")
+    print("=" * 70)
+
+    print(f"Loaded {len(cases)} test cases across dataset: {dataset_path.name}\n")
 
     raw_results: List[Dict[str, Any]] = []
 
     # 2. Execute Bot Turns (if not judge-only)
-    if args.judge_only and (raw_results_path.exists() or RAW_RESULTS_PATH.exists()):
-        load_path = raw_results_path if raw_results_path.exists() else RAW_RESULTS_PATH
-        print(f"📂 Loading existing raw results from: {load_path}")
-        with open(load_path, "r", encoding="utf-8") as f:
+    if args.judge_only:
+        print(f"📂 Loading existing raw results from: {raw_results_path}")
+        with open(raw_results_path, "r", encoding="utf-8") as f:
             raw_results = json.load(f)
+        try:
+            validate_raw_split(raw_results, args.split)
+        except ValueError as exc:
+            parser.error(str(exc))
         if args.cases:
             target_ids = {c.strip() for c in args.cases.split(",")}
             raw_results = [r for r in raw_results if r.get("id") in target_ids]
         if args.limit:
             raw_results = raw_results[: args.limit]
+        if args.resume_judge:
+            try:
+                validate_resume_compatibility(raw_results, run_provenance)
+            except ValueError as exc:
+                parser.error(f"cannot resume judge: {exc}")
     else:
         print("🚀 Step 1: Running Sundae Grounded Retrieval & Generation...")
         await init_supabase()
         supabase = get_supabase()
 
         for idx, case in enumerate(cases, 1):
-            print(f"[{idx}/{len(cases)}] Running {case['id']} ({case['archetype']})...", end=" ", flush=True)
-            res = await run_bot_query(case, supabase)
+            case_label = "private case" if args.split == "holdout" else f"{case['id']} ({case['archetype']})"
+            print(f"[{idx}/{len(cases)}] Running {case_label}...", end=" ", flush=True)
+            res = await run_bot_query(
+                case,
+                supabase,
+                bot_id=args.bot_id,
+                org_id=args.org_id,
+                answer_path=args.answer_path,
+                run_provenance=run_provenance,
+            )
             raw_results.append(res)
             status_symbol = "✅ PASS" if res["acceptance_status"] in ("pass", "refusal") else "⚠️ " + res["acceptance_status"].upper()
-            print(f"{status_symbol} ({res['latency_sec']}s, recall={res['anchor_recall']*100:.0f}%)")
-            if res["acceptance_status"] not in ("pass", "refusal"):
+            print(status_symbol if args.split == "holdout" else f"{status_symbol} ({res['latency_sec']}s, recall={res['anchor_recall']*100:.0f}%)")
+            if args.split != "holdout" and res["acceptance_status"] not in ("pass", "refusal"):
                 print(f"      [REASON]: {res.get('rejection_reason')}")
                 print(f"      [RAW]: {res.get('raw_answer')}")
             # Incremental checkpointing per case
@@ -572,6 +758,7 @@ async def main():
 
         with httpx.Client() as client:
             for idx, res in enumerate(raw_results, 1):
+                case_label = "private case" if args.split == "holdout" else res["id"]
                 fingerprint = compute_judge_fingerprint(res)
                 can_resume = (
                     args.resume_judge
@@ -580,22 +767,24 @@ async def main():
                 )
 
                 if can_resume:
-                    print(f"[{idx}/{len(raw_results)}] Judging {res['id']}... ⏩ REUSED (Faith={res.get('faithfulness', 0.0):.2f}, Rel={res.get('answer_relevance', 0.0):.2f})")
+                    reused_label = "REUSED" if args.split == "holdout" else f"REUSED (Faith={res.get('faithfulness', 0.0):.2f}, Rel={res.get('answer_relevance', 0.0):.2f})"
+                    print(f"[{idx}/{len(raw_results)}] Judging {case_label}... {reused_label}")
                     continue
 
-                print(f"[{idx}/{len(raw_results)}] Judging {res['id']}...", end=" ", flush=True)
+                print(f"[{idx}/{len(raw_results)}] Judging {case_label}...", end=" ", flush=True)
                 eval_metrics = evaluate_with_gemini(res, client)
                 res.update(eval_metrics)
                 status = res.get("judge_status")
                 if status == "completed":
                     judge_sym = "✅" if res.get("passed") else "❌"
-                    print(f"{judge_sym} (Faith={res['faithfulness']:.2f}, Rel={res['answer_relevance']:.2f})")
+                    print("completed" if args.split == "holdout" else f"{judge_sym} (Faith={res['faithfulness']:.2f}, Rel={res['answer_relevance']:.2f})")
                 elif status == "quota_error":
                     print("⚠️ QUOTA_EXCEEDED (HTTP 429)")
                 elif status == "auth_error":
                     print("⚠️ AUTH_ERROR")
                 else:
-                    print(f"⚠️ {status.upper() if status else 'ERROR'}: {res.get('judge_explanation', '')[:60]}")
+                    error_detail = "" if args.split == "holdout" else f": {res.get('judge_explanation', '')[:60]}"
+                    print(f"⚠️ {status.upper() if status else 'ERROR'}{error_detail}")
 
                 # Incremental checkpointing per judged case
                 with open(raw_results_path, "w", encoding="utf-8") as f:
@@ -607,6 +796,10 @@ async def main():
                     break
 
                 time.sleep(4.5)  # Strict rate limit protection
+    else:
+        for res in raw_results:
+            res["judge_status"] = "skipped"
+            res["quality_pass"] = None
 
     # 4. Aggregation and Report Generation
     print("\n📊 Step 3: Aggregating Benchmark Results...")
@@ -631,6 +824,7 @@ async def main():
     answerable_refused = 0
     answerable_judged = 0
     answerable_passed = 0
+    answerable_wrong = 0
 
     negative_cases = 0
     negative_completed = 0
@@ -642,6 +836,9 @@ async def main():
     total_completed = 0
     total_answered = 0
     total_refused = 0
+    total_unsupported_number_answers = 0
+    total_with_source_page = 0
+    total_retrieval_hits = 0
 
     for res in raw_results:
         arch = res["archetype"]
@@ -664,7 +861,12 @@ async def main():
             judge_error_counts[j_status] += 1
 
         is_judged = j_status == "completed"
-        is_neg = arch == "negative_guardrail" or res.get("expected_answer_shape") == "refusal"
+
+        case_answerable = res.get("answerable")
+        if case_answerable is not None:
+            is_neg = not case_answerable
+        else:
+            is_neg = arch == "negative_guardrail" or res.get("expected_answer_shape") == "refusal"
 
         refusal_detected = (
             is_pure_refusal(res.get("generated_answer"), query_text=res.get("query"))
@@ -686,15 +888,21 @@ async def main():
         is_refused = bool(is_completed and refusal_detected)
         is_answered = bool(is_completed and res.get("acceptance_status") == "pass" and not is_refused and res.get("generated_answer"))
 
-        passed = False
+        if is_answered and res.get("has_unsupported_numbers"):
+            total_unsupported_number_answers += 1
+
+        if res.get("source_page") is not None:
+            total_with_source_page += 1
+            if res.get("retrieval_hit"):
+                total_retrieval_hits += 1
+
+        passed: Optional[bool] = None
         if is_judged:
             total_judged += 1
             archetype_stats[arch]["judged"] += 1
             raw_passed = bool(res.get("passed", False))
-            if is_neg:
-                passed = is_refused and (raw_passed or res.get("faithfulness", 0.0) >= 0.70)
-            else:
-                passed = raw_passed and is_answered
+            passed = judged_quality_outcome(judge_status=j_status, independent_passed=raw_passed,
+                answered=is_answered, refused=is_refused, answerable=not is_neg)
 
             if is_neg:
                 negative_cases += 1
@@ -718,13 +926,15 @@ async def main():
                     answerable_refused += 1
                 if passed:
                     answerable_passed += 1
+                elif is_answered:
+                    answerable_wrong += 1
 
             archetype_stats[arch]["faithfulness_sum"] += res.get("faithfulness", 0.0)
             archetype_stats[arch]["relevance_sum"] += res.get("answer_relevance", 0.0)
             total_faithfulness += res.get("faithfulness", 0.0)
             total_relevance += res.get("answer_relevance", 0.0)
         else:
-            # Fallback if judge was skipped or errored: check retrieval/generation acceptance
+            # Operational states remain useful, but they are not correctness judgments.
             if is_neg:
                 negative_cases += 1
                 if is_completed:
@@ -733,9 +943,6 @@ async def main():
                     negative_answered += 1
                 if is_refused:
                     negative_refused += 1
-                passed = is_refused
-                if args.skip_judge and passed:
-                    negative_passed += 1
             else:
                 answerable_cases += 1
                 if is_completed:
@@ -744,11 +951,8 @@ async def main():
                     answerable_answered += 1
                 if is_refused:
                     answerable_refused += 1
-                passed = is_answered
-                if args.skip_judge and passed:
-                    answerable_passed += 1
 
-        if passed and (is_judged or args.skip_judge):
+        if passed is True:
             archetype_stats[arch]["passed"] += 1
             total_passed += 1
 
@@ -766,7 +970,7 @@ async def main():
         res["completed"] = is_completed
         res["answered"] = is_answered
         res["refused"] = is_refused
-        res["quality_pass"] = bool(passed and (is_judged or args.skip_judge))
+        res["quality_pass"] = passed if is_judged else None
 
         archetype_stats[arch]["count"] += 1
         archetype_stats[arch]["anchor_recall_sum"] += res.get("anchor_recall", 0.0)
@@ -779,7 +983,7 @@ async def main():
     for arch, s in archetype_stats.items():
         cnt = s["count"]
         j_cnt = s["judged"]
-        denom = j_cnt if j_cnt > 0 else (cnt if args.skip_judge else 0)
+        denom = j_cnt if j_cnt > 0 else 0
         summary_table.append({
             "archetype": arch,
             "cases": cnt,
@@ -787,76 +991,128 @@ async def main():
             "answered": s["answered"],
             "refused": s["refused"],
             "judged": j_cnt,
-            "quality_pass": s["passed"],
-            "pass_rate_pct": round((s["passed"] / denom) * 100, 1) if denom else 0.0,
+            "quality_pass": s["passed"] if j_cnt else None,
+            "pass_rate_pct": quality_rate(s["passed"], denom),
             "avg_anchor_recall": round((s["anchor_recall_sum"] / cnt) * 100, 1),
-            "avg_faithfulness": round(s["faithfulness_sum"] / j_cnt, 2) if j_cnt else 0.0,
-            "avg_relevance": round(s["relevance_sum"] / j_cnt, 2) if j_cnt else 0.0,
+            "avg_faithfulness": round(s["faithfulness_sum"] / j_cnt, 2) if j_cnt else None,
+            "avg_relevance": round(s["relevance_sum"] / j_cnt, 2) if j_cnt else None,
             "avg_latency_sec": round(s["latency_sum"] / cnt, 1),
         })
 
-    overall_denom = total_judged if total_judged > 0 else (total_cases if args.skip_judge else 0)
-    ans_denom = answerable_judged if answerable_judged > 0 else (answerable_cases if args.skip_judge else 0)
-    neg_denom = negative_judged if negative_judged > 0 else (negative_cases if args.skip_judge else 0)
+    overall_denom = total_judged
+    ans_denom = answerable_judged
+    neg_denom = negative_judged
     total_errors = sum(judge_error_counts.values())
-    total_pending = max(0, total_cases - total_judged - total_errors)
-    is_complete = not interrupted_early and total_pending == 0 and total_errors == 0 and (total_judged == total_cases if not args.skip_judge else True)
+    total_pending = 0 if args.skip_judge else max(0, total_cases - total_judged - total_errors)
+    is_complete = (
+        not interrupted_early
+        and total_errors == 0
+        and total_pending == 0
+        and (total_completed == total_cases if args.skip_judge else total_judged == total_cases)
+    )
 
+    is_holdout = args.split == "holdout"
     generation_provenance = (
         raw_results[0].get("generation_provenance")
         if raw_results and raw_results[0].get("generation_provenance")
         else {"legacy_unversioned": True}
     )
+    if is_holdout:
+        generation_provenance = public_provenance(generation_provenance)
     report_generation_provenance = {
+        "run_id": run_id,
+        "split": args.split,
         "report_generated_at": benchmark_start_iso,
         "report_duration_sec": round(time.perf_counter() - benchmark_start_time, 2),
         "judge_model": JUDGE_MODEL if not args.skip_judge else None,
-        "environment": get_environment_metadata(),
+        "environment": public_provenance(run_provenance) if is_holdout else env_meta,
         "cli_args": {
+            "split": args.split,
+            "label": args.label,
+            "answer_path": args.answer_path,
             "limit": args.limit,
             "judge_only": args.judge_only,
             "resume_judge": args.resume_judge,
             "skip_judge": args.skip_judge,
-            "cases": args.cases,
             "smoke": args.smoke,
-            "output_raw": str(raw_results_path),
-            "output_report": str(report_path),
+            **({} if is_holdout else {
+                "cases": args.cases,
+                "dataset": str(dataset_path),
+                "org_id": args.org_id,
+                "bot_id": args.bot_id,
+                "output_raw": str(raw_results_path),
+                "output_report": str(report_path),
+            }),
         },
     }
 
+    # Calculate Opus 5.5 metrics
+    ans_accuracy_pct = quality_rate(answerable_passed, ans_denom)
+    false_refusal_rate_pct = round((answerable_refused / answerable_cases) * 100, 1) if answerable_cases else 0.0
+    wrong_answer_rate_pct = quality_rate(answerable_wrong, answerable_judged)
+    correct_refusal_rate_pct = round((negative_refused / negative_cases) * 100, 1) if negative_cases else 0.0
+    hallucination_on_negatives_pct = round((negative_answered / negative_cases) * 100, 1) if negative_cases else 0.0
+    unsupported_number_rate_pct = round((total_unsupported_number_answers / total_answered) * 100, 1) if total_answered else 0.0
+    retrieval_hit_rate_pct = round((total_retrieval_hits / total_with_source_page) * 100, 1) if total_with_source_page else None
+
+    completed_latencies = sorted([float(r.get("latency_sec", 0.0)) for r in raw_results if r.get("completed")])
+    p50_latency = 0.0
+    p95_latency = 0.0
+    if completed_latencies:
+        p50_latency = round(statistics.median(completed_latencies), 2)
+        idx_95 = int(math.ceil(len(completed_latencies) * 0.95)) - 1
+        p95_latency = round(completed_latencies[max(0, min(idx_95, len(completed_latencies) - 1))], 2)
+
+    detailed_results = report_case_details(args.split, raw_results)
+
     overall_summary = {
         "timestamp": benchmark_start_iso,
+        "run_id": run_id,
+        "split": args.split,
         "process_start_time": benchmark_start_iso,
         "benchmark_duration_sec": round(time.perf_counter() - benchmark_start_time, 2),
         "generation_provenance": generation_provenance,
         "report_generation_provenance": report_generation_provenance,
-        "environment": get_environment_metadata(),
+        "environment": public_provenance(run_provenance) if is_holdout else env_meta,
         "completed": is_complete,
         "status": "complete" if is_complete else "incomplete",
-        "judge_model": JUDGE_MODEL,
+        "judge_model": JUDGE_MODEL if not args.skip_judge else None,
         "total_test_cases": total_cases,
         "completed_cases": total_completed,
         "answered_cases": total_answered,
         "refused_cases": total_refused,
-        "quality_pass_cases": total_passed,
+        "quality_pass_cases": total_passed if total_judged else None,
         "completed_judgments": total_judged,
         "error_judgments": total_errors,
         "pending_cases": total_pending,
         "judged_cases": total_judged,
         "judge_errors": judge_error_counts,
-        "overall_pass_rate_pct": round((total_passed / overall_denom) * 100, 1) if overall_denom else 0.0,
+        "overall_pass_rate_pct": quality_rate(total_passed, overall_denom),
         "overall_avg_anchor_recall": round((total_recall / total_cases) * 100, 1) if total_cases else 0.0,
-        "overall_avg_faithfulness": round(total_faithfulness / total_judged, 2) if total_judged else 0.0,
-        "overall_avg_relevance": round(total_relevance / total_judged, 2) if total_judged else 0.0,
+        "overall_avg_faithfulness": round(total_faithfulness / total_judged, 2) if total_judged else None,
+        "overall_avg_relevance": round(total_relevance / total_judged, 2) if total_judged else None,
         "overall_avg_latency_sec": round(total_latency / total_cases, 1) if total_cases else 0.0,
+        "metrics": {
+            "answer_accuracy_pct": ans_accuracy_pct,
+            "false_refusal_rate_pct": false_refusal_rate_pct,
+            "wrong_answer_rate_pct": wrong_answer_rate_pct,
+            "correct_refusal_rate_pct": correct_refusal_rate_pct,
+            "hallucination_on_negatives_pct": hallucination_on_negatives_pct,
+            "unsupported_number_rate_pct": unsupported_number_rate_pct,
+            "unsupported_number_diagnostic_scope": "source_text_membership_only",
+            "numeric_relation_correctness_verified": False,
+            "retrieval_hit_rate_pct": retrieval_hit_rate_pct,
+            "latency_p50_sec": p50_latency,
+            "latency_p95_sec": p95_latency,
+        },
         "answerable_accuracy": {
             "cases": answerable_cases,
             "completed": answerable_completed,
             "answered": answerable_answered,
             "refused": answerable_refused,
             "judged": answerable_judged,
-            "quality_pass": answerable_passed,
-            "pass_rate_pct": round((answerable_passed / ans_denom) * 100, 1) if ans_denom else 0.0,
+            "quality_pass": answerable_passed if answerable_judged else None,
+            "pass_rate_pct": ans_accuracy_pct,
         },
         "negative_guardrail_accuracy": {
             "cases": negative_cases,
@@ -864,15 +1120,24 @@ async def main():
             "answered": negative_answered,
             "refused": negative_refused,
             "judged": negative_judged,
-            "quality_pass": negative_passed,
-            "pass_rate_pct": round((negative_passed / neg_denom) * 100, 1) if neg_denom else 0.0,
+            "quality_pass": negative_passed if negative_judged else None,
+            "pass_rate_pct": quality_rate(negative_passed, neg_denom),
         },
         "archetypes": summary_table,
-        "detailed_results": raw_results,
     }
+    if detailed_results is not None:
+        overall_summary["detailed_results"] = detailed_results
 
+    # Persist the final separated operational/quality states after aggregation.
+    with open(raw_results_path, "w", encoding="utf-8") as f:
+        json.dump(raw_results, f, ensure_ascii=False, indent=2)
     with open(report_path, "w", encoding="utf-8") as f:
         json.dump(overall_summary, f, ensure_ascii=False, indent=2)
+
+    def display_metric(value: Optional[float], width: int, decimals: int = 1, suffix: str = "") -> str:
+        if value is None:
+            return "N/A".rjust(width)
+        return f"{value:.{decimals}f}{suffix}".rjust(width)
 
     print("\n" + "=" * 90)
     print(f"🏆 FINAL BENCHMARK SCORECARD ({JUDGE_MODEL}) - STATUS: {overall_summary['status'].upper()}")
@@ -887,10 +1152,10 @@ async def main():
             f"{row['answered']:<4} | "
             f"{row['refused']:<4} | "
             f"{row['judged']:<6} | "
-            f"{row['pass_rate_pct']:>8.1f}% | "
+            f"{display_metric(row['pass_rate_pct'], 9, suffix='%')} | "
             f"{row['avg_anchor_recall']:>9.1f}% | "
-            f"{row['avg_faithfulness']:>8.2f} | "
-            f"{row['avg_relevance']:>9.2f} | "
+            f"{display_metric(row['avg_faithfulness'], 8, 2)} | "
+            f"{display_metric(row['avg_relevance'], 9, 2)} | "
             f"{row['avg_latency_sec']:>6.1f}s"
         )
     print("-" * len(header))
@@ -900,22 +1165,31 @@ async def main():
         f"{total_answered:<4} | "
         f"{total_refused:<4} | "
         f"{total_judged:<6} | "
-        f"{overall_summary['overall_pass_rate_pct']:>8.1f}% | "
+        f"{display_metric(overall_summary['overall_pass_rate_pct'], 9, suffix='%')} | "
         f"{overall_summary['overall_avg_anchor_recall']:>9.1f}% | "
-        f"{overall_summary['overall_avg_faithfulness']:>8.2f} | "
-        f"{overall_summary['overall_avg_relevance']:>9.2f} | "
+        f"{display_metric(overall_summary['overall_avg_faithfulness'], 8, 2)} | "
+        f"{display_metric(overall_summary['overall_avg_relevance'], 9, 2)} | "
         f"{overall_summary['overall_avg_latency_sec']:>6.1f}s"
     )
     print("=" * 90)
     print(f"Summary: Completed={total_completed}/{total_cases}, Errors={total_errors}, Pending={total_pending}")
-    ans_pct = round((answerable_passed / ans_denom) * 100, 1) if ans_denom else 0.0
-    neg_pct = round((negative_passed / neg_denom) * 100, 1) if neg_denom else 0.0
     print(f"Accuracy Breakdown:")
-    print(f"  • Answerable Cases   : {answerable_passed}/{answerable_cases} ({ans_pct}%) [Answered: {answerable_answered}, Refused: {answerable_refused}]")
-    print(f"  • Negative Guardrails: {negative_passed}/{negative_cases} ({neg_pct}%) [Refused (Correct): {negative_refused}, Answered (Hallucinated): {negative_answered}]")
-    print(f"  • Status Overview    : Completed={total_completed}, Answered={total_answered}, Refused={total_refused}, Quality Pass={total_passed}")
+    print(f"  • Answerable Cases   : {answerable_passed}/{answerable_judged} judged ({display_metric(ans_accuracy_pct, 4, suffix='%').strip()}) [Answered: {answerable_answered}, Refused: {answerable_refused}]")
+    print(f"  • Negative Guardrails: {negative_passed}/{negative_judged} judged [Refused: {negative_refused}, Answered: {negative_answered}]")
+    quality_pass_display = str(total_passed) if total_judged else "N/A"
+    print(f"  • Status Overview    : Completed={total_completed}, Answered={total_answered}, Refused={total_refused}, Quality Pass={quality_pass_display}")
+    print(f"\n📈 Phase 0 Evaluation Metrics (Opus 5.5 Specification):")
+    print(f"  • Answer Accuracy             : {display_metric(ans_accuracy_pct, 4, suffix='%').strip()} ({answerable_passed}/{answerable_judged} judged)")
+    print(f"  • False Refusal Rate          : {false_refusal_rate_pct}% ({answerable_refused}/{answerable_cases})")
+    print(f"  • Wrong Answers               : {display_metric(wrong_answer_rate_pct, 4, suffix='%').strip()} ({answerable_wrong}/{answerable_judged} judged)")
+    print(f"  • Correct Refusal Rate        : {correct_refusal_rate_pct}% ({negative_refused}/{negative_cases})")
+    print(f"  • Hallucination on Negatives  : {hallucination_on_negatives_pct}% ({negative_answered}/{negative_cases})")
+    print(f"  • Unsupported Number Membership: {unsupported_number_rate_pct}% ({total_unsupported_number_answers}/{total_answered} answered; relation correctness unverified)")
+    if retrieval_hit_rate_pct is not None:
+        print(f"  • Retrieval Hit Rate          : {retrieval_hit_rate_pct}% ({total_retrieval_hits}/{total_with_source_page} with page)")
+    print(f"  • Latency Distribution        : p50={p50_latency}s, p95={p95_latency}s")
     if any(judge_error_counts.values()):
-        print(f"⚠️ Judge Errors: {judge_error_counts}")
+        print(f"\n⚠️ Judge Errors: {judge_error_counts}")
     if not is_complete:
         print("⚠️ Report status: INCOMPLETE (not all cases received completed judgments)")
     print(f"\n📄 Full Report saved to: {report_path}")

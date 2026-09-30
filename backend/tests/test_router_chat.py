@@ -651,7 +651,9 @@ class TestChatAsk:
         token_events = [line for line in sse_lines if 'type": "token' in line]
         assert len(token_events) == 1
         event_data = json.loads(token_events[0].replace("data: ", ""))
-        assert event_data["content"] == NO_EVIDENCE_MESSAGE
+        from app.services.grounded_answer import INSUFFICIENT_EVIDENCE_MESSAGE
+        assert event_data["content"] == INSUFFICIENT_EVIDENCE_MESSAGE
+        assert "[99]" not in response.text
         status_events = [
             json.loads(line.replace("data: ", ""))
             for line in sse_lines

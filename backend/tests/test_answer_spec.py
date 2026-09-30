@@ -30,10 +30,9 @@ def _spec(query: str):
 
 
 def test_author_count_is_derived_only_from_the_cited_complete_byline() -> None:
-    title = "การประยุกต์ใช้โมเดลภาษาขนาดใหญ่ในระบบบริการภาครัฐ"
-    printed_title = title.replace("ใหญ่ใน", "ใหญ่(LLM)ใน")
-    byline = "กิตติพงศ์ ศรีนวัตกรรม1,พิมพ์ชนก วัฒนดิจิทัล1และ ธนกฤต อนันต์ระบบ2"
-    source = f"{printed_title}\n{byline}"
+    title = "Distributed Systems Field Notes"
+    byline = "Mira Sen1, Diego Park1 and Asha Rao2"
+    source = f"{title}\n{byline}"
     spec = AnswerSpecification(
         answer_shape=AnswerShape.RECORD,
         operation="extract",
@@ -42,19 +41,19 @@ def test_author_count_is_derived_only_from_the_cited_complete_byline() -> None:
             RequestedField("จำนวนผู้เขียน", "จำนวนผู้เขียน", True),
             RequestedField("ชื่อผู้เขียน", "ชื่อผู้เขียน", True),
         ),
-        scope={"subject": f"บทความวิชาการเรื่อง{title}"},
+        scope={"subject": title},
     )
     record = {
         "fields": {
             "จำนวนผู้เขียน": "3",
-            "ชื่อผู้เขียน": "กิตติพงศ์ ศรีนวัตกรรม, พิมพ์ชนก วัฒนดิจิทัล, ธนกฤต อนันต์ระบบ",
+            "ชื่อผู้เขียน": "Mira Sen, Diego Park, Asha Rao",
         },
         "evidence": {
             field: {"source": 1, "quote": byline}
             for field in ("จำนวนผู้เขียน", "ชื่อผู้เขียน")
         },
         "semantic_evidence": {
-            "scope.subject": {"source": 1, "quote": printed_title}
+            "scope.subject": {"source": 1, "quote": title}
         },
     }
     accepted = parse_and_validate_records(
@@ -70,46 +69,50 @@ def test_author_count_is_derived_only_from_the_cited_complete_byline() -> None:
     )
     assert "ungrounded_field:จำนวนผู้เขียน" in rejected.errors
 
-    wrong_title = source.replace(printed_title, "บทความอื่น")
+    wrong_title = source.replace(title, "Unrelated Field Notes")
     rejected_scope = parse_and_validate_records(
         json.dumps({"records": [record]}, ensure_ascii=False), spec, [wrong_title]
     )
     assert rejected_scope.status != "complete"
 
 
-def test_announcement_date_and_signer_share_only_adjacent_legal_block():
-    issuer = "สถาบันส่งเสริมเทคโนโลยีปัญญาประดิษฐ์แห่งชาติ"
-    date = "ประกาศ ณ วันที่ ๑ ตุลาคม พ.ศ.๒๕68"
-    signature = f"(ศาสตราจารย์ดร.ตัวอย่าง ปัญญาประดิษฐ์) ประธานกรรมการ {issuer}"
-    source = f"บทเฉพาะกาล\n{date}\n\nบทเฉพาะกาล\n{signature}"
+def test_fields_must_share_one_generic_record_owner():
+    source = (
+        "Record ID: asset-1\nAsset: Relay Node\nOwner: Mira Sen\nReview date: 2031-04-12\n\n"
+        "Record ID: asset-2\nAsset: Core Node\nOwner: Diego Park\nReview date: 2032-05-13"
+    )
     spec = AnswerSpecification(
         answer_shape=AnswerShape.RECORD,
         requested_fields=(
-            RequestedField(key="ผู้ลงนาม", description="ผู้ลงนามประกาศ"),
-            RequestedField(key="วันที่ประกาศ", description="วันที่ประกาศข้อบังคับ"),
+            RequestedField(key="owner", description="Owner"),
+            RequestedField(key="review_date", description="Review date"),
         ),
-        scope={"subject": issuer},
+        scope={"subject": "Relay Node"},
         unsupported_qualifier_policy="refusal",
     )
     payload = json.dumps({
         "records": [{
             "fields": {
-                "ผู้ลงนาม": "ศาสตราจารย์ดร.ตัวอย่าง ปัญญาประดิษฐ์",
-                "วันที่ประกาศ": "๑ ตุลาคม พ.ศ.๒๕68",
+                "owner": "Mira Sen",
+                "review_date": "2031-04-12",
             },
             "evidence": {
-                "ผู้ลงนาม": {"source": 1, "quote": signature},
-                "วันที่ประกาศ": {"source": 1, "quote": date},
+                "owner": {"source": 1, "quote": "Owner: Mira Sen"},
+                "review_date": {"source": 1, "quote": "Review date: 2031-04-12"},
             },
             "semantic_evidence": {
-                "scope.subject": {"source": 1, "quote": issuer},
+                "scope.subject": {"source": 1, "quote": "Asset: Relay Node"},
             },
         }],
         "unpaired_values": [],
     }, ensure_ascii=False)
     assert parse_and_validate_records(payload, spec, [source]).status == "complete"
-    interrupted = source.replace("\n\nบทเฉพาะกาล\n", "\nข้อ ๑๖ เริ่มเรื่องใหม่\n")
-    invalid = parse_and_validate_records(payload, spec, [interrupted])
+    crossed = json.loads(payload)
+    crossed["records"][0]["fields"]["review_date"] = "2032-05-13"
+    crossed["records"][0]["evidence"]["review_date"]["quote"] = "Review date: 2032-05-13"
+    invalid = parse_and_validate_records(
+        json.dumps(crossed, ensure_ascii=False), spec, [source]
+    )
     assert "cross_column_or_row_pairing" in invalid.errors
 
 

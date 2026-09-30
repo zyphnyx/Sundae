@@ -1815,18 +1815,6 @@ def _semantic_match_status(
     requested = _compact(constraint.value)
     if requested and requested in quote_compact:
         return "supported"
-    if constraint.kind == "scope" and constraint.key == "subject":
-        # A title may print a parenthetical acronym between two words that
-        # the user omitted ("โมเดลภาษาขนาดใหญ่(LLM)ใน..."). Keep every other
-        # title character exact rather than using a fuzzy subject match.
-        without_acronyms = re.sub(r"\(\s*[A-Z]{2,12}\s*\)", "", quote)
-        title = re.sub(
-            r"^(?:บทความวิชาการ|บทความ|งานวิจัย)เรื่อง\s*",
-            "",
-            constraint.value.strip(),
-        )
-        if _compact(title) and _compact(title) in _compact(without_acronyms):
-            return "supported"
     for alias in constraint.aliases:
         alias_compact = _compact(alias)
         if alias_compact and alias_compact in quote_compact:
@@ -1931,57 +1919,6 @@ def _match_is_between(
     return lower <= candidate.start < upper
 
 
-def _adjacent_legal_announcement_pairing(
-    record: StructuredRecord,
-    source: str,
-    spec: AnswerSpecification,
-) -> bool:
-    """Prove an announcement date and signer across one repeated page heading."""
-
-    issuer = str(spec.scope.get("subject") or "").strip()
-    if not issuer or len(spec.requested_fields) != 2:
-        return False
-    signatory_key = next((
-        field.key for field in spec.requested_fields
-        if re.search(r"signatory|signed by|ผู้ลงนาม", f"{field.key} {field.description}", re.IGNORECASE)
-    ), None)
-    date_key = next((
-        field.key for field in spec.requested_fields
-        if field.key != signatory_key
-        and re.search(r"date|วันที่ประกาศ", f"{field.key} {field.description}", re.IGNORECASE)
-    ), None)
-    if not signatory_key or not date_key:
-        return False
-    signer_evidence = record.evidence.get(signatory_key)
-    date_evidence = record.evidence.get(date_key)
-    if not signer_evidence or not date_evidence:
-        return False
-    announcements = list(re.finditer(r"ประกาศ[ \t]*ณ[ \t]*วันที่[^\n]{8,80}", source))
-    if len(announcements) != 1:
-        return False
-    announcement = announcements[0]
-    tail = source[announcement.end():announcement.end() + 300]
-    signatures = list(re.finditer(
-        r"\([^()\n]{8,100}\)[ \t]*"
-        r"(?:ประธานกรรมการ|กรรมการ|ผู้อำนวยการ|เลขาธิการ)[ \t]*"
-        + re.escape(issuer),
-        tail,
-    ))
-    if len(signatures) != 1:
-        return False
-    signature = signatures[0]
-    bridge = tail[:signature.start()]
-    bridge_lines = [line.strip() for line in bridge.splitlines() if line.strip()]
-    if len(bridge_lines) > 1 or any(line != "บทเฉพาะกาล" for line in bridge_lines):
-        return False
-    return bool(
-        _record_text_supported(announcement.group(0), date_evidence.quote, reject_negated=False)
-        and _record_text_supported(signature.group(0), signer_evidence.quote, reject_negated=False)
-        and _record_text_supported(signature.group(0), record.fields.get(signatory_key) or "", reject_negated=False)
-        and _record_text_supported(announcement.group(0), record.fields.get(date_key) or "", reject_negated=False)
-    )
-
-
 def _record_pairing_supported(
     record: StructuredRecord,
     source: str,
@@ -2079,15 +2016,6 @@ def _record_pairing_supported(
     }
     if any(not matches for matches in matches_by_key.values()):
         return False
-
-    if (
-        re.search(r"ประกาศ[ \t]*ณ[ \t]*วันที่", source)
-        and any(re.search(r"signatory|signed by|ผู้ลงนาม", f"{field.key} {field.description}", re.IGNORECASE)
-                for field in spec.requested_fields)
-        and any(re.search(r"date|วันที่ประกาศ", f"{field.key} {field.description}", re.IGNORECASE)
-                for field in spec.requested_fields)
-    ):
-        return _adjacent_legal_announcement_pairing(record, source, spec)
 
     anchor_key, anchor_value, anchor_evidence = populated[0]
     anchor_matches = _record_find_matches(source, anchor_value or "")

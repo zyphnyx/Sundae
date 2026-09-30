@@ -16,15 +16,15 @@ from app.services.answer_acceptance import (
     AnswerAcceptance,
     AnswerAcceptanceStatus,
     failed_answer_acceptance,
+    SourceQuality,
 )
+from app.services.answer_rollout import choose_answer_path
 from app.services.citation_utils import (
     GroundedAnswerStrategy,
     build_extractive_fallback_answer,
     build_structured_table_projection,
     canonical_candidate_fingerprint,
     finalize_grounded_answer_detailed,
-    project_source_owned_reason,
-    repair_cited_enumeration_modality,
 )
 from app.services.evidence_slots import (
     CanonicalAnswerDraft,
@@ -153,6 +153,7 @@ def grounded_trace_metadata(
     claim_answer: ClaimEvidenceAnswer | None,
     repair_trace: RepairTrace,
     canonical_draft: CanonicalAnswerDraft | None = None,
+    generation_trace: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Return operational RAG state without model reasoning or source text."""
 
@@ -160,6 +161,12 @@ def grounded_trace_metadata(
     slot_trace = getattr(rag_result, "slot_acquisition_trace", None)
     comparison_trace = getattr(rag_result, "comparison_trace", None)
     return {
+        "answer_path": getattr(planned, "answer_path", "legacy"),
+        "answer_path_requested": (generation_trace or {}).get(
+            "answer_path_requested", getattr(planned, "answer_path", "legacy")
+        ),
+        "lean_support": (generation_trace or {}).get("lean_support"),
+        "lean_partial": (generation_trace or {}).get("lean_partial"),
         "evidence_slot_plan": planned.plan.evidence_slot_plan.to_dict(),
         "slot_acquisition": (
             slot_trace.to_dict() if slot_trace is not None else None
@@ -462,8 +469,6 @@ def finalize_generated_answer(
         )
 
     used_extractive_fallback = False
-    used_modality_repair = False
-    used_causal_projection = False
     proof_recovery_reasons = {
         "canonical_semantic_proof_rejected",
         "canonical_support_state_unavailable",
@@ -517,51 +522,6 @@ def finalize_generated_answer(
             if fallback_finalization.answer is not None:
                 finalization = fallback_finalization
                 used_extractive_fallback = not is_refusal
-
-        if finalization.answer is None and not is_refusal:
-            repaired_answer = repair_cited_enumeration_modality(
-                answer, finalization_source_texts,
-            )
-            if repaired_answer is not None:
-                repaired_finalization = finalize_grounded_answer_detailed(
-                    repaired_answer,
-                    finalization_source_texts,
-                    source_metadata=finalization_parent_chunks,
-                    query_text=planned.plan.standalone_query,
-                    query_intent=planned.plan.effective_intent,
-                    answer_contract=planned.plan.answer_contract,
-                    answer_spec=getattr(planned.plan, "answer_spec", None),
-                    evidence_slot_plan=evidence_slot_plan,
-                    comparison_trace=getattr(planned.rag_result, "comparison_trace", None),
-                )
-                if repaired_finalization.answer is not None:
-                    finalization = repaired_finalization
-                    used_modality_repair = True
-
-        if finalization.answer is None and not is_refusal:
-            projected_reason = project_source_owned_reason(
-                finalization_source_texts, evidence_slot_plan,
-            )
-            if projected_reason is not None:
-                projected_finalization = finalize_grounded_answer_detailed(
-                    projected_reason,
-                    finalization_source_texts,
-                    source_metadata=finalization_parent_chunks,
-                    query_text=planned.plan.standalone_query,
-                    query_intent=planned.plan.effective_intent,
-                    answer_contract=planned.plan.answer_contract,
-                    answer_spec=getattr(planned.plan, "answer_spec", None),
-                    evidence_slot_plan=evidence_slot_plan,
-                    comparison_trace=getattr(planned.rag_result, "comparison_trace", None),
-                )
-                if (
-                    projected_finalization.answer is not None
-                    and projected_finalization.acceptance is not None
-                    and projected_finalization.acceptance.status
-                    is AnswerAcceptanceStatus.PASS
-                ):
-                    finalization = projected_finalization
-                    used_causal_projection = True
 
     coverage_mode = (
         getattr(evidence_slot_plan, "coverage_mode", None)
@@ -720,10 +680,6 @@ def finalize_generated_answer(
             if finalization.strategy is GroundedAnswerStrategy.VALID_REFUSAL
             else GroundedAnswerStrategy.EXTRACTIVE_FALLBACK
             if used_extractive_fallback
-            else GroundedAnswerStrategy.SOURCE_MODALITY_REPAIR
-            if used_modality_repair
-            else GroundedAnswerStrategy.SOURCE_CAUSAL_PROJECTION
-            if used_causal_projection
             else finalization.strategy
         ),
         rejection_reason=finalization.rejection_reason,
@@ -785,6 +741,7 @@ async def execute_grounded_turn(
     retrieve_fn: Callable[..., Any] | None = None,
     plan_and_retrieve_fn: PlanAndRetrieveFn | None = None,
     generate_response_fn: GenerateResponseFn | None = None,
+    answer_path: str | None = None,
 ) -> GroundedTurnResult:
     """Plan, retrieve, generate, and finalize through the canonical path."""
 
@@ -792,6 +749,8 @@ async def execute_grounded_turn(
     generator = generate_response_fn or generate_response
     started_at = time.perf_counter()
     generation_trace: dict[str, Any] = {}
+    selected_path = choose_answer_path(organization_id, bot_id, override=answer_path)
+    generation_trace["answer_path_requested"] = selected_path
 
     planned = await planner(
         user_query=user_query,
@@ -808,7 +767,10 @@ async def execute_grounded_turn(
         transform_fn=transform_fn,
         embedding_service_factory=embedding_service_factory,
         retrieve_fn=retrieve_fn,
+        **({"answer_path": selected_path} if selected_path == "lean" else {}),
     )
+    planned = prepare_answer_context(planned, system_prompt=system_prompt)
+    generation_trace["answer_path"] = getattr(planned, "answer_path", "legacy")
     planned_at = time.perf_counter()
 
     generator_kwargs = planned_generation_kwargs(
@@ -826,15 +788,17 @@ async def execute_grounded_turn(
             planned.plan.standalone_query,
             locator_plan=planned.locator_plan,
         )
+    elif getattr(planned, "answer_path", "legacy") == "lean":
+        from app.services.lean_answer import generate_lean_response
+        raw_answer = await generate_lean_response(planned, system_prompt=system_prompt, trace=generation_trace)
     else:
         raw_answer = await generator(**generator_kwargs)
     generated_at = time.perf_counter()
 
-    finalized = finalize_generated_answer(
+    finalized = await finalize_response_for_path(
         raw_answer,
         planned,
-        canonical_draft=generation_trace.get("canonical_answer_draft"),
-        canonical_proof_attempt=generation_trace.get("canonical_proof_attempt"),
+        generation_trace=generation_trace,
     )
     finished_at = time.perf_counter()
 
@@ -857,3 +821,77 @@ async def execute_grounded_turn(
         raw_answer=raw_answer,
         generation_trace=generation_trace,
     )
+
+
+def prepare_answer_context(planned: PlannedRetrieval, *, system_prompt: str | None = None) -> PlannedRetrieval:
+    if getattr(planned, "answer_path", "legacy") != "lean":
+        return planned
+    from app.services.lean_answer import prepare_lean_context
+    return prepare_lean_context(planned, system_prompt)
+
+
+async def generate_response_stream_for_path(
+    planned: PlannedRetrieval,
+    *,
+    generation_trace: dict[str, Any],
+    legacy_stream_fn: Any,
+    system_prompt: str | None = None,
+):
+    """Buffer one shared answer implementation behind channel heartbeats."""
+    actual_path = getattr(planned, "answer_path", "legacy")
+    generation_trace["answer_path"] = actual_path
+    generation_trace.setdefault("answer_path_requested", actual_path)
+    if actual_path == "lean":
+        from app.services.lean_answer import generate_lean_response
+        yield await generate_lean_response(planned, system_prompt=system_prompt, trace=generation_trace)
+    else:
+        async for token in legacy_stream_fn(**planned_generation_kwargs(
+            planned, system_prompt=system_prompt, generation_trace=generation_trace,
+        )):
+            yield token
+
+
+async def finalize_response_for_path(
+    raw_answer: str,
+    planned: PlannedRetrieval,
+    *,
+    generation_trace: dict[str, Any],
+) -> FinalizedGeneratedAnswer:
+    actual_path = getattr(planned, "answer_path", "legacy")
+    generation_trace["answer_path"] = actual_path
+    if actual_path != "lean":
+        return finalize_generated_answer(
+            raw_answer, planned,
+            canonical_draft=generation_trace.get("canonical_answer_draft"),
+            canonical_proof_attempt=generation_trace.get("canonical_proof_attempt"),
+        )
+    from app.services.lean_answer import finalize_lean_response
+    result = await finalize_lean_response(raw_answer, planned, trace=generation_trace)
+    if result.answer is not None:
+        return FinalizedGeneratedAnswer(
+            answer=result.answer, parent_chunks=result.parents,
+            strategy=GroundedAnswerStrategy.VALIDATED_MODEL,
+            acceptance=AnswerAcceptance(
+                grounded=True, citation_valid=True, query_satisfied=True,
+                scope_covered=not result.partial, answer_coherent=True,
+                source_quality=SourceQuality.ACCEPTABLE, status=AnswerAcceptanceStatus.PASS,
+            ),
+        )
+    return FinalizedGeneratedAnswer(
+        answer=NO_EVIDENCE_MESSAGE if result.refused else (
+            FALLBACK_MESSAGE if generation_trace.get("lean_error") else INSUFFICIENT_EVIDENCE_MESSAGE
+        ),
+        parent_chunks=(),
+        strategy=GroundedAnswerStrategy.VALID_REFUSAL if result.refused else GroundedAnswerStrategy.INSUFFICIENT_EVIDENCE,
+        rejection_reason=result.rejection_reason,
+    )
+
+
+async def finalize_response_stream_for_path(
+    raw_answer: str,
+    planned: PlannedRetrieval,
+    *,
+    generation_trace: dict[str, Any],
+):
+    """Allow SSE heartbeats while the batched support review is pending."""
+    yield await finalize_response_for_path(raw_answer, planned, generation_trace=generation_trace)

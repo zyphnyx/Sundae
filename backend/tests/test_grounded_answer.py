@@ -392,7 +392,7 @@ async def test_execute_grounded_turn_runs_the_canonical_path_once():
         system_prompt=None,
         query_intent=planned.plan.effective_intent,
         answer_contract=planned.plan.answer_contract,
-        structured_acquisition_trace={},
+        structured_acquisition_trace={"answer_path_requested": "legacy", "answer_path": "legacy"},
         answer_spec=planned.plan.answer_spec,
         evidence_slot_plan=planned.plan.evidence_slot_plan,
     )

@@ -42,6 +42,7 @@ from app.utils.text_normalization import (
     extract_normalized_identifiers,
     normalize_identifier_spacing,
     normalize_known_ocr_artifacts,
+    semantic_terms,
 )
 from app.utils.document_structure import (
     extract_heading_locators,
@@ -766,11 +767,9 @@ _BINDER_RECORD_TYPE_ALIASES = {
 def _binder_entity_tokens(text: str) -> set[str]:
     normalized = normalize_known_ocr_artifacts(" ".join(str(text or "").split()))
     tokens = {
-        token.casefold()
-        for token in re.findall(
-            r"[A-Za-z][A-Za-z0-9_-]{2,}|[\u0e00-\u0e7f]{2,}",
-            normalized,
-        )
+        token
+        for token in semantic_terms(normalized)
+        if len(_binder_compact(token)) >= 1
     }
     return {
         token
@@ -1133,7 +1132,7 @@ def _binder_property_anchors(slot: Any) -> tuple[str, ...]:
     property_name = str(getattr(slot, "property", "") or "").casefold()
     aliases = _PARENT_BINDER_PROPERTY_ALIASES.get(property_name, ())
     request_text = str(getattr(slot, "request_text", "") or "").strip()
-    if not aliases and property_name in {"answer", "extract", "comparison", "summary"}:
+    if not aliases:
         # Generic operations still need a deterministic focus anchor.  Strip
         # contextual document/policy tails first; query relevance alone is
         # never sufficient source proof.
@@ -1152,28 +1151,20 @@ def _binder_property_anchors(slot: Any) -> tuple[str, ...]:
         )
         if context_match is not None:
             generic_request_text = generic_request_text[: context_match.start()]
-        tokens = [
-            token.casefold()
-            for token in re.findall(r"[A-Za-z][A-Za-z0-9_-]{2,}|[\u0e00-\u0e7f]{2,}", generic_request_text)
-            if token.casefold() not in _PARENT_BINDER_STOPWORDS
-        ]
-        aliases = tuple(dict.fromkeys(tokens[-4:]))
-    elif not aliases and property_name != "rule":
-        aliases = (property_name.replace("_", " "),)
-    elif not aliases:
-        rule_request_text = " ".join(
-            str(value or "")
-            for value in (
-                request_text,
-                getattr(slot, "retrieval_query", ""),
+        # Deduplicate before selecting the bounded tail. Repeated query terms
+        # must not crowd out the Thai property phrase that actually owns the
+        # evidence unit. Unknown semantic field keys are internal labels, so
+        # derive their anchors from the user-visible request rather than from
+        # a synthetic ``custom_property_name`` token.
+        tokens = tuple(
+            dict.fromkeys(
+                token
+                for token in semantic_terms(generic_request_text)
+                if token not in _PARENT_BINDER_STOPWORDS
+                and (len(_binder_compact(token)) >= 2 or token.isdigit())
             )
         )
-        tokens = [
-            token.casefold()
-            for token in re.findall(r"[A-Za-z][A-Za-z0-9_-]{2,}", rule_request_text)
-            if token.casefold() not in _PARENT_BINDER_STOPWORDS
-        ]
-        aliases = tuple(tokens[:4])
+        aliases = tokens[-4:]
     # The requested field label can be more precise than a canonical property
     # name (and can be in a different language from the source).  Use its
     # complete surface phrase as an additional anchor; never promote query
@@ -1181,6 +1172,64 @@ def _binder_property_anchors(slot: Any) -> tuple[str, ...]:
     if request_text:
         aliases = (*aliases, request_text)
     return tuple(dict.fromkeys(_binder_compact(alias) for alias in aliases if alias))
+
+
+def _binder_uses_request_anchors(slot: Any) -> bool:
+    property_name = str(getattr(slot, "property", "") or "").casefold()
+    return property_name not in _PARENT_BINDER_PROPERTY_ALIASES
+
+
+def _binder_request_anchor_relevance(slot: Any, source: str, *, heading: bool = False) -> bool:
+    """Require meaningful request/source overlap for generic field anchors."""
+
+    request = " ".join(
+        str(value or "")
+        for value in (
+            getattr(slot, "request_text", ""),
+            getattr(slot, "retrieval_query", ""),
+        )
+    )
+    requested_identifiers = extract_normalized_identifiers(request)
+    if requested_identifiers and not requested_identifiers.issubset(
+        extract_normalized_identifiers(source)
+    ):
+        return False
+    # A source heading can name an activity without repeating the question's
+    # generic request for its method/procedure. Keep this omission local to
+    # heading ownership; value lines still require the normal property proof.
+    heading_request_words = {"method", "procedure", "process", "วิธี", "วิธีการ", "ขั้นตอน"} if heading else set()
+    requested = tuple(
+        dict.fromkeys(
+            term
+            for term in semantic_terms(request)
+            if term not in _PARENT_BINDER_STOPWORDS
+            and term not in heading_request_words
+            and (len(_binder_compact(term)) >= 2 or term.isdigit())
+        )
+    )
+    available = set(semantic_terms(source))
+    if not requested or not available:
+        return False
+    requested_negation = {
+        term for term in requested
+        if term in {"not", "no", "never", "without", "ไม่", "มิ", "ห้าม"}
+        or term.startswith("ไม่")
+    }
+    if requested_negation and not any(
+        term in {"not", "no", "never", "without", "ไม่", "มิ", "ห้าม"}
+        or term.startswith("ไม่")
+        for term in available
+    ):
+        return False
+    requested_numbers = {term for term in requested if term.isdigit()}
+    if requested_numbers and not requested_numbers.issubset(available):
+        return False
+    shared = {term for term in requested if term in available}
+    minimum = 1 if len(requested) == 1 and len(_binder_compact(requested[0])) >= 5 else 2
+    return bool(
+        len(shared) >= minimum
+        and len(shared) / len(requested) >= 0.5
+    )
 
 
 def _binder_locator_proof(
@@ -1595,6 +1644,19 @@ def _binder_span_has_explicit_proof(
             )
             for line in str(text or "").splitlines()[1:]
             if line.strip()
+        ) or (
+            # The exact typed locator already proves identity. A body in a
+            # different language need not share query keywords or a fixed
+            # list of verbs, but must contain substantive text after the
+            # heading rather than another bare locator/page label.
+            extract_heading_locators(str(text or "").splitlines()[0])
+            and any(
+                len(set(semantic_terms(line))) >= 4
+                and not extract_heading_locators(line)
+                and not re.match(r"^(?:page|หน้า)\s*\d+\b", line, re.IGNORECASE)
+                for line in str(text or "").splitlines()[1:]
+                if line.strip()
+            )
         ))
     )
     bounded = str(getattr(slot, "obligation_kind", "") or "").casefold() in {
@@ -1615,16 +1677,37 @@ def _binder_span_has_explicit_proof(
         ),
         "",
     )
+    request_anchor_mode = _binder_uses_request_anchors(slot)
+    direct_property_anchor_proven = bool(
+        _binder_request_anchor_relevance(slot, text)
+        if request_anchor_mode
+        else any(anchor and anchor in span_key for anchor in property_anchors)
+    )
+    scoped_property_anchor_proven = bool(
+        scope_key
+        and (
+            (
+                _binder_request_anchor_relevance(slot, scope_text)
+                or (
+                    generic_scalar
+                    and active_structural_heading
+                    and _binder_request_anchor_relevance(slot, active_structural_heading, heading=True)
+                )
+            )
+            if request_anchor_mode
+            else any(
+                anchor and anchor in scope_key
+                for anchor in property_anchors
+            )
+        )
+    )
     anchor_proven = (
         structured_field_proven
         or structural_heading_proven
         or structural_locator_content_proven
-        or any(
-        anchor and anchor in span_key for anchor in property_anchors
-    )
+        or direct_property_anchor_proven
         or bool(
-        scope_key
-        and any(anchor and anchor in scope_key for anchor in property_anchors)
+        scoped_property_anchor_proven
         and (
             bool(getattr(slot, "subject", "") or getattr(slot, "entity_key", ""))
             or bool(getattr(slot, "locator_constraints", ()) or ())
@@ -1632,10 +1715,18 @@ def _binder_span_has_explicit_proof(
                 generic_scalar
                 and not text_is_structural_heading
                 and active_structural_heading
-                and any(
-                    anchor
-                    and anchor in _binder_compact(active_structural_heading)
-                    for anchor in property_anchors
+                and (
+                    _binder_request_anchor_relevance(
+                        slot,
+                        active_structural_heading,
+                        heading=True,
+                    )
+                    if request_anchor_mode
+                    else any(
+                        anchor
+                        and anchor in _binder_compact(active_structural_heading)
+                        for anchor in property_anchors
+                    )
                 )
             )
         )
@@ -1673,6 +1764,11 @@ def _binder_span_has_explicit_proof(
         not anchor_proven
         and obligation_kind == "summary_facet"
         and _binder_summary_content_unit(slot, text, scope_text)
+        and any(
+            str(getattr(constraint, "kind", "") or "").casefold() == "scope.topic"
+            and str(getattr(constraint, "value", "") or "").strip()
+            for constraint in tuple(getattr(slot, "source_constraints", ()) or ())
+        )
     ):
         # A summary facet can be an opaque user-labelled topic (for example a
         # Thai policy facet) with no reusable field label in the source.  The
@@ -3403,166 +3499,6 @@ def _vertical_layout_slot_bindings(
     return tuple(unique)
 
 
-def _investment_summary_layout_slot_bindings(
-    parent: RetrievedParentChunk,
-    slot: Any,
-) -> tuple[SlotEvidenceBinding, ...]:
-    """Bind the total and timeline on a captured vertical investment slide.
-
-    The project title can be a footer, while later stage budgets are separate
-    rows. Only the values directly under the summary heading are eligible.
-    """
-
-    request = " ".join(
-        str(value or "")
-        for value in (getattr(slot, "property", ""), getattr(slot, "request_text", ""))
-    )
-    wants_total = bool(re.search(r"(?:total|overall)\s+(?:budget|investment)|งบประมาณรวม|วงเงินรวม", request, re.IGNORECASE))
-    wants_timeline = bool(re.search(r"\b(?:timeline|duration)\b|ระยะเวลา", request, re.IGNORECASE))
-    if wants_total == wants_timeline:
-        return ()
-    units = _parent_line_units(parent)
-    headings = [i for i, (line, *_rest) in enumerate(units) if _binder_compact(line) == "programinvestmentsummary"]
-    if len(headings) != 1:
-        return ()
-    subject = str(getattr(slot, "subject", "") or getattr(slot, "entity_key", "") or "").strip()
-    if not subject:
-        return ()
-    title_lines = [
-        line for line, *_rest in units
-        if _binder_compact(subject) in _binder_compact(line)
-        and _binder_source_identity_proven(subject, line)
-    ]
-    if len(title_lines) != 1:
-        return ()
-    title = title_lines[0]
-    for constraint in tuple(getattr(slot, "source_constraints", ()) or ()):
-        kind = str(getattr(constraint, "kind", "") or "").casefold()
-        value = str(getattr(constraint, "value", "") or "").strip()
-        if kind.startswith("scope.") or not value or _binder_compact(subject) not in _binder_compact(value):
-            continue
-        if _binder_compact(value) not in _binder_compact(title):
-            return ()
-    label = "IMPLEMENTATION" if wants_total else "TIMELINE"
-    heading_index = headings[0]
-    summary_end = next(
-        (i for i in range(heading_index + 1, len(units)) if _binder_compact(units[i][0]) in {"target", "stage1", "estimatedbudget"}),
-        min(len(units), heading_index + 8),
-    )
-    matching = [i for i in range(heading_index + 1, summary_end - 1) if units[i][0].strip().upper() == label]
-    if len(matching) != 1:
-        return ()
-    label_index = matching[0]
-    value, _value_start, end, _ = units[label_index + 1]
-    if wants_total:
-        typed_value = bool(re.fullmatch(r"(?:฿|THB\s*)\s*\d+(?:[.,]\d+)?\s*(?:M|million|ล้าน)?(?:\s*THB)?", value, re.IGNORECASE))
-    else:
-        typed_value = bool(re.fullmatch(r"\d+(?:[.,]\d+)?\s*(?:months?|เดือน)", value, re.IGNORECASE))
-    if not typed_value:
-        return ()
-    start = units[label_index][1]
-    pair = f"{label}: {value}"
-    scope = f"Program Investment Summary\n{title}"
-    if not _binder_span_has_explicit_proof(
-        slot, pair, scope_text=scope, source_scope_text=scope,
-        structured_field_label=label,
-    ):
-        return ()
-    return (
-        _binding_for_parent_span(
-            parent, slot, pair, start, end,
-            source_unit_id=f"{parent.id}:investment-summary:{start}:{end}",
-            binding_kind="validated_source_unit_layout", scope_text=scope,
-        ),
-    )
-
-
-def _recommendation_conclusion_slot_bindings(
-    parent: RetrievedParentChunk,
-    slot: Any,
-) -> tuple[SlotEvidenceBinding, ...]:
-    """Keep the chosen option and rationale separate from contrasting options."""
-
-    if (
-        str(getattr(slot, "property", "") or "").casefold() != "answer"
-        or str(getattr(slot, "obligation_kind", "") or "").casefold() != "scalar"
-        or not re.search(r"แนะนำ|recommend", str(getattr(slot, "request_text", "") or ""), re.IGNORECASE)
-        or not re.search(r"เหตุผล|why|reason", str(getattr(slot, "request_text", "") or ""), re.IGNORECASE)
-    ):
-        return ()
-    source = parent.text or ""
-    conclusions = list(re.finditer(r"ข้อสรุปเบื้องต้น\s*:\s*", source))
-    if len(conclusions) != 1:
-        return ()
-    start = conclusions[0].start()
-    tail = source[conclusions[0].end():]
-    boundary = re.search(r"\s+(?:ขณะที่|whereas|while)\s+", tail, re.IGNORECASE)
-    if boundary is None:
-        return ()
-    end = conclusions[0].end() + boundary.start()
-    surface = source[start:end].strip()
-    if not re.search(r"\bServer\s+[A-Z0-9]+\b|การเลือก|recommended", surface, re.IGNORECASE):
-        return ()
-    scope = _parent_collection_scope(parent)
-    if not _binder_span_has_explicit_proof(
-        slot, surface, scope_text=surface, source_scope_text=scope,
-    ):
-        return ()
-    return (
-        _binding_for_parent_span(
-            parent, slot, surface, start, end,
-            source_unit_id=f"{parent.id}:recommendation:{start}:{end}",
-            binding_kind="validated_source_unit_layout", scope_text=surface,
-        ),
-    )
-
-
-def _legal_announcement_field_bindings(
-    parent: RetrievedParentChunk,
-    slot: Any,
-) -> tuple[SlotEvidenceBinding, ...]:
-    """Bind announcement date and signer only when their local block agrees."""
-
-    property_name = str(getattr(slot, "property", "") or "").casefold()
-    if property_name not in {"signatory", "date"}:
-        return ()
-    issuer = str(getattr(slot, "subject", "") or "").strip()
-    if not issuer or not re.fullmatch(r"[ก-๙]{8,90}", issuer):
-        return ()
-    source = parent.text or ""
-    announcements = list(re.finditer(r"ประกาศ\s*ณ\s*วันที่\s*[^\n]{8,80}", source))
-    if len(announcements) != 1:
-        return ()
-    after = source[announcements[0].end():announcements[0].end() + 300]
-    signatures = list(re.finditer(
-        r"\([^()\n]{8,100}\)\s*"
-        r"(?:ประธานกรรมการ|กรรมการ|ผู้อำนวยการ|เลขาธิการ)\s*"
-        + re.escape(issuer),
-        after,
-    ))
-    if len(signatures) != 1:
-        return ()
-    signature = signatures[0]
-    bridge = after[:signature.start()]
-    bridge_lines = [line.strip() for line in bridge.splitlines() if line.strip()]
-    if len(bridge_lines) > 1 or any(line != "บทเฉพาะกาล" for line in bridge_lines):
-        return ()
-    if property_name == "date":
-        start, end = announcements[0].span()
-    else:
-        start = announcements[0].end() + signature.start()
-        end = announcements[0].end() + signature.end()
-    surface = source[start:end]
-    scope = source[announcements[0].start():announcements[0].end() + signature.end()]
-    return (
-        _binding_for_parent_span(
-            parent, slot, surface, start, end,
-            source_unit_id=f"{parent.id}:announcement-{property_name}:{start}:{end}",
-            binding_kind="validated_source_unit_layout", scope_text=scope,
-        ),
-    )
-
-
 def _academic_byline_slot_bindings(
     parent: RetrievedParentChunk,
     slot: Any,
@@ -4593,18 +4529,6 @@ def _slot_binding_for_parent(
     topic_heading_bindings = _topic_owned_heading_slot_bindings(parent, slot)
     if topic_heading_bindings:
         return topic_heading_bindings
-
-    investment_summary_bindings = _investment_summary_layout_slot_bindings(parent, slot)
-    if investment_summary_bindings:
-        return investment_summary_bindings
-
-    recommendation_bindings = _recommendation_conclusion_slot_bindings(parent, slot)
-    if recommendation_bindings:
-        return recommendation_bindings
-
-    legal_announcement_bindings = _legal_announcement_field_bindings(parent, slot)
-    if legal_announcement_bindings:
-        return legal_announcement_bindings
 
     author_byline_bindings = _academic_byline_slot_bindings(parent, slot)
     if author_byline_bindings:
@@ -5758,6 +5682,21 @@ def _bind_temporal_relative_comparison_slots(
     return output
 
 
+def _allows_candidate_context(plan: EvidenceSlotPlan) -> bool:
+    """Retain relevant context without claiming missing obligations are proven."""
+    if plan.overflowed or plan.expected_result_count is not None or plan.operation.casefold() in {"count", "compare", "calculate"}:
+        return False
+    return bool(plan.required_slots) and all(
+        not slot.locator_constraints
+        and not str(slot.expected_cardinality).casefold().startswith(("exact:", "all"))
+        and str(slot.property).casefold() not in {"count", "total_count", "number_of_items"}
+        and not any(constraint.kind in {"scope.collection", "scope.application_request"} for constraint in slot.source_constraints)
+        and (slot.obligation_kind in {"scalar", "summary_collection", "summary_facet"}
+             or plan.completeness_policy == "explicit_partial_allowed")
+        for slot in plan.required_slots
+    )
+
+
 def annotate_result_with_slot_plan(
     result: RerankedResult,
     plan: EvidenceSlotPlan,
@@ -5956,6 +5895,22 @@ def annotate_result_with_slot_plan(
             )
             for state in states
         ]
+        if _allows_candidate_context(plan) and candidate_parents:
+            # Keep acquisition states and real bindings unchanged. These are
+            # candidates for generation, not evidence of complete slot proof;
+            # canonical finalization still validates every delivered claim.
+            retained = _merge_candidate_parent_units([indexed, candidate_parents])
+            return replace(
+                result, parent_chunks=retained, surviving_texts=[parent.text for parent in retained],
+                decision="partial_coverage",
+                slot_acquisition_trace=SlotAcquisitionTrace(
+                    states=tuple(states), acquisition_path="partial_coverage",
+                    deduplicated_evidence_ids=tuple(parent.id for parent in retained),
+                    canonical_evidence_slices=tuple(
+                        binding for parent in indexed for binding in _authoritative_parent_bindings(parent)
+                    ), **lineage,
+                ),
+            )
         is_summary_coverage = bool(
             plan.operation == "summarize"
             and plan.completeness_policy == "all_required"
@@ -6265,25 +6220,7 @@ _COMPARISON_FUNCTION_TOKENS = frozenset(
 
 
 def _comparison_word_tokens(text: str) -> tuple[str, ...]:
-    normalized = unicodedata.normalize("NFC", text or "").casefold()
-    try:
-        from pythainlp.tokenize import word_tokenize
-
-        raw_tokens = word_tokenize(
-            normalized,
-            engine="newmm",
-            keep_whitespace=False,
-        )
-    except Exception:
-        raw_tokens = re.findall(
-            r"[0-9a-z\u0e00-\u0e7f]+",
-            normalized,
-        )
-    return tuple(
-        token
-        for token in raw_tokens
-        if re.fullmatch(r"[0-9a-z\u0e00-\u0e7f]+", token)
-    )
+    return semantic_terms(unicodedata.normalize("NFC", text or ""))
 
 
 @lru_cache(maxsize=256)
@@ -7423,8 +7360,9 @@ async def _retrieve_planned_slot_evidence(
             **lineage,
         )
         return _result(
-            [],
-            decision="required_slot_unavailable",
+            _merge_candidate_parent_units([shared_bound, shared_candidates])[:max(1, rerank_top_k)]
+            if _allows_candidate_context(evidence_slot_plan) else [],
+            decision="partial_coverage" if _allows_candidate_context(evidence_slot_plan) and shared_candidates else "required_slot_unavailable",
             retrieval_count=retrieval_count,
             evidence_count=evidence_count,
             slot_acquisition_trace=trace,

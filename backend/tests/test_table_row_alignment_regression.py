@@ -11,7 +11,6 @@ from app.services.answer_spec import AnswerShape, AnswerSpecification, Requested
 from app.services.citation_utils import (
     GroundedAnswerStrategy,
     _source_support_windows,
-    _shared_performance_source_draft,
     _table_column_relational_units,
     _text_matches_table_entity,
     _semantic_modality_preserved,
@@ -31,252 +30,12 @@ from app.services.evidence_slots import (
 )
 from app.services.rag_pipeline import (
     RerankedResult,
-    _investment_summary_layout_slot_bindings,
-    _legal_announcement_field_bindings,
     _legal_article_list_bindings,
-    _recommendation_conclusion_slot_bindings,
     _parser_table_cell_slot_bindings,
     annotate_result_with_slot_plan,
 )
 from app.services.vector_search import MatchedChildChunk, RetrievedParentChunk
 from app.utils.query_intent import AnswerContract, QueryIntent
-
-
-# ═══════════════════════════════════════════════════════════════════
-# 1. Complex Table Row Alignment: Cloud & AI -> Q3/68 -> 1,463.75
-# ═══════════════════════════════════════════════════════════════════
-
-
-def test_investment_slide_binds_project_total_and_timeline_without_stage_budget():
-    parent = RetrievedParentChunk(
-        id="slide-parent", document_id="slide-doc", document_name="slide-deck.pdf",
-        text=(
-            "Program Investment Summary\nIMPLEMENTATION\n฿5.50M\n"
-            "TIMELINE\n6 Months\nTARGET\nProduction\n"
-            "STAGE 1\nESTIMATED BUDGET\n฿1.20M THB\n"
-            "STAGE 2\nESTIMATED BUDGET\n฿1.85M THB\n"
-            "Enterprise Data Architecture 2026"
-        ),
-    )
-    base = dict(
-        subject="Enterprise Data Architecture", entity_key="Enterprise Data Architecture",
-        requirement=SlotRequirement.REQUIRED, ordinal=0,
-        source_constraints=(SourceConstraint(
-            kind="โครงการ.โครงการ", request_text="project",
-            value="Enterprise Data Architecture 2026",
-        ),),
-    )
-    budget = EvidenceSlot(
-        slot_id="slide-budget", property="งบประมาณรวมทั้งโครงการ",
-        request_text="งบประมาณรวมทั้งโครงการ (Program Investment Summary)",
-        retrieval_query="งบประมาณรวมทั้งโครงการและระยะเวลาที่ใช้", **base,
-    )
-    timeline = EvidenceSlot(
-        slot_id="slide-timeline", property="ระยะเวลา",
-        request_text="ระยะเวลาที่ใช้",
-        retrieval_query="งบประมาณรวมทั้งโครงการและระยะเวลาที่ใช้", **base,
-    )
-    budget_binding = _investment_summary_layout_slot_bindings(parent, budget)
-    timeline_binding = _investment_summary_layout_slot_bindings(parent, timeline)
-    assert [item.raw_surface for item in budget_binding] == ["IMPLEMENTATION: ฿5.50M"]
-    assert [item.raw_surface for item in timeline_binding] == ["TIMELINE: 6 Months"]
-    assert all("1.20" not in item.raw_surface and "1.85" not in item.raw_surface for item in budget_binding)
-    assert _investment_summary_layout_slot_bindings(
-        replace(parent, text=parent.text.replace("Enterprise Data Architecture 2026", "Other Project 2026")), budget,
-    ) == ()
-    assert _investment_summary_layout_slot_bindings(
-        replace(parent, text=parent.text.replace("฿5.50M", "Unknown")), budget,
-    ) == ()
-
-    bounded = annotate_result_with_slot_plan(
-        RerankedResult(parent_chunks=[parent], surviving_texts=[parent.text]),
-        EvidenceSlotPlan(slots=(budget, timeline), operation="extract"),
-    )
-    assert len(bounded.parent_chunks) == 1
-    bound_plan = replace(
-        EvidenceSlotPlan(slots=(budget, timeline), operation="extract"),
-        slot_evidence_bindings=bounded.parent_chunks[0].slot_evidence_bindings,
-    )
-    question = "งบประมาณรวมทั้งโครงการของ Enterprise Data Architecture 2026 อยู่ที่เท่าไหร่ และใช้ระยะเวลากี่เดือน"
-    for value, expected in (("฿5.50M", True), ("฿1.20M", False)):
-        model_reply = (
-            f"งบประมาณรวมทั้งโครงการคือ {value} [1]\n"
-            "ใช้ระยะเวลาทั้งหมด 6 เดือน [1]"
-        )
-        draft = build_server_validated_canonical_draft(
-            model_reply, [parent.text], query_text=question,
-            slot_plan=bound_plan, source_metadata=bounded.parent_chunks,
-        )
-        assert (draft is not None) is expected
-        if draft:
-            assert draft.rendered_answer == (
-                "- IMPLEMENTATION: ฿5.50M [1]\n- TIMELINE: 6 Months [1]"
-            )
-
-
-def test_shared_performance_fallback_requires_exact_cited_numbers_and_document():
-    compact = "Load Test ยืนยัน Throughput ≥ 500 RPS และ P99 Retrieval Latency < 1.5 วินาที"
-    detailed = "Performance: API ≥ 500 RPS\nLatency: P95 < 800ms และ P99 < 1.5s"
-    slots = tuple(
-        EvidenceSlot(
-            slot_id=name, subject=None, property=name,
-            request_text=name, retrieval_query="performance",
-            requirement=SlotRequirement.REQUIRED, ordinal=index,
-        )
-        for index, name in enumerate(("throughput", "latency"))
-    )
-    shared = tuple(
-        SlotEvidenceBinding(
-            slot_id=slot.slot_id, evidence_id=f"compact-{slot.slot_id}",
-            source_unit_id="compact-unit", parent_id="compact-parent",
-            document_id="doc-1", raw_surface=compact,
-        )
-        for slot in slots
-    )
-    split = tuple(
-        SlotEvidenceBinding(
-            slot_id=slot.slot_id, evidence_id=f"detail-{slot.slot_id}",
-            source_unit_id=f"detail-{slot.slot_id}", parent_id="detail-parent",
-            document_id="doc-1", raw_surface=detailed,
-        )
-        for slot in slots
-    )
-    parents = [
-        RetrievedParentChunk(
-            id="compact-parent", document_id="doc-1", text=compact,
-            slot_evidence_bindings=shared,
-        ),
-        RetrievedParentChunk(
-            id="detail-parent", document_id="doc-1", text=detailed,
-            slot_evidence_bindings=split,
-        ),
-    ]
-    plan = EvidenceSlotPlan(slots=slots, operation="extract")
-    query = "What throughput and latency does the Load Test require?"
-    candidate = "Throughput 500 RPS, P95 800ms และ P99 1.5s [2]"
-    draft = _shared_performance_source_draft(
-        candidate, [compact, detailed], plan, parents, query,
-    )
-    assert draft is not None
-    assert "500 RPS" in draft.rendered_answer
-    assert "P99" in draft.rendered_answer
-    assert "[1]" in draft.rendered_answer
-    assert _shared_performance_source_draft(
-        candidate.replace("500", "900"), [compact, detailed], plan, parents, query,
-    ) is None
-    foreign = replace(parents[0], document_id="doc-2", slot_evidence_bindings=tuple(
-        replace(binding, document_id="doc-2") for binding in shared
-    ))
-    assert _shared_performance_source_draft(
-        candidate, [compact, detailed], plan, [foreign, parents[1]], query,
-    ) is None
-
-
-def test_legal_signature_requires_adjacent_announcement_and_issuer():
-    issuer = "สถาบันส่งเสริมเทคโนโลยีปัญญาประดิษฐ์แห่งชาติ"
-    text = (
-        "บทเฉพาะกาล\nประกาศ ณ วันที่ ๑ ตุลาคม พ.ศ.๒๕68\n\n"
-        "บทเฉพาะกาล\n(ศาสตราจารย์ดร.ตัวอย่าง ปัญญาประดิษฐ์) "
-        f"ประธานกรรมการ {issuer}"
-    )
-    parent = RetrievedParentChunk(id="legal-signature", document_id="legal-doc", text=text)
-    slot = EvidenceSlot(
-        slot_id="signatory", subject=issuer, entity_key=issuer,
-        property="signatory", request_text="ผู้ลงนามประกาศ",
-        retrieval_query="ผู้ลงนามและวันที่ประกาศ",
-        requirement=SlotRequirement.REQUIRED, ordinal=0,
-    )
-    bindings = _legal_announcement_field_bindings(parent, slot)
-    assert len(bindings) == 1
-    assert "ศาสตราจารย์" in bindings[0].raw_surface
-    assert "ประธานกรรมการ" in bindings[0].raw_surface
-    date_bindings = _legal_announcement_field_bindings(
-        parent, replace(slot, property="date", request_text="วันที่ประกาศข้อบังคับ"),
-    )
-    assert len(date_bindings) == 1
-    assert date_bindings[0].raw_surface == "ประกาศ ณ วันที่ ๑ ตุลาคม พ.ศ.๒๕68"
-    assert issuer in date_bindings[0].structural_scope_surface
-    assert _legal_announcement_field_bindings(
-        replace(parent, text=text.replace("ประกาศ ณ วันที่", "ลงวันที่")), slot,
-    ) == ()
-    assert _legal_announcement_field_bindings(
-        parent, replace(slot, subject="สถาบันอื่น", entity_key="สถาบันอื่น"),
-    ) == ()
-    assert _legal_announcement_field_bindings(
-        replace(parent, text=text.replace("บทเฉพาะกาล\n(", "ข้อ ๑๖ เรื่องอื่น\n(")), slot,
-    ) == ()
-
-
-def test_legal_article_list_stops_before_neighbor_and_rejects_wrong_topic():
-    from app.services.evidence_slots import LocatorConstraint
-
-    text = (
-        "หมวดที่ ๓\nข้อ ๑๑ มาตรการทางปกครองภายในอาจประกอบด้วย\n"
-        "- (๑) การตักเตือนเป็นลายลักษณ์อักษร\n"
-        "- (๒) การจำกัดสิทธิในการเข้าถึงระบบ\n"
-        "ข้อ๑๒ มาตรการเยียวยา\n- (๑) การแก้ไขข้อมูล"
-    )
-    parent = RetrievedParentChunk(id="legal-article", document_id="legal-doc", text=text)
-    slot = EvidenceSlot(
-        slot_id="article-11", subject=None, property="มาตรการทางปกครองภายในตามข้อ ๑๑",
-        request_text="มาตรการทางปกครองภายในตามข้อ ๑๑",
-        retrieval_query="ข้อ ๑๑ มาตรการทางปกครองภายใน",
-        requirement=SlotRequirement.REQUIRED, ordinal=0,
-        obligation_kind="structural_locator",
-        locator_constraints=(LocatorConstraint(kind="article", ordinal="11", name=None, request_text="ข้อ ๑๑"),),
-        source_constraints=(SourceConstraint(
-            kind="scope.topic", request_text="มาตรการทางปกครองภายใน",
-            value="มาตรการทางปกครองภายใน",
-        ),),
-    )
-    bindings = _legal_article_list_bindings(parent, slot)
-    assert len(bindings) == 1
-    assert "การจำกัดสิทธิ" in bindings[0].raw_surface
-    assert "มาตรการเยียวยา" not in bindings[0].raw_surface
-    assert _legal_article_list_bindings(
-        replace(parent, text=text.replace("มาตรการทางปกครองภายใน", "ห้ามมิให้บริษัทเป็นเจ้าของหุ้น")), slot,
-    ) == ()
-
-
-def test_recommendation_conclusion_excludes_contrasting_server():
-    source = (
-        "02 เปรียบเทียบต้นทุนและสเปกเซิร์ฟเวอร์สำหรับ AI\n"
-        "ข้อสรุปเบื้องต้น: สำหรับระบบ AI ภายในองค์กรที่เน้น Documeทt AI, RAG "
-        "การเลือก Server B ให้ความสมดุลระหว่าง VRAM และต้นทุนต่อชั่วโมงดีที่สุด "
-        "ขณะที่ Server C เหมาะกับงาน Training"
-    )
-    parent = RetrievedParentChunk(id="recommend-parent", document_id="recommend-doc", text=source)
-    query = "แนะนำเซิร์ฟเวอร์รุ่นใดสำหรับระบบ AI ภายในองค์กรที่เน้น Document AI และ RAG พร้อมเหตุผล"
-    slot = EvidenceSlot(
-        slot_id="recommendation", subject=None, property="answer",
-        request_text=query, retrieval_query=query,
-        requirement=SlotRequirement.REQUIRED, ordinal=0,
-        source_constraints=(SourceConstraint(
-            kind="scope.topic", request_text="ระบบ AI ภายในองค์กร",
-            value="ระบบ AI ภายในองค์กร",
-        ),),
-    )
-    bindings = _recommendation_conclusion_slot_bindings(parent, slot)
-    assert len(bindings) == 1
-    assert "Server B" in bindings[0].raw_surface
-    assert "Server C" not in bindings[0].raw_surface
-    plan = EvidenceSlotPlan(
-        slots=(slot,), operation="extract", slot_evidence_bindings=bindings,
-    )
-    right = build_server_validated_canonical_draft(
-        "Server B ถูกแนะนำสำหรับระบบ AI ภายในองค์กรที่เน้น Document AI และ RAG "
-        "เพราะสมดุลระหว่าง VRAM และต้นทุนต่อชั่วโมง [1]",
-        [source], query_text=query, slot_plan=plan,
-        source_metadata=[replace(parent, slot_evidence_bindings=bindings)],
-    )
-    assert right is not None
-    wrong = build_server_validated_canonical_draft(
-        "Server C ถูกแนะนำสำหรับระบบ AI ภายในองค์กรที่เน้น Document AI และ RAG "
-        "เพราะสมดุลระหว่าง VRAM และต้นทุนต่อชั่วโมง [1]",
-        [source], query_text=query, slot_plan=plan,
-        source_metadata=[replace(parent, slot_evidence_bindings=bindings)],
-    )
-    assert wrong is None
 
 
 TABLE_SOURCE_TEXT = """[Table header t1]
@@ -329,6 +88,42 @@ Enterprise Software
 1,463.75
 1,024.65
 [/Table column 2]"""
+
+
+# ═══════════════════════════════════════════════════════════════════
+# 1. Complex Table Row Alignment: Cloud & AI -> Q3/68 -> 1,463.75
+# ═══════════════════════════════════════════════════════════════════
+
+
+def test_legal_article_list_stops_before_neighbor_and_rejects_wrong_topic():
+    from app.services.evidence_slots import LocatorConstraint
+
+    text = (
+        "หมวดที่ ๓\nข้อ ๑๑ มาตรการทางปกครองภายในอาจประกอบด้วย\n"
+        "- (๑) การตักเตือนเป็นลายลักษณ์อักษร\n"
+        "- (๒) การจำกัดสิทธิในการเข้าถึงระบบ\n"
+        "ข้อ๑๒ มาตรการเยียวยา\n- (๑) การแก้ไขข้อมูล"
+    )
+    parent = RetrievedParentChunk(id="legal-article", document_id="legal-doc", text=text)
+    slot = EvidenceSlot(
+        slot_id="article-11", subject=None, property="มาตรการทางปกครองภายในตามข้อ ๑๑",
+        request_text="มาตรการทางปกครองภายในตามข้อ ๑๑",
+        retrieval_query="ข้อ ๑๑ มาตรการทางปกครองภายใน",
+        requirement=SlotRequirement.REQUIRED, ordinal=0,
+        obligation_kind="structural_locator",
+        locator_constraints=(LocatorConstraint(kind="article", ordinal="11", name=None, request_text="ข้อ ๑๑"),),
+        source_constraints=(SourceConstraint(
+            kind="scope.topic", request_text="มาตรการทางปกครองภายใน",
+            value="มาตรการทางปกครองภายใน",
+        ),),
+    )
+    bindings = _legal_article_list_bindings(parent, slot)
+    assert len(bindings) == 1
+    assert "การจำกัดสิทธิ" in bindings[0].raw_surface
+    assert "มาตรการเยียวยา" not in bindings[0].raw_surface
+    assert _legal_article_list_bindings(
+        replace(parent, text=text.replace("มาตรการทางปกครองภายใน", "ห้ามมิให้บริษัทเป็นเจ้าของหุ้น")), slot,
+    ) == ()
 
 
 def test_scanned_memo_total_footer_owns_only_its_exact_amount():
@@ -396,10 +191,7 @@ def test_scanned_memo_total_footer_owns_only_its_exact_amount():
         requested_fields=(RequestedField("total_budget", "memo-total"),),
     )
     for amount, expected in (("179,600.00", True), ("133,200.00", False)):
-        model_reply = (
-            "บันทึกข้อความขออนุมัติงบประมาณจัดหา Cloud Server "
-            f"เสนอของบประมาณรวมทั้งสิ้นเป็นจำนวนเงิน {amount} บาท [1]"
-        )
+        model_reply = f"รวมงบประมาณทั้งสิ้น: {amount} [1]"
         draft = build_server_validated_canonical_draft(
             model_reply,
             [source],
@@ -997,8 +789,8 @@ def test_summary_topic_salient_coverage_does_not_invent_missing_slots():
 
     annotated = annotate_result_with_slot_plan(reranked, plan)
 
-    assert annotated.parent_chunks == []
-    assert annotated.surviving_texts == []
+    assert annotated.parent_chunks == [parent1]
+    assert annotated.surviving_texts == [parent1.text]
     trace = getattr(annotated, "slot_acquisition_trace", None)
     assert trace is not None
     assert trace.all_required_acquired is False
@@ -1014,6 +806,8 @@ def test_summary_topic_salient_coverage_does_not_invent_missing_slots():
         query_text="Summarize Project X and its details.",
         query_intent=QueryIntent.DOCUMENT_SUMMARY,
         answer_contract=AnswerContract.DIRECT,
+        evidence_slot_plan=plan,
+        source_metadata=annotated.parent_chunks,
     )
     assert finalization.answer is None
 

@@ -1849,8 +1849,34 @@ def _focus_record_contexts(
     # but do not require the abbreviated query to cover half the full header.
     if best_score < 0.30 or best_score - second_score < 0.12:
         return retrieved_contexts
-    selected_matches = [columns[0], best_match] if columns[0] != best_match else [best_match]
+    selected_matches = [best_match]
+    first_data_lines = [
+        _compact_relevance_text(line)
+        for line in columns[0].group("text").strip().splitlines()[1:]
+        if line.strip()
+    ]
+    compact_query = _compact_relevance_text(user_query)
+    if columns[0] != best_match and any(
+        len(label) >= 4 and label in compact_query for label in first_data_lines
+    ):
+        selected_matches.insert(0, columns[0])
     if answer_spec is not None:
+        # The first column may contain row labels, but its position alone does
+        # not establish that relationship. Retain it only when a requested
+        # field is explicitly present as a source-owned label.
+        field_labels = {
+            _compact_relevance_text(label)
+            for field in answer_spec.requested_fields
+            for label in (field.description, field.key.replace("_", " "))
+            if label
+        }
+        first_labels = {
+            _compact_relevance_text(line)
+            for line in columns[0].group("text").splitlines()
+            if line.strip()
+        }
+        if columns[0] != best_match and field_labels & first_labels:
+            selected_matches.insert(0, columns[0])
         semantic_values = [
             *answer_spec.scope.values(),
             *(item.value for item in answer_spec.qualifiers),

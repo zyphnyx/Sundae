@@ -1442,7 +1442,10 @@ async def test_entity_list_stream_focuses_column_and_renders_source_owned_rows()
         ]
 
     assert tokens == ["- ดร.สมชาย ใจดี — อธิการบดี [1]"]
-    assert fake_client.stream_payload["format"] == "json"
+    schema = fake_client.stream_payload["format"]
+    assert isinstance(schema, dict)
+    assert schema["type"] == "object"
+    assert schema["required"] == ["records", "unpaired_values"]
     prompt_context = fake_client.stream_payload["messages"][1]["content"]
     assert "มหาวิทยาลัยตัวอย่าง" in prompt_context
     assert "Person A" not in prompt_context

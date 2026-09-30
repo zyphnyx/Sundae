@@ -10,7 +10,9 @@ unambiguous intra-token gaps; ordinary word boundaries remain untouched.
 
 from __future__ import annotations
 
+from functools import lru_cache
 import re
+import unicodedata
 
 
 _HORIZONTAL_SPACE = r"[ \t\u00A0]"
@@ -229,6 +231,67 @@ def normalize_extracted_text(text: str) -> str:
     return normalize_known_ocr_artifacts(
         normalize_identifier_spacing(normalize_thai_layout_spacing(text))
     )
+
+
+_SEMANTIC_PROTECTED_TERM_RE = re.compile(
+    r"(?<![0-9A-Za-z\u0E00-\u0E7F])(?:"
+    r"[A-Za-z]{2,10}\d{2,8}|"
+    r"[A-Za-z][A-Za-z0-9]*(?:[-_/][0-9A-Za-z\u0E00-\u0E7F]+)+|"
+    r"[\u0E00-\u0E7F]{1,10}\.\d{2,8}|"
+    r"[0-9\u0E50-\u0E59]+(?:[.,][0-9\u0E50-\u0E59]+)?"
+    r")(?![0-9A-Za-z\u0E00-\u0E7F])"
+)
+_SEMANTIC_TERM_RE = re.compile(
+    r"[0-9a-z\u0e00-\u0e7f]+(?:[-_/.][0-9a-z\u0e00-\u0e7f]+)*",
+    re.IGNORECASE,
+)
+
+
+@lru_cache(maxsize=2048)
+def semantic_terms(text: str) -> tuple[str, ...]:
+    """Return stable Thai-aware matching terms without erasing semantics.
+
+    PyThaiNLP is imported lazily so this helper does not add server start-up
+    cost. Code-like Latin/mixed identifiers and numeric values are segmented
+    before ``newmm`` runs; this keeps ``ZX-42`` distinct from ``ZX-420`` and
+    preserves the number next to its unit. Negation and condition words are
+    intentionally returned like every other lexical term—callers may filter
+    only their own non-semantic function words.
+    """
+
+    normalized = normalize_identifier_spacing(
+        normalize_known_ocr_artifacts(unicodedata.normalize("NFC", str(text or "")))
+    ).casefold()
+    if not normalized:
+        return ()
+
+    def tokenize_unprotected(value: str) -> tuple[str, ...]:
+        if not value:
+            return ()
+        try:
+            from pythainlp.tokenize import word_tokenize
+
+            raw_tokens = word_tokenize(
+                value,
+                engine="newmm",
+                keep_whitespace=False,
+            )
+        except ImportError as exc:
+            raise RuntimeError("Thai evidence matching requires PyThaiNLP/newmm") from exc
+        return tuple(
+            match.group(0).casefold()
+            for token in raw_tokens
+            for match in _SEMANTIC_TERM_RE.finditer(token)
+        )
+
+    terms: list[str] = []
+    cursor = 0
+    for match in _SEMANTIC_PROTECTED_TERM_RE.finditer(normalized):
+        terms.extend(tokenize_unprotected(normalized[cursor:match.start()]))
+        terms.append(match.group(0).casefold())
+        cursor = match.end()
+    terms.extend(tokenize_unprotected(normalized[cursor:]))
+    return tuple(term for term in terms if term)
 
 
 def extract_normalized_identifiers(text: str) -> set[str]:

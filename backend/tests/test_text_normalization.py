@@ -13,9 +13,33 @@ from app.utils.text_normalization import (
     normalize_extracted_text,
     normalize_identifier_spacing,
     normalize_known_ocr_artifacts,
+    semantic_terms,
     normalize_thai_layout_spacing,
     split_identifier_sections,
 )
+
+
+def test_semantic_terms_preserve_thai_conditions_identifiers_and_units():
+    terms = semantic_terms(
+        "กรณีไม่อนุมัติ ZX-42 ต้องส่งภายใน 7 วัน"
+    )
+
+    assert "กรณี" in terms
+    assert "ไม่" in terms
+    assert "อนุมัติ" in terms
+    assert "zx-42" in terms
+    assert "7" in terms
+    assert "วัน" in terms
+
+
+def test_semantic_terms_do_not_merge_nearby_identifiers_or_numeric_units():
+    terms = semantic_terms("ZX-42 ใช้เวลา 12 เดือน แต่ ZX-420 ใช้เวลา 12 วัน")
+
+    assert "zx-42" in terms
+    assert "zx-420" in terms
+    assert terms.count("12") == 2
+    assert "เดือน" in terms
+    assert "วัน" in terms
 
 
 @pytest.mark.parametrize(

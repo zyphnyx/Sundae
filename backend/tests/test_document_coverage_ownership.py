@@ -866,8 +866,10 @@ async def test_noncoverage_result_cannot_claim_document_coverage_ownership():
         rollout_percent=100,
     )
 
-    assert planned.rag_result.parent_chunks == []
-    assert planned.rag_result.decision == "required_slot_unavailable"
+    assert planned.rag_result.parent_chunks == [parent]
+    assert planned.rag_result.decision == "partial_coverage"
+    assert planned.rag_result.slot_acquisition_trace.all_required_acquired is False
+    assert not planned.rag_result.slot_acquisition_trace.canonical_evidence_slices
     assert len(planned.plan.evidence_slot_plan.required_slots) == 1
 
 

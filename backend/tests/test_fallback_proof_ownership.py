@@ -11,10 +11,9 @@ from app.services.citation_utils import (
     build_server_validated_canonical_draft,
     canonical_candidate_fingerprint,
     finalize_grounded_answer_detailed,
-    project_source_owned_reason,
-    repair_cited_enumeration_modality,
+    validate_ordinary_semantic_grounded_claims,
 )
-from app.services.evidence_slots import EvidenceSlot, EvidenceSlotPlan, SlotEvidenceBinding, SlotRequirement
+from app.services.evidence_slots import SlotEvidenceBinding
 from app.services.grounded_answer import (
     INSUFFICIENT_EVIDENCE_MESSAGE,
     finalize_generated_answer,
@@ -95,50 +94,29 @@ def _proof_attempt(candidate: str, status: str) -> dict[str, str]:
     }
 
 
-def test_legal_enumeration_repair_requires_matching_cited_article() -> None:
-    source = (
-        "ข้อ ๑๑ มาตรการทางปกครองภายในอาจประกอบด้วย\n"
-        "- การตักเตือนเป็นลายลักษณ์อักษร"
+def test_generic_modality_validation_rejects_an_unconditional_rewrite() -> None:
+    source = "Component AX-4 may include audit logging."
+
+    assert validate_ordinary_semantic_grounded_claims(
+        "Component AX-4 may include audit logging. [1]", [source]
     )
-    answer = "มาตรการทางปกครองภายในตามข้อ ๑๑ ประกอบด้วยการตักเตือน [1]"
-    assert repair_cited_enumeration_modality(answer, [source]) == (
-        "มาตรการทางปกครองภายในตามข้อ ๑๑ อาจประกอบด้วยการตักเตือน [1]"
+    assert not validate_ordinary_semantic_grounded_claims(
+        "Component AX-4 includes audit logging. [1]", [source]
     )
-    assert repair_cited_enumeration_modality(answer, [source.replace("๑๑", "๑๒")]) is None
-    assert repair_cited_enumeration_modality(answer.replace("[1]", "[2]"), [source]) is None
 
 
-def test_reason_projection_requires_adjacent_source_cause_and_passes_final_proof() -> None:
-    request = (
-        "เหตุผลที่ระบบ LLM ในบริบทของภาครัฐต้องให้ความสำคัญกับ"
-        "ความถูกต้องและการตรวจสอบย้อนกลับได้เป็นพิเศษ"
+def test_generic_support_rejects_changed_entity_and_prerequisite() -> None:
+    source = "Controller QT-8 starts only after calibration completes."
+
+    assert validate_ordinary_semantic_grounded_claims(
+        "Controller QT-8 starts only after calibration completes. [1]", [source]
     )
-    plan = EvidenceSlotPlan(slots=(EvidenceSlot(
-        slot_id="reason-slot",
-        subject="LLM",
-        property="เหตุผล",
-        request_text=request,
-        retrieval_query=request,
-        requirement=SlotRequirement.REQUIRED,
-        ordinal=0,
-    ),))
-    source = (
-        "ปัญหานี้สำคัญในภาครัฐเนื่องจาก คำตอบที่คลาดเคลื่อนอาจกระทบสิทธิ"
-        "ของประชาชนและการตัดสินใจของเจ้าหน้าที่ระบบ ที่ใช้LLMในบริบทนี้"
-        "จึงต้องให้ความสำคัญกับความถูกต้องการตรวจ สอบย้อนกลับได้"
+    assert not validate_ordinary_semantic_grounded_claims(
+        "Controller QT-9 starts only after calibration completes. [1]", [source]
     )
-    projected = project_source_owned_reason((source,), plan)
-    assert projected is not None
-    assert "คำตอบที่คลาดเคลื่อน" in projected
-    finalized = finalize_grounded_answer_detailed(
-        projected, [source], query_text=request, evidence_slot_plan=plan,
+    assert not validate_ordinary_semantic_grounded_claims(
+        "Controller QT-8 starts before calibration completes. [1]", [source]
     )
-    assert finalized.answer is not None
-    assert finalized.claim_answer is not None
-    assert finalized.claim_answer.accepted
-    assert project_source_owned_reason(
-        (source.replace("เนื่องจาก", ""),), plan,
-    ) is None
 
 
 def test_rejected_candidate_and_literal_replacement_each_materialize_once(

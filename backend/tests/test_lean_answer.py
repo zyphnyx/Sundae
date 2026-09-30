@@ -1,0 +1,236 @@
+from __future__ import annotations
+
+import json
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from app.services.answer_rollout import choose_answer_path
+from app.services.answer_spec import AnswerShape, AnswerSpecification
+from app.services.grounded_answer import execute_grounded_turn, finalize_response_for_path
+from app.services.lean_answer import (
+    SupportReview, finalize_lean_response, prepare_lean_context,
+)
+from app.services.query_orchestrator import PlannedRetrieval, build_query_plan
+from app.services.query_transformer import fallback_transformed_query
+from app.services.rag_pipeline import RerankedResult
+from app.services.vector_search import RetrievedParentChunk
+
+
+def planned(*texts: str, query: str = "What is the pump capacity?") -> PlannedRetrieval:
+    plan = build_query_plan(query)
+    plan = replace(plan, answer_spec=AnswerSpecification(AnswerShape.SCALAR, operation="extract"))
+    parents = [RetrievedParentChunk(id=f"p{i}", document_id=f"d{i}", text=text,
+                                    ingestion_run_id="active") for i, text in enumerate(texts)]
+    return PlannedRetrieval(plan, fallback_transformed_query(query, "test"), [],
+                            RerankedResult(parents, list(texts)), answer_path="lean")
+
+
+def draft(text: str, quote: str, *, source: int = 1, **extra) -> str:
+    return json.dumps({"status": "answered", "evidence": [{"source": source, "quote": quote}],
+                       "claims": [{"text": text, "evidence": [1]}], "missing_fields": [], **extra})
+
+
+def reviewer(*supported: bool, complete: bool = True):
+    return AsyncMock(return_value=SupportReview(supported=list(supported), query_satisfied=True,
+                                               scope_complete=complete))
+
+
+@pytest.mark.asyncio
+async def test_quote_and_claim_keep_source_metadata_and_server_citations():
+    source = "Pump capacity is 7 litres."
+    review = reviewer(True)
+    result = await finalize_lean_response(draft(source, source, source=2),
+                                          planned("Unrelated page.", source), review_fn=review)
+    assert result.answer == "- Pump capacity is 7 litres. [1]"
+    assert [parent.id for parent in result.parents] == ["p1"]
+    review.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raw,source,reason", [
+    ("NOT_FOUND followed by facts", "Capacity is 2 litres.", "lean_invalid_schema"),
+    (draft("Capacity is 7 litres.", "Capacity is 7 litres."), "Capacity is 2 litres.", "lean_quote_not_in_source"),
+    (draft("Capacity is 7 litres.", "Capacity is 2 litres."), "Capacity is 2 litres.", "lean_unsupported_number"),
+    (draft("Capacity is 75 litres.", "Capacity is 20 litres."), "Capacity is 20 litres.", "lean_unsupported_number"),
+    (draft("ZX-43 has 7 litres.", "ZX-42 has 7 litres."), "ZX-42 has 7 litres.", "lean_unsupported_identifier"),
+    (draft("Capacity is 2 litres [1].", "Capacity is 2 litres."), "Capacity is 2 litres.", "lean_invalid_claim_presentation"),
+    (draft("Capacity is 2 litres.", "Capacity is 2 litres.", source=8), "Capacity is 2 litres.", "lean_quote_not_in_source"),
+    (draft("Capacity is 2 litres.", "Capacity is 2 litres.", status="not_found"), "Capacity is 2 litres.", "lean_refusal_contains_claims"),
+])
+async def test_invalid_evidence_never_reaches_semantic_reviewer(raw, source, reason):
+    review = reviewer(True)
+    result = await finalize_lean_response(raw, planned(source, query="Is capacity 75 litres?"), review_fn=review)
+    assert result.rejection_reason == reason
+    assert not result.parents
+    review.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_thai_adjacent_signed_decimal_is_not_equal_to_positive_value():
+    source = "อุณหภูมิ๗.๕องศา"
+    review = reviewer(True)
+    result = await finalize_lean_response(draft("อุณหภูมิ-7.5องศา", source), planned(source), review_fn=review)
+    assert result.rejection_reason == "lean_unsupported_number"
+    review.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("claim,source", [
+    ("Pump A has 30 litres.", "Pump A has 12 litres. Pump B has 30 litres."),
+    ("Operate at 12 bar.", "Operate at 12 bar only while the cooling valve is open."),
+    ("The valve may open.", "The valve must not open."),
+    ("Alice is the chair.", "Bob is the chair."),
+])
+async def test_entity_condition_and_polarity_require_batched_support(claim, source):
+    review = reviewer(False)
+    result = await finalize_lean_response(draft(claim, source), planned(source), review_fn=review)
+    assert result.rejection_reason == "lean_claim_unsupported"
+    review.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_review_failure_and_wrong_result_cardinality_cannot_accept():
+    source = "Pump capacity is 2 litres."
+    for review in (AsyncMock(side_effect=ValueError("bad JSON")), reviewer()):
+        result = await finalize_lean_response(draft(source, source), planned(source), review_fn=review)
+        assert result.answer is None and result.rejection_reason
+
+
+@pytest.mark.asyncio
+async def test_whitespace_normalization_preserves_order_and_negation():
+    source = "Pump A\n must not\topen."
+    result = await finalize_lean_response(draft("Pump A must not open.", "Pump A must not open."),
+                                          planned(source), review_fn=reviewer(True))
+    assert result.answer is not None
+    result = await finalize_lean_response(draft("Pump A must open.", "Pump A must open."),
+                                          planned(source), review_fn=reviewer(True))
+    assert result.rejection_reason == "lean_quote_not_in_source"
+
+
+@pytest.mark.asyncio
+async def test_count_requires_distinct_source_items_and_complete_scope():
+    source = "Approved pumps: Beacon, Cedar, Maple."
+    payload = json.loads(draft("There are 3 approved pumps.", source))
+    payload["claims"][0]["derivation"] = {"operation": "count", "items": ["Beacon", "Cedar", "Maple"]}
+    p = planned(source)
+    p = replace(p, plan=replace(p.plan, answer_spec=AnswerSpecification(AnswerShape.SCALAR, operation="count")))
+    assert (await finalize_lean_response(json.dumps(payload), p, review_fn=reviewer(True))).answer
+    assert (await finalize_lean_response(json.dumps(payload), p, review_fn=reviewer(True, complete=False))).answer is None
+    payload["claims"][0]["derivation"]["items"] = ["Beacon", "Beacon", "Maple"]
+    result = await finalize_lean_response(json.dumps(payload), p, review_fn=reviewer(True))
+    assert result.rejection_reason == "lean_invalid_count_derivation"
+
+
+@pytest.mark.asyncio
+async def test_partial_answer_is_labeled_and_comparison_stays_strict():
+    source = "Pump A capacity is 2 litres."
+    p = planned(source)
+    result = await finalize_lean_response(draft(source, source, status="partial"), p,
+                                          review_fn=reviewer(True, complete=False))
+    assert result.partial and "ข้อจำกัดของข้อมูล" in result.answer
+    p = replace(p, plan=replace(p.plan, answer_spec=AnswerSpecification(AnswerShape.COMPARISON, operation="compare")))
+    assert (await finalize_lean_response(draft(source, source, status="partial"), p,
+                                         review_fn=reviewer(True, complete=False))).rejection_reason == "lean_required_scope_incomplete"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("spec", [
+    AnswerSpecification(AnswerShape.COMPARISON, operation="extract", allow_partial=True),
+    AnswerSpecification(AnswerShape.SUMMARY, cardinality="exact:2", allow_partial=True),
+    AnswerSpecification(AnswerShape.RECORDS, cardinality="all", allow_partial=True),
+])
+async def test_strict_scope_survives_partial_flag_and_generic_operation(spec):
+    source = "Pump A capacity is 2 litres."
+    p = planned(source)
+    p = replace(p, plan=replace(p.plan, answer_spec=spec))
+    result = await finalize_lean_response(draft(source, source, status="partial"), p,
+                                          review_fn=reviewer(True, complete=False))
+    assert result.rejection_reason == "lean_required_scope_incomplete"
+
+
+def test_context_budget_keeps_whole_sources_and_matching_indices():
+    p = planned("ใหญ่" * 9000, "Pump capacity is 2 litres.")
+    bounded = prepare_lean_context(p)
+    assert [parent.id for parent in bounded.rag_result.parent_chunks] == ["p1"]
+    assert bounded.rag_result.surviving_texts == ["Pump capacity is 2 litres."]
+    assert bounded.rag_result.context_budget_status == "lean_whole_units_selected"
+
+
+def test_rollout_is_stable_and_explicit_evaluation_override_wins(monkeypatch):
+    settings = SimpleNamespace(rag_answer_path="lean", rag_answer_lean_percent=0)
+    monkeypatch.setattr("app.services.answer_rollout.get_settings", lambda: settings)
+    assert choose_answer_path("org", "bot") == "legacy"
+    assert choose_answer_path("org", "bot", override="lean") == "lean"
+    settings.rag_answer_lean_percent = 100
+    assert choose_answer_path("org", "bot") == "lean"
+    settings.rag_answer_lean_percent = 50
+    assert len({choose_answer_path("org", "bot") for _ in range(20)}) == 1
+    with pytest.raises(ValueError):
+        choose_answer_path("org", "bot", override="invalid")
+
+
+@pytest.mark.asyncio
+async def test_shared_executor_selects_lean_and_uses_its_verifier(monkeypatch):
+    source = "Pump capacity is 2 litres."
+    p = planned(source)
+    planner = AsyncMock(return_value=p)
+    legacy = AsyncMock(side_effect=AssertionError("legacy generator must not run"))
+    monkeypatch.setattr("app.services.lean_answer.generate_lean_response", AsyncMock(return_value=draft(source, source)))
+    monkeypatch.setattr("app.services.lean_answer.review_lean_claims", reviewer(True))
+    turn = await execute_grounded_turn(user_query=p.plan.original_query, organization_id="org", bot_id="bot",
+                                       answer_path="lean", plan_and_retrieve_fn=planner,
+                                       generate_response_fn=legacy)
+    assert planner.await_args.kwargs["answer_path"] == "lean"
+    assert turn.generation_trace["answer_path"] == "lean"
+    assert turn.answer_acceptance.passed
+    assert turn.answer == "- Pump capacity is 2 litres. [1]"
+    legacy.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_shared_finalizer_does_not_expose_unverified_json():
+    result = await finalize_response_for_path('{"status":"answered"}', planned("Source."), generation_trace={})
+    assert result.parent_chunks == ()
+    assert result.rejection_reason == "lean_invalid_schema"
+    assert '{"status"' not in result.answer
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("response", [[], {"message": None}, {"message": {"content": 7}},
+                                      {"message": {"content": "partial"}, "done_reason": "length"}])
+async def test_malformed_or_truncated_model_output_fails_closed(monkeypatch, response):
+    import httpx
+    from app.services import lean_answer
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(200, json=response)))
+    monkeypatch.setattr(lean_answer.httpx, "AsyncClient", lambda **kwargs: client)
+    trace = {}
+    result = await lean_answer.generate_lean_response(planned("Pump capacity is 2 litres."), trace=trace)
+    assert result == ""
+    assert trace["lean_error"] == "generation_failed"
+
+
+@pytest.mark.asyncio
+async def test_decoding_schema_avoids_large_repeats_but_server_still_enforces_quote_length(monkeypatch):
+    import httpx
+    from app.services import lean_answer
+
+    def respond(request):
+        payload = json.loads(request.content)
+        assert "maxLength" not in json.dumps(payload["format"])
+        assert payload["format"]["additionalProperties"] is False
+        assert list(payload["format"]["properties"])[:3] == ["evidence", "claims", "status"]
+        assert '"evidence":[{"source":1,"quote"' in payload["messages"][0]["content"]
+        return httpx.Response(200, json={"message": {"content": draft("Capacity is 2 litres.", "x" * 12001)}})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    monkeypatch.setattr(lean_answer.httpx, "AsyncClient", lambda **kwargs: client)
+    p = planned("Capacity is 2 litres.")
+    raw = await lean_answer.generate_lean_response(p)
+    review = reviewer(True)
+    result = await finalize_lean_response(raw, p, review_fn=review)
+    assert result.rejection_reason == "lean_invalid_schema"
+    review.assert_not_awaited()

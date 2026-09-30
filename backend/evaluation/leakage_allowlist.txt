@@ -1,0 +1,36 @@
+# Evaluation Leakage Allowlist
+# Common domain, architectural, and standard system terms permitted in production code
+line
+hybrid retrieval
+vector search
+rag pipeline
+document_outline
+ไม่พบข้อมูล
+ไม่มีข้อมูล
+ข้อมูลในเอกสาร
+พบข้อมูลใน
+อนุมัติแล้ว
+ประธานกรรมการ
+ที่ปรึกษา
+ไม่พบข้อมูลในเอกสาร
+ไม่มีการ
+มีการระบุ
+บทเฉพาะกาล
+web chat
+throughput
+บัญชี
+ควบรวม
+ข้อบังคับ
+ในเอกสาร(
+ข้อ 5
+จำกัดสิทธิ
+ก่อตั้งขึ้นจาก
+ตรวจสอบย้อนกลับ
+จึงต้องให้ความสำคัญ
+ข้อสรุปเบื้องต้น
+ประกาศ ณ วันที่
+บทความวิชาการ
+การตีความระเบียบราชการ
+ตีความระเบียบราชการ
+การตีความระเบียบ
+ระบบยืนยันตัวตน

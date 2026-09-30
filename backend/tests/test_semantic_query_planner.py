@@ -7,9 +7,6 @@ import pytest
 from app.services.grounded_answer import execute_grounded_turn
 from app.services.query_orchestrator import (
     _filter_semantic_document_scope,
-    _source_compatible_semantic_subject,
-    _source_compatible_legal_reference,
-    _recommendation_reason_as_proposition,
     _source_proven_scalar_alternative,
     build_semantic_query_plan,
     plan_and_retrieve,
@@ -178,32 +175,6 @@ async def test_semantic_field_aliases_compile_to_source_properties(
         authorized_documents=(READY_DOCUMENT,), semantic_plan_fn=planner,
     )
     assert plan.evidence_slot_plan.slots[0].property == expected
-
-
-def test_legal_reference_separates_document_issuer_from_article_topic() -> None:
-    issuer = "สถาบันส่งเสริมเทคโนโลยีปัญญาประดิษฐ์แห่งชาติ"
-    reference = f"ข้อบังคับ{issuer} พ.ศ. ๒๕๖๘"
-    query = f"ตาม{reference} มาตรการทางปกครองภายในตามข้อ ๑๑ มีอะไรบ้าง"
-    subject = f"{reference} มาตรการทางปกครองภายในตามข้อ ๑๑"
-    decision = _decision(
-        intent="fact_qa", operation="extract", answer_shape="record",
-        subject=subject, standalone_query=query, scope={"subject": subject},
-        requested_fields=(PlannedField("มาตรการทางปกครองภายในตามข้อ ๑๑", "มาตรการทางปกครองภายในตามข้อ ๑๑"),),
-    )
-    normalized = _source_compatible_legal_reference(decision, query)
-    assert normalized.subject is None
-    assert normalized.scope == {"topic": "มาตรการทางปกครองภายใน"}
-
-    signature_query = f"ใครเป็นผู้ลงนามประกาศ{reference} และประกาศ ณ วันที่เท่าไหร่"
-    signature_subject = f"ประกาศ{reference}"
-    signature = _decision(
-        intent="fact_qa", operation="extract", answer_shape="record",
-        subject=signature_subject, standalone_query=signature_query,
-        scope={"subject": signature_subject},
-    )
-    normalized_signature = _source_compatible_legal_reference(signature, signature_query)
-    assert normalized_signature.subject == issuer
-    assert normalized_signature.scope == {"subject": issuer}
 
 
 @pytest.mark.asyncio
@@ -379,58 +350,47 @@ def test_planner_accepts_single_valid_evidence_domain_as_scalar() -> None:
     assert decision.evidence_domains == ("document_content",)
 
 
-@pytest.mark.parametrize(
-    ("query", "subject", "expected"),
-    (
-        (
-            "รายได้ของกลุ่มธุรกิจ Cloud & AI Infrastructure ในไตรมาส 3/2568",
-            "Cloud & AI Infrastructure business group",
-            "Cloud & AI Infrastructure",
-        ),
-        (
-            "ระบบอัตโนมัติที่เปิดใช้งานอยู่ก่อนวันที่ข้อบังคับมีผลใช้บังคับ ภายในกี่วัน",
-            "ระบบอัตโนมัติที่เปิดใช้งานอยู่ก่อนวันที่ข้อบังคับมีผลใช้บังคับ",
-            "ระบบอัตโนมัติ",
-        ),
-        (
-            "ระบบ Omnichannel Chatbot และ RAG Pipeline ตาม ToR มีข้อกำหนดเรื่อง Throughput อย่างไร",
-            "ระบบ Omnichannel Chatbot และ RAG Pipeline ตาม ToR",
-            "Omnichannel Chatbot",
-        ),
-        (
-            "ทำไมระบบ LLM ในบริบทของภาครัฐจึงต้องให้ความสำคัญกับความถูกต้อง",
-            "ระบบ LLM ในบริบทของภาครัฐ",
-            "LLM",
-        ),
-    ),
-)
-def test_planner_subject_keeps_source_compatible_user_entity(
-    query: str, subject: str, expected: str
-) -> None:
-    decision = _decision(subject=subject, scope={"subject": subject})
-    normalized = _source_compatible_semantic_subject(decision, query)
-    assert normalized.subject == expected
-    assert normalized.scope["subject"] == expected
-    if expected == "LLM":
-        assert normalized.scope["topic"] == "ภาครัฐ"
+@pytest.mark.asyncio
+async def test_semantic_plan_preserves_planner_subject_and_scope() -> None:
+    query = "Which maintenance window applies to Relay Node after certification?"
+    subject = "Relay Node after certification"
 
+    async def planner(**_kwargs):
+        return _decision(
+            intent="fact_qa",
+            operation="extract",
+            answer_shape="scalar",
+            cardinality="one",
+            evidence_domains=("document_content",),
+            retrieval_query=query,
+            standalone_query=query,
+            subject=subject,
+            scope={"subject": subject},
+            requested_fields=(PlannedField("maintenance_window", "maintenance window"),),
+        )
 
-def test_recommendation_with_reason_is_one_topic_bounded_proposition() -> None:
-    query = "แนะนำเซิร์ฟเวอร์รุ่นใดสำหรับระบบ AI ภายในองค์กรที่เน้น Document AI และ RAG พร้อมเหตุผล"
-    subject = "เซิร์ฟเวอร์สำหรับระบบ AI ภายในองค์กรที่เน้น Document AI และ RAG"
-    decision = _decision(
-        intent="fact_qa", operation="extract", answer_shape="record",
-        cardinality="one", subject=subject, scope={"subject": subject},
-        requested_fields=(
-            PlannedField(key="server_model", description="รุ่นที่แนะนำ"),
-            PlannedField(key="reason", description="เหตุผล"),
-        ),
+    plan = await build_semantic_query_plan(
+        query,
+        organization_id="org-1",
+        bot_id="bot-1",
+        authorized_documents=(READY_DOCUMENT,),
+        semantic_plan_fn=planner,
     )
-    normalized = _recommendation_reason_as_proposition(decision, query)
-    assert normalized.answer_shape == "scalar"
-    assert normalized.subject is None
-    assert normalized.scope == {"topic": "ระบบ AI ภายในองค์กร"}
-    assert [field.key for field in normalized.requested_fields] == ["answer"]
+
+    assert plan.answer_spec.scope == {"subject": subject}
+    assert plan.answer_spec.requested_fields[0].key == "maintenance_window"
+
+
+@pytest.mark.asyncio
+async def test_plan_and_retrieve_rejects_unknown_answer_path() -> None:
+    with pytest.raises(ValueError, match="answer_path"):
+        await plan_and_retrieve(
+            user_query="What is the maintenance window?",
+            organization_id="org-1",
+            bot_id="bot-1",
+            load_history=False,
+            answer_path="experimental",
+        )
 
 
 @pytest.mark.asyncio
@@ -520,11 +480,9 @@ async def test_thai_day_count_compiles_to_duration_slot() -> None:
 
 
 @pytest.mark.asyncio
-async def test_explicit_memo_and_topic_scope_ocr_total_without_row_subject() -> None:
-    query = (
-        "บันทึกข้อความขออนุมัติงบประมาณจัดหา Cloud Server "
-        "เสนอของบประมาณรวมทั้งสิ้นเป็นจำนวนเงินเท่าไหร่"
-    )
+async def test_scalar_plan_does_not_invent_document_scope() -> None:
+    query = "What is the approved amount for the Relay Node request?"
+    subject = "Relay Node request"
 
     async def planner(**_kwargs):
         return _decision(
@@ -533,10 +491,10 @@ async def test_explicit_memo_and_topic_scope_ocr_total_without_row_subject() -> 
             answer_shape="scalar",
             cardinality="one",
             evidence_domains=("document_content",),
-            retrieval_query="total budget of Cloud Server procurement memo",
+            retrieval_query=query,
             standalone_query=query,
-            subject="Cloud Server procurement budget request",
-            requested_fields=(PlannedField("total_budget", "total budget amount"),),
+            subject=subject,
+            requested_fields=(PlannedField("approved_amount", "approved amount"),),
         )
 
     plan = await build_semantic_query_plan(
@@ -546,12 +504,13 @@ async def test_explicit_memo_and_topic_scope_ocr_total_without_row_subject() -> 
         authorized_documents=(READY_DOCUMENT,),
         semantic_plan_fn=planner,
     )
+    assert plan.answer_spec.scope == {"subject": subject}
     slot = plan.evidence_slot_plan.required_slots[0]
-    assert slot.subject is None
-    assert {(item.kind, item.value) for item in slot.source_constraints} >= {
-        ("scope.document_type", "บันทึกข้อความ"),
-        ("scope.topic", "Cloud Server"),
-    }
+    assert slot.subject == subject
+    assert not any(
+        item.kind in {"scope.document_type", "scope.topic"}
+        for item in slot.source_constraints
+    )
 
 
 @pytest.mark.asyncio

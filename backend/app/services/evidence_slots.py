@@ -34,6 +34,7 @@ from app.utils.text_normalization import (
     normalize_identifier_spacing,
     normalize_known_ocr_artifacts,
     normalize_display_surface,
+    semantic_terms,
 )
 
 
@@ -2281,6 +2282,32 @@ def operand_identity_proven(requested: str, source: str) -> bool:
     source_key = _compact(source)
     if not requested_key or not source_key:
         return False
+    requested_identifiers = extract_normalized_identifiers(requested)
+    if requested_identifiers and not requested_identifiers.issubset(
+        extract_normalized_identifiers(source)
+    ):
+        return False
+    requested_terms = tuple(
+        term
+        for term in semantic_terms(_normalized(requested))
+        if term not in _OPERAND_IDENTITY_STOPWORDS
+    )
+    source_terms = tuple(
+        term
+        for term in semantic_terms(_normalized(source))
+        if term not in _OPERAND_IDENTITY_STOPWORDS
+    )
+    negation_terms = {"not", "no", "never", "without", "ไม่", "มิ", "ห้าม"}
+    requested_negation = {
+        term for term in requested_terms
+        if term in negation_terms or term.startswith("ไม่")
+    }
+    source_negation = {
+        term for term in source_terms
+        if term in negation_terms or term.startswith("ไม่")
+    }
+    if requested_negation and not source_negation:
+        return False
     if requested_key in source_key:
         return True
     requested_thai = "".join(re.findall(r"[\u0e00-\u0e7f]", requested_key))
@@ -2295,34 +2322,20 @@ def operand_identity_proven(requested: str, source: str) -> bool:
             if shared / len(ngrams) >= 0.5:
                 return True
     requested_latin = {
-        token.casefold()
-        for token in re.findall(r"[A-Za-z][A-Za-z0-9_-]{3,}", requested)
+        token for token in requested_terms
+        if re.fullmatch(r"[a-z][a-z0-9_-]{3,}", token)
     }
     source_latin = {
-        token.casefold()
-        for token in re.findall(r"[A-Za-z][A-Za-z0-9_-]{3,}", source)
+        token for token in source_terms
+        if re.fullmatch(r"[a-z][a-z0-9_-]{3,}", token)
     }
     if (
         re.search(r"[\u0e00-\u0e7f]", requested)
         and requested_latin & source_latin
     ):
         return True
-    requested_tokens = {
-        token.casefold()
-        for token in re.findall(
-            r"[A-Za-z][A-Za-z0-9_-]{2,}|[\u0e00-\u0e7f]{2,}",
-            _normalized(requested),
-        )
-        if token.casefold() not in _OPERAND_IDENTITY_STOPWORDS
-    }
-    source_tokens = {
-        token.casefold()
-        for token in re.findall(
-            r"[A-Za-z][A-Za-z0-9_-]{2,}|[\u0e00-\u0e7f]{2,}",
-            _normalized(source),
-        )
-        if token.casefold() not in _OPERAND_IDENTITY_STOPWORDS
-    }
+    requested_tokens = set(requested_terms)
+    source_tokens = set(source_terms)
     return bool(
         requested_tokens
         and len(requested_tokens & source_tokens) / len(requested_tokens) >= 0.75
@@ -5027,11 +5040,13 @@ def build_evidence_slot_plan(
         # ``slots`` is already complete here.
 
     overflowed = len(slots) > MAX_EVIDENCE_SLOTS
-    completeness_policy = (
-        "explicit_partial_allowed"
-        if answer_spec.allow_partial
-        and answer_spec.answer_shape in {AnswerShape.RECORD, AnswerShape.RECORDS}
-        else "all_required"
+    completeness_policy = _slot_plan_completeness_policy(
+        answer_spec=answer_spec,
+        classification=classification,
+        slots=slots,
+        locators=locators,
+        constraints=constraints,
+        expected_result_count=expected_count,
     )
     return EvidenceSlotPlan(
         slots=tuple(slots),
@@ -5056,6 +5071,46 @@ def merge_slot_ids(*groups: Iterable[str]) -> tuple[str, ...]:
             if value
         )
     )
+
+
+def _slot_plan_completeness_policy(
+    *,
+    answer_spec: AnswerSpecification,
+    classification: QueryClassification,
+    slots: Sequence[EvidenceSlot],
+    locators: Sequence[LocatorConstraint],
+    constraints: Sequence[SourceConstraint],
+    expected_result_count: int | None,
+) -> str:
+    """Honor explicit partial delivery except for indivisible obligations."""
+
+    if not answer_spec.allow_partial:
+        return "all_required"
+    strict_count = bool(
+        expected_result_count is not None
+        or answer_spec.operation.casefold() in {"count", "calculate"}
+        or answer_spec.cardinality.casefold() == "all"
+        or any(
+            str(slot.expected_cardinality).casefold().startswith("exact:")
+            or str(slot.property).casefold() in _COUNT_PROPERTIES
+            for slot in slots
+        )
+    )
+    strict_comparison = bool(
+        classification.intent is QueryIntent.COMPARISON
+        or answer_spec.answer_shape is AnswerShape.COMPARISON
+        or answer_spec.operation.casefold() == "compare"
+    )
+    exhaustive_collection = any(
+        constraint.kind in {
+            "scope.collection",
+            "scope.application_request",
+        }
+        for constraint in constraints
+    )
+    if strict_count or strict_comparison or exhaustive_collection or locators:
+        return "all_required"
+    return "explicit_partial_allowed"
 
 
 def build_semantic_evidence_slot_plan(
@@ -5118,6 +5173,7 @@ def build_semantic_evidence_slot_plan(
         return EvidenceSlotPlan(
             slots=tuple(slots),
             operation=answer_spec.operation,
+            completeness_policy="all_required",
             decomposition_reason="semantic_comparison",
             constraints=tuple(constraints),
             overflowed=len(slots) > MAX_EVIDENCE_SLOTS,
@@ -5170,9 +5226,18 @@ def build_semantic_evidence_slot_plan(
         )
         for index, field in enumerate(fields[:MAX_EVIDENCE_SLOTS])
     )
+    completeness_policy = _slot_plan_completeness_policy(
+        answer_spec=answer_spec,
+        classification=classification,
+        slots=slots,
+        locators=locator_constraints,
+        constraints=constraints,
+        expected_result_count=None,
+    )
     return EvidenceSlotPlan(
         slots=slots,
         operation=answer_spec.operation,
+        completeness_policy=completeness_policy,
         decomposition_reason="semantic_specification",
         constraints=tuple(constraints),
         overflowed=len(fields) > MAX_EVIDENCE_SLOTS,

@@ -80,8 +80,7 @@ def test_supplied_binding_and_draft_cannot_bypass_topic(serialized):
 @pytest.mark.parametrize("query,source", [
     ("สำนักงานเปิดกี่โมง", "สำนักงานเปิดเวลา 09:00 น."),
     ("What is the operating pressure?", "Operating pressure: 12 bar."),
-    pytest.param("What is the storage capacity?", "Storage capacity: 24 crates.",
-        marks=pytest.mark.xfail(strict=True, reason="Also fails with baseline 727ed67 ownership functions; unresolved capacity value binding")),
+    ("What is the storage capacity?", "Storage capacity: 24 crates."),
 ])
 def test_relevant_source_remains_answerable(query, source):
     result = evaluate(dict(id="positive-development", family="relevance", query=query,

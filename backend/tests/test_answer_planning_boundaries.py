@@ -62,8 +62,11 @@ def test_summary_facets_bind_separate_source_units_and_fail_on_a_missing_peer():
         assert text[binding.start_offset:binding.end_offset] == binding.raw_surface
     missing_text = "Section 1 Benefits\nEmployees may take paid leave."
     missing = annotate_result_with_slot_plan(RerankedResult(parent_chunks=[replace(parent, text=missing_text)], surviving_texts=[missing_text]), plan.evidence_slot_plan)
-    assert missing.decision == "required_slot_unavailable"
-    assert not missing.parent_chunks and not missing.surviving_texts
+    assert missing.decision == "partial_coverage"
+    assert missing.surviving_texts == [missing_text]
+    assert missing.slot_acquisition_trace.all_required_acquired is False
+    assert len(missing.slot_acquisition_trace.unavailable_slot_ids) == 1
+    assert {b.slot_id for p in missing.parent_chunks for b in p.slot_evidence_bindings} != set(plan.evidence_slot_plan.required_slot_ids)
 
 
 def test_summary_facet_overflow_is_visible_and_fails_closed():

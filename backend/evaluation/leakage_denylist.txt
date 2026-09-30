@@ -1,0 +1,4 @@
+# Evaluation Leakage Denylist
+# Benchmark literal phrases that must NEVER appear as string constants in production code (backend/app/)
+Program Investment Summary
+TOR-AI-OMNI

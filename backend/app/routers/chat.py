@@ -45,7 +45,11 @@ from app.services.grounded_answer import (
     finalize_generated_answer,
     grounded_trace_metadata,
     planned_generation_kwargs,
+    prepare_answer_context,
+    generate_response_stream_for_path,
+    finalize_response_stream_for_path,
 )
+from app.services.answer_rollout import answer_path_kwargs
 from app.services.llm_generator import (
     FALLBACK_MESSAGE,
     generate_response,
@@ -393,6 +397,7 @@ async def ask_question(
                             claim_answer=turn.claim_answer,
                             repair_trace=turn.repair_trace,
                             canonical_draft=turn.canonical_draft,
+                            generation_trace=turn.generation_trace,
                         ),
                     },
                 }
@@ -492,7 +497,9 @@ async def _ask_question_stream_legacy(
             transform_fn=transform_query,
             embedding_service_factory=get_embedding_service,
             retrieve_fn=retrieve_and_rerank,
+            **answer_path_kwargs(organization_id, bot_id),
         )
+        planned = prepare_answer_context(planned, system_prompt=bot_system_prompt)
         rag_result = planned.rag_result
         parent_results = rag_result.parent_chunks
 
@@ -561,7 +568,7 @@ async def _ask_question_stream_legacy(
         except Exception as msg_exc:
             logger.warning("Failed to save user message (session=%s): %s", session_id, msg_exc)
 
-    generation_trace: dict = {}
+    generation_trace: dict = {"answer_path_requested": answer_path_kwargs(organization_id, bot_id).get("answer_path", "legacy")}
 
     async def event_stream():
         # Buffer generation until grounding validation completes. Emitting
@@ -574,12 +581,11 @@ async def _ask_question_stream_legacy(
             else:
                 try:
                     async for token in iter_with_heartbeat(
-                        generate_response_stream(
-                            **planned_generation_kwargs(
-                                planned,
-                                system_prompt=bot_system_prompt,
-                                generation_trace=generation_trace,
-                            )
+                        generate_response_stream_for_path(
+                            planned,
+                            system_prompt=bot_system_prompt,
+                            generation_trace=generation_trace,
+                            legacy_stream_fn=generate_response_stream,
                         )
                     ):
                         if token is not None:
@@ -592,14 +598,14 @@ async def _ask_question_stream_legacy(
                     full_answer = [FALLBACK_MESSAGE]
         finally:
             # Persist only the finalized answer; no raw streamed token is emitted.
-            finalized = finalize_generated_answer(
-                "".join(full_answer).strip() or FALLBACK_MESSAGE,
-                planned,
-                canonical_draft=generation_trace.get("canonical_answer_draft"),
-                canonical_proof_attempt=generation_trace.get(
-                    "canonical_proof_attempt"
-                ),
-            )
+            async for result in iter_with_heartbeat(finalize_response_stream_for_path(
+                "".join(full_answer).strip() or FALLBACK_MESSAGE, planned,
+                generation_trace=generation_trace,
+            )):
+                if result is None:
+                    yield ": keepalive\n\n"
+                else:
+                    finalized = result
             answer_text = finalized.answer
             answer_strategy = finalized.strategy
             answer_rejection_reason = finalized.rejection_reason
@@ -652,6 +658,7 @@ async def _ask_question_stream_legacy(
                                 claim_answer=finalized.claim_answer,
                                 repair_trace=finalized.repair_trace,
                                 canonical_draft=finalized.canonical_draft,
+                                generation_trace=generation_trace,
                             ),
                         },
                     }
@@ -795,7 +802,7 @@ async def ask_question_stream(
                 exc,
             )
 
-    generation_trace: dict = {}
+    generation_trace: dict = {"answer_path_requested": answer_path_kwargs(organization_id, bot_id).get("answer_path", "legacy")}
 
     async def event_stream():
         status_queue: asyncio.Queue[tuple[str, dict]] = asyncio.Queue()
@@ -819,6 +826,7 @@ async def ask_question_stream(
                 embedding_service_factory=get_embedding_service,
                 retrieve_fn=retrieve_and_rerank,
                 status_callback=report_status,
+                **answer_path_kwargs(organization_id, bot_id),
             ),
             name=f"rag-plan-{trace_id}",
         )
@@ -856,6 +864,7 @@ async def ask_question_stream(
                     }
                 )
             planned = await planning_task
+            planned = prepare_answer_context(planned, system_prompt=bot_system_prompt)
         except asyncio.CancelledError:
             planning_task.cancel()
             raise
@@ -942,12 +951,11 @@ async def ask_question_stream(
         else:
             try:
                 async for token in iter_with_heartbeat(
-                    generate_response_stream(
-                        **planned_generation_kwargs(
-                            planned,
-                            system_prompt=bot_system_prompt,
-                            generation_trace=generation_trace,
-                        )
+                    generate_response_stream_for_path(
+                        planned,
+                        system_prompt=bot_system_prompt,
+                        generation_trace=generation_trace,
+                        legacy_stream_fn=generate_response_stream,
                     )
                 ):
                     if token is not None:
@@ -967,14 +975,14 @@ async def ask_question_stream(
             }
         )
         finalization_started_at = perf_counter()
-        finalized = finalize_generated_answer(
-            "".join(full_answer).strip() or FALLBACK_MESSAGE,
-            planned,
-            canonical_draft=generation_trace.get("canonical_answer_draft"),
-            canonical_proof_attempt=generation_trace.get(
-                "canonical_proof_attempt"
-            ),
-        )
+        async for result in iter_with_heartbeat(finalize_response_stream_for_path(
+            "".join(full_answer).strip() or FALLBACK_MESSAGE, planned,
+            generation_trace=generation_trace,
+        )):
+            if result is None:
+                yield ": keepalive\n\n"
+            else:
+                finalized = result
         finalization_seconds = perf_counter() - finalization_started_at
         answer_text = finalized.answer
         final_sources = [
@@ -1039,6 +1047,7 @@ async def ask_question_stream(
                                 claim_answer=finalized.claim_answer,
                                 repair_trace=finalized.repair_trace,
                                 canonical_draft=finalized.canonical_draft,
+                                generation_trace=generation_trace,
                             ),
                             "query_transform": {
                                 "used_llm": getattr(transformed, "used_llm", False),

@@ -40,7 +40,11 @@ from app.services.ai_models import get_embedding_service
 from app.services.grounded_answer import (
     finalize_generated_answer,
     grounded_trace_metadata,
+    prepare_answer_context,
+    generate_response_stream_for_path,
+    finalize_response_stream_for_path,
 )
+from app.services.answer_rollout import answer_path_kwargs
 from app.services.llm_generator import (
     FALLBACK_MESSAGE,
     generate_response_stream,
@@ -368,7 +372,9 @@ async def widget_chat(
             transform_fn=transform_query,
             embedding_service_factory=get_embedding_service,
             retrieve_fn=retrieve_and_rerank,
+            **answer_path_kwargs(organization_id, bot_id),
         )
+        planned = prepare_answer_context(planned)
         rag_result = planned.rag_result
         surviving_texts = rag_result.surviving_texts
 
@@ -381,7 +387,7 @@ async def widget_chat(
 
     # ── Stream LLM response ──────────────────────────────────────
 
-    generation_trace: dict = {}
+    generation_trace: dict = {"answer_path_requested": answer_path_kwargs(organization_id, bot_id).get("answer_path", "legacy")}
 
     async def event_stream():
         # Buffer tokens until grounding validation completes. This prevents
@@ -393,22 +399,10 @@ async def widget_chat(
         else:
             try:
                 async for token in iter_with_heartbeat(
-                    generate_response_stream(
-                        user_query=planned.plan.standalone_query,
-                        retrieved_contexts=surviving_texts,
-                        retrieved_sources=planned.rag_result.parent_chunks,
-                        query_intent=planned.plan.effective_intent,
-                        answer_contract=planned.plan.answer_contract,
-                        answer_spec=getattr(planned.plan, "answer_spec", None),
-                        evidence_slot_plan=getattr(
-                            planned.plan,
-                            "evidence_slot_plan",
-                            None,
-                        ),
-                        context_max_chars=(
-                            planned.rag_result.context_budget_chars or None
-                        ),
-                        structured_acquisition_trace=generation_trace,
+                    generate_response_stream_for_path(
+                        planned,
+                        generation_trace=generation_trace,
+                        legacy_stream_fn=generate_response_stream,
                     )
                 ):
                     if token is not None:
@@ -419,14 +413,14 @@ async def widget_chat(
                 full_answer = [FALLBACK_MESSAGE]
 
         # Save assistant message
-        finalized = finalize_generated_answer(
-            "".join(full_answer).strip() or FALLBACK_MESSAGE,
-            planned,
-            canonical_draft=generation_trace.get("canonical_answer_draft"),
-            canonical_proof_attempt=generation_trace.get(
-                "canonical_proof_attempt"
-            ),
-        )
+        async for result in iter_with_heartbeat(finalize_response_stream_for_path(
+            "".join(full_answer).strip() or FALLBACK_MESSAGE, planned,
+            generation_trace=generation_trace,
+        )):
+            if result is None:
+                yield ": keepalive\n\n"
+            else:
+                finalized = result
         answer_text = finalized.answer
         answer_strategy = finalized.strategy
         answer_rejection_reason = finalized.rejection_reason
@@ -479,6 +473,7 @@ async def widget_chat(
                             claim_answer=finalized.claim_answer,
                             repair_trace=finalized.repair_trace,
                             canonical_draft=finalized.canonical_draft,
+                            generation_trace=generation_trace,
                         ),
                     },
                 })

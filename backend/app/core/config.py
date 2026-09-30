@@ -198,6 +198,19 @@ class Settings(BaseSettings):
         ),
     )
 
+    rag_answer_path: Literal["legacy", "lean"] = Field(
+        default="legacy",
+        description="Answer implementation; environment changes require a process restart.",
+    )
+    rag_answer_lean_percent: int = Field(
+        default=0,
+        ge=0,
+        le=100,
+        description="Stable organization/bot percentage admitted to the lean answer path.",
+    )
+    rag_lean_max_claims: int = Field(default=12, ge=1, le=20)
+    rag_lean_output_tokens: int = Field(default=1536, ge=256, le=4096)
+
     # ── Chunking (Parent-Child) ──────────────────────────────────
     parent_chunk_size: int = 1500
     parent_chunk_overlap: int = 200

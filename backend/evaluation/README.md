@@ -88,6 +88,55 @@ software-defect/source-limited classification where known, per-layer latency,
 dependency versions, evaluator model metadata, git commit, and worktree state.
 There is no aggregate magic score.
 
+## Lean answer qualification
+
+The experimental answer path uses authorized hybrid retrieval and reranking,
+verbatim evidence quotes, claim-linked number/identifier checks, and one batched
+semantic support review. Web, SSE, widget, and LINE share this implementation.
+Only verified prose and server-assigned citations reach the client; SSE sends
+heartbeats during both generation and review. Counts require distinct source
+items and complete scope. Comparisons, exact counts, exhaustive lists, and
+structural locators cannot use incomplete coverage as a partial answer.
+
+Keep `RAG_ANSWER_PATH=legacy` and `RAG_ANSWER_LEAN_PERCENT=0` until qualification.
+For a qualified rollout, set the path to `lean` and increase its stable
+organization/bot cohort from 10 to 50 to 100 percent. This flag is independent
+of retrieval rollout. Roll back with `RAG_ANSWER_PATH=legacy`; restart the backend
+and workers after any flag change because settings are cached. Public requests
+cannot override the path; the evaluation runner can.
+
+From `backend/`, compare both paths on the same independently curated dataset,
+corpus snapshot, model versions, and configuration:
+
+```powershell
+venv\Scripts\python.exe evaluation\run_archetype_benchmark.py --split dev --answer-path legacy --skip-judge
+venv\Scripts\python.exe evaluation\run_archetype_benchmark.py --split dev --answer-path lean --skip-judge
+```
+
+These are operational runs; `--skip-judge` leaves quality accuracy null.
+Judging without that flag sends case questions, reference answers, generated
+answers, and retrieved context to the configured Gemini evaluator. Use it only
+with authorization for that data transfer. Do not infer correctness from local
+answer acceptance or numeric text membership.
+
+For blind qualification, an independent curator should run both paths with
+`--split holdout --dataset <private-dataset> --output-raw <private-path-outside-repo>`.
+Raw output must be explicit and outside the repository. Public holdout reports
+contain aggregates and fingerprints only. Do not inspect holdout case text to
+adjust production code. Every run gets a unique ID and refuses to overwrite an
+existing output; judge-only resume requires matching generation provenance.
+
+Promotion requires at least 10 percentage points of independent answerable
+accuracy improvement, no increase in answered negative cases, zero observed
+wrong facts, and p95 latency no more than 20 percent above legacy. Synthetic
+tests and development runs do not establish those gates. Missing independent
+judgments or runtime/corpus provenance leave qualification pending.
+
+Run `venv\Scripts\python.exe scripts\check_eval_leakage.py` before qualification.
+The scanner checks explicit evaluation literals/factual anchors and forbids
+production imports of test/evaluation modules; it is not a proof against every
+possible form of overfitting. Dataset and Python parse errors fail the scan.
+
 ## Known limitations
 
 - Optional frameworks are not installed in the current backend environment;

@@ -208,6 +208,7 @@ class PlannedRetrieval:
     locator_plan: LocatorPlan = field(default_factory=LocatorPlan)
     structural_navigation: StructuralNavigationResult | None = None
     rollout_trace: RetrievalRolloutTrace | None = None
+    answer_path: str = "legacy"
 
 
 @dataclass(frozen=True)
@@ -1360,195 +1361,6 @@ def _semantic_answer_spec(decision: SemanticDecision) -> AnswerSpecification:
     )
 
 
-def _source_compatible_semantic_subject(
-    decision: SemanticDecision,
-    user_query: str,
-) -> SemanticDecision:
-    """Keep planner entity identity separate from translated/descriptive prose.
-
-    The planner may add an English generic noun to a Thai named entity, or
-    append a relative condition to a Thai subject. Neither is an exact source
-    identity. Only recover a shorter span already present in the user query;
-    all source ownership and value checks still run during slot acquisition.
-    """
-
-    subject = str(decision.subject or "").strip()
-    if not subject or not _thai(user_query):
-        return decision
-    normalized = subject
-    context_topic = None
-    if not _thai(subject):
-        latin_spans = re.findall(
-            r"[A-Za-z][A-Za-z0-9]*(?:[\s&/+\-]+[A-Za-z][A-Za-z0-9]*)+",
-            user_query,
-        )
-        matching = [
-            span.strip()
-            for span in latin_spans
-            if span.strip().casefold() in subject.casefold()
-            and ("&" in span or len(re.findall(r"[A-Za-z0-9]+", span)) >= 3)
-        ]
-        if matching:
-            normalized = max(matching, key=len)
-    else:
-        relative = re.match(
-            r"^(?P<entity>[ก-๙]{8,60}?)(?:ที่|ซึ่ง)"
-            r"(?P<condition>เปิด|มี|ใช้|อยู่|เกิด)",
-            subject,
-        )
-        if relative and relative.group("entity") in user_query:
-            normalized = relative.group("entity")
-        elif (contextual_system := re.match(
-            r"^ระบบ\s+(?P<name>[A-Za-z][A-Za-z0-9_-]{1,})\s+ในบริบท",
-            subject, re.IGNORECASE,
-        )) and contextual_system.group("name") in user_query:
-            # "system X in the government context" describes the use case;
-            # X is the stable source identity. The context remains in the
-            # requested property, whose bounded evidence must prove it.
-            normalized = contextual_system.group("name")
-            context = re.search(r"ในบริบทของ(?P<topic>[ก-๙]{3,30})", subject)
-            if context:
-                context_topic = context.group("topic")
-        elif re.match(r"^ระบบ\s+", subject) and re.search(r"\sตาม\s+", subject):
-            # A named system followed by a document qualifier is not one
-            # literal entity name. Keep the longest user-stated system name;
-            # the requested fields and document retrieval still have to
-            # prove each value from their own source units.
-            names = [
-                span.strip()
-                for span in re.findall(
-                    r"[A-Za-z][A-Za-z0-9]*(?:[\s&/+-]+[A-Za-z][A-Za-z0-9]*)+",
-                    subject,
-                )
-                if span.strip() in user_query
-                and len(re.findall(r"[A-Za-z0-9]+", span)) >= 2
-            ]
-            if names:
-                normalized = max(names, key=len)
-    if normalized == subject:
-        return decision
-    scope = dict(decision.scope)
-    if scope.get("subject") == subject:
-        scope["subject"] = normalized
-    if context_topic:
-        scope["topic"] = context_topic
-    return replace(decision, subject=normalized, scope=scope)
-
-
-def _source_compatible_legal_reference(
-    decision: SemanticDecision,
-    user_query: str,
-) -> SemanticDecision:
-    """Separate a legal document reference from its local answer topic."""
-
-    subject = str(decision.subject or "").strip()
-    match = re.match(
-        r"^(?:ประกาศ)?ข้อบังคับ(?P<issuer>[ก-๙]{8,90}?)\s*"
-        r"พ\.\s*ศ\.\s*[0-9๐-๙]{4}(?:\s|$)",
-        subject,
-    )
-    if not match or subject not in user_query:
-        return decision
-    scope = dict(decision.scope)
-    if extract_query_locators(decision.standalone_query):
-        topics = [
-            re.sub(r"\s*ตามข้อ\s*[0-9๐-๙]+.*$", "", field.description).strip()
-            for field in decision.requested_fields
-        ]
-        topics = [topic for topic in topics if len(topic) >= 8 and topic in user_query]
-        if not topics:
-            return decision
-        if scope.get("subject") == subject:
-            scope.pop("subject")
-        scope["topic"] = max(topics, key=len)
-        return replace(decision, subject=None, scope=scope)
-    issuer = match.group("issuer").strip()
-    if scope.get("subject") == subject:
-        scope["subject"] = issuer
-    return replace(decision, subject=issuer, scope=scope)
-
-
-def _recommendation_reason_as_proposition(
-    decision: SemanticDecision,
-    user_query: str,
-) -> SemanticDecision:
-    """Keep a recommendation and its rationale as one source proposition.
-
-    A use-case description is a topic, not a record ID. Splitting "which
-    server and why" into synthetic record columns requires field labels that
-    a recommendation sentence need not contain.
-    """
-
-    fields = tuple(decision.requested_fields)
-    field_keys = {item.key.casefold() for item in fields}
-    if not (
-        decision.intent == "fact_qa"
-        and decision.answer_shape in {"record", "records"}
-        and decision.subject
-        and {"server_model", "reason"}.issubset(field_keys)
-        and re.search(r"แนะนำ|recommend", user_query, re.IGNORECASE)
-        and re.search(r"เหตุผล|why|reason", user_query, re.IGNORECASE)
-    ):
-        return decision
-    subject = decision.subject.strip()
-    topic = re.split(r"ที่เน้น|\b(?:focused on|emphasizing)\b", subject, maxsplit=1, flags=re.IGNORECASE)[0].strip()
-    topic = re.sub(r"^(?:เซิร์ฟเวอร์สำหรับ|server\s+for\s+)", "", topic, flags=re.IGNORECASE).strip()
-    requested_topic = re.search(r"สำหรับ(?P<topic>ระบบ\s+[^\n]{3,80}?)ที่เน้น", user_query)
-    if requested_topic:
-        topic = requested_topic.group("topic").strip()
-    if not topic or topic not in user_query:
-        return decision
-    scope = dict(decision.scope)
-    for key in ("subject", "entity"):
-        if scope.get(key) == subject:
-            scope.pop(key)
-    scope["topic"] = topic
-    return replace(
-        decision,
-        subject=None,
-        scope=scope,
-        answer_shape="scalar",
-        cardinality="one",
-        requested_fields=(PlannedField(key="answer", description=user_query),),
-    )
-
-
-def _explicit_document_context_scope(
-    decision: SemanticDecision,
-    user_query: str,
-) -> SemanticDecision:
-    """Treat a named memo and its topic as source scope, not row identity.
-
-    OCR table totals often omit the document's prose subject from the total
-    line. The user can still identify the source with an explicit document
-    type and a distinctive topic. Both must be proven against the bounded
-    source context before a scalar value can bind.
-    """
-
-    if (
-        decision.intent != "fact_qa"
-        or decision.answer_shape != "scalar"
-        or not re.search(r"บันทึกข้อความ", user_query)
-    ):
-        return decision
-    spans = re.findall(
-        r"[A-Za-z][A-Za-z0-9]*(?:[\s&/+\-]+[A-Za-z][A-Za-z0-9]*)+",
-        user_query,
-    )
-    topics = [
-        span.strip()
-        for span in spans
-        if len(re.findall(r"[A-Za-z0-9]+", span)) >= 2
-    ]
-    if not topics:
-        return decision
-    scope = dict(decision.scope)
-    scope.pop("subject", None)
-    scope["document_type"] = "บันทึกข้อความ"
-    scope["topic"] = max(topics, key=len)
-    return replace(decision, subject=None, scope=scope)
-
-
 def _thai(text: str) -> bool:
     return bool(re.search(r"[\u0e00-\u0e7f]", text or ""))
 
@@ -1706,10 +1518,6 @@ async def build_semantic_query_plan(
         previous_query=previous_query,
         authorized_documents=documents,
     )
-    decision = _source_compatible_semantic_subject(decision, user_query)
-    decision = _source_compatible_legal_reference(decision, user_query)
-    decision = _recommendation_reason_as_proposition(decision, user_query)
-    decision = _explicit_document_context_scope(decision, user_query)
     if decision.intent == "document_overview" and decision.document_ids:
         selected_names = {
             name.casefold()
@@ -2156,8 +1964,13 @@ async def plan_and_retrieve(
     rollout_mode: RetrievalRolloutMode | str | None = None,
     rollout_percent: int | None = None,
     status_callback: StatusFn | None = None,
+    answer_path: str = "legacy",
 ) -> PlannedRetrieval:
     """Plan and retrieve through one policy path shared by every channel."""
+
+    answer_path = str(answer_path).casefold().strip()
+    if answer_path not in {"legacy", "lean"}:
+        raise ValueError("answer_path must be 'legacy' or 'lean'")
 
     started_at = perf_counter()
     history_seconds = 0.0
@@ -2311,6 +2124,25 @@ async def plan_and_retrieve(
             timings=current_timings(),
             locator_plan=plan.locator_plan,
             rollout_trace=rollout_trace,
+        )
+
+    if answer_path == "lean":
+        from app.services.lean_retrieval import plan_lean_retrieval
+
+        return await plan_lean_retrieval(
+            plan=plan,
+            organization_id=organization_id,
+            bot_id=bot_id,
+            supabase=supabase,
+            retrieval_top_k=retrieval_top_k,
+            rerank_top_k=rerank_top_k,
+            transform_fn=transform_impl,
+            embedding_factory=embedding_factory,
+            retrieve_fn=retrieve_impl,
+            locator_resolver_fn=locator_resolver_fn or resolve_locator_plan,
+            navigation_fn=navigation_impl,
+            context_budget_chars=configured_budget,
+            status_callback=status_callback,
         )
 
     locator_plan = plan.locator_plan
