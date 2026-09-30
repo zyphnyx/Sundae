@@ -763,6 +763,21 @@ _BINDER_RECORD_TYPE_ALIASES = {
 }
 
 
+# Grammatical connectors only. Never add negation, modality, condition,
+# comparison, quantity, or unit words here (ไม่, ห้าม, ต้อง, ก่อน, หลัง, เกิน,
+# ภายใน, อย่างน้อย, เท่านั้น, ทุก, วัน, ...): they change meaning. This is a
+# linguistic list and must never contain evaluation or document phrases.
+_BINDER_THAI_FUNCTION_WORDS = frozenset(
+    {
+            "ของ", "และ", "ที่", "ใน", "การ", "ความ", "ซึ่ง", "กับ", "แก่",
+            "จาก", "นี้", "นั้น", "คือ", "ๆ",
+    }
+)
+_BINDER_LATIN_FUNCTION_WORDS = frozenset(
+    {"the", "and", "for", "with", "from", "that", "this", "into", "onto", "per"}
+)
+
+
 def _binder_entity_tokens(text: str) -> set[str]:
     normalized = normalize_known_ocr_artifacts(" ".join(str(text or "").split()))
     tokens = {
@@ -774,7 +789,30 @@ def _binder_entity_tokens(text: str) -> set[str]:
         token
         for token in tokens
         if token not in _BINDER_ENTITY_STOPWORDS
+        and token not in _BINDER_THAI_FUNCTION_WORDS
+        and token not in _BINDER_LATIN_FUNCTION_WORDS
     }
+
+
+def _binder_entity_overlap(subject: str, text: str) -> bool:
+    """Require content ownership; shared years or generic nouns cannot prove it."""
+    generic = {"system", "systems", "unit", "units", "entity", "entities",
+               "ระบบ", "หน่วยงาน", "ปี"}
+    subject_tokens = {token for token in _binder_entity_tokens(subject)
+                      if token not in generic and not re.fullmatch(r"\d+(?:\.\d+)?", token)}
+    if not subject_tokens:
+        return False
+    source_tokens = _binder_entity_tokens(text)
+    negations = {"ไม่", "มิ", "ห้าม", "not", "never", "no"}
+    if subject_tokens & negations and not source_tokens & negations:
+        return False
+    shared = subject_tokens & source_tokens
+    latin_identity = {token for token in subject_tokens if re.search(r"[a-z]", token) and len(token) >= 3}
+    # A bilingual subject can carry a stable acronym/identifier. Every Latin
+    # identity term must match: a shared brand cannot erase a distinct owner.
+    if latin_identity and latin_identity <= shared:
+        return True
+    return len(shared) / len(subject_tokens) >= 0.6
 
 
 def _binder_scope_terms(text: str) -> tuple[str, ...]:
@@ -1202,6 +1240,8 @@ def _binder_request_anchor_relevance(slot: Any, source: str, *, heading: bool = 
             term
             for term in semantic_terms(request)
             if term not in _PARENT_BINDER_STOPWORDS
+            and term not in _BINDER_THAI_FUNCTION_WORDS
+            and term not in _BINDER_LATIN_FUNCTION_WORDS
             and term not in heading_request_words
             and (len(_binder_compact(term)) >= 2 or term.isdigit())
         )
@@ -1935,9 +1975,7 @@ def _binder_span_has_explicit_proof(
         # not ownership authority, but a token-level bridge is safe only when
         # the shared token is present in the validated source unit itself,
         # not merely somewhere in the surrounding parent window.
-        subject_tokens = _binder_entity_tokens(subject)
-        source_tokens = _binder_entity_tokens(text)
-        if not subject_tokens or not (subject_tokens & source_tokens):
+        if not _binder_entity_overlap(subject, text):
             # In a coordinated natural-language question a phrase such as
             # ``daily travel`` can qualify the requested property without
             # being repeated in the source value line.  It is not an entity
@@ -2614,7 +2652,7 @@ def _inline_multicolumn_slot_bindings(
     for label_position, (index, raw, start, end, body, value) in enumerate(labels):
         if not (
             _binder_compact(subject) in _binder_compact(body)
-            or _binder_entity_tokens(subject) & _binder_entity_tokens(body)
+            or _binder_entity_overlap(subject, body)
         ):
             continue
         value_surface = value
@@ -2713,7 +2751,7 @@ def _multicolumn_slot_bindings(
             label_key = _binder_compact(label)
             if subject and not (
                 _binder_compact(subject) in label_key
-                or _binder_entity_tokens(subject) & _binder_entity_tokens(label)
+                or _binder_entity_overlap(subject, label)
             ):
                 continue
             scope_text = f"{label}\n{value}"
@@ -2925,7 +2963,7 @@ def _column_relation_slot_bindings(
             continue
         body = match.group("body").strip()
         if _binder_compact(subject) in _binder_compact(body) or (
-            _binder_entity_tokens(subject) & _binder_entity_tokens(body)
+            _binder_entity_overlap(subject, body)
         ):
             relation_lines.append((index, raw, start, end, match.group("column").upper()))
     if not relation_lines:
@@ -3174,7 +3212,7 @@ def _vertical_layout_slot_bindings(
             subject
             and (
                 _binder_compact(subject) in raw_key
-                or _binder_entity_tokens(subject) & _binder_entity_tokens(raw)
+                or _binder_entity_overlap(subject, raw)
             )
         )
         if subject and not subject_in_raw:
@@ -3211,11 +3249,9 @@ def _vertical_layout_slot_bindings(
         ).strip()
         if subject and not extract_normalized_identifiers(subject):
             subject_key = _binder_compact(subject)
-            subject_tokens = _binder_entity_tokens(subject)
             raw_key = _binder_compact(raw_surface)
-            raw_tokens = _binder_entity_tokens(raw_surface)
             direct_subject = bool(
-                subject_key in raw_key or (subject_tokens & raw_tokens)
+                subject_key in raw_key or _binder_entity_overlap(subject, raw_surface)
             )
             collection_subject = _binder_source_identity_proven(
                 subject,
@@ -3337,7 +3373,7 @@ def _vertical_layout_slot_bindings(
         ).strip()
         if subject and not (
             _binder_compact(subject) in raw_key
-            or _binder_entity_tokens(subject) & _binder_entity_tokens(raw)
+            or _binder_entity_overlap(subject, raw)
         ):
             continue
         if (
@@ -4544,8 +4580,7 @@ def _slot_binding_for_parent(
             # support an escalation-channel slot).
             if requested_subject and not (
                 _binder_compact(requested_subject) in column_body_key
-                or _binder_entity_tokens(requested_subject)
-                & _binder_entity_tokens(column_match.group("body"))
+                or _binder_entity_overlap(requested_subject, column_match.group("body"))
             ):
                 continue
             if _binder_property_anchors(slot) and not any(
@@ -4572,8 +4607,7 @@ def _slot_binding_for_parent(
             )
             and not (
                 _binder_compact(requested_subject) in child_raw_key
-                or _binder_entity_tokens(requested_subject)
-                & _binder_entity_tokens(raw)
+                or _binder_entity_overlap(requested_subject, raw)
             )
         ):
             # Aggregate source units name their owner on the same line; a
@@ -4743,7 +4777,7 @@ def _slot_binding_for_parent(
         )
         if aggregate_line and subject and not (
             _binder_compact(subject) in raw_key
-            or _binder_entity_tokens(subject) & _binder_entity_tokens(raw)
+            or _binder_entity_overlap(subject, raw)
         ):
             # Aggregate labels are self-identifying source units.  Do not
             # carry an earlier record identity into a different entity's
@@ -4754,7 +4788,7 @@ def _slot_binding_for_parent(
             and raw_has_property_anchor
             and not (
                 _binder_compact(subject) in raw_key
-                or _binder_entity_tokens(subject) & _binder_entity_tokens(raw)
+                or _binder_entity_overlap(subject, raw)
             )
             and not identity_scope
         ):
@@ -4791,7 +4825,7 @@ def _slot_binding_for_parent(
                 subject
                 and (
                     _binder_compact(subject) in raw_key
-                    or _binder_entity_tokens(subject) & _binder_entity_tokens(raw)
+                    or _binder_entity_overlap(subject, raw)
                 )
             )
             collection_identity = bool(
