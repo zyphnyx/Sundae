@@ -8,6 +8,7 @@ checks those relationships against the surrounding retrieved source text.
 from __future__ import annotations
 
 import json
+import math
 import re
 import unicodedata
 from dataclasses import dataclass, replace
@@ -134,17 +135,44 @@ def _user_payload(planned: Any, parents: list | tuple) -> str:
         "question": planned.plan.standalone_query,
         "answer_specification": planned.plan.answer_spec.to_dict() if planned.plan.answer_spec else None,
         "coverage": planned.rag_result.coverage_mode,
+        "context_selection": planned.rag_result.context_budget_status,
+        "omitted_source_count": len(planned.rag_result.context_omitted_parent_ids),
         "sources": [{"source": index, "text": parent.text} for index, parent in enumerate(parents, 1)],
     }, ensure_ascii=False)
 
 
+def estimate_tokens(text: str) -> int:
+    """Provisional multilingual estimate; calibrate against the served model.
+
+    Numeric tables and Thai digits need more room than ordinary prose. Runtime
+    prompt/evaluation counts are recorded separately, never treated as proof
+    that this estimate bounds every tokenizer.
+    """
+    thai = digits = latin = punctuation = spaces = other_bytes = 0
+    for char in text:
+        if char.isspace():
+            spaces += 1
+        elif char in "๐๑๒๓๔๕๖๗๘๙":
+            digits += 2
+        elif "\u0e00" <= char <= "\u0e7f":
+            thai += 1
+        elif char.isascii() and char.isalpha():
+            latin += 1
+        elif char.isascii() and char.isdigit():
+            digits += 1
+        elif char.isascii():
+            punctuation += 1
+        else:
+            other_bytes += len(char.encode("utf-8"))
+    return math.ceil((thai / 3 + latin / 3.5 + digits + punctuation + spaces / 4 + other_bytes) * 1.1) + 8
+
+
+def _estimated_prompt_tokens(messages: list[dict]) -> int:
+    return sum(estimate_tokens(message["content"]) for message in messages) + 512
+
+
 def _prompt_fits(messages: list[dict], output_tokens: int) -> bool:
-    # For the configured byte-level Ollama models, UTF-8 bytes are a conservative
-    # token upper bound. Reserve framing/output explicitly instead of assuming
-    # a language-independent characters-per-token ratio.
-    settings = get_settings()
-    input_bound = sum(len(message["content"].encode("utf-8")) for message in messages) + 512
-    return input_bound + output_tokens <= settings.ollama_num_ctx
+    return _estimated_prompt_tokens(messages) + output_tokens <= get_settings().ollama_num_ctx
 
 
 def prepare_lean_context(planned: Any, system_prompt: str | None = None) -> Any:
@@ -157,7 +185,10 @@ def prepare_lean_context(planned: Any, system_prompt: str | None = None) -> Any:
         # Reserve room for the quote/claim review as well as generation.
         content = _user_payload(planned, candidate)
         messages = [{"role": "system", "content": prefix}, {"role": "user", "content": content}]
-        if _prompt_fits(messages, settings.rag_lean_output_tokens + 1024):
+        # Review also repeats the draft, which may contain numeric tables.
+        reserve = max(settings.rag_lean_output_tokens + 1024,
+                      math.ceil(settings.rag_lean_output_tokens * 1.7) + 256)
+        if _prompt_fits(messages, reserve):
             selected.append(parent)
     omitted = len(selected) != len(planned.rag_result.parent_chunks)
     rag = replace(
@@ -167,12 +198,14 @@ def prepare_lean_context(planned: Any, system_prompt: str | None = None) -> Any:
         evidence_count=len(selected),
         context_chars_used=sum(len(parent.text) for parent in selected),
         context_budget_status="lean_whole_units_selected" if omitted else "within_budget",
-        coverage_mode="bounded_summary" if omitted else planned.rag_result.coverage_mode,
+        context_omitted_parent_ids=tuple(parent.id for parent in planned.rag_result.parent_chunks
+                                         if parent not in selected),
     )
     return replace(planned, rag_result=rag)
 
 
-async def _chat(messages: list[dict], schema: dict, *, output_tokens: int) -> str:
+async def _chat(messages: list[dict], schema: dict, *, output_tokens: int,
+                trace: dict[str, Any] | None = None, stage: str = "generation") -> str:
     settings = get_settings()
     if not _prompt_fits(messages, output_tokens):
         raise ValueError("lean_prompt_budget_exceeded")
@@ -185,6 +218,14 @@ async def _chat(messages: list[dict], schema: dict, *, output_tokens: int) -> st
         })
         response.raise_for_status()
         data = response.json()
+    if trace is not None and isinstance(data, dict):
+        trace.setdefault("lean_ollama", []).append({
+            "stage": stage, "model": settings.llm_model, "num_ctx": settings.ollama_num_ctx,
+            "estimated_prompt_tokens": _estimated_prompt_tokens(messages),
+            "output_token_budget": output_tokens,
+            "prompt_eval_count": data.get("prompt_eval_count"),
+            "eval_count": data.get("eval_count"),
+        })
     if not isinstance(data, dict) or not isinstance(data.get("message"), dict):
         raise ValueError("lean_invalid_model_response")
     if data.get("done_reason") == "length":
@@ -227,7 +268,8 @@ async def generate_lean_response(planned: Any, *, system_prompt: str | None = No
         return await _chat([
             {"role": "system", "content": prompt},
             {"role": "user", "content": _user_payload(planned, planned.rag_result.parent_chunks)},
-        ], _generation_schema(), output_tokens=get_settings().rag_lean_output_tokens)
+        ], _generation_schema(), output_tokens=get_settings().rag_lean_output_tokens,
+           trace=trace, stage="generation")
     except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
         if trace is not None:
             trace["lean_error"] = "generation_failed"
@@ -237,7 +279,7 @@ async def generate_lean_response(planned: Any, *, system_prompt: str | None = No
         return ""
 
 
-async def review_lean_claims(planned: Any, draft: LeanDraft) -> SupportReview:
+async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str, Any] | None = None) -> SupportReview:
     content = json.dumps({
         "request": json.loads(_user_payload(planned, planned.rag_result.parent_chunks)),
         "draft": draft.model_dump(),
@@ -245,7 +287,7 @@ async def review_lean_claims(planned: Any, draft: LeanDraft) -> SupportReview:
     raw = await _chat([
         {"role": "system", "content": _REVIEW_PROMPT},
         {"role": "user", "content": content},
-    ], SupportReview.model_json_schema(), output_tokens=256)
+    ], SupportReview.model_json_schema(), output_tokens=256, trace=trace, stage="review")
     return SupportReview.model_validate_json(raw)
 
 

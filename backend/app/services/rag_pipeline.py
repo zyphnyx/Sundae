@@ -208,6 +208,7 @@ class RerankedResult:
     structural_generation_strategy: str = "not_applicable"
     structural_window_count: int = 0
     context_budget_status: str = "not_evaluated"
+    context_omitted_parent_ids: tuple[str, ...] = ()
     context_chars_used: int = 0
     context_budget_chars: int = 0
     comparison_trace: ComparisonEvidenceTrace | None = None
