@@ -7,6 +7,7 @@ the server-provided authorized document inventory before retrieval.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Mapping, Sequence
@@ -20,6 +21,10 @@ SEMANTIC_PLAN_VERSION = "semantic-v1"
 MAX_PLANNER_TEXT = 1200
 MAX_REQUESTED_FIELDS = 8
 MAX_CONSTRAINTS = 12
+_REPAIRABLE_CONSTRAINT_ERRORS = {
+    "incomplete_qualifiers_constraint",
+    "incomplete_relations_constraint",
+}
 
 
 class SemanticPlannerError(RuntimeError):
@@ -201,7 +206,8 @@ Rules:
 
 
 def _bounded_text(value: Any, *, field: str, allow_empty: bool = False) -> str:
-    text = " ".join(str(value or "").split()).strip()
+    raw = "" if value is None else str(value)
+    text = " ".join(raw.split()).strip()
     if not text and not allow_empty:
         raise SemanticPlannerError(f"missing_{field}")
     if len(text) > MAX_PLANNER_TEXT:
@@ -228,6 +234,50 @@ def _parse_json_object(content: str) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise SemanticPlannerError("planner_output_not_object")
     return payload
+
+
+def _normalized_optional_text(value: Any) -> str:
+    return " ".join(("" if value is None else str(value)).split())
+
+
+def _validate_constraint_repair(
+    original: Mapping[str, Any],
+    repaired: Mapping[str, Any],
+    *,
+    label: str,
+) -> None:
+    """Allow blanks to be filled without changing the original decision."""
+
+    for key, value in original.items():
+        if key != label and repaired.get(key) != value:
+            raise SemanticPlannerError("constraint_repair_changed_existing_data")
+
+    original_items = original.get(label)
+    repaired_items = repaired.get(label)
+    if not isinstance(original_items, list) or not isinstance(repaired_items, list):
+        raise SemanticPlannerError(f"invalid_{label}")
+
+    for original_item in original_items:
+        if not isinstance(original_item, Mapping):
+            raise SemanticPlannerError(f"invalid_{label}_item")
+        anchored = {
+            name: normalized
+            for name in ("kind", "key", "value", "description")
+            if (normalized := _normalized_optional_text(original_item.get(name)))
+        }
+        if not anchored:
+            continue
+        excluded = bool(original_item.get("excluded", False))
+        if not any(
+            isinstance(candidate, Mapping)
+            and bool(candidate.get("excluded", False)) is excluded
+            and all(
+                _normalized_optional_text(candidate.get(name)) == value
+                for name, value in anchored.items()
+            )
+            for candidate in repaired_items
+        ):
+            raise SemanticPlannerError("constraint_repair_changed_existing_data")
 
 
 def parse_semantic_decision(
@@ -317,6 +367,21 @@ def parse_semantic_decision(
         for item in raw:
             if not isinstance(item, Mapping):
                 raise SemanticPlannerError(f"invalid_{label}_item")
+            core_values = tuple(
+                " ".join(("" if item.get(name) is None else str(item.get(name))).split())
+                for name in ("kind", "key", "value")
+            )
+            description_value = " ".join(
+                ("" if item.get("description") is None else str(item.get("description"))).split()
+            )
+            if not any((*core_values, description_value)):
+                # A wholly blank optional constraint expresses no condition.
+                continue
+            if not all(core_values):
+                # Partial constraints may contain a real exclusion, relation,
+                # or numeric condition. They require one bounded model repair
+                # rather than being silently discarded.
+                raise SemanticPlannerError(f"incomplete_{label}_constraint")
             result.append(PlannedConstraint(
                 kind=_bounded_text(item.get("kind"), field=f"{label}_kind"),
                 key=_bounded_text(item.get("key"), field=f"{label}_key"),
@@ -427,17 +492,58 @@ async def plan_semantic_query(
         },
         "keep_alive": "4h",
     }
+    timeout_seconds = float(settings.query_transform_timeout_seconds)
     try:
-        async with httpx.AsyncClient(timeout=float(settings.query_transform_timeout_seconds)) as client:
-            response = await client.post(f"{settings.ollama_base_url}/api/chat", json=payload)
-            response.raise_for_status()
-        content = response.json().get("message", {}).get("content", "")
-        parsed = _parse_json_object(content)
-        return parse_semantic_decision(
-            parsed,
-            user_query=user_query,
-            authorized_documents=authorized_documents,
-        )
+        async with asyncio.timeout(timeout_seconds):
+            async with httpx.AsyncClient(timeout=timeout_seconds) as client:
+                response = await client.post(f"{settings.ollama_base_url}/api/chat", json=payload)
+                response.raise_for_status()
+                content = response.json().get("message", {}).get("content", "")
+                parsed = _parse_json_object(content)
+                try:
+                    return parse_semantic_decision(
+                        parsed,
+                        user_query=user_query,
+                        authorized_documents=authorized_documents,
+                    )
+                except SemanticPlannerError as exc:
+                    if str(exc) not in _REPAIRABLE_CONSTRAINT_ERRORS:
+                        raise
+                    repair_error = str(exc)
+
+                repair_payload = {
+                    **payload,
+                    "messages": [
+                        *payload["messages"],
+                        {"role": "assistant", "content": content},
+                        {
+                            "role": "user",
+                            "content": (
+                                "Repair the full JSON object and return JSON only. "
+                                f"Validation error: {repair_error}. Complete the partially "
+                                "populated qualifier or relation without dropping "
+                                "conditions, exclusions, zero values, or changing "
+                                "document_ids. Do not add facts or document access."
+                            ),
+                        },
+                    ],
+                }
+                response = await client.post(
+                    f"{settings.ollama_base_url}/api/chat",
+                    json=repair_payload,
+                )
+                response.raise_for_status()
+                repaired_content = response.json().get("message", {}).get("content", "")
+                repaired = _parse_json_object(repaired_content)
+                repair_label = repair_error.removeprefix("incomplete_").removesuffix(
+                    "_constraint"
+                )
+                _validate_constraint_repair(parsed, repaired, label=repair_label)
+                return parse_semantic_decision(
+                    repaired,
+                    user_query=user_query,
+                    authorized_documents=authorized_documents,
+                )
     except SemanticPlannerError:
         raise
     except Exception as exc:

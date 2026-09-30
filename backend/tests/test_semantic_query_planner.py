@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import asyncio
+import json
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -20,6 +23,7 @@ from app.services.semantic_query_planner import (
     SemanticDecision,
     SemanticPlannerError,
     parse_semantic_decision,
+    plan_semantic_query,
 )
 from app.services.rag_pipeline import RerankedResult
 from app.services.vector_search import RetrievedParentChunk
@@ -47,6 +51,73 @@ def _decision(**overrides) -> SemanticDecision:
     }
     values.update(overrides)
     return SemanticDecision(**values)
+
+
+def _planner_payload(**overrides):
+    payload = {
+        "intent": "fact_qa",
+        "operation": "extract",
+        "answer_shape": "scalar",
+        "cardinality": "one",
+        "evidence_domains": ["document_content"],
+        "retrieval_query": "synthetic maintenance window",
+        "standalone_query": "What is the synthetic maintenance window?",
+        "subject": "Synthetic Relay",
+        "requested_fields": [
+            {"key": "window", "description": "maintenance window", "required": True}
+        ],
+        "scope": {},
+        "qualifiers": [],
+        "relations": [],
+        "filters": [],
+        "document_ids": ["doc-1"],
+        "comparison_terms": [],
+        "clarification_reason": None,
+        "allow_partial": False,
+        "confidence": 0.98,
+    }
+    payload.update(overrides)
+    return payload
+
+
+class _PlannerResponse:
+    def __init__(self, payload):
+        self._payload = payload
+
+    def raise_for_status(self):
+        return None
+
+    def json(self):
+        return {"message": {"content": json.dumps(self._payload)}}
+
+
+class _PlannerClient:
+    def __init__(self, responses, *, block_after: int | None = None):
+        self.responses = list(responses)
+        self.block_after = block_after
+        self.calls = []
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_args):
+        return None
+
+    async def post(self, url, *, json):
+        self.calls.append((url, json))
+        if self.block_after is not None and len(self.calls) > self.block_after:
+            await asyncio.Event().wait()
+        return _PlannerResponse(self.responses.pop(0))
+
+
+def _planner_settings(*, timeout: float = 1.0):
+    return SimpleNamespace(
+        query_transform_model=None,
+        llm_model="synthetic-model",
+        query_transform_timeout_seconds=timeout,
+        ollama_num_ctx=8192,
+        ollama_base_url="http://synthetic.invalid",
+    )
 
 
 @pytest.mark.asyncio
@@ -703,6 +774,222 @@ async def test_final_evidence_scope_drops_other_linked_documents() -> None:
     assert [parent.document_id for parent in scoped.parent_chunks] == ["doc-1"]
     assert scoped.surviving_texts == ["09:00"]
     assert scoped.evidence_count == 1
+
+
+def test_planner_skips_blank_constraints_and_preserves_zero_and_exclusions() -> None:
+    decision = parse_semantic_decision(
+        _planner_payload(
+            qualifiers=[
+                {"kind": " ", "key": None, "value": "", "description": ""},
+                {
+                    "kind": "threshold",
+                    "key": "minimum_delay",
+                    "value": 0,
+                    "description": "zero-day threshold",
+                    "excluded": False,
+                },
+                {
+                    "kind": "exclusion",
+                    "key": "status",
+                    "value": "retired",
+                    "description": "exclude retired units",
+                    "excluded": True,
+                },
+            ]
+        ),
+        user_query="What is the synthetic maintenance window?",
+        authorized_documents=(READY_DOCUMENT,),
+    )
+
+    assert [(item.key, item.value) for item in decision.qualifiers] == [
+        ("minimum_delay", "0"),
+        ("status", "retired"),
+    ]
+    assert decision.qualifiers[-1].excluded is True
+
+
+@pytest.mark.parametrize("label", ("qualifiers", "relations"))
+def test_partially_populated_optional_constraint_requires_repair(label) -> None:
+    payload = _planner_payload(**{
+        label: [{
+            "kind": "period",
+            "key": "quarter",
+            "value": "",
+            "description": "requested quarter",
+            "excluded": False,
+        }]
+    })
+
+    with pytest.raises(SemanticPlannerError, match=f"incomplete_{label}_constraint"):
+        parse_semantic_decision(
+            payload,
+            user_query="What is the synthetic maintenance window?",
+            authorized_documents=(READY_DOCUMENT,),
+        )
+
+
+@pytest.mark.asyncio
+async def test_partially_populated_constraint_gets_one_repair_within_same_plan(monkeypatch) -> None:
+    from app.services import semantic_query_planner as module
+
+    preserved = {
+        "kind": "threshold",
+        "key": "minimum_delay",
+        "value": 0,
+        "description": "zero-day threshold",
+        "excluded": False,
+    }
+    partial = {
+        "kind": "period",
+        "key": "quarter",
+        "value": "",
+        "description": "requested quarter",
+        "excluded": True,
+    }
+    malformed = _planner_payload(qualifiers=[preserved, partial])
+    repaired = _planner_payload(qualifiers=[
+        preserved,
+        {**partial, "value": "Q4"},
+    ])
+    client = _PlannerClient([malformed, repaired])
+    monkeypatch.setattr(module, "get_settings", lambda: _planner_settings())
+    monkeypatch.setattr(module.httpx, "AsyncClient", lambda **_kwargs: client)
+
+    decision = await plan_semantic_query(
+        user_query="What is the synthetic maintenance window?",
+        previous_query=None,
+        authorized_documents=(READY_DOCUMENT,),
+    )
+
+    assert len(client.calls) == 2
+    assert [(item.value, item.excluded) for item in decision.qualifiers] == [
+        ("0", False),
+        ("Q4", True),
+    ]
+    repair_messages = client.calls[1][1]["messages"]
+    assert partial["description"] in repair_messages[-2]["content"]
+    assert "incomplete_qualifiers_constraint" in repair_messages[-1]["content"]
+
+
+@pytest.mark.asyncio
+async def test_planner_repair_is_attempted_only_once(monkeypatch) -> None:
+    from app.services import semantic_query_planner as module
+
+    malformed = _planner_payload(relations=[{
+        "kind": "dependency",
+        "key": "",
+        "value": "Synthetic Relay",
+        "description": "relay dependency",
+    }])
+    client = _PlannerClient([malformed, malformed, _planner_payload()])
+    monkeypatch.setattr(module, "get_settings", lambda: _planner_settings())
+    monkeypatch.setattr(module.httpx, "AsyncClient", lambda **_kwargs: client)
+
+    with pytest.raises(SemanticPlannerError, match="incomplete_relations_constraint"):
+        await plan_semantic_query(
+            user_query="What is the synthetic maintenance window?",
+            previous_query=None,
+            authorized_documents=(READY_DOCUMENT,),
+        )
+
+    assert len(client.calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_planner_repair_cannot_drop_an_existing_exclusion(monkeypatch) -> None:
+    from app.services import semantic_query_planner as module
+
+    exclusion = {
+        "kind": "exclusion",
+        "key": "status",
+        "value": "retired",
+        "description": "exclude retired units",
+        "excluded": True,
+    }
+    partial = {
+        "kind": "period",
+        "key": "quarter",
+        "value": "",
+        "description": "requested quarter",
+        "excluded": False,
+    }
+    malformed = _planner_payload(qualifiers=[exclusion, partial])
+    changed = _planner_payload(qualifiers=[{**partial, "value": "Q4"}])
+    client = _PlannerClient([malformed, changed])
+    monkeypatch.setattr(module, "get_settings", lambda: _planner_settings())
+    monkeypatch.setattr(module.httpx, "AsyncClient", lambda **_kwargs: client)
+
+    with pytest.raises(
+        SemanticPlannerError,
+        match="constraint_repair_changed_existing_data",
+    ):
+        await plan_semantic_query(
+            user_query="What is the synthetic maintenance window?",
+            previous_query=None,
+            authorized_documents=(READY_DOCUMENT,),
+        )
+
+    assert len(client.calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_planner_repair_shares_the_original_overall_timeout(monkeypatch) -> None:
+    from app.services import semantic_query_planner as module
+
+    malformed = _planner_payload(qualifiers=[{
+        "kind": "period",
+        "key": "quarter",
+        "value": "",
+        "description": "requested quarter",
+    }])
+    client = _PlannerClient([malformed], block_after=1)
+    monkeypatch.setattr(module, "get_settings", lambda: _planner_settings(timeout=0.02))
+    monkeypatch.setattr(module.httpx, "AsyncClient", lambda **_kwargs: client)
+
+    with pytest.raises(SemanticPlannerError, match="planner_unavailable"):
+        await plan_semantic_query(
+            user_query="What is the synthetic maintenance window?",
+            previous_query=None,
+            authorized_documents=(READY_DOCUMENT,),
+        )
+
+    assert len(client.calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_planner_repair_cannot_expand_document_authorization(monkeypatch) -> None:
+    from app.services import semantic_query_planner as module
+
+    malformed = _planner_payload(qualifiers=[{
+        "kind": "period",
+        "key": "quarter",
+        "value": "",
+        "description": "requested quarter",
+    }])
+    unauthorized = _planner_payload(
+        qualifiers=[{
+            "kind": "period",
+            "key": "quarter",
+            "value": "Q4",
+            "description": "Q4",
+        }],
+        document_ids=["other-org-document"],
+    )
+    client = _PlannerClient([malformed, unauthorized])
+    monkeypatch.setattr(module, "get_settings", lambda: _planner_settings())
+    monkeypatch.setattr(module.httpx, "AsyncClient", lambda **_kwargs: client)
+
+    with pytest.raises(
+        SemanticPlannerError,
+        match="constraint_repair_changed_existing_data",
+    ):
+        await plan_semantic_query(
+            user_query="What is the synthetic maintenance window?",
+            previous_query=None,
+            authorized_documents=(READY_DOCUMENT,),
+        )
+
+    assert len(client.calls) == 2
 
 
 @pytest.mark.asyncio
