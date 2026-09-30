@@ -247,6 +247,10 @@ _SEMANTIC_TERM_RE = re.compile(
 )
 
 
+_SEMANTIC_THAI_DIGITS = str.maketrans("๐๑๒๓๔๕๖๗๘๙", "0123456789")
+_SEMANTIC_THOUSANDS_SEPARATOR_RE = re.compile(r"(?<=\d),(?=\d{3}(?!\d))")
+
+
 @lru_cache(maxsize=2048)
 def semantic_terms(text: str) -> tuple[str, ...]:
     """Return stable Thai-aware matching terms without erasing semantics.
@@ -262,6 +266,11 @@ def semantic_terms(text: str) -> tuple[str, ...]:
     normalized = normalize_identifier_spacing(
         normalize_known_ocr_artifacts(unicodedata.normalize("NFC", str(text or "")))
     ).casefold()
+    # Thai documents often print Thai digits while users type Arabic digits.
+    # Compare numeric values, not numeral scripts or thousands separators.
+    normalized = _SEMANTIC_THOUSANDS_SEPARATOR_RE.sub(
+        "", normalized.translate(_SEMANTIC_THAI_DIGITS)
+    )
     if not normalized:
         return ()
 
