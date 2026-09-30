@@ -1267,38 +1267,6 @@ def _semantic_classification(decision: SemanticDecision) -> QueryClassification:
     )
 
 
-_IN_DOCUMENT_BYLINE_QUERY_RE = re.compile(
-    r"\b(?:author(?:s|ship)?|byline|authored\s+by)\b|ผู้เขียน|ผู้แต่ง",
-    re.IGNORECASE,
-)
-
-
-def _require_content_for_byline_query(
-    decision: SemanticDecision,
-    user_query: str,
-) -> SemanticDecision:
-    """Keep authorship questions on the document-content evidence path."""
-
-    if (
-        not _IN_DOCUMENT_BYLINE_QUERY_RE.search(user_query)
-        or (
-            decision.intent != "document_metadata"
-            and "document_content" in decision.evidence_domains
-        )
-    ):
-        return decision
-    # A planner metadata classification would otherwise bypass slot planning
-    # and answer with the attached-file inventory. The authors printed inside
-    # a document are content facts; preserve the planner's parsed fields and
-    # output shape while correcting only that domain decision.
-    return replace(
-        decision,
-        intent="fact_qa",
-        operation="extract",
-        evidence_domains=("document_content",),
-    )
-
-
 def _semantic_answer_spec(decision: SemanticDecision) -> AnswerSpecification:
     shape = AnswerShape(decision.answer_shape)
     qualifiers = tuple(
@@ -1608,7 +1576,6 @@ async def build_semantic_query_plan(
             evidence_domains=("document_content",),
             clarification_reason=None,
         )
-    decision = _require_content_for_byline_query(decision, user_query)
     classification = _semantic_classification(decision)
     answer_spec = _semantic_answer_spec(decision)
     locator_plan = build_locator_plan(decision.standalone_query)

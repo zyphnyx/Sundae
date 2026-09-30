@@ -1,36 +1,25 @@
-# Evaluation Leakage Allowlist
-# Common domain, architectural, and standard system terms permitted in production code
-line
-hybrid retrieval
-vector search
-rag pipeline
-document_outline
-ไม่พบข้อมูล
-ไม่มีข้อมูล
-ข้อมูลในเอกสาร
-พบข้อมูลใน
-อนุมัติแล้ว
-ประธานกรรมการ
-ที่ปรึกษา
-ไม่พบข้อมูลในเอกสาร
-ไม่มีการ
-มีการระบุ
-บทเฉพาะกาล
-web chat
-throughput
-บัญชี
-ควบรวม
-ข้อบังคับ
-ในเอกสาร(
-ข้อ 5
-จำกัดสิทธิ
-ก่อตั้งขึ้นจาก
-ตรวจสอบย้อนกลับ
-จึงต้องให้ความสำคัญ
-ข้อสรุปเบื้องต้น
-ประกาศ ณ วันที่
-บทความวิชาการ
-การตีความระเบียบราชการ
-ตีความระเบียบราชการ
-การตีความระเบียบ
-ระบบยืนยันตัวตน
+# Generic terms only. Every exemption requires its own explanation.
+line # Messaging platform and ordinary structural term.
+hybrid retrieval # General retrieval architecture.
+vector search # General retrieval architecture.
+rag pipeline # General retrieval architecture.
+document_outline # Public intent/shape name.
+ไม่พบข้อมูล # Generic refusal wording.
+ไม่มีข้อมูล # Generic refusal wording.
+ข้อมูลในเอกสาร # Generic evidence-source wording.
+พบข้อมูลใน # Generic evidence-source wording.
+อนุมัติแล้ว # Generic approval state.
+ประธานกรรมการ # Generic organizational role.
+ที่ปรึกษา # Generic organizational role.
+ไม่พบข้อมูลในเอกสาร # Generic refusal wording.
+ไม่มีการ # Common grammatical phrase.
+มีการระบุ # Common evidence-description phrase.
+web chat # General supported channel.
+throughput # Standard performance metric.
+บัญชี # General financial/account term.
+ควบรวม # General business action.
+ข้อบังคับ # General regulatory document type.
+ในเอกสาร( # Generic source wording with punctuation.
+ข้อ 5 # Synthetic numbered-section boundary example.
+จำกัดสิทธิ # General legal concept.
+ก่อตั้งขึ้นจาก # Common organizational description.

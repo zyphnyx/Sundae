@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 import pytest
+from scripts import check_eval_leakage as leakage
 
 from scripts.check_eval_leakage import LeakageScanError, find_leakages, load_banned_phrases
 
@@ -39,6 +40,27 @@ def test_explicit_denylist_is_detected(tmp_path: Path):
     banned, _denylist, _allowlist = load_banned_phrases(eval_dir)
 
     assert find_leakages(app_dir, banned)[0]["banned_phrase"] == "unique benchmark answer"
+
+
+def test_allowlist_cannot_exempt_an_explicit_denylist_phrase(tmp_path: Path):
+    (tmp_path / "leakage_denylist.txt").write_text("unique benchmark answer\n", encoding="utf-8")
+    (tmp_path / "leakage_allowlist.txt").write_text("unique benchmark answer\n", encoding="utf-8")
+    banned, _, _ = load_banned_phrases(tmp_path)
+    assert "unique benchmark answer" in banned
+
+
+def test_allowlist_entries_require_reasons_and_cannot_overlap(tmp_path: Path):
+    (tmp_path / "leakage_allowlist.txt").write_text("generic label\n", encoding="utf-8")
+    with pytest.raises(LeakageScanError, match="explanation"):
+        leakage.validate_leakage_policy(tmp_path)
+    (tmp_path / "leakage_allowlist.txt").write_text("generic label # common UI term\n", encoding="utf-8")
+    (tmp_path / "leakage_denylist.txt").write_text("generic label\n", encoding="utf-8")
+    with pytest.raises(LeakageScanError, match="denylist"):
+        leakage.validate_leakage_policy(tmp_path)
+
+
+def test_repository_allowlist_is_documented_and_disjoint():
+    leakage.validate_leakage_policy(Path(__file__).resolve().parents[1] / "evaluation")
 
 
 def test_generic_ground_truth_prose_is_not_automatically_banned(tmp_path: Path):

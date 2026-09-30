@@ -1,4 +1,10 @@
-# Evaluation Leakage Denylist
-# Benchmark literal phrases that must NEVER appear as string constants in production code (backend/app/)
+# Explicit evaluation anchors; these bans cannot be allowlisted.
+ตรวจสอบย้อนกลับ
+จึงต้องให้ความสำคัญ
+ข้อสรุปเบื้องต้น
+ประกาศ ณ วันที่
+บทความวิชาการ
+Server B
+Cloud & AI
 Program Investment Summary
 TOR-AI-OMNI

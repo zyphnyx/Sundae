@@ -26,6 +26,27 @@ class LeakageScanError(RuntimeError):
     """Raised when a complete leakage scan cannot be trusted."""
 
 
+def _policy_entries(path: Path) -> list[tuple[str, str]]:
+    if not path.exists():
+        return []
+    entries = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        phrase, _, explanation = line.partition("#")
+        if phrase.strip():
+            entries.append((phrase.strip().casefold(), explanation.strip()))
+    return entries
+
+
+def validate_leakage_policy(eval_dir: Path) -> None:
+    """Explicit bans cannot be waived; generic exemptions need a reason."""
+    allow = _policy_entries(eval_dir / "leakage_allowlist.txt")
+    deny = {phrase for phrase, _ in _policy_entries(eval_dir / "leakage_denylist.txt")}
+    if any(not explanation for _, explanation in allow):
+        raise LeakageScanError("every allowlist entry needs an inline explanation")
+    if any(phrase in deny for phrase, _ in allow):
+        raise LeakageScanError("allowlist entries cannot overlap the explicit denylist")
+
+
 def load_banned_phrases(
     eval_dir: Path,
 ) -> Tuple[Set[str], Set[str], Set[str]]:
@@ -41,19 +62,13 @@ def load_banned_phrases(
     # 1. Load explicit allowlist
     allowlist_file = eval_dir / "leakage_allowlist.txt"
     if allowlist_file.exists():
-        for line in allowlist_file.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if line and not line.startswith("#"):
-                allowlist.add(line.casefold())
+        allowlist.update(phrase for phrase, _ in _policy_entries(allowlist_file))
 
     # 2. Load explicit denylist
     denylist_file = eval_dir / "leakage_denylist.txt"
     if denylist_file.exists():
-        for line in denylist_file.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if line and not line.startswith("#"):
-                denylist.add(line.casefold())
-                banned.add(line.casefold())
+        denylist.update(phrase for phrase, _ in _policy_entries(denylist_file))
+        banned.update(denylist)
 
     # 3. Extract explicit factual anchors from datasets. Do not synthesize
     # ground-truth trigrams: generic Thai prose created broad false positives.
@@ -87,7 +102,7 @@ def load_banned_phrases(
                             banned.add(clean_a)
 
     # Filter out any phrase in allowlist
-    final_banned = {p for p in banned if p not in allowlist and len(p) >= 3}
+    final_banned = {p for p in banned if p not in allowlist and len(p) >= 3} | denylist
     return final_banned, denylist, allowlist
 
 
@@ -181,6 +196,7 @@ def main():
     print("=" * 70)
 
     try:
+        validate_leakage_policy(eval_dir)
         banned, denylist, allowlist = load_banned_phrases(eval_dir)
         findings = find_leakages(app_dir, banned)
     except LeakageScanError as exc:
@@ -198,7 +214,7 @@ def main():
             print(f"{loc:<45} | {f['banned_phrase']:<25} | {f['snippet']}")
         print("-" * 100)
         print("💡 Action: Production code must never contain hardcoded test cases or answers.")
-        print("          Clean up these heuristics in Phase 1.3 or add false positives to leakage_allowlist.txt.")
+        print("          Remove fixture-specific code; explicit denylist entries cannot be exempted.")
 
         if args.report_only:
             print("\n⚠️ --report-only enabled: Exiting with status 0.")

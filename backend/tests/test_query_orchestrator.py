@@ -8,7 +8,6 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from app.services.query_orchestrator import (
-    _require_content_for_byline_query,
     build_query_plan,
     load_previous_user_query,
     plan_and_retrieve,
@@ -43,22 +42,6 @@ def _transformed(query: str) -> TransformedQuery:
         used_llm=False,
         transform_reason="test",
     )
-
-
-def test_author_query_cannot_keep_a_metadata_only_evidence_domain() -> None:
-    query = "บทความนี้มีผู้เขียนกี่คน และมีใครบ้าง"
-    decision = SemanticDecision(
-        intent="fact_qa",
-        operation="extract",
-        answer_shape="record",
-        cardinality="one",
-        evidence_domains=("document_metadata",),
-        retrieval_query=query,
-        standalone_query=query,
-    )
-    corrected = _require_content_for_byline_query(decision, query)
-    assert corrected.intent == "fact_qa"
-    assert corrected.evidence_domains == ("document_content",)
 
 
 def _locator_parent(

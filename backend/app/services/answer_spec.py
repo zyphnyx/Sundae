@@ -1822,40 +1822,6 @@ def _semantic_match_status(
     return "unsupported"
 
 
-def parse_author_byline(quote: str) -> tuple[str, ...]:
-    """Read a bounded author list from one quoted byline, without OCR footnotes."""
-
-    if "\n" in quote or not re.search(r",|\b(?:and)\b|และ", quote, re.IGNORECASE):
-        return ()
-    parts = re.split(r"\s*(?:,|\band\b|และ)\s*", quote, flags=re.IGNORECASE)
-    names = tuple(
-        re.sub(r"(?<=[A-Za-z\u0e00-\u0e7f])[0-9\u0e50-\u0e59]+$", "", part.strip()).strip()
-        for part in parts
-    )
-    if len(names) < 2 or any(not name or len(_record_skeleton(name)) < 3 for name in names):
-        return ()
-    return names
-
-
-def _derived_author_field_supported(
-    value: str,
-    quote: str,
-    field: RequestedField,
-) -> bool:
-    label = f"{field.key} {field.description}".casefold()
-    if not re.search(r"ผู้เขียน|authors?|byline", label):
-        return False
-    names = parse_author_byline(quote)
-    if not names:
-        return False
-    if re.search(r"จำนวน|กี่คน|count|number|how many", label):
-        return bool(re.fullmatch(r"[0-9\u0e50-\u0e59]+", value.strip())) and int(value) == len(names)
-    value_names = parse_author_byline(value)
-    return bool(value_names) and tuple(map(_record_skeleton, value_names)) == tuple(
-        map(_record_skeleton, names)
-    )
-
-
 def _value_supported(
     value: str,
     evidence: FieldEvidence,
@@ -1878,9 +1844,7 @@ def _value_supported(
         return False
     if not _record_text_supported(source, evidence.quote, reject_negated=False):
         return False
-    if _record_text_supported(evidence.quote, value) and _record_text_supported(source, value):
-        return True
-    return bool(field and _derived_author_field_supported(value, evidence.quote, field))
+    return bool(_record_text_supported(evidence.quote, value) and _record_text_supported(source, value))
 
 
 _PAIRING_MARKERS = (
@@ -3711,14 +3675,6 @@ def _render_record_field_value(
     value: str,
     evidence: FieldEvidence | None,
 ) -> str:
-    label = f"{field.key} {field.description}".casefold()
-    if (
-        evidence is not None
-        and re.search(r"ผู้เขียน", label)
-        and re.search(r"จำนวน|กี่คน|count|number", label)
-        and _derived_author_field_supported(value, evidence.quote, field)
-    ):
-        return f"{value} คน"
     return value
 
 

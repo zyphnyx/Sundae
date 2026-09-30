@@ -16,7 +16,6 @@ from app.services.answer_acceptance import (
     direct_answer_relevance_score,
     extract_query_focus_phrases,
 )
-from app.services.answer_spec import parse_author_byline
 from app.services.evidence_slots import (
     EvidenceSlotPlan,
     application_collection_category,
@@ -3499,63 +3498,6 @@ def _vertical_layout_slot_bindings(
     return tuple(unique)
 
 
-def _academic_byline_slot_bindings(
-    parent: RetrievedParentChunk,
-    slot: Any,
-) -> tuple[SlotEvidenceBinding, ...]:
-    """Bind a named article's author fields to its adjacent printed byline."""
-
-    if (
-        str(getattr(slot, "obligation_kind", "") or "").casefold() != "record_field"
-        or str(getattr(slot, "property", "") or "").casefold() not in {"count", "name"}
-        or not re.search(
-            r"ผู้เขียน|authors?|byline",
-            str(getattr(slot, "request_text", "") or ""),
-            re.IGNORECASE,
-        )
-    ):
-        return ()
-    subject = str(getattr(slot, "subject", "") or "").strip()
-    title = re.sub(r"^(?:บทความวิชาการ|บทความ|งานวิจัย)เรื่อง\s*", "", subject)
-    title_key = _binder_compact(title)
-    if len(title_key) < 12:
-        return ()
-    source = parent.text or ""
-    lines = source.splitlines(keepends=True)
-    offset = 0
-    for index, raw_line in enumerate(lines):
-        line = raw_line.strip()
-        clean_title = re.sub(r"\(\s*[A-Z]{2,12}\s*\)", "", line)
-        if title_key not in _binder_compact(clean_title):
-            offset += len(raw_line)
-            continue
-        # The byline must immediately follow this exact article title. A
-        # later paragraph's list of names cannot satisfy author ownership.
-        next_index = index + 1
-        while next_index < len(lines) and not lines[next_index].strip():
-            next_index += 1
-        if next_index >= len(lines) or next_index > index + 2:
-            offset += len(raw_line)
-            continue
-        byline = lines[next_index].strip()
-        if not parse_author_byline(byline):
-            offset += len(raw_line)
-            continue
-        start = offset + sum(len(item) for item in lines[index:next_index])
-        start += len(lines[next_index]) - len(lines[next_index].lstrip())
-        end = start + len(byline)
-        return (
-            _binding_for_parent_span(
-                parent, slot, byline, start, end,
-                source_unit_id=f"{parent.id}:byline:{start}:{end}",
-                binding_kind="validated_author_byline",
-                scope_text=line,
-                entity_key_override=subject,
-            ),
-        )
-    return ()
-
-
 def _legal_article_list_bindings(
     parent: RetrievedParentChunk,
     slot: Any,
@@ -4530,9 +4472,6 @@ def _slot_binding_for_parent(
     if topic_heading_bindings:
         return topic_heading_bindings
 
-    author_byline_bindings = _academic_byline_slot_bindings(parent, slot)
-    if author_byline_bindings:
-        return author_byline_bindings
 
     legal_article_bindings = _legal_article_list_bindings(parent, slot)
     if legal_article_bindings:

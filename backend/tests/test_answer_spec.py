@@ -29,53 +29,6 @@ def _spec(query: str):
     return build_answer_spec(query, classification)
 
 
-def test_author_count_is_derived_only_from_the_cited_complete_byline() -> None:
-    title = "Distributed Systems Field Notes"
-    byline = "Mira Sen1, Diego Park1 and Asha Rao2"
-    source = f"{title}\n{byline}"
-    spec = AnswerSpecification(
-        answer_shape=AnswerShape.RECORD,
-        operation="extract",
-        cardinality="one",
-        requested_fields=(
-            RequestedField("จำนวนผู้เขียน", "จำนวนผู้เขียน", True),
-            RequestedField("ชื่อผู้เขียน", "ชื่อผู้เขียน", True),
-        ),
-        scope={"subject": title},
-    )
-    record = {
-        "fields": {
-            "จำนวนผู้เขียน": "3",
-            "ชื่อผู้เขียน": "Mira Sen, Diego Park, Asha Rao",
-        },
-        "evidence": {
-            field: {"source": 1, "quote": byline}
-            for field in ("จำนวนผู้เขียน", "ชื่อผู้เขียน")
-        },
-        "semantic_evidence": {
-            "scope.subject": {"source": 1, "quote": title}
-        },
-    }
-    accepted = parse_and_validate_records(
-        json.dumps({"records": [record]}, ensure_ascii=False), spec, [source]
-    )
-    assert accepted.status == "complete"
-    assert "จำนวนผู้เขียน: 3 คน" in render_structured_records(accepted, spec)
-
-    wrong_count = json.loads(json.dumps(record, ensure_ascii=False))
-    wrong_count["fields"]["จำนวนผู้เขียน"] = "4"
-    rejected = parse_and_validate_records(
-        json.dumps({"records": [wrong_count]}, ensure_ascii=False), spec, [source]
-    )
-    assert "ungrounded_field:จำนวนผู้เขียน" in rejected.errors
-
-    wrong_title = source.replace(title, "Unrelated Field Notes")
-    rejected_scope = parse_and_validate_records(
-        json.dumps({"records": [record]}, ensure_ascii=False), spec, [wrong_title]
-    )
-    assert rejected_scope.status != "complete"
-
-
 def test_fields_must_share_one_generic_record_owner():
     source = (
         "Record ID: asset-1\nAsset: Relay Node\nOwner: Mira Sen\nReview date: 2031-04-12\n\n"
