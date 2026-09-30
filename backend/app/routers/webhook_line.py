@@ -28,7 +28,15 @@ from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
 from app.core.database import get_supabase
 from app.core.line_auth import verify_line_signature_with_secret
 from app.core.utils import decrypt_secret
-from app.services.line_service import reply_message, reply_with_quick_reply, reply_flex_message
+from app.services.line_service import (
+    LineDeliveryOutcome,
+    LineDeliveryStatus,
+    push_message_outcome,
+    reply_message,
+    reply_message_outcome,
+    reply_with_quick_reply,
+    reply_flex_message,
+)
 from app.services.ai_models import get_embedding_service
 from app.services.bot_access import get_group_accessible_bot_ids
 from app.services.llm_generator import FALLBACK_MESSAGE, NO_EVIDENCE_MESSAGE, generate_response
@@ -494,6 +502,42 @@ async def _request_human_takeover(session_id: str, organization_id: str) -> None
 # ── Helper: RAG pipeline ─────────────────────────────────────────
 
 
+async def _deliver_line_answer(
+    reply_token: str,
+    line_user_id: str,
+    answer: str,
+    access_token: str,
+) -> LineDeliveryOutcome:
+    """Reply once, using push only after LINE confirms an invalid token."""
+
+    reply_outcome = await reply_message_outcome(reply_token, answer, access_token)
+    if reply_outcome.sent:
+        return reply_outcome
+    if reply_outcome.status is not LineDeliveryStatus.INVALID_REPLY_TOKEN:
+        logger.warning(
+            "[LINE] Reply failed without confirmed token rejection; push suppressed "
+            "(status=%s, http_status=%s, user=%s)",
+            reply_outcome.status.value,
+            reply_outcome.status_code,
+            line_user_id[:8],
+        )
+        return reply_outcome
+
+    logger.warning(
+        "[LINE] Reply token rejected; falling back to push for user %s",
+        line_user_id[:8],
+    )
+    push_outcome = await push_message_outcome(line_user_id, answer, access_token)
+    if not push_outcome.sent:
+        logger.error(
+            "[LINE] Push fallback failed (status=%s, http_status=%s, user=%s)",
+            push_outcome.status.value,
+            push_outcome.status_code,
+            line_user_id[:8],
+        )
+    return push_outcome
+
+
 async def _process_line_message(
     user_text: str,
     reply_token: str,
@@ -558,7 +602,12 @@ async def _process_line_message(
             retry_answer,
             {"answer_rejection_reason": "semantic_planner_unavailable"},
         )
-        await reply_message(reply_token, retry_answer, access_token)
+        await _deliver_line_answer(
+            reply_token,
+            line_user_id,
+            retry_answer,
+            access_token,
+        )
         return
     await _save_message(
         session_id,
@@ -631,7 +680,7 @@ async def _process_line_message(
             "answer_contract": planned.plan.answer_contract.value,
         })
     await _save_message(session_id, organization_id, "assistant", answer, metadata)
-    await reply_message(reply_token, answer, access_token)
+    await _deliver_line_answer(reply_token, line_user_id, answer, access_token)
 
 
 # ── Webhook Endpoint ─────────────────────────────────────────────

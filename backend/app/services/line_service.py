@@ -14,6 +14,9 @@ from __future__ import annotations
 
 import logging
 import re
+from dataclasses import dataclass
+from enum import Enum
+from typing import Any, Mapping
 
 import httpx
 
@@ -25,6 +28,44 @@ LINE_MAX_MESSAGES = 5
 LINE_TEXT_TOO_LONG_NOTICE = (
     "คำตอบยาวเกินขีดจำกัดของ LINE กรุณาระบุหัวข้อหรือช่วงเอกสารให้แคบลง"
 )
+
+
+class LineDeliveryStatus(str, Enum):
+    """Observable result of one LINE Messaging API request."""
+
+    SENT = "sent"
+    INVALID_REPLY_TOKEN = "invalid_reply_token"
+    API_ERROR = "api_error"
+    TRANSPORT_ERROR = "transport_error"
+
+
+@dataclass(frozen=True, slots=True)
+class LineDeliveryOutcome:
+    operation: str
+    status: LineDeliveryStatus
+    status_code: int | None = None
+    error_message: str | None = None
+
+    @property
+    def sent(self) -> bool:
+        return self.status is LineDeliveryStatus.SENT
+
+    def __bool__(self) -> bool:
+        return self.sent
+
+
+def _line_error_message(response: httpx.Response) -> str:
+    """Extract LINE's bounded public error message without assuming JSON."""
+
+    try:
+        payload: Any = response.json()
+    except (TypeError, ValueError):
+        payload = None
+    if isinstance(payload, Mapping):
+        message = payload.get("message")
+        if isinstance(message, str) and message.strip():
+            return " ".join(message.split())
+    return " ".join((response.text or "").split())[:500]
 
 
 def _build_line_text_messages(text: str) -> list[dict[str, str]]:
@@ -69,22 +110,14 @@ def _build_line_text_messages(text: str) -> list[dict[str, str]]:
     return [{"type": "text", "text": message} for message in packed]
 
 
-async def reply_message(
+async def reply_message_outcome(
     reply_token: str,
     text: str,
     access_token: str,
-) -> bool:
-    """Send a reply message using the LINE Reply API.
+) -> LineDeliveryOutcome:
+    """Send a reply and retain whether failure confirms an invalid token.
 
     Must be called within 1 minute of receiving the webhook event.
-
-    Args:
-        reply_token: The replyToken from the LINE webhook event.
-        text: The message text to send.
-        access_token: The LINE Channel Access Token for this bot.
-
-    Returns:
-        True if sent successfully, False otherwise.
     """
     url = f"{LINE_API_BASE}/message/reply"
     headers = {
@@ -102,15 +135,44 @@ async def reply_message(
 
         if resp.status_code == 200:
             logger.info("[LINE] Reply sent OK (token=%s...)", reply_token[:10])
-            return True
-        else:
-            logger.error(
-                "[LINE] Reply API error: %d — %s", resp.status_code, resp.text
+            return LineDeliveryOutcome(
+                operation="reply",
+                status=LineDeliveryStatus.SENT,
+                status_code=resp.status_code,
             )
-            return False
+        error_message = _line_error_message(resp)
+        status = (
+            LineDeliveryStatus.INVALID_REPLY_TOKEN
+            if resp.status_code == 400
+            and error_message.casefold() == "invalid reply token"
+            else LineDeliveryStatus.API_ERROR
+        )
+        logger.error(
+            "[LINE] Reply API error: %d — %s", resp.status_code, error_message
+        )
+        return LineDeliveryOutcome(
+            operation="reply",
+            status=status,
+            status_code=resp.status_code,
+            error_message=error_message,
+        )
     except Exception as exc:
         logger.error("[LINE] Reply API exception: %s", exc)
-        return False
+        return LineDeliveryOutcome(
+            operation="reply",
+            status=LineDeliveryStatus.TRANSPORT_ERROR,
+            error_message=type(exc).__name__,
+        )
+
+
+async def reply_message(
+    reply_token: str,
+    text: str,
+    access_token: str,
+) -> bool:
+    """Send a reply while preserving the historical boolean interface."""
+
+    return bool(await reply_message_outcome(reply_token, text, access_token))
 
 
 async def reply_with_quick_reply(
@@ -188,23 +250,15 @@ async def reply_flex_message(
         return False
 
 
-async def push_message(
+async def push_message_outcome(
     user_id: str,
     text: str,
     access_token: str,
-) -> bool:
-    """Send a push message to a LINE user.
+) -> LineDeliveryOutcome:
+    """Send a push message and return a structured delivery result.
 
     Used by Inbox when admin replies to a LINE session — pushes the message
     directly to the customer's LINE app.
-
-    Args:
-        user_id: The LINE User ID (Uxxxxxxxxx...).
-        text: The message text to push.
-        access_token: The LINE Channel Access Token for this bot.
-
-    Returns:
-        True if sent successfully, False otherwise.
     """
     url = f"{LINE_API_BASE}/message/push"
     headers = {
@@ -222,12 +276,35 @@ async def push_message(
 
         if resp.status_code == 200:
             logger.info("[LINE] Push sent to %s OK", user_id[:10])
-            return True
-        else:
-            logger.error(
-                "[LINE] Push API error: %d — %s", resp.status_code, resp.text
+            return LineDeliveryOutcome(
+                operation="push",
+                status=LineDeliveryStatus.SENT,
+                status_code=resp.status_code,
             )
-            return False
+        error_message = _line_error_message(resp)
+        logger.error(
+            "[LINE] Push API error: %d — %s", resp.status_code, error_message
+        )
+        return LineDeliveryOutcome(
+            operation="push",
+            status=LineDeliveryStatus.API_ERROR,
+            status_code=resp.status_code,
+            error_message=error_message,
+        )
     except Exception as exc:
         logger.error("[LINE] Push API exception: %s", exc)
-        return False
+        return LineDeliveryOutcome(
+            operation="push",
+            status=LineDeliveryStatus.TRANSPORT_ERROR,
+            error_message=type(exc).__name__,
+        )
+
+
+async def push_message(
+    user_id: str,
+    text: str,
+    access_token: str,
+) -> bool:
+    """Send a push while preserving the historical boolean interface."""
+
+    return bool(await push_message_outcome(user_id, text, access_token))

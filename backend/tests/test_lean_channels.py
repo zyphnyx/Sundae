@@ -50,10 +50,10 @@ async def test_all_channels_use_lean_and_withhold_unverified_json(monkeypatch, c
     if channel == "line":
         monkeypatch.setattr(module, "_save_message", AsyncMock())
         reply = AsyncMock()
-        monkeypatch.setattr(module, "reply_message", reply)
+        monkeypatch.setattr(module, "_deliver_line_answer", reply)
         await module._process_line_message(p.plan.original_query, "token", "user",
             {"id": "session", "organization_id": "org", "bot_id": "bot", "status": "active"}, "access")
-        answer = reply.await_args.args[1]
+        answer = reply.await_args.args[2]
     elif channel == "widget":
         monkeypatch.setattr(module, "_get_widget_bot", AsyncMock(return_value={"organization_id": "org"}))
         monkeypatch.setattr(module, "_sign_session", lambda _: "signed")

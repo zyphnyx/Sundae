@@ -83,14 +83,14 @@ async def test_channels_withhold_rejected_boundary_answer(monkeypatch, channel, 
         monkeypatch.setattr(module, "generate_response", AsyncMock(return_value=raw))
         monkeypatch.setattr(module, "_save_message", AsyncMock())
         reply = AsyncMock()
-        monkeypatch.setattr(module, "reply_message", reply)
+        monkeypatch.setattr(module, "_deliver_line_answer", reply)
         await module._process_line_message(query, "token", "user",
             {"id": "session", "organization_id": "org", "bot_id": "bot", "status": "active"}, "access")
-        assert reply.await_args.args[1] == expected.answer
+        assert reply.await_args.args[2] == expected.answer
         saved = [call for call in module._save_message.await_args_list
                  if call.args[2] == "assistant"]
         assert len(saved) == 1
-        assert saved[0].args[3] == reply.await_args.args[1]
+        assert saved[0].args[3] == reply.await_args.args[2]
         return
     if channel == "widget":
         monkeypatch.setattr(module, "_get_widget_bot", AsyncMock(return_value={"organization_id": "org"}))
@@ -195,7 +195,7 @@ async def test_application_policy_is_identical_across_delivery_channels(
         monkeypatch.setattr(module, "generate_response", AsyncMock(return_value=raw))
         monkeypatch.setattr(module, "_save_message", AsyncMock())
         reply = AsyncMock()
-        monkeypatch.setattr(module, "reply_message", reply)
+        monkeypatch.setattr(module, "_deliver_line_answer", reply)
         await module._process_line_message(
             query,
             "token",
@@ -208,7 +208,7 @@ async def test_application_policy_is_identical_across_delivery_channels(
             },
             "access",
         )
-        delivered = reply.await_args.args[1]
+        delivered = reply.await_args.args[2]
         if expected.parent_chunks:
             assert delivered.startswith(expected.answer)
             assert "[1]" in delivered

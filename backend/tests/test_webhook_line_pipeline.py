@@ -43,7 +43,7 @@ async def test_line_history_is_resolved_before_persistence_and_shared_execution(
     monkeypatch.setattr(webhook_line, "build_semantic_query_plan", semantic_builder)
     monkeypatch.setattr(webhook_line, "get_supabase", lambda: supabase)
     monkeypatch.setattr(webhook_line, "_save_message", save_message)
-    monkeypatch.setattr(webhook_line, "reply_message", reply)
+    monkeypatch.setattr(webhook_line, "_deliver_line_answer", reply)
     monkeypatch.setattr(webhook_line, "execute_grounded_turn", execute)
 
     await webhook_line._process_line_message(
@@ -81,7 +81,47 @@ async def test_line_history_is_resolved_before_persistence_and_shared_execution(
     assert execution["bot_id"] == "bot-1"
     reply.assert_awaited_once_with(
         "reply-token",
+        "line-user",
         "คัดข้อความหัวข้อ 2 จากคู่มือความปลอดภัย [1]",
+        "access-token",
+    )
+
+
+@pytest.mark.asyncio
+async def test_line_planner_error_uses_safe_delivery_fallback(monkeypatch) -> None:
+    from app.routers import webhook_line
+    from app.services.semantic_query_planner import SemanticPlannerError
+
+    save_message = AsyncMock()
+    deliver = AsyncMock()
+    monkeypatch.setattr(webhook_line, "load_previous_user_query", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        webhook_line,
+        "build_semantic_query_plan",
+        AsyncMock(side_effect=SemanticPlannerError("planner_unavailable")),
+    )
+    monkeypatch.setattr(webhook_line, "get_supabase", lambda: object())
+    monkeypatch.setattr(webhook_line, "_save_message", save_message)
+    monkeypatch.setattr(webhook_line, "_deliver_line_answer", deliver)
+
+    await webhook_line._process_line_message(
+        "What is the synthetic maintenance window?",
+        "reply-token",
+        "line-user",
+        {
+            "id": "session-1",
+            "organization_id": "org-1",
+            "bot_id": "bot-1",
+            "status": "active",
+        },
+        "access-token",
+    )
+
+    retry_answer = save_message.await_args_list[-1].args[3]
+    deliver.assert_awaited_once_with(
+        "reply-token",
+        "line-user",
+        retry_answer,
         "access-token",
     )
 
