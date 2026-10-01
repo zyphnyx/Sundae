@@ -803,7 +803,7 @@ def _binder_entity_overlap(subject: str, text: str) -> bool:
     generic = {"system", "systems", "unit", "units", "entity", "entities",
                "ระบบ", "หน่วยงาน", "ปี"}
     subject_tokens = {token for token in _binder_entity_tokens(subject)
-                      if token not in generic and not re.fullmatch(r"\d+(?:\.\d+)?", token)}
+                      if token not in generic and not re.fullmatch(r"[-+]?\d+(?:\.\d+)?", token)}
     if not subject_tokens:
         return False
     source_tokens = _binder_entity_tokens(text)
@@ -1247,7 +1247,7 @@ def _binder_request_anchor_relevance(slot: Any, source: str, *, heading: bool = 
             and term not in _BINDER_THAI_FUNCTION_WORDS
             and term not in _BINDER_LATIN_FUNCTION_WORDS
             and term not in heading_request_words
-            and (len(_binder_compact(term)) >= 2 or term.isdigit())
+            and (len(_binder_compact(term)) >= 2 or re.fullmatch(r"[-+]?\d+(?:\.\d+)?", term))
         )
     )
     available = set(semantic_terms(source))
@@ -1264,7 +1264,7 @@ def _binder_request_anchor_relevance(slot: Any, source: str, *, heading: bool = 
         for term in available
     ):
         return False
-    requested_numbers = {term for term in requested if term.isdigit()}
+    requested_numbers = {term for term in requested if re.fullmatch(r"[-+]?\d+(?:\.\d+)?", term)}
     if requested_numbers and not requested_numbers.issubset(available):
         return False
     shared = {term for term in requested if term in available}

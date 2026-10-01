@@ -239,7 +239,8 @@ _SEMANTIC_PROTECTED_TERM_RE = re.compile(
     r"[A-Za-z][A-Za-z0-9]*(?:[-_/][0-9A-Za-z\u0E00-\u0E7F]+)+|"
     r"[\u0E00-\u0E7F]{1,10}\.\d{2,8}|"
     r"[0-9\u0E50-\u0E59]+(?:[.,][0-9\u0E50-\u0E59]+)?"
-    r")(?![0-9A-Za-z\u0E00-\u0E7F])"
+    r")(?![0-9A-Za-z\u0E00-\u0E7F])|"
+    r"(?<![A-Za-z0-9_])[-+]?\d+(?:\.\d+)?(?![A-Za-z0-9_])"
 )
 _SEMANTIC_TERM_RE = re.compile(
     r"[0-9a-z\u0e00-\u0e7f]+(?:[-_/.][0-9a-z\u0e00-\u0e7f]+)*",
@@ -248,7 +249,7 @@ _SEMANTIC_TERM_RE = re.compile(
 
 
 _SEMANTIC_THAI_DIGITS = str.maketrans("๐๑๒๓๔๕๖๗๘๙", "0123456789")
-_SEMANTIC_THOUSANDS_SEPARATOR_RE = re.compile(r"(?<=\d),(?=\d{3}(?!\d))")
+_SEMANTIC_THOUSANDS_SEPARATOR_RE = re.compile(r"(?<![\d,.])\d{1,3}(?:,\d{3})+(?![\d,])")
 
 
 @lru_cache(maxsize=2048)
@@ -269,7 +270,7 @@ def semantic_terms(text: str) -> tuple[str, ...]:
     # Thai documents often print Thai digits while users type Arabic digits.
     # Compare numeric values, not numeral scripts or thousands separators.
     normalized = _SEMANTIC_THOUSANDS_SEPARATOR_RE.sub(
-        "", normalized.translate(_SEMANTIC_THAI_DIGITS)
+        lambda match: match.group().replace(",", ""), normalized.translate(_SEMANTIC_THAI_DIGITS)
     )
     if not normalized:
         return ()
