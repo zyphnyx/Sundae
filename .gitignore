@@ -13,6 +13,7 @@ venv/
 .venv/
 .venv*/
 env/
+backend/venv-lock/
 
 # ── Environment Variables (SECRETS!) ─────────────────────────────
 .env
@@ -60,6 +61,7 @@ backend/evaluation/h2/
 backend/evaluation/heterogeneous_v1_1/live-traces/
 backend/evaluation/qualification/
 backend/evaluation/rag_completion/
+backend/evaluation/reports/**/raw.json
 
 # ── Node / Frontend ──────────────────────────────────────────────
 node_modules/
@@ -114,4 +116,9 @@ backend/uvicorn.log
 
 # ── Local scratch / helper ไม่ใช่ส่วนหนึ่งของโปรเจกต์ ───────────
 scratch_out/
+scratch/rag-audit/
 frontend/render_svg.mjs
+
+# Raw benchmark outputs can contain case text and retrieved evidence.
+backend/evaluation/*raw*.json
+backend/evaluation/benchmark_baseline_results.json

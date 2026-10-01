@@ -133,7 +133,7 @@ def test_holdout_report_has_no_case_details():
     raw = [{"query": "secret holdout question", "ground_truth_answer": "secret"}]
 
     assert report_case_details("holdout", raw) is None
-    assert report_case_details("dev", raw) == raw
+    assert report_case_details("dev", raw) == [{}]
 
 
 def test_judge_only_cannot_relabel_holdout_as_public_development():

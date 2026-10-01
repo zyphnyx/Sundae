@@ -36,6 +36,78 @@ def file_fingerprint(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def safe_setting(settings: Any, attribute: str, default: Any) -> Any:
+    """Read a setting added during a rolling transition without breaking older environments."""
+    return getattr(settings, attribute, default)
+
+
+def resolve_dataset_path(
+    *,
+    split: str,
+    requested_path: Path | None,
+    dev_dataset_path: Path,
+    configured_holdout_path: Path | None = None,
+) -> Path:
+    """Resolve a dataset without allowing environment state to select private data implicitly."""
+    if split == "dev":
+        resolved = Path(requested_path) if requested_path is not None else Path(dev_dataset_path)
+        if (
+            requested_path is not None
+            and configured_holdout_path is not None
+            and resolved.resolve() == Path(configured_holdout_path).resolve()
+        ):
+            raise ValueError("development dataset cannot use the configured holdout path")
+        return resolved
+    if split == "holdout":
+        if requested_path is None:
+            raise ValueError("holdout runs require an explicit --dataset path")
+        return Path(requested_path)
+    raise ValueError("split must be exactly 'dev' or 'holdout'")
+
+
+def validate_dataset_for_split(
+    split: str,
+    dataset_path: Path,
+    dev_dataset_path: Path,
+    configured_holdout_path: Path | None = None,
+) -> str:
+    """Validate dataset identity before its case text is decoded or parsed."""
+    if split not in {"dev", "holdout"}:
+        raise ValueError("split must be exactly 'dev' or 'holdout'")
+    if not dataset_path.is_file():
+        if split == "holdout":
+            raise ValueError("holdout dataset was not found")
+        raise ValueError(f"dataset not found at: {dataset_path}")
+
+    if split == "dev" and configured_holdout_path is not None:
+        configured_holdout_path = Path(configured_holdout_path)
+        if dataset_path.resolve() == configured_holdout_path.resolve():
+            raise ValueError("development dataset cannot use the configured holdout path")
+
+    dataset_fingerprint = file_fingerprint(dataset_path)
+    if split == "dev" and configured_holdout_path is not None:
+        if (
+            configured_holdout_path.is_file()
+            and dataset_fingerprint == file_fingerprint(configured_holdout_path)
+        ):
+            raise ValueError(
+                "development dataset cannot match the configured holdout fingerprint"
+            )
+    elif split == "holdout":
+        if dataset_path.resolve() == dev_dataset_path.resolve():
+            raise ValueError("holdout dataset cannot use the development dataset path")
+        if dev_dataset_path.is_file() and dataset_fingerprint == file_fingerprint(dev_dataset_path):
+            raise ValueError("holdout dataset cannot match the development dataset fingerprint")
+    return dataset_fingerprint
+
+
+def display_path(split: str, path: Path, kind: str) -> str:
+    """Return a path label safe for console output under the selected disclosure policy."""
+    if split == "holdout":
+        return f"[private {kind}]"
+    return str(path)
+
+
 def new_run_id(label: str | None = None) -> str:
     safe_label = re.sub(r"[^a-zA-Z0-9._-]+", "-", label or "run").strip("-._") or "run"
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
@@ -75,9 +147,46 @@ def validate_output_paths(
         if not raw_path_was_explicit or not raw_resolved.is_file():
             raise ValueError("--judge-only requires an existing explicit --output-raw file")
     elif raw_resolved.exists():
+        if split == "holdout":
+            raise ValueError("refusing to overwrite existing holdout raw output")
         raise ValueError(f"refusing to overwrite existing raw output: {raw_resolved}")
     if report_resolved.exists():
+        if split == "holdout":
+            raise ValueError("refusing to overwrite existing holdout report output")
         raise ValueError(f"refusing to overwrite existing report output: {report_resolved}")
+
+
+def load_benchmark_cases(
+    *,
+    split: str,
+    dataset_path: Path,
+    dev_dataset_path: Path,
+    configured_holdout_path: Path | None = None,
+    repository_root: Path,
+    raw_path: Path,
+    report_path: Path,
+    raw_path_was_explicit: bool,
+    judge_only: bool,
+) -> list[dict[str, Any]]:
+    """Validate output and dataset safety before decoding any case text."""
+    validate_output_paths(
+        split=split,
+        repository_root=repository_root,
+        raw_path=raw_path,
+        report_path=report_path,
+        raw_path_was_explicit=raw_path_was_explicit,
+        judge_only=judge_only,
+    )
+    validate_dataset_for_split(
+        split,
+        dataset_path,
+        dev_dataset_path,
+        configured_holdout_path=configured_holdout_path,
+    )
+    payload = json.loads(dataset_path.read_text(encoding="utf-8"))
+    if not isinstance(payload, list) or not all(isinstance(case, dict) for case in payload):
+        raise ValueError("benchmark dataset must be a JSON array of case objects")
+    return payload
 
 
 def _numbers(text: str) -> set[str]:
@@ -161,7 +270,15 @@ def report_case_details(split: str, raw_results: Sequence[Mapping[str, Any]]) ->
     if split == "dev":
         if any((item.get("generation_provenance") or {}).get("split") == "holdout" for item in raw_results):
             raise ValueError("holdout raw results cannot be published as development case details")
-        return list(raw_results)
+        # Reports may be committed; raw questions, answers, evidence, free-form
+        # judge explanations and traces belong only in the separate raw file.
+        public_fields = {
+            "id", "archetype", "latency_sec", "status", "acceptance_status",
+            "judge_status", "faithfulness", "answer_relevance", "anchor_recall",
+            "passed", "answerable", "answered", "refused", "quality_passed",
+        }
+        return [{key: value for key, value in item.items() if key in public_fields
+                 and isinstance(value, (str, int, float, bool, type(None)))} for item in raw_results]
     raise ValueError("split must be exactly 'dev' or 'holdout'")
 
 

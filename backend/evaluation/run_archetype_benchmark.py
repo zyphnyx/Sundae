@@ -13,7 +13,7 @@ Evaluates Sundae's RAG pipeline against 23 golden test cases covering:
   7. Cross-Document Summaries
   8. Negative Guardrails (out-of-scope, zero-hallucination defense)
 
-Evaluator Judge: Gemini 3.5 Flash Lite (via Google AI Studio OpenAI-compatible endpoint)
+Independent Judge: configured evaluator via an OpenAI-compatible endpoint
 Rate Limit Pacing: strictly <= 13 RPM to respect Free Tier quota.
 """
 
@@ -67,15 +67,18 @@ from app.services.rag_pipeline import retrieve_and_rerank
 from evaluation.benchmark_reliability import (
     answer_paths_from_trace,
     build_run_provenance,
+    display_path,
     judged_quality_outcome,
+    load_benchmark_cases,
     new_run_id,
     numeric_support_diagnostics,
     public_provenance,
     quality_rate,
     report_case_details,
+    resolve_dataset_path,
+    safe_setting,
     stable_fingerprint,
     unsupported_numbers,
-    validate_output_paths,
     validate_resume_compatibility,
     validate_raw_split,
 )
@@ -168,6 +171,9 @@ def get_environment_metadata(
         "children_per_parent": settings.retrieval_children_per_parent,
         "lean_max_claims": settings.rag_lean_max_claims,
         "lean_output_tokens": settings.rag_lean_output_tokens,
+        "rag_lean_top_k": safe_setting(settings, "rag_lean_top_k", 5),
+        "rag_lean_min_rerank_score": safe_setting(settings, "rag_lean_min_rerank_score", 0.0),
+        "rag_lean_semantic_review": safe_setting(settings, "rag_lean_semantic_review", True),
         "answer_rollout_path": settings.rag_answer_path,
         "answer_rollout_percent": settings.rag_answer_lean_percent,
     }
@@ -591,8 +597,8 @@ async def main():
     parser.add_argument(
         "--dataset",
         type=Path,
-        default=Path(os.getenv("SUNDAE_HOLDOUT_PATH") or DATASET_PATH),
-        help="Path to golden QA dataset JSON",
+        default=None,
+        help="Dataset JSON path; defaults to the development dataset for --split dev and is required for holdout",
     )
     parser.add_argument("--org-id", default=ORG_ID, help="Organization ID")
     parser.add_argument("--bot-id", default=BOT_ID, help="Bot ID")
@@ -624,7 +630,20 @@ async def main():
     benchmark_start_time = time.perf_counter()
     benchmark_start_iso = datetime.now().isoformat()
 
-    dataset_path = Path(args.dataset)
+    configured_holdout_path = (
+        Path(os.environ["SUNDAE_HOLDOUT_PATH"])
+        if os.getenv("SUNDAE_HOLDOUT_PATH")
+        else None
+    )
+    try:
+        dataset_path = resolve_dataset_path(
+            split=args.split,
+            requested_path=args.dataset,
+            dev_dataset_path=DATASET_PATH,
+            configured_holdout_path=configured_holdout_path,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
     is_smoke_run = bool(args.smoke or args.limit or args.cases)
     label_str = args.label or ("smoke" if is_smoke_run else "legacy")
     run_id = new_run_id(label_str)
@@ -641,12 +660,23 @@ async def main():
         if args.output_report
         else (reports_dir / "report.json")
     )
-    # 1. Load Dataset
-    if not dataset_path.exists():
-        parser.error(f"dataset not found at: {dataset_path}")
-
-    with open(dataset_path, "r", encoding="utf-8") as f:
-        cases: List[Dict[str, Any]] = json.load(f)
+    # 1. Validate outputs and dataset identity before loading any case text.
+    try:
+        cases: List[Dict[str, Any]] = load_benchmark_cases(
+            split=args.split,
+            dataset_path=dataset_path,
+            dev_dataset_path=DATASET_PATH,
+            configured_holdout_path=configured_holdout_path,
+            repository_root=BACKEND_DIR.parent,
+            raw_path=raw_results_path,
+            report_path=report_path,
+            raw_path_was_explicit=bool(args.output_raw),
+            judge_only=args.judge_only,
+        )
+    except (ValueError, OSError, json.JSONDecodeError) as exc:
+        if args.split == "holdout" and not isinstance(exc, ValueError):
+            parser.error("holdout dataset could not be loaded")
+        parser.error(str(exc))
 
     if args.cases:
         target_ids = {c.strip() for c in args.cases.split(",")}
@@ -670,18 +700,6 @@ async def main():
         answer_path=args.answer_path,
         selected_case_ids=(str(case["id"]) for case in cases),
     )
-    try:
-        validate_output_paths(
-            split=args.split,
-            repository_root=BACKEND_DIR.parent,
-            raw_path=raw_results_path,
-            report_path=report_path,
-            raw_path_was_explicit=bool(args.output_raw),
-            judge_only=args.judge_only,
-        )
-    except ValueError as exc:
-        parser.error(str(exc))
-
     # Path validation is complete; creating output directories is now safe.
     raw_results_path.parent.mkdir(parents=True, exist_ok=True)
     report_path.parent.mkdir(parents=True, exist_ok=True)
@@ -691,21 +709,22 @@ async def main():
     print(f"Run ID: {run_id}")
     print(f"Timestamp: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
     print(f"Dataset split: {args.split}")
-    print(f"Dataset: {dataset_path}")
+    print(f"Dataset: {display_path(args.split, dataset_path, 'dataset')}")
     print(f"Bot ID: {args.bot_id} | Org ID: {args.org_id}")
     print(f"Answer Path: {args.answer_path}")
-    print(f"Evaluator Model: {JUDGE_MODEL} (Google AI Studio)")
-    print(f"Output Raw: {raw_results_path}")
-    print(f"Output Report: {report_path}")
+    print(f"Independent Judge Model: {JUDGE_MODEL}")
+    print(f"Output Raw: {display_path(args.split, raw_results_path, 'raw output')}")
+    print(f"Output Report: {display_path(args.split, report_path, 'report output')}")
     print("=" * 70)
 
-    print(f"Loaded {len(cases)} test cases across dataset: {dataset_path.name}\n")
+    dataset_label = "private dataset" if args.split == "holdout" else dataset_path.name
+    print(f"Loaded {len(cases)} test cases across dataset: {dataset_label}\n")
 
     raw_results: List[Dict[str, Any]] = []
 
     # 2. Execute Bot Turns (if not judge-only)
     if args.judge_only:
-        print(f"📂 Loading existing raw results from: {raw_results_path}")
+        print(f"📂 Loading existing raw results from: {display_path(args.split, raw_results_path, 'raw output')}")
         with open(raw_results_path, "r", encoding="utf-8") as f:
             raw_results = json.load(f)
         try:
@@ -748,12 +767,15 @@ async def main():
             with open(raw_results_path, "w", encoding="utf-8") as f:
                 json.dump(raw_results, f, ensure_ascii=False, indent=2)
 
-        print(f"\n💾 Saved all raw execution results to: {raw_results_path}\n")
+        print(
+            "\n💾 Saved all raw execution results to: "
+            f"{display_path(args.split, raw_results_path, 'raw output')}\n"
+        )
 
-    # 3. Evaluator Judge Phase
+    # 3. Independent Judge Phase
     interrupted_early = False
     if not args.skip_judge:
-        print(f"⚖️ Step 2: Running Evaluator Judge ({JUDGE_MODEL})...")
+        print(f"⚖️ Step 2: Running Independent Judge ({JUDGE_MODEL})...")
         print("Pacing: 4.5s delay per call (<= 13 RPM to preserve Free Tier quota)...")
 
         with httpx.Client() as client:
@@ -1046,7 +1068,7 @@ async def main():
         },
     }
 
-    # Calculate Opus 5.5 metrics
+    # Calculate qualification metrics.
     ans_accuracy_pct = quality_rate(answerable_passed, ans_denom)
     false_refusal_rate_pct = round((answerable_refused / answerable_cases) * 100, 1) if answerable_cases else 0.0
     wrong_answer_rate_pct = quality_rate(answerable_wrong, answerable_judged)
@@ -1178,7 +1200,7 @@ async def main():
     print(f"  • Negative Guardrails: {negative_passed}/{negative_judged} judged [Refused: {negative_refused}, Answered: {negative_answered}]")
     quality_pass_display = str(total_passed) if total_judged else "N/A"
     print(f"  • Status Overview    : Completed={total_completed}, Answered={total_answered}, Refused={total_refused}, Quality Pass={quality_pass_display}")
-    print(f"\n📈 Phase 0 Evaluation Metrics (Opus 5.5 Specification):")
+    print("\n📈 Qualification Metrics:")
     print(f"  • Answer Accuracy             : {display_metric(ans_accuracy_pct, 4, suffix='%').strip()} ({answerable_passed}/{answerable_judged} judged)")
     print(f"  • False Refusal Rate          : {false_refusal_rate_pct}% ({answerable_refused}/{answerable_cases})")
     print(f"  • Wrong Answers               : {display_metric(wrong_answer_rate_pct, 4, suffix='%').strip()} ({answerable_wrong}/{answerable_judged} judged)")
@@ -1192,7 +1214,10 @@ async def main():
         print(f"\n⚠️ Judge Errors: {judge_error_counts}")
     if not is_complete:
         print("⚠️ Report status: INCOMPLETE (not all cases received completed judgments)")
-    print(f"\n📄 Full Report saved to: {report_path}")
+    print(
+        "\n📄 Full Report saved to: "
+        f"{display_path(args.split, report_path, 'report output')}"
+    )
 
 
 if __name__ == "__main__":
