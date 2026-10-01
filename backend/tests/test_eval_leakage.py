@@ -63,6 +63,17 @@ def test_repository_allowlist_is_documented_and_disjoint():
     leakage.validate_leakage_policy(Path(__file__).resolve().parents[1] / "evaluation")
 
 
+def test_scanner_never_opens_holdout_case_text(tmp_path, monkeypatch):
+    datasets = tmp_path / "datasets"
+    datasets.mkdir()
+    private = datasets / "holdout_cases.json"
+    private.write_text("invalid private JSON", encoding="utf-8")
+    configured = datasets / "private_cases.json"
+    configured.write_text("invalid configured private JSON", encoding="utf-8")
+    monkeypatch.setenv("SUNDAE_HOLDOUT_PATH", str(configured))
+    assert load_banned_phrases(tmp_path)[0] == set()
+
+
 def test_generic_ground_truth_prose_is_not_automatically_banned(tmp_path: Path):
     eval_dir = tmp_path / "evaluation"
     dataset_dir = eval_dir / "datasets"

@@ -12,6 +12,7 @@ Ensures coding agents and engineers do not overfit to benchmark datasets.
 import argparse
 import ast
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Dict, List, Set, Tuple
@@ -76,6 +77,8 @@ def load_banned_phrases(
         eval_dir / "datasets",
         eval_dir / "answer_acceptance",
     ]
+    configured_holdout = os.getenv("SUNDAE_HOLDOUT_PATH")
+    private_path = Path(configured_holdout).resolve() if configured_holdout else None
 
     for d in dataset_dirs:
         if not d.exists():
@@ -83,6 +86,12 @@ def load_banned_phrases(
         for json_file in d.rglob("*.json"):
             # Avoid node_modules, .venv, etc.
             if any(part.startswith(".") for part in json_file.relative_to(d).parts):
+                continue
+            # The development scan must never expose or tune against private
+            # qualification cases, including a configured file with a neutral name.
+            if any("holdout" in part.casefold() for part in json_file.relative_to(eval_dir).parts):
+                continue
+            if private_path is not None and json_file.resolve() == private_path:
                 continue
             try:
                 content = json.loads(json_file.read_text(encoding="utf-8"))
