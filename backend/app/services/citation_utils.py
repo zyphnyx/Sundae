@@ -6852,11 +6852,18 @@ def _claim_evidence_answer(
                 for slot in matching_slots
                 if slot.slot_id in authoritative_claim_slot_ids
             ]
+            # When the claim's own supporting span overlaps the source-owned
+            # binding of exactly one requirement, that binding already proves
+            # which requirement the claim answers. Planner field keys are
+            # internal labels (often English) and need not appear in a Thai
+            # claim.
+            single_binding_owner = len(authoritative_claim_slot_ids) == 1
             for slot in candidate_slots:
                 if slot.slot_id not in authoritative_claim_slot_ids:
                     continue
                 if (
-                    str(getattr(slot, "property", "") or "").casefold()
+                    single_binding_owner
+                    or str(getattr(slot, "property", "") or "").casefold()
                     in {"answer", "extract", "summary", "heading"}
                     or str(getattr(slot, "obligation_kind", "") or "").casefold()
                     in {
