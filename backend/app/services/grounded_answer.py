@@ -57,6 +57,10 @@ STRUCTURAL_GENERATION_FAILED_MESSAGE = (
     "พบเนื้อหาในขอบเขตที่ระบุแล้ว "
     "แต่ระบบยังสังเคราะห์คำตอบที่ผ่านการตรวจสอบไม่ได้ กรุณาลองอีกครั้ง"
 )
+LEAN_ANSWER_TOO_LONG_MESSAGE = (
+    "คำตอบของคำถามนี้ยาวเกินกว่าที่ระบบจะตรวจสอบได้ครบในครั้งเดียว "
+    "กรุณาถามให้เจาะจงขึ้น"
+)
 INSUFFICIENT_EVIDENCE_MESSAGE = (
     "พบข้อมูลที่เกี่ยวข้องในเอกสาร แต่หลักฐานที่มีไม่เพียงพอ"
     "สำหรับตอบคำถามนี้อย่างน่าเชื่อถือ"
@@ -167,6 +171,9 @@ def grounded_trace_metadata(
         ),
         "lean_support": (generation_trace or {}).get("lean_support"),
         "lean_partial": (generation_trace or {}).get("lean_partial"),
+        "lean_ollama": (generation_trace or {}).get("lean_ollama"),
+        "lean_dropped_reasons": [reason for _, reason in (generation_trace or {}).get("lean_dropped_claims", ())],
+        "lean_context_omitted_count": len(rag_result.context_omitted_parent_ids),
         "evidence_slot_plan": planned.plan.evidence_slot_plan.to_dict(),
         "slot_acquisition": (
             slot_trace.to_dict() if slot_trace is not None else None
@@ -877,10 +884,18 @@ async def finalize_response_for_path(
                 source_quality=SourceQuality.ACCEPTABLE, status=AnswerAcceptanceStatus.PASS,
             ),
         )
+    error_code = generation_trace.get("lean_error_code")
+    if result.refused:
+        message = NO_EVIDENCE_MESSAGE
+    elif error_code in {"lean_output_truncated", "lean_prompt_budget_exceeded"}:
+        # The model service is reachable; the verified answer did not fit.
+        message = LEAN_ANSWER_TOO_LONG_MESSAGE
+    elif generation_trace.get("lean_error"):
+        message = FALLBACK_MESSAGE
+    else:
+        message = INSUFFICIENT_EVIDENCE_MESSAGE
     return FinalizedGeneratedAnswer(
-        answer=NO_EVIDENCE_MESSAGE if result.refused else (
-            FALLBACK_MESSAGE if generation_trace.get("lean_error") else INSUFFICIENT_EVIDENCE_MESSAGE
-        ),
+        answer=message,
         parent_chunks=(),
         strategy=GroundedAnswerStrategy.VALID_REFUSAL if result.refused else GroundedAnswerStrategy.INSUFFICIENT_EVIDENCE,
         rejection_reason=result.rejection_reason,
