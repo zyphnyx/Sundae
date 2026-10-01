@@ -114,6 +114,8 @@ _THAI_NUMBER_WORD = re.compile(
 )
 _THAI_CHAR = re.compile(r"[฀-๿]")
 _STRICT_OPERATIONS = {"compare", "count", "calculate"}
+_QUOTATION_REQUEST = re.compile(r"\b(?:quote|quotation|verbatim|transcribe)\b|คัด(?:ข้อความ|ลอก)|ข้อความตามต้นฉบับ", re.IGNORECASE)
+_COUNT_REQUEST = re.compile(r"\b(?:how\s+many|count|number\s+of)\b|กี่(?:คน|รายการ|อย่าง|ข้อ|แห่ง|ตัว|ชิ้น|ประเภท)|จำนวน(?:ทั้งหมด|รวม)", re.IGNORECASE)
 
 
 def _surface(text: str) -> str:
@@ -131,12 +133,15 @@ def _partial_allowed(planned: Any) -> bool:
     spec = planned.plan.answer_spec
     if planned.locator_plan.mentions:
         return False
+    question = planned.plan.standalone_query
+    if _QUOTATION_REQUEST.search(question) or _COUNT_REQUEST.search(question):
+        return False
     if spec is None:
         return True
     cardinality = spec.cardinality.casefold()
     if (
         spec.operation.casefold() in _STRICT_OPERATIONS
-        or spec.answer_shape.value in {"comparison", "quotation"}
+        or spec.answer_shape.value == "comparison"
         or cardinality == "all"
         or cardinality.startswith("exact:")
     ):
@@ -322,7 +327,9 @@ def _quote_key(text: str) -> str:
     """
 
     value = unicodedata.normalize("NFC", text or "")
-    value = _ZERO_WIDTH.sub("", value)
+    # Invisible separators can mark distinct Latin words or list values.
+    # Treat them as whitespace, then repair only Thai-letter OCR boundaries.
+    value = _ZERO_WIDTH.sub(" ", value)
     value = value.replace("เเ", "แ").replace("ํา", "ำ")
     value = value.translate(_THAI_DIGITS).translate(_QUOTE_AND_DASH)
     value = _THOUSANDS_GROUP.sub(lambda match: match.group().replace(",", ""), value)
@@ -383,6 +390,8 @@ def _check_claim(
         return None, "quote_not_in_source"
     quotes = [draft.evidence[index - 1].quote for index in links]
     source_text = "\n".join(quotes)
+    if _QUOTATION_REQUEST.search(planned_question) and _quote_key(text) not in _quote_key(source_text):
+        return None, "nonverbatim_quotation"
     allowed_numbers = _numbers(source_text) | _thai_word_numbers(source_text)
     # A value restated from the question (for example the year being asked
     # about) is allowed only when the cited source unit itself contains it.
@@ -467,6 +476,7 @@ async def finalize_lean_response(
     reviewed = _compact_review_draft(draft, kept)
     draft = reviewed
     kept = list(reviewed.claims)
+    strict_scope = not _partial_allowed(planned) or any(claim.derivation is not None for claim in draft.claims)
     if get_settings().rag_lean_semantic_review:
         try:
             if review_fn is not None:
@@ -474,6 +484,9 @@ async def finalize_lean_response(
             else:
                 review = await review_lean_claims(planned, reviewed, trace=trace)
         except (httpx.HTTPError, ValidationError, ValueError, KeyError, TypeError) as exc:
+            if trace is not None:
+                trace["lean_error"] = "review_failed"
+                trace["lean_error_type"] = type(exc).__name__
             if trace is not None and isinstance(exc, ValueError) and str(exc).startswith("lean_"):
                 trace["lean_error_code"] = str(exc)
             return LeanAnswerResult(None, rejection_reason="lean_support_review_failed")
@@ -493,12 +506,12 @@ async def finalize_lean_response(
     else:
         if trace is not None:
             trace["lean_support"] = "skipped"
-        scope_complete = (draft.status == "answered" and not draft.missing_fields
+        scope_complete = (not strict_scope and draft.status == "answered" and not draft.missing_fields
                           and planned.rag_result.context_budget_status != "lean_whole_units_selected")
 
     partial = draft.status == "partial" or bool(draft.missing_fields) or not scope_complete or bool(dropped)
     partial = partial or planned.rag_result.coverage_mode == "bounded_summary"
-    if partial and not _partial_allowed(planned):
+    if partial and strict_scope:
         return LeanAnswerResult(None, rejection_reason="lean_required_scope_incomplete", dropped=tuple(dropped))
 
     used = sorted({draft.evidence[index - 1].source for claim in kept for index in claim.evidence})

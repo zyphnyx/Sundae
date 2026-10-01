@@ -24,6 +24,8 @@ from tests.test_lean_answer import planned, draft, reviewer
     ("Output is 12.345,678 units.", "Output is 12.345678 units."),
     ("Pressure is -2.5 bar.", "Pressure is 2.5 bar."),
     ("Valve ZX 42 is closed.", "Valve ZX42 is closed."),
+    ("Valve settings are 1\u200b2 bar.", "Valve settings are 12 bar."),
+    ("The pump is not\u200bable to open.", "The pump is notable to open."),
 ])
 async def test_quote_membership_preserves_semantic_boundaries(source, quote):
     review = reviewer(True)
@@ -40,6 +42,7 @@ async def test_quote_membership_preserves_semantic_boundaries(source, quote):
     ("ระยะเวลารับประกัน ๑๘๐ วัน", "ระยะเวลารับประกัน 180 วัน", "รับประกัน 180 วัน"),
     ('The label reads "Do not open while running".', 'The label reads “Do not open while running”.', "Do not open while running."),
     ("วงเงินสูงสุด 1,500,000 บาท", "วงเงินสูงสุด 1500000 บาท", "วงเงินสูงสุด 1,500,000 บาท"),
+    ("การ\u200bตีความข้อกำหนดให้ยึดตามคู่มือ", "การตีความข้อกำหนดให้ยึดตามคู่มือ", "ให้ยึดตามคู่มือ"),
 ])
 async def test_safe_presentation_variants_keep_verified_claim(source, quote, claim):
     result = await lean.finalize_lean_response(draft(claim, quote), planned(source), review_fn=reviewer(True))
@@ -139,3 +142,29 @@ async def test_disabled_review_remains_strict_when_context_was_omitted(monkeypat
     result = await lean.finalize_lean_response(json.dumps(payload),p,review_fn=review)
     assert result.answer is None and result.rejection_reason == "lean_required_scope_incomplete"
     review.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("spec", [
+    AnswerSpecification(AnswerShape.SCALAR, operation="count"),
+    AnswerSpecification(AnswerShape.COMPARISON, operation="compare"),
+    AnswerSpecification(AnswerShape.SUMMARY, cardinality="exact:2"),
+    AnswerSpecification(AnswerShape.RECORDS, cardinality="all"),
+])
+async def test_reviewer_off_draft_cannot_self_certify_strict_scope(monkeypatch, spec):
+    monkeypatch.setattr(lean, "get_settings", lambda: SimpleNamespace(rag_lean_max_claims=12, rag_lean_semantic_review=False))
+    source = "Pump capacity is 2 litres."
+    p = planned(source)
+    p = replace(p, plan=replace(p.plan, answer_spec=spec))
+    result = await lean.finalize_lean_response(draft(source, source), p)
+    assert result.rejection_reason == "lean_required_scope_incomplete"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("query", ["Quote the opening sentence verbatim.", "How many pumps are approved?",
+                                   "คัดข้อความตามต้นฉบับ", "มีเครื่องปั๊มกี่ตัว"])
+async def test_natural_quote_and_count_requests_keep_strict_scope(query):
+    source = "Pump capacity is 2 litres."
+    result = await lean.finalize_lean_response(draft(source, source, status="partial"),
+        planned(source, query=query), review_fn=reviewer(True, complete=False))
+    assert result.rejection_reason == "lean_required_scope_incomplete"
