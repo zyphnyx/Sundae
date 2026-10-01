@@ -9,7 +9,8 @@
 #
 # ── Production (with Caddy + Ollama) ─────────────────────────────
 #   export SITE_DOMAIN=sundae.example.com
-#   docker compose --profile production up -d
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml \
+#     --profile production up -d
 #   → auto HTTPS via Let's Encrypt
 #
 # NOTE: Supabase is NOT included — connect externally via .env

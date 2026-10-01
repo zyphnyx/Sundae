@@ -1,0 +1,35 @@
+# Production-only overrides. Invoke with:
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile production up -d
+#
+# The API remains reachable from the host for local operations, but only over
+# loopback. Public HTTP(S) traffic enters through Caddy.
+
+services:
+  frontend:
+    ports: !override
+      - "127.0.0.1:5173:80"
+
+  backend:
+    ports: !override
+      - "127.0.0.1:8001:8000"
+    command:
+      - uvicorn
+      - app.main:app
+      - --host
+      - "0.0.0.0"
+      - --port
+      - "8000"
+      - --proxy-headers
+      - --forwarded-allow-ips
+      - "127.0.0.1,${CADDY_IPV4_ADDRESS:-172.30.42.2}"
+
+  caddy:
+    networks:
+      sundae-network:
+        ipv4_address: ${CADDY_IPV4_ADDRESS:-172.30.42.2}
+
+networks:
+  sundae-network:
+    ipam:
+      config:
+        - subnet: ${SUNDAE_NETWORK_SUBNET:-172.30.42.0/24}
