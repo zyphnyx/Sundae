@@ -115,16 +115,33 @@ venv\Scripts\python.exe evaluation\run_archetype_benchmark.py --split dev --answ
 
 These are operational runs; `--skip-judge` leaves quality accuracy null.
 Judging without that flag sends case questions, reference answers, generated
-answers, and retrieved context to the configured Gemini evaluator. Use it only
-with authorization for that data transfer. Do not infer correctness from local
-answer acceptance or numeric text membership.
+answers, and retrieved context to the configured independent evaluator. Use it
+only with authorization for that data transfer. Do not infer correctness from
+local answer acceptance or numeric text membership.
 
-For blind qualification, an independent curator should run both paths with
-`--split holdout --dataset <private-dataset> --output-raw <private-path-outside-repo>`.
-Raw output must be explicit and outside the repository. Public holdout reports
-contain aggregates and fingerprints only. Do not inspect holdout case text to
-adjust production code. Every run gets a unique ID and refuses to overwrite an
-existing output; judge-only resume requires matching generation provenance.
+For blind qualification, an independent curator should run both paths with an
+explicit dataset and a distinct raw path for each run:
+
+```powershell
+venv\Scripts\python.exe evaluation\run_archetype_benchmark.py --split holdout --dataset <private-dataset> --output-raw <private-legacy-raw-outside-repo> --answer-path legacy --skip-judge
+venv\Scripts\python.exe evaluation\run_archetype_benchmark.py --split holdout --dataset <private-dataset> --output-raw <private-lean-raw-outside-repo> --answer-path lean --skip-judge
+```
+
+`--dataset` and `--output-raw` are mandatory for holdout runs. Environment
+configuration never selects a holdout implicitly. The runner rejects the
+development dataset path and any holdout file with the same fingerprint as the
+development dataset. It validates every output target before reading case text,
+redacts private paths from holdout console output and errors, and refuses to
+overwrite existing outputs. Raw output must remain outside the repository;
+repository ignore rules also cover conventional local raw benchmark filenames
+as defense in depth. Public holdout reports contain aggregates and fingerprints
+only.
+
+The independent curator owns the private dataset and raw artifacts. Developers
+receive only the aggregate public reports and must not inspect holdout case text,
+reference answers, retrieved contexts, or raw model output to adjust production
+code. A judge-only continuation must use the same explicit dataset and raw file;
+resume is allowed only when generation provenance matches exactly.
 
 Promotion requires at least 10 percentage points of independent answerable
 accuracy improvement, no increase in answered negative cases, zero observed
@@ -136,6 +153,102 @@ Run `venv\Scripts\python.exe scripts\check_eval_leakage.py` before qualification
 The scanner checks explicit evaluation literals/factual anchors and forbids
 production imports of test/evaluation modules; it is not a proof against every
 possible form of overfitting. Dataset and Python parse errors fail the scan.
+
+## Prepared evaluation sequence (not executed by the RAG audit)
+
+Qualification is pending. The audit deliberately excludes live comparisons,
+holdout execution, deployment and database migrations. Use Python 3.13 and both
+hash-locked manifests in an isolated environment for each checkout. Record any
+dependency differences rather than attributing them to the RAG changes.
+
+Prepare detached checkouts of `abe1277`, `428c7d2`, and the repaired commit.
+Use the same immutable development dataset, authorized organization/bot,
+active corpus snapshot, generation/embedding/reranking model digests, hardware,
+context size and warm-up policy. Run each legacy revision twice, interleaving
+revisions to reduce runtime drift. Keep every raw file outside the repository,
+including development raw files. Do not reuse output names or cached judgments
+across changed generation provenance.
+
+From each checkout's `backend/`, set these variables to operator-owned absolute
+paths and the corresponding isolated Python executable:
+
+```powershell
+$auditPython = 'C:\audit\runtime\Scripts\python.exe'
+$auditDev = 'C:\audit\datasets\development.json'
+$auditRaw = 'C:\audit\private\revision-run1-raw.json'
+$auditReport = 'C:\audit\public\revision-run1-report.json'
+$env:SUNDAE_AUDIT_DEV_PATH = $auditDev
+$env:RAG_ANSWER_PATH = 'legacy'
+$env:RAG_ANSWER_LEAN_PERCENT = '0'
+Remove-Item Env:SUNDAE_HOLDOUT_PATH -ErrorAction SilentlyContinue
+```
+
+`abe1277` predates the `--dataset`, `--split` and `--answer-path` flags. Its
+legacy runner must receive the shared dev dataset through a local module
+override, without modifying tracked production files:
+
+```powershell
+& $auditPython -c 'import asyncio, os; from pathlib import Path; from evaluation import run_archetype_benchmark as r; r.DATASET_PATH=Path(os.environ["SUNDAE_AUDIT_DEV_PATH"]); asyncio.run(r.main())' --skip-judge --output-raw $auditRaw --output-report $auditReport
+```
+
+For `428c7d2` and the repaired commit, use the explicit flags:
+
+```powershell
+& $auditPython evaluation\run_archetype_benchmark.py --split dev --dataset $auditDev --answer-path legacy --skip-judge --output-raw $auditRaw --output-report $auditReport
+```
+
+Change raw/report names for round 2 and each revision. Historical reports may
+contain case text and older metric definitions: keep them private, and have an
+independent evaluator judge all runs under the same rubric and aggregate the
+same denominators. Historical self-acceptance is not quality evidence.
+
+Then calibrate lean on dev at the repaired commit, keeping production flags
+unchanged and selecting the path only in the evaluation CLI:
+
+```powershell
+$env:RAG_LEAN_TOP_K = '5'
+$env:RAG_LEAN_MIN_RERANK_SCORE = '0'
+$env:RAG_LEAN_SEMANTIC_REVIEW = 'true'
+& $auditPython evaluation\run_archetype_benchmark.py --split dev --dataset $auditDev --answer-path lean --skip-judge --output-raw $auditRaw --output-report $auditReport
+```
+
+Use fresh output paths for every configuration. Review `lean_ollama` by stage
+and model, comparing `estimated_prompt_tokens` with `prompt_eval_count` and
+recording `eval_count`, omissions, budget failures and dropped-claim reasons.
+The estimate is provisional: any underestimation requires recalibration before
+qualification. Tune relevance floors on dev only, and compare reviewer-off
+with reviewer-on as a labeled experiment. Reviewer-off cannot certify complete
+scope for counts, quotations, comparisons, locators or exhaustive requests;
+those requests refuse. Restore review to `true` afterward.
+
+An independent curator then executes both paths twice on a newly curated
+holdout of at least 60 cases, using the explicit holdout commands above and
+unique private raw/public aggregate report paths. The curator supplies aggregate
+results; developers never inspect cases. Generation-only `--skip-judge` runs
+remain unqualified until independent judgments are complete.
+
+For each run, retain git commit and dirty state, both lockfile hashes, installed
+versions, dataset hash and selected-case fingerprint, corpus/document content
+hashes and active ingestion runs, model digests/runtime versions, all settings
+and their fingerprint, run IDs, warm/cold policy, hardware, per-stage tokens and
+latencies, evaluator model/rubric/harness version and judgment completion.
+The runner currently leaves the active corpus fingerprint unset: supply an
+independent corpus manifest; absent provenance leaves qualification pending.
+
+Promotion requires zero accepted unsupported/wrong facts, no increase in
+answered negatives, at least 10 percentage points higher independent accuracy,
+and p95 latency within 20% of legacy. Report unsupported-number rate separately;
+the handoff's 2% diagnostic threshold never permits incorrect answers.
+
+Widget deployment additionally requires `WIDGET_SESSION_HMAC_SECRET` set to a
+dedicated secret. There is no implicit JWT fallback. To preserve existing
+sessions during migration, put the old key in
+`WIDGET_SESSION_HMAC_PREVIOUS_SECRET` with an explicit timezone-aware
+`WIDGET_SESSION_HMAC_PREVIOUS_SECRET_EXPIRES_AT`; only verification accepts it
+before expiry. New sessions always use the dedicated current key. Keep secrets
+outside reports and source control. Deploy using both Compose files: Caddy is
+the public proxy, backend/worker use container Ollama, and the host Ollama
+configuration remains available in the development file.
 
 ## Known limitations
 

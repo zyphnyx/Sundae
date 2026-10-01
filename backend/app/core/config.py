@@ -5,6 +5,7 @@ All configuration is loaded from environment variables via pydantic-settings.
 """
 
 from pathlib import Path
+from datetime import datetime
 from typing import Literal
 
 from pydantic_settings import BaseSettings
@@ -38,6 +39,10 @@ class Settings(BaseSettings):
         default="postgresql://postgres:postgres@localhost:5432/postgres",
         description="Direct PostgreSQL connection string (for migrations)",
     )
+
+    widget_session_hmac_secret: str = ""
+    widget_session_hmac_previous_secret: str = ""
+    widget_session_hmac_previous_secret_expires_at: datetime | None = None
 
     # ── Email (Resend) ───────────────────────────────────────────
     resend_api_key: str = Field(
@@ -507,6 +512,18 @@ class Settings(BaseSettings):
         "env_file_encoding": "utf-8",
         "extra": "ignore",
     }
+
+    @model_validator(mode="after")
+    def validate_widget_key_rotation(self) -> "Settings":
+        previous = bool(self.widget_session_hmac_previous_secret)
+        deadline = self.widget_session_hmac_previous_secret_expires_at
+        if previous != (deadline is not None):
+            raise ValueError("widget previous HMAC secret and expiry must be configured together")
+        if previous and not self.widget_session_hmac_secret:
+            raise ValueError("widget previous HMAC secret requires a current dedicated secret")
+        if deadline is not None and (deadline.tzinfo is None or deadline.utcoffset() is None):
+            raise ValueError("widget previous HMAC expiry must include a timezone")
+        return self
 
     @model_validator(mode="after")
     def validate_ingestion_lease_timing(self) -> "Settings":

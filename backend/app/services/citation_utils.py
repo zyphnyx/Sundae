@@ -157,6 +157,7 @@ class GroundedAnswerStrategy(str, Enum):
     EVIDENCE_ENTITY_OVERVIEW = "evidence_entity_overview"
     EVIDENCE_ENTITY_LIST = "evidence_entity_list"
     VALIDATED_MODEL = "validated_model"
+    LEAN_VALIDATED = "lean_validated"
     EXTRACTIVE_FALLBACK = "extractive_fallback"
     INSUFFICIENT_EVIDENCE = "insufficient_evidence"
     PRESENTATION_REPAIR_REQUIRED = "presentation_repair_required"

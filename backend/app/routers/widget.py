@@ -26,6 +26,7 @@ import json
 import logging
 import time
 import uuid
+from datetime import datetime, timezone
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -67,14 +68,47 @@ router = APIRouter(prefix="/api/widget", tags=["Web Widget"])
 # ── Session HMAC Helpers ─────────────────────────────────────────
 
 
-def _sign_session(session_id: str) -> str:
-    secret = get_settings().supabase_jwt_secret
+def _session_signature(session_id: str, secret: str) -> str:
     return hmac_lib.new(secret.encode(), session_id.encode(), hashlib.sha256).hexdigest()
 
 
+def _sign_session(session_id: str) -> str:
+    settings = get_settings()
+    secret = settings.widget_session_hmac_secret
+    if not secret:
+        raise HTTPException(status_code=503, detail="Widget session signing key is not configured.")
+    return _session_signature(session_id, secret)
+
+
 def _verify_session_token(session_id: str, token: str) -> bool:
-    expected = _sign_session(session_id)
-    return hmac_lib.compare_digest(expected, token)
+    settings = get_settings()
+    current_secret = settings.widget_session_hmac_secret
+
+    # No implicit JWT fallback. Legacy verification requires the explicit
+    # previous-key slot and its bounded expiry below.
+    if not current_secret:
+        return False
+
+    matches = hmac_lib.compare_digest(
+        _session_signature(session_id, current_secret),
+        token,
+    )
+
+    previous_secret = settings.widget_session_hmac_previous_secret
+    previous_expires_at = settings.widget_session_hmac_previous_secret_expires_at
+    if (
+        previous_secret
+        and previous_expires_at is not None
+        and datetime.now(timezone.utc) < previous_expires_at
+    ):
+        # Do not short-circuit after a current-key match. Every eligible key is
+        # checked with compare_digest so key rotation does not add a timing leak.
+        matches |= hmac_lib.compare_digest(
+            _session_signature(session_id, previous_secret),
+            token,
+        )
+
+    return matches
 
 
 # ── Models ───────────────────────────────────────────────────────

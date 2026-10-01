@@ -185,6 +185,7 @@ async def test_shared_executor_selects_lean_and_uses_its_verifier(monkeypatch):
     assert planner.await_args.kwargs["answer_path"] == "lean"
     assert turn.generation_trace["answer_path"] == "lean"
     assert turn.answer_acceptance.passed
+    assert turn.answer_strategy.value == "lean_validated"
     assert turn.answer == "- Pump capacity is 2 litres. [1]"
     legacy.assert_not_awaited()
 

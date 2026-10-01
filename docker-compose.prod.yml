@@ -22,6 +22,12 @@ services:
       - --proxy-headers
       - --forwarded-allow-ips
       - "127.0.0.1,${CADDY_IPV4_ADDRESS:-172.30.42.2}"
+    environment:
+      OLLAMA_BASE_URL: http://ollama:11434
+
+  ingestion-worker:
+    environment:
+      OLLAMA_BASE_URL: http://ollama:11434
 
   caddy:
     networks:

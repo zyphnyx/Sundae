@@ -877,7 +877,7 @@ async def finalize_response_for_path(
     if result.answer is not None:
         return FinalizedGeneratedAnswer(
             answer=result.answer, parent_chunks=result.parents,
-            strategy=GroundedAnswerStrategy.VALIDATED_MODEL,
+            strategy=GroundedAnswerStrategy.LEAN_VALIDATED,
             acceptance=AnswerAcceptance(
                 grounded=True, citation_valid=True, query_satisfied=True,
                 scope_covered=not result.partial, answer_coherent=True,
