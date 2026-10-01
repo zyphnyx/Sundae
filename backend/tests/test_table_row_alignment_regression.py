@@ -1,5 +1,5 @@
-"""Regression tests for table row alignment, Thai legal imperative modality,
-and summary topic salient coverage preservation.
+"""Synthetic regression tests for table alignment, imperative modality,
+and summary topic coverage preservation.
 """
 
 from dataclasses import replace
@@ -39,59 +39,59 @@ from app.utils.query_intent import AnswerContract, QueryIntent
 
 
 TABLE_SOURCE_TEXT = """[Table header t1]
-กลุ่มธุรกิจ | รายได้ Q2/68 | รายได้ Q3/68 | ค่าใช้จ่ายดำเนินงาน Q3/68
+หน่วยทดลอง | รายได้ Q1/42 | รายได้ Q2/42 | ต้นทุน Q2/42
 [/Table header t1]
 
 [Table row t1.r1]
-กลุ่มธุรกิจ: Cloud & AI Infrastructure
-รายได้ Q2/68: 1,284.50
-รายได้ Q3/68: 1,463.75
-ค่าใช้จ่ายดำเนินงาน Q3/68: 931.42
+หน่วยทดลอง: Orchid Habitat Lab
+รายได้ Q1/42: 184.20
+รายได้ Q2/42: 217.35
+ต้นทุน Q2/42: 72.18
 [/Table row t1.r1]
 
 [Table row t1.r2]
-กลุ่มธุรกิจ: Enterprise Software
-รายได้ Q2/68: 976.20
-รายได้ Q3/68: 1,024.65
-ค่าใช้จ่ายดำเนินงาน Q3/68: 648.83
+หน่วยทดลอง: Fern Canopy Lab
+รายได้ Q1/42: 149.80
+รายได้ Q2/42: 163.40
+ต้นทุน Q2/42: 54.62
 [/Table row t1.r2]
 
 [Table row t1.r3]
-กลุ่มธุรกิจ: Digital Platform
-รายได้ Q2/68: 742.80
-รายได้ Q3/68: 819.30
-ค่าใช้จ่ายดำเนินงาน Q3/68: 548.56
+หน่วยทดลอง: Moss Terrace Lab
+รายได้ Q1/42: 81.30
+รายได้ Q2/42: 91.55
+ต้นทุน Q2/42: 33.47
 [/Table row t1.r3]
 
 [Table row t1.r4]
-กลุ่มธุรกิจ: Cybersecurity & Managed Services
-รายได้ Q2/68: 618.45
-รายได้ Q3/68: 601.12
-ค่าใช้จ่ายดำเนินงาน Q3/68: 418.76
+หน่วยทดลอง: Lotus Basin Lab
+รายได้ Q1/42: 79.25
+รายได้ Q2/42: 84.20
+ต้นทุน Q2/42: 29.36
 [/Table row t1.r4]
 
 [Table row t1.r5]
-กลุ่มธุรกิจ: รวมธุรกิจหลัก
-รายได้ Q2/68: 3,621.95
-รายได้ Q3/68: 3,908.82
-ค่าใช้จ่ายดำเนินงาน Q3/68: 2,547.57
+หน่วยทดลอง: รวมแปลงทดลอง
+รายได้ Q1/42: 494.55
+รายได้ Q2/42: 556.50
+ต้นทุน Q2/42: 189.63
 [/Table row t1.r5]"""
 
 TABLE_COLUMN_SOURCE_TEXT = """[Table column 1]
-Business Segment
-Cloud & AI Infrastructure
-Enterprise Software
+Research Unit
+Orchid Habitat Lab
+Fern Canopy Lab
 [/Table column 1]
 
 [Table column 2]
-รายได้ Q3/68
-1,463.75
-1,024.65
+รายได้ Q2/42
+217.35
+163.40
 [/Table column 2]"""
 
 
 # ═══════════════════════════════════════════════════════════════════
-# 1. Complex Table Row Alignment: Cloud & AI -> Q3/68 -> 1,463.75
+# 1. Synthetic Table Row Alignment: Orchid Lab -> Q2/42 -> 217.35
 # ═══════════════════════════════════════════════════════════════════
 
 
@@ -99,57 +99,57 @@ def test_legal_article_list_stops_before_neighbor_and_rejects_wrong_topic():
     from app.services.evidence_slots import LocatorConstraint
 
     text = (
-        "หมวดที่ ๓\nข้อ ๑๑ มาตรการทางปกครองภายในอาจประกอบด้วย\n"
-        "- (๑) การตักเตือนเป็นลายลักษณ์อักษร\n"
-        "- (๒) การจำกัดสิทธิในการเข้าถึงระบบ\n"
-        "ข้อ๑๒ มาตรการเยียวยา\n- (๑) การแก้ไขข้อมูล"
+        "หมวดที่ ๗\nข้อ ๒๗ แนวทางการดูแลเรือนเพาะชำอาจประกอบด้วย\n"
+        "- (๑) การตรวจความชื้นในช่วงเช้า\n"
+        "- (๒) การบันทึกอุณหภูมิประจำวัน\n"
+        "ข้อ๒๘ แนวทางการขนส่งต้นกล้า\n- (๑) การห่อรากด้วยวัสดุชื้น"
     )
     parent = RetrievedParentChunk(id="legal-article", document_id="legal-doc", text=text)
     slot = EvidenceSlot(
-        slot_id="article-11", subject=None, property="มาตรการทางปกครองภายในตามข้อ ๑๑",
-        request_text="มาตรการทางปกครองภายในตามข้อ ๑๑",
-        retrieval_query="ข้อ ๑๑ มาตรการทางปกครองภายใน",
+        slot_id="article-27", subject=None, property="แนวทางการดูแลเรือนเพาะชำตามข้อ ๒๗",
+        request_text="แนวทางการดูแลเรือนเพาะชำตามข้อ ๒๗",
+        retrieval_query="ข้อ ๒๗ แนวทางการดูแลเรือนเพาะชำ",
         requirement=SlotRequirement.REQUIRED, ordinal=0,
         obligation_kind="structural_locator",
-        locator_constraints=(LocatorConstraint(kind="article", ordinal="11", name=None, request_text="ข้อ ๑๑"),),
+        locator_constraints=(LocatorConstraint(kind="article", ordinal="27", name=None, request_text="ข้อ ๒๗"),),
         source_constraints=(SourceConstraint(
-            kind="scope.topic", request_text="มาตรการทางปกครองภายใน",
-            value="มาตรการทางปกครองภายใน",
+            kind="scope.topic", request_text="แนวทางการดูแลเรือนเพาะชำ",
+            value="แนวทางการดูแลเรือนเพาะชำ",
         ),),
     )
     bindings = _legal_article_list_bindings(parent, slot)
     assert len(bindings) == 1
-    assert "การจำกัดสิทธิ" in bindings[0].raw_surface
-    assert "มาตรการเยียวยา" not in bindings[0].raw_surface
+    assert "การบันทึกอุณหภูมิ" in bindings[0].raw_surface
+    assert "แนวทางการขนส่ง" not in bindings[0].raw_surface
     assert _legal_article_list_bindings(
-        replace(parent, text=text.replace("มาตรการทางปกครองภายใน", "ห้ามมิให้บริษัทเป็นเจ้าของหุ้น")), slot,
+        replace(parent, text=text.replace("แนวทางการดูแลเรือนเพาะชำ", "ข้อกำหนดการใช้สีทาผนัง")), slot,
     ) == ()
 
 
 def test_scanned_memo_total_footer_owns_only_its_exact_amount():
     query = (
-        "บันทึกข้อความขออนุมัติงบประมาณจัดหา Cloud Server "
+        "บันทึกข้อความขออนุมัติงบประมาณจัดหาเครื่องอบเมล็ดพันธุ์ "
         "เสนอของบประมาณรวมทั้งสิ้นเป็นจำนวนเงินเท่าไหร่"
     )
     footer = (
         "[Table row p1.t1.r6]\n"
-        "รวมงบประมาณทั้งสิ้น: 179,600.00\n"
+        "รวมงบประมาณทั้งสิ้น: 48,750.00\n"
         "[/Table row p1.t1.r6]"
     )
     source = (
         "[Table row p1.t1.r2]\n"
-        "รายการ: Cloud GPU Compute Instance\n"
-        "รวมเป็นเงิน: 133,200.00\n"
+        "รายการ: ชุดถาดอบเมล็ดพันธุ์\n"
+        "รวมเป็นเงิน: 31,250.00\n"
         "[/Table row p1.t1.r2]\n\n"
         f"{footer}\n\n"
         "จึงเรียนมาเพื่อโปรดพิจารณาอนุมัติให้ดำเนินการจัดหาบริการ "
-        "Cloud Server ตามวงเงินดังกล่าว\n"
+        "เครื่องอบเมล็ดพันธุ์ตามวงเงินดังกล่าว\n"
         "บันทึกข้อความ — เอกสารจำลองเพื่อทดสอบ OCR"
     )
     parent = RetrievedParentChunk(
         id="memo-parent",
         document_id="memo-document",
-        document_name="Scanned.pdf",
+        document_name="synthetic-memo.pdf",
         text=source,
         source_children=[
             MatchedChildChunk(
@@ -165,13 +165,13 @@ def test_scanned_memo_total_footer_owns_only_its_exact_amount():
         slot_id="memo-total",
         subject=None,
         property="total_budget",
-        request_text="Total budget amount for Cloud Server procurement",
-        retrieval_query="Find the total budget amount in the Cloud Server memo",
+        request_text="Total budget amount for seed dryer procurement",
+        retrieval_query="Find the total budget amount in the seed dryer memo",
         requirement=SlotRequirement.REQUIRED,
         ordinal=0,
         source_constraints=(
             SourceConstraint(kind="scope.document_type", request_text="บันทึกข้อความ", value="บันทึกข้อความ"),
-            SourceConstraint(kind="scope.topic", request_text="Cloud Server", value="Cloud Server"),
+            SourceConstraint(kind="scope.topic", request_text="เครื่องอบเมล็ดพันธุ์", value="เครื่องอบเมล็ดพันธุ์"),
         ),
     )
     plan = EvidenceSlotPlan(slots=(slot,), operation="extract")
@@ -190,7 +190,7 @@ def test_scanned_memo_total_footer_owns_only_its_exact_amount():
         operation="extract",
         requested_fields=(RequestedField("total_budget", "memo-total"),),
     )
-    for amount, expected in (("179,600.00", True), ("133,200.00", False)):
+    for amount, expected in (("48,750.00", True), ("31,250.00", False)):
         model_reply = f"รวมงบประมาณทั้งสิ้น: {amount} [1]"
         draft = build_server_validated_canonical_draft(
             model_reply,
@@ -202,7 +202,7 @@ def test_scanned_memo_total_footer_owns_only_its_exact_amount():
         )
         assert (draft is not None) is expected
         if draft is not None:
-            assert draft.rendered_answer == "รวมงบประมาณทั้งสิ้น: 179,600.00 [1]"
+            assert draft.rendered_answer == "รวมงบประมาณทั้งสิ้น: 48,750.00 [1]"
 
 
 def test_parser_table_row_binds_only_named_entity_metric_and_period():
@@ -213,27 +213,27 @@ def test_parser_table_row_binds_only_named_entity_metric_and_period():
         text=TABLE_SOURCE_TEXT,
     )
     slot = EvidenceSlot(
-        slot_id="cloud-revenue-q3",
-        subject="Cloud & AI Infrastructure",
+        slot_id="orchid-yield-q2",
+        subject="Orchid Habitat Lab",
         property="revenue",
-        request_text="รายได้ของ Cloud & AI Infrastructure ไตรมาส 3/2568",
-        retrieval_query="Cloud & AI Infrastructure Q3/68 revenue",
+        request_text="รายได้ของ Orchid Habitat Lab ไตรมาส 2/2542",
+        retrieval_query="Orchid Habitat Lab Q2/42 revenue",
         requirement=SlotRequirement.REQUIRED,
         ordinal=0,
-        entity_key="Cloud & AI Infrastructure",
+        entity_key="Orchid Habitat Lab",
         obligation_kind="scalar",
     )
     bindings = _parser_table_cell_slot_bindings(parent, slot)
     assert len(bindings) == 1
-    assert "1,463.75" in bindings[0].raw_surface
-    assert "1,024.65" not in bindings[0].raw_surface
+    assert "217.35" in bindings[0].raw_surface
+    assert "163.40" not in bindings[0].raw_surface
     assert bindings[0].row_id == "t1.r1"
     assert _parser_table_cell_slot_bindings(
         parent,
         replace(
             slot,
-            request_text="รายได้ของ Cloud & AI Infrastructure",
-            retrieval_query="Cloud & AI Infrastructure revenue",
+            request_text="รายได้ของ Orchid Habitat Lab",
+            retrieval_query="Orchid Habitat Lab revenue",
         ),
     ) == ()
 
@@ -242,22 +242,22 @@ def test_table_relational_prefix_extracts_correct_header_and_data_rows():
     """Verify _native_table_relational_prefix correctly extracts headers and preserves entity-to-column rows."""
     rows = [
         ((0.0, 0.0, 100.0, 10.0), ("รายงานผลการดำเนินงาน", "", "")),
-        ((0.0, 10.0, 100.0, 20.0), ("กลุ่มธุรกิจ", "รายได้ Q2/68", "รายได้ Q3/68")),
-        ((0.0, 20.0, 100.0, 30.0), ("Cloud & AI Infrastructure", "1,284.50", "1,463.75")),
-        ((0.0, 30.0, 100.0, 40.0), ("Enterprise Software", "976.20", "1,024.65")),
-        ((0.0, 40.0, 100.0, 50.0), ("Digital Platform", "742.80", "819.30")),
+        ((0.0, 10.0, 100.0, 20.0), ("หน่วยทดลอง", "รายได้ Q1/42", "รายได้ Q2/42")),
+        ((0.0, 20.0, 100.0, 30.0), ("Orchid Habitat Lab", "184.20", "217.35")),
+        ((0.0, 30.0, 100.0, 40.0), ("Fern Canopy Lab", "149.80", "163.40")),
+        ((0.0, 40.0, 100.0, 50.0), ("Moss Terrace Lab", "81.30", "91.55")),
     ]
     result = _native_table_relational_prefix(rows)
     assert len(result) >= 3
     # Header was chosen as multi-column row index 1
-    assert result[0][1] == ("กลุ่มธุรกิจ", "รายได้ Q2/68", "รายได้ Q3/68")
+    assert result[0][1] == ("หน่วยทดลอง", "รายได้ Q1/42", "รายได้ Q2/42")
     # First data row
-    assert result[1][1] == ("Cloud & AI Infrastructure", "1,284.50", "1,463.75")
+    assert result[1][1] == ("Orchid Habitat Lab", "184.20", "217.35")
 
 
 def test_focus_record_contexts_preserves_label_column_with_metric_column():
-    """Verify _focus_record_contexts preserves entity names (column 0) when projecting to Q3/68."""
-    query = "งบประมาณหรือรายได้ของกลุ่มธุรกิจ Cloud & AI Infrastructure ในไตรมาส 3/2568 เป็นเท่าไหร่"
+    """Verify _focus_record_contexts preserves entity names when projecting to Q2/42."""
+    query = "รายได้ของหน่วยทดลอง Orchid Habitat Lab ในไตรมาส 2/2542 เป็นเท่าไหร่"
     focused = _focus_record_contexts(
         query,
         [TABLE_COLUMN_SOURCE_TEXT],
@@ -265,48 +265,48 @@ def test_focus_record_contexts_preserves_label_column_with_metric_column():
     assert len(focused) == 1
     focused_text = focused[0]
     # Primary entity label and target value must be retained
-    assert "Cloud & AI" in focused_text
-    assert "1,463.75" in focused_text
+    assert "Orchid Habitat" in focused_text
+    assert "217.35" in focused_text
 
 
-@pytest.mark.parametrize("quarter", ["3/68", "3/2568"])
+@pytest.mark.parametrize("quarter", ["2/42", "2/2542"])
 def test_table_grounding_accepts_exact_cell_value(quarter: str):
-    """Exact alignment Cloud & AI Infrastructure -> Q3/68 -> 1,463.75 must be accepted for both 3/68 and 3/2568."""
+    """Exact Orchid Lab -> Q2/42 -> 217.35 alignment must accept short and long years."""
     correct_claim = (
-        f"รายได้ของกลุ่มธุรกิจ Cloud & AI Infrastructure ในไตรมาส {quarter} มีจำนวน 1,463.75 ล้านบาท [1]"
+        f"รายได้ของหน่วยทดลอง Orchid Habitat Lab ในไตรมาส {quarter} มีจำนวน 217.35 ล้านบาท [1]"
     )
     finalization = finalize_grounded_answer_detailed(
         correct_claim,
         [TABLE_SOURCE_TEXT],
-        query_text="งบประมาณหรือรายได้ของกลุ่มธุรกิจ Cloud & AI Infrastructure ในไตรมาส 3/2568 เป็นเท่าไหร่",
+        query_text="รายได้ของหน่วยทดลอง Orchid Habitat Lab ในไตรมาส 2/2542 เป็นเท่าไหร่",
         query_intent=QueryIntent.FACT_QA,
         answer_contract=AnswerContract.DIRECT,
     )
     assert finalization.answer is not None
-    assert "1,463.75" in finalization.answer
+    assert "217.35" in finalization.answer
     assert finalization.strategy is not GroundedAnswerStrategy.NO_EVIDENCE
 
 
-@pytest.mark.parametrize("quarter", ["3/68", "3/2568"])
+@pytest.mark.parametrize("quarter", ["2/42", "2/2542"])
 @pytest.mark.parametrize(
     "neighbour_value,description",
     [
-        ("1,284.50", "Q2/68 revenue for same entity"),
-        ("1,024.65", "Q3/68 revenue for Enterprise Software"),
-        ("819.30", "Q3/68 revenue for Digital Platform"),
-        ("601.12", "Q3/68 revenue for Cybersecurity"),
-        ("931.42", "Q3/68 expenses for Cloud & AI"),
+        ("184.20", "Q1/42 yield for same unit"),
+        ("163.40", "Q2/42 yield for Fern Canopy Lab"),
+        ("91.55", "Q2/42 yield for Moss Terrace Lab"),
+        ("84.20", "Q2/42 yield for Lotus Basin Lab"),
+        ("72.18", "Q2/42 cost for Orchid Habitat Lab"),
     ],
 )
 def test_table_grounding_rejects_neighbouring_values(quarter: str, neighbour_value: str, description: str):
-    """Claims attributing neighbouring table values to Cloud & AI Q3/68 revenue must be rejected for both 3/68 and 3/2568."""
+    """Claims attributing neighboring table values to the target cell must be rejected."""
     wrong_claim = (
-        f"รายได้ของกลุ่มธุรกิจ Cloud & AI Infrastructure ในไตรมาส {quarter} มีจำนวน {neighbour_value} ล้านบาท [1]"
+        f"รายได้ของหน่วยทดลอง Orchid Habitat Lab ในไตรมาส {quarter} มีจำนวน {neighbour_value} ล้านบาท [1]"
     )
     finalization = finalize_grounded_answer_detailed(
         wrong_claim,
         [TABLE_SOURCE_TEXT],
-        query_text="งบประมาณหรือรายได้ของกลุ่มธุรกิจ Cloud & AI Infrastructure ในไตรมาส 3/2568 เป็นเท่าไหร่",
+        query_text="รายได้ของหน่วยทดลอง Orchid Habitat Lab ในไตรมาส 2/2542 เป็นเท่าไหร่",
         query_intent=QueryIntent.FACT_QA,
         answer_contract=AnswerContract.DIRECT,
     )
@@ -323,16 +323,16 @@ def test_table_grounding_rejects_neighbouring_values(quarter: str, neighbour_val
 
 def test_unrelated_profit_after_tax_column_does_not_block_revenue_proof():
     source = TABLE_SOURCE_TEXT.replace(
-        "ค่าใช้จ่ายดำเนินงาน Q3/68: 931.42",
-        "ค่าใช้จ่ายดำเนินงาน Q3/68: 931.42\nกำไรหลังภาษี Q3/68: 359.87",
+        "ต้นทุน Q2/42: 72.18",
+        "ต้นทุน Q2/42: 72.18\nกำไรหลังภาษี Q2/42: 88.64",
     ).replace(
-        "รายได้ Q3/68: 1,463.75",
-        "รายได้ Q3/68: 1,463.75 +179.25",
+        "รายได้ Q2/42: 217.35",
+        "รายได้ Q2/42: 217.35 +12.25",
     )
-    query = "รายได้ของ Cloud & AI Infrastructure ในไตรมาส 3/2568 เป็นเท่าไหร่"
-    for value, accepted in (("1,463.75", True), ("931.42", False), ("359.87", False), ("1,024.65", False), ("179.25", False)):
+    query = "รายได้ของ Orchid Habitat Lab ในไตรมาส 2/2542 เป็นเท่าไหร่"
+    for value, accepted in (("217.35", True), ("72.18", False), ("88.64", False), ("163.40", False), ("12.25", False)):
         result = finalize_grounded_answer_detailed(
-            f"รายได้ของ Cloud & AI Infrastructure ในไตรมาส 3/2568 มีจำนวน {value} ล้านบาท [1]",
+            f"รายได้ของ Orchid Habitat Lab ในไตรมาส 2/2542 มีจำนวน {value} ล้านบาท [1]",
             [source], query_text=query, query_intent=QueryIntent.FACT_QA,
             answer_contract=AnswerContract.DIRECT,
         )
@@ -342,24 +342,24 @@ def test_unrelated_profit_after_tax_column_does_not_block_revenue_proof():
 @pytest.mark.parametrize(
     "value,accepted",
     [
-        ("1,463.75", True),
-        ("1,284.50", False),
-        ("931.42", False),
+        ("217.35", True),
+        ("184.20", False),
+        ("72.18", False),
     ],
 )
 def test_canonical_draft_preserves_exact_table_cell_not_whole_row(value, accepted):
-    query = "รายได้ของกลุ่มธุรกิจ Cloud & AI Infrastructure ในไตรมาส 3/2568 เป็นเท่าไหร่"
+    query = "รายได้ของหน่วยทดลอง Orchid Habitat Lab ในไตรมาส 2/2542 เป็นเท่าไหร่"
     source = TABLE_SOURCE_TEXT.split("\n\n[Table row t1.r2]", 1)[0]
     row = source[source.index("[Table row t1.r1]"):]
     slot = EvidenceSlot(
-        slot_id="revenue-q3",
-        subject="กลุ่มธุรกิจ Cloud & AI Infrastructure",
+        slot_id="yield-q2",
+        subject="หน่วยทดลอง Orchid Habitat Lab",
         property="รายได้",
         request_text=query,
         retrieval_query=query,
         requirement=SlotRequirement.REQUIRED,
         ordinal=0,
-        entity_key="กลุ่มธุรกิจ Cloud & AI Infrastructure",
+        entity_key="หน่วยทดลอง Orchid Habitat Lab",
         obligation_kind="scalar",
     )
     plan = EvidenceSlotPlan(slots=(slot,), operation="extract")
@@ -380,7 +380,7 @@ def test_canonical_draft_preserves_exact_table_cell_not_whole_row(value, accepte
         "slot_evidence_bindings": [binding.to_dict()],
     }]
     draft = build_server_validated_canonical_draft(
-        f"รายได้ของกลุ่มธุรกิจ Cloud & AI Infrastructure ในไตรมาส 3/2568 "
+        f"รายได้ของหน่วยทดลอง Orchid Habitat Lab ในไตรมาส 2/2542 "
         f"อยู่ที่ {value} ล้านบาท [1]",
         [source],
         query_text=query,
@@ -397,23 +397,23 @@ def test_table_cell_projection_preserves_shared_row_conditions(condition_label):
         f"{condition_label}: หลังได้รับอนุมัติ\n[/Table row t1.r1]",
     )
     result = finalize_grounded_answer_detailed(
-        "รายได้ของ Cloud & AI Infrastructure ในไตรมาส 3/2568 มีจำนวน 1,463.75 ล้านบาท [1]",
-        [source], query_text="รายได้ของ Cloud & AI Infrastructure ในไตรมาส 3/2568 เป็นเท่าไหร่",
+        "รายได้ของ Orchid Habitat Lab ในไตรมาส 2/2542 มีจำนวน 217.35 ล้านบาท [1]",
+        [source], query_text="รายได้ของ Orchid Habitat Lab ในไตรมาส 2/2542 เป็นเท่าไหร่",
         query_intent=QueryIntent.FACT_QA, answer_contract=AnswerContract.DIRECT,
     )
-    assert result.answer is None or "1,463.75" not in result.answer
+    assert result.answer is None or "217.35" not in result.answer
 
 
 def test_table_grounding_requires_full_latin_entity_identity():
     assert not _text_matches_table_entity(
-        "Enterprise Services revenue Q3/68",
-        "Enterprise Software",
+        "Fern Field Lab yield Q2/42",
+        "Fern Canopy Lab",
     )
-    wrong_claim = "Enterprise Services revenue Q3/68: 1,024.65 [1]"
+    wrong_claim = "Fern Field Lab yield Q2/42: 163.40 [1]"
     finalization = finalize_grounded_answer_detailed(
         wrong_claim,
         [TABLE_SOURCE_TEXT],
-        query_text="Enterprise Services revenue Q3/68?",
+        query_text="Fern Field Lab yield Q2/42?",
         query_intent=QueryIntent.FACT_QA,
         answer_contract=AnswerContract.DIRECT,
     )
@@ -429,40 +429,40 @@ Gamma
 [/Table column 1]
 
 [Table column 2]
-Revenue Q2/68
+Yield Q1/42
 80
 180
 280
 [/Table column 2]
 
 [Table column 3]
-Revenue Q3/68
+Yield Q2/42
 100
 200
 [/Table column 3]"""
     assert _table_column_relational_units(ragged_columns) == []
     assert not any(
-        "Beta" in unit and "Revenue Q3/68: 100" in unit
+        "Beta" in unit and "Yield Q2/42: 100" in unit
         for unit in _source_support_windows(ragged_columns)
     )
     finalization = finalize_grounded_answer_detailed(
-        "Beta revenue Q3/68: 100 [1]",
+        "Beta yield Q2/42: 100 [1]",
         [ragged_columns],
-        query_text="Beta revenue Q3/68?",
+        query_text="Beta yield Q2/42?",
         query_intent=QueryIntent.FACT_QA,
         answer_contract=AnswerContract.DIRECT,
     )
     assert finalization.answer is None
 
 
-@pytest.mark.parametrize("quarter", ["3/68", "3/2568"])
+@pytest.mark.parametrize("quarter", ["2/42", "2/2542"])
 @pytest.mark.parametrize(
     "entity_name,wrong_value,correct_entity",
     [
-        ("รวมธุรกิจหลัก", "1,463.75", "Cloud & AI Infrastructure"),
-        ("Cloud & AI Infrastructure", "3,908.82", "รวมธุรกิจหลัก"),
-        ("รวมธุรกิจหลัก", "1,024.65", "Enterprise Software"),
-        ("Enterprise Software", "1,463.75", "Cloud & AI Infrastructure"),
+        ("รวมแปลงทดลอง", "217.35", "Orchid Habitat Lab"),
+        ("Orchid Habitat Lab", "556.50", "รวมแปลงทดลอง"),
+        ("รวมแปลงทดลอง", "163.40", "Fern Canopy Lab"),
+        ("Fern Canopy Lab", "217.35", "Orchid Habitat Lab"),
     ],
 )
 def test_table_grounding_rejects_cross_entity_value_attribution(
@@ -470,12 +470,12 @@ def test_table_grounding_rejects_cross_entity_value_attribution(
 ):
     """Values must not be attributed across different entity rows in the table."""
     wrong_claim = (
-        f"รายได้ของกลุ่มธุรกิจ {entity_name} ในไตรมาส {quarter} มีจำนวน {wrong_value} ล้านบาท [1]"
+        f"รายได้ของหน่วยทดลอง {entity_name} ในไตรมาส {quarter} มีจำนวน {wrong_value} ล้านบาท [1]"
     )
     finalization = finalize_grounded_answer_detailed(
         wrong_claim,
         [TABLE_SOURCE_TEXT],
-        query_text=f"งบประมาณหรือรายได้ของกลุ่มธุรกิจ {entity_name} ในไตรมาส {quarter} เป็นเท่าไหร่",
+        query_text=f"รายได้ของหน่วยทดลอง {entity_name} ในไตรมาส {quarter} เป็นเท่าไหร่",
         query_intent=QueryIntent.FACT_QA,
         answer_contract=AnswerContract.DIRECT,
     )
@@ -489,39 +489,39 @@ def test_table_grounding_rejects_cross_entity_value_attribution(
     )
 
 
-@pytest.mark.parametrize("quarter", ["3/68", "3/2568"])
+@pytest.mark.parametrize("quarter", ["2/42", "2/2542"])
 def test_table_grounding_accepts_total_row_value(quarter: str):
-    """The total row 'รวมธุรกิจหลัก' -> 3,908.82 must be accepted for its own entity."""
+    """The total row must be accepted for its own synthetic entity."""
     correct_claim = (
-        f"รายได้ของกลุ่มธุรกิจ รวมธุรกิจหลัก ในไตรมาส {quarter} มีจำนวน 3,908.82 ล้านบาท [1]"
+        f"รายได้ของหน่วยทดลอง รวมแปลงทดลอง ในไตรมาส {quarter} มีจำนวน 556.50 ล้านบาท [1]"
     )
     finalization = finalize_grounded_answer_detailed(
         correct_claim,
         [TABLE_SOURCE_TEXT],
-        query_text=f"งบประมาณหรือรายได้ของกลุ่มธุรกิจ รวมธุรกิจหลัก ในไตรมาส {quarter} เป็นเท่าไหร่",
+        query_text=f"รายได้ของหน่วยทดลอง รวมแปลงทดลอง ในไตรมาส {quarter} เป็นเท่าไหร่",
         query_intent=QueryIntent.FACT_QA,
         answer_contract=AnswerContract.DIRECT,
     )
     assert finalization.answer is not None
-    assert "3,908.82" in finalization.answer
+    assert "556.50" in finalization.answer
     assert finalization.strategy is not GroundedAnswerStrategy.NO_EVIDENCE
 
 
 # ═══════════════════════════════════════════════════════════════════
-# 2. Thai Legal Imperative Modality (CASE-HIERARCHICAL-LEGAL-02)
+# 2. Synthetic Thai Procedural Imperative Modality
 # ═══════════════════════════════════════════════════════════════════
 
 LEGAL_SOURCE_TEXT = (
-    "ตามบทเฉพาะกาล ข้อ ๑๕ ระบบอัตโนมัติที่เปิดใช้งานอยู่ก่อนวันที่ข้อบังคับมีผลใช้บังคับ "
-    "ให้ผู้รับผิดชอบระบบดำเนินการประเมินความเสี่ยงและจัดทำเอกสารให้แล้วเสร็จภายในหนึ่งร้อยแปดสิบวัน "
-    "นับแต่วันที่ข้อบังคับนี้ใช้บังคับ"
+    "ตามคู่มือเรือนเพาะชำ ข้อ ๒๙ ต้นกล้าที่นำเข้าเรือนเพาะชำก่อนวันที่คู่มือมีผลใช้บังคับ "
+    "ให้ผู้ดูแลเรือนเพาะชำดำเนินการตรวจสอบสุขภาพและจัดทำป้ายประจำต้นให้แล้วเสร็จภายในหกสิบวัน "
+    "นับแต่วันที่คู่มือนี้ใช้บังคับ"
 )
 
 
 def test_spelled_thai_deadline_is_a_duration_but_bare_reference_is_not():
     slot = EvidenceSlot(
         slot_id="deadline",
-        subject="ระบบอัตโนมัติ",
+        subject="ต้นกล้าในเรือนเพาะชำ",
         property="จำนวนวัน",
         request_text="ต้องดำเนินการให้แล้วเสร็จภายในกี่วัน",
         retrieval_query="ต้องดำเนินการให้แล้วเสร็จภายในกี่วัน",
@@ -529,35 +529,35 @@ def test_spelled_thai_deadline_is_a_duration_but_bare_reference_is_not():
         ordinal=0,
     )
     assert source_surface_matches_value_types(
-        slot, "ดำเนินการให้แล้วเสร็จภายในหนึ่ง ร้อยแปดสิบวัน"
+        slot, "ดำเนินการให้แล้วเสร็จภายในหก สิบวัน"
     )
     assert not source_surface_matches_value_types(
         slot, "ให้ดำเนินการภายในระยะเวลาดังกล่าว"
     )
     assert not source_surface_matches_value_types(
-        slot, "ประกาศ ณ วันที่ ๑ ตุลาคม พ.ศ.๒๕68"
+        slot, "ประกาศ ณ วันที่ ๒ มกราคม พ.ศ.๒๕๔๒"
     )
 
 
 @pytest.mark.parametrize(
     "duration,accepted",
-    [("หนึ่งร้อยแปดสิบวัน", True), ("เก้าสิบวัน", False)],
+    [("หกสิบวัน", True), ("สามสิบวัน", False)],
 )
 def test_canonical_ocr_deadline_preserves_exact_spelled_duration(duration, accepted):
-    source = LEGAL_SOURCE_TEXT.replace("หนึ่งร้อยแปดสิบวัน", "หนึ่ง ร้อยแปดสิบวัน")
+    source = LEGAL_SOURCE_TEXT.replace("หกสิบวัน", "หก สิบวัน")
     query = (
-        "ระบบอัตโนมัติที่เปิดใช้งานอยู่ก่อนวันที่ข้อบังคับมีผลใช้บังคับ "
-        "ต้องดำเนินการประเมินความเสี่ยงและจัดทำเอกสารให้แล้วเสร็จภายในกี่วัน"
+        "ต้นกล้าที่นำเข้าเรือนเพาะชำก่อนวันที่คู่มือมีผลใช้บังคับ "
+        "ต้องดำเนินการตรวจสอบสุขภาพและจัดทำป้ายประจำต้นให้แล้วเสร็จภายในกี่วัน"
     )
     slot = EvidenceSlot(
         slot_id="deadline",
-        subject="ระบบอัตโนมัติ",
+        subject="ต้นกล้าในเรือนเพาะชำ",
         property="duration",
         request_text=query,
         retrieval_query=query,
         requirement=SlotRequirement.REQUIRED,
         ordinal=0,
-        entity_key="ระบบอัตโนมัติ",
+        entity_key="ต้นกล้าในเรือนเพาะชำ",
         obligation_kind="scalar",
     )
     binding = SlotEvidenceBinding(
@@ -577,9 +577,9 @@ def test_canonical_ocr_deadline_preserves_exact_spelled_duration(duration, accep
         "slot_evidence_bindings": [binding.to_dict()],
     }]
     claim = (
-        "ระบบอัตโนมัติที่เปิดใช้งานอยู่ก่อนวันที่ข้อบังคับมีผลใช้บังคับ "
-        "ต้องดำเนินการประเมินความเสี่ยงและจัดทำเอกสารให้แล้วเสร็จ"
-        f"ภายใน{duration}นับแต่วันที่ข้อบังคับนี้ใช้บังคับ [1]"
+        "ต้นกล้าที่นำเข้าเรือนเพาะชำก่อนวันที่คู่มือมีผลใช้บังคับ "
+        "ต้องดำเนินการตรวจสอบสุขภาพและจัดทำป้ายประจำต้นให้แล้วเสร็จ"
+        f"ภายใน{duration}นับแต่วันที่คู่มือนี้ใช้บังคับ [1]"
     )
     draft = build_server_validated_canonical_draft(
         claim,
@@ -598,21 +598,21 @@ def test_canonical_ocr_deadline_preserves_exact_spelled_duration(duration, accep
 
 def test_thai_legal_imperative_faithful_paraphrase_accepted():
     """Faithful paraphrase with 'ต้องดำเนินการ' matches 'ให้...ดำเนินการ' imperative modality."""
-    claim = "ผู้รับผิดชอบระบบต้องดำเนินการประเมินความเสี่ยงและจัดทำเอกสารให้แล้วเสร็จภายใน 180 วัน"
+    claim = "ผู้ดูแลเรือนเพาะชำต้องดำเนินการตรวจสอบสุขภาพและจัดทำป้ายประจำต้นให้แล้วเสร็จภายใน 60 วัน"
     preserved = _semantic_modality_preserved(claim, LEGAL_SOURCE_TEXT)
     assert preserved is True
 
 
 def test_thai_legal_imperative_altered_permission_rejected():
     """Altering mandatory 'ให้...ดำเนินการ' to permissive 'อาจดำเนินการ' must be rejected."""
-    permissive_claim = "ผู้รับผิดชอบระบบอาจดำเนินการประเมินความเสี่ยงและจัดทำเอกสาร"
+    permissive_claim = "ผู้ดูแลเรือนเพาะชำอาจดำเนินการตรวจสอบสุขภาพและจัดทำป้ายประจำต้น"
     preserved = _semantic_modality_preserved(permissive_claim, LEGAL_SOURCE_TEXT)
     assert preserved is False
 
 
 def test_thai_legal_imperative_altered_negation_rejected():
     """Altering mandatory 'ให้...ดำเนินการ' to negative 'ไม่ต้องดำเนินการ' must be rejected."""
-    negated_claim = "ผู้รับผิดชอบระบบไม่ต้องดำเนินการประเมินความเสี่ยงและจัดทำเอกสาร"
+    negated_claim = "ผู้ดูแลเรือนเพาะชำไม่ต้องดำเนินการตรวจสอบสุขภาพและจัดทำป้ายประจำต้น"
     preserved = _semantic_modality_preserved(negated_claim, LEGAL_SOURCE_TEXT)
     assert preserved is False
 
@@ -620,39 +620,39 @@ def test_thai_legal_imperative_altered_negation_rejected():
 def test_thai_legal_finalization_accepts_valid_imperative_answer():
     """Full finalization pipeline accepts properly cited legal imperative answer."""
     answer = (
-        "- ระบบอัตโนมัติที่เปิดใช้งานอยู่ก่อนวันที่ข้อบังคับนี้ใช้บังคับ "
-        "ผู้รับผิดชอบระบบต้องดำเนินการประเมินความเสี่ยงและจัดทำเอกสาร"
-        "ให้แล้วเสร็จภายในหนึ่งร้อยแปดสิบวันนับแต่วันที่ข้อบังคับนี้ใช้บังคับ [1]"
+        "- ต้นกล้าที่นำเข้าเรือนเพาะชำก่อนวันที่คู่มือนี้ใช้บังคับ "
+        "ผู้ดูแลเรือนเพาะชำต้องดำเนินการตรวจสอบสุขภาพและจัดทำป้ายประจำต้น"
+        "ให้แล้วเสร็จภายในหกสิบวันนับแต่วันที่คู่มือนี้ใช้บังคับ [1]"
     )
     finalization = finalize_grounded_answer_detailed(
         answer,
         [LEGAL_SOURCE_TEXT],
-        query_text="ระบบอัตโนมัติที่เปิดใช้งานอยู่ก่อนวันที่ข้อบังคับมีผลใช้บังคับ ต้องดำเนินการประเมินความเสี่ยงและจัดทำเอกสารให้แล้วเสร็จภายในกี่วัน",
+        query_text="ต้นกล้าที่นำเข้าเรือนเพาะชำก่อนวันที่คู่มือมีผลใช้บังคับ ต้องดำเนินการตรวจสอบสุขภาพและจัดทำป้ายประจำต้นให้แล้วเสร็จภายในกี่วัน",
         query_intent=QueryIntent.FACT_QA,
         answer_contract=AnswerContract.DIRECT,
     )
     assert finalization.answer is not None
-    assert "หนึ่งร้อยแปดสิบวัน" in finalization.answer
+    assert "หกสิบวัน" in finalization.answer
     assert finalization.strategy is not GroundedAnswerStrategy.NO_EVIDENCE
 
 
 def test_thai_legal_imperative_altered_deadline_rejected():
-    """Altering mandatory deadline from 180 days to 90 days must be rejected."""
+    """Altering the mandatory 60-day deadline to 30 days must be rejected."""
     wrong_deadline_answer = (
-        "- ระบบอัตโนมัติที่เปิดใช้งานอยู่ก่อนวันที่ข้อบังคับนี้ใช้บังคับ "
-        "ผู้รับผิดชอบระบบต้องดำเนินการประเมินความเสี่ยงและจัดทำเอกสาร"
-        "ให้แล้วเสร็จภายใน 90 วัน [1]"
+        "- ต้นกล้าที่นำเข้าเรือนเพาะชำก่อนวันที่คู่มือนี้ใช้บังคับ "
+        "ผู้ดูแลเรือนเพาะชำต้องดำเนินการตรวจสอบสุขภาพและจัดทำป้ายประจำต้น"
+        "ให้แล้วเสร็จภายใน 30 วัน [1]"
     )
     finalization = finalize_grounded_answer_detailed(
         wrong_deadline_answer,
         [LEGAL_SOURCE_TEXT],
-        query_text="ระบบอัตโนมัติที่เปิดใช้งานอยู่ก่อนวันที่ข้อบังคับมีผลใช้บังคับ ต้องดำเนินการประเมินความเสี่ยงและจัดทำเอกสารให้แล้วเสร็จภายในกี่วัน",
+        query_text="ต้นกล้าที่นำเข้าเรือนเพาะชำก่อนวันที่คู่มือมีผลใช้บังคับ ต้องดำเนินการตรวจสอบสุขภาพและจัดทำป้ายประจำต้นให้แล้วเสร็จภายในกี่วัน",
         query_intent=QueryIntent.FACT_QA,
         answer_contract=AnswerContract.DIRECT,
     )
     assert (
         finalization.answer is None
-        or "90" not in finalization.answer
+        or "30" not in finalization.answer
         or finalization.strategy in (
             GroundedAnswerStrategy.NO_EVIDENCE,
             GroundedAnswerStrategy.INSUFFICIENT_EVIDENCE,
@@ -661,16 +661,16 @@ def test_thai_legal_imperative_altered_deadline_rejected():
 
 
 def test_thai_legal_imperative_altered_condition_rejected():
-    """Altering condition from 'ก่อนวันที่ข้อบังคับมีผลใช้บังคับ' to 'หลัง' must be rejected."""
+    """Altering the condition from before the manual date to after it must be rejected."""
     wrong_condition_answer = (
-        "- ระบบอัตโนมัติที่เปิดใช้งานหลังวันที่ข้อบังคับนี้ใช้บังคับ "
-        "ผู้รับผิดชอบระบบต้องดำเนินการประเมินความเสี่ยงและจัดทำเอกสาร"
-        "ให้แล้วเสร็จภายในหนึ่งร้อยแปดสิบวัน [1]"
+        "- ต้นกล้าที่นำเข้าเรือนเพาะชำหลังวันที่คู่มือนี้ใช้บังคับ "
+        "ผู้ดูแลเรือนเพาะชำต้องดำเนินการตรวจสอบสุขภาพและจัดทำป้ายประจำต้น"
+        "ให้แล้วเสร็จภายในหกสิบวัน [1]"
     )
     finalization = finalize_grounded_answer_detailed(
         wrong_condition_answer,
         [LEGAL_SOURCE_TEXT],
-        query_text="ระบบอัตโนมัติที่เปิดใช้งานอยู่ก่อนวันที่ข้อบังคับมีผลใช้บังคับ ต้องดำเนินการประเมินความเสี่ยงและจัดทำเอกสารให้แล้วเสร็จภายในกี่วัน",
+        query_text="ต้นกล้าที่นำเข้าเรือนเพาะชำก่อนวันที่คู่มือมีผลใช้บังคับ ต้องดำเนินการตรวจสอบสุขภาพและจัดทำป้ายประจำต้นให้แล้วเสร็จภายในกี่วัน",
         query_intent=QueryIntent.FACT_QA,
         answer_contract=AnswerContract.DIRECT,
     )
@@ -756,19 +756,19 @@ def test_summary_topic_salient_coverage_does_not_invent_missing_slots():
         slots=(
             EvidenceSlot(
                 slot_id="topic_1",
-                subject="Project X",
+                subject="Atlas Orchard Study",
                 property="summary",
-                request_text="Project X summary",
-                retrieval_query="Project X summary",
+                request_text="Atlas Orchard Study summary",
+                retrieval_query="Atlas Orchard Study summary",
                 requirement=SlotRequirement.REQUIRED,
                 ordinal=1,
             ),
             EvidenceSlot(
                 slot_id="topic_2",
-                subject="Project X",
+                subject="Atlas Orchard Study",
                 property="details",
-                request_text="Project X details",
-                retrieval_query="Project X details",
+                request_text="Atlas Orchard Study details",
+                retrieval_query="Atlas Orchard Study details",
                 requirement=SlotRequirement.REQUIRED,
                 ordinal=2,
             ),
@@ -803,7 +803,7 @@ def test_summary_topic_salient_coverage_does_not_invent_missing_slots():
     finalization = finalize_grounded_answer_detailed(
         "- The cafeteria serves breakfast every morning. [1]",
         [p.text for p in annotated.parent_chunks],
-        query_text="Summarize Project X and its details.",
+        query_text="Summarize Atlas Orchard Study and its details.",
         query_intent=QueryIntent.DOCUMENT_SUMMARY,
         answer_contract=AnswerContract.DIRECT,
         evidence_slot_plan=plan,
@@ -822,7 +822,7 @@ def test_summary_topic_salient_coverage_end_to_end_finalization():
         slots=(
             EvidenceSlot(
                 slot_id="topic_1",
-                subject="โครงการพัฒนาระบบคลาวด์",
+                subject="โครงการพัฒนาแหล่งเรียนรู้พฤกษศาสตร์จำลอง",
                 property="ภาพรวม",
                 request_text="ภาพรวม",
                 retrieval_query="ภาพรวม",
@@ -836,7 +836,7 @@ def test_summary_topic_salient_coverage_end_to_end_finalization():
         id="chunk-summary-1",
         document_id="doc-summary-1",
         chunk_index=0,
-        text="เอกสารนี้สรุปภาพรวมของโครงการพัฒนาระบบคลาวด์",
+        text="เอกสารนี้สรุปภาพรวมของโครงการพัฒนาแหล่งเรียนรู้พฤกษศาสตร์จำลอง",
     )
     reranked = RerankedResult(
         parent_chunks=[parent],
@@ -847,18 +847,18 @@ def test_summary_topic_salient_coverage_end_to_end_finalization():
     annotated = annotate_result_with_slot_plan(reranked, plan)
     assert annotated.slot_acquisition_trace.all_required_acquired is True
 
-    claim = "เอกสารนี้สรุปภาพรวมของโครงการพัฒนาระบบคลาวด์ [1]"
+    claim = "เอกสารนี้สรุปภาพรวมของโครงการพัฒนาแหล่งเรียนรู้พฤกษศาสตร์จำลอง [1]"
     finalization = finalize_grounded_answer_detailed(
         claim,
         [p.text for p in annotated.parent_chunks],
-        query_text="สรุปภาพรวมของโครงการพัฒนาระบบคลาวด์",
+        query_text="สรุปภาพรวมของโครงการพัฒนาแหล่งเรียนรู้พฤกษศาสตร์จำลอง",
         query_intent=QueryIntent.DOCUMENT_SUMMARY,
         answer_contract=AnswerContract.DIRECT,
         evidence_slot_plan=plan,
         source_metadata=[dataclasses.asdict(p) for p in annotated.parent_chunks],
     )
     assert finalization.answer is not None
-    assert "เอกสารนี้สรุปภาพรวมของโครงการพัฒนาระบบคลาวด์" in finalization.answer
+    assert "เอกสารนี้สรุปภาพรวมของโครงการพัฒนาแหล่งเรียนรู้พฤกษศาสตร์จำลอง" in finalization.answer
     assert finalization.strategy in (
         GroundedAnswerStrategy.DETERMINISTIC_SUMMARY,
         GroundedAnswerStrategy.VALIDATED_MODEL,
@@ -875,7 +875,7 @@ def test_summary_topic_salient_coverage_end_to_end_multiple_required_slots_survi
         slots=(
             EvidenceSlot(
                 slot_id="topic_1",
-                subject="โครงการพัฒนาระบบคลาวด์",
+                subject="โครงการพัฒนาแหล่งเรียนรู้พฤกษศาสตร์จำลอง",
                 property="ภาพรวม",
                 request_text="ภาพรวม",
                 retrieval_query="ภาพรวม",
@@ -885,7 +885,7 @@ def test_summary_topic_salient_coverage_end_to_end_multiple_required_slots_survi
             ),
             EvidenceSlot(
                 slot_id="topic_2",
-                subject="โครงการพัฒนาระบบคลาวด์",
+                subject="โครงการพัฒนาแหล่งเรียนรู้พฤกษศาสตร์จำลอง",
                 property="วัตถุประสงค์",
                 request_text="วัตถุประสงค์",
                 retrieval_query="วัตถุประสงค์",
@@ -899,7 +899,7 @@ def test_summary_topic_salient_coverage_end_to_end_multiple_required_slots_survi
         id="chunk-summary-2",
         document_id="doc-summary-2",
         chunk_index=0,
-        text="เอกสารนี้สรุปภาพรวมและวัตถุประสงค์ของโครงการพัฒนาระบบคลาวด์",
+        text="เอกสารนี้สรุปภาพรวมและวัตถุประสงค์ของโครงการพัฒนาแหล่งเรียนรู้พฤกษศาสตร์จำลอง",
     )
     reranked = RerankedResult(
         parent_chunks=[parent],
@@ -912,18 +912,18 @@ def test_summary_topic_salient_coverage_end_to_end_multiple_required_slots_survi
     assert len(annotated.slot_acquisition_trace.unavailable_slot_ids) == 0
     assert len([s for s in annotated.slot_acquisition_trace.states if s.status == SlotStatus.ACQUIRED]) >= 2
 
-    claim = "เอกสารนี้สรุปภาพรวมและวัตถุประสงค์ของโครงการพัฒนาระบบคลาวด์ [1]"
+    claim = "เอกสารนี้สรุปภาพรวมและวัตถุประสงค์ของโครงการพัฒนาแหล่งเรียนรู้พฤกษศาสตร์จำลอง [1]"
     finalization = finalize_grounded_answer_detailed(
         claim,
         [p.text for p in annotated.parent_chunks],
-        query_text="สรุปภาพรวมและวัตถุประสงค์ของโครงการพัฒนาระบบคลาวด์",
+        query_text="สรุปภาพรวมและวัตถุประสงค์ของโครงการพัฒนาแหล่งเรียนรู้พฤกษศาสตร์จำลอง",
         query_intent=QueryIntent.DOCUMENT_SUMMARY,
         answer_contract=AnswerContract.DIRECT,
         evidence_slot_plan=plan,
         source_metadata=[dataclasses.asdict(p) for p in annotated.parent_chunks],
     )
     assert finalization.answer is not None
-    assert "เอกสารนี้สรุปภาพรวมและวัตถุประสงค์ของโครงการพัฒนาระบบคลาวด์" in finalization.answer
+    assert "เอกสารนี้สรุปภาพรวมและวัตถุประสงค์ของโครงการพัฒนาแหล่งเรียนรู้พฤกษศาสตร์จำลอง" in finalization.answer
     assert finalization.strategy in (
         GroundedAnswerStrategy.DETERMINISTIC_SUMMARY,
         GroundedAnswerStrategy.VALIDATED_MODEL,
