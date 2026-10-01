@@ -828,6 +828,22 @@ def test_partially_populated_optional_constraint_requires_repair(label) -> None:
         )
 
 
+@pytest.mark.parametrize("label", ["qualifiers", "relations"])
+def test_blank_core_with_exclusion_flag_requires_repair(label):
+    payload = _planner_payload(**{label: [{"kind": "", "key": "", "value": "", "excluded": True}]})
+    with pytest.raises(SemanticPlannerError, match=f"incomplete_{label}_constraint"):
+        parse_semantic_decision(payload, user_query="Exclude archived equipment", authorized_documents=(READY_DOCUMENT,))
+
+
+def test_repair_cannot_append_unrequested_constraints():
+    from app.services.semantic_query_planner import _validate_constraint_repair
+    original = _planner_payload(qualifiers=[{"kind": "number", "key": "capacity", "value": ""}])
+    repaired = _planner_payload(qualifiers=[{"kind": "number", "key": "capacity", "value": "2"},
+                                           {"kind": "entity", "key": "owner", "value": "invented", "excluded": True}])
+    with pytest.raises(SemanticPlannerError, match="constraint_repair_changed_existing_data"):
+        _validate_constraint_repair(original, repaired, label="qualifiers")
+
+
 @pytest.mark.asyncio
 async def test_partially_populated_constraint_gets_one_repair_within_same_plan(monkeypatch) -> None:
     from app.services import semantic_query_planner as module

@@ -248,8 +248,8 @@ def _validate_constraint_repair(
 ) -> None:
     """Allow blanks to be filled without changing the original decision."""
 
-    for key, value in original.items():
-        if key != label and repaired.get(key) != value:
+    for key in original.keys() | repaired.keys():
+        if key != label and repaired.get(key) != original.get(key):
             raise SemanticPlannerError("constraint_repair_changed_existing_data")
 
     original_items = original.get(label)
@@ -257,7 +257,19 @@ def _validate_constraint_repair(
     if not isinstance(original_items, list) or not isinstance(repaired_items, list):
         raise SemanticPlannerError(f"invalid_{label}")
 
-    for original_item in original_items:
+    def meaningful(item: Mapping[str, Any]) -> bool:
+        return bool(item.get("excluded", False)) or any(
+            _normalized_optional_text(item.get(name)) for name in ("kind", "key", "value", "description")
+        )
+
+    if not all(isinstance(item, Mapping) for item in [*original_items, *repaired_items]):
+        raise SemanticPlannerError(f"invalid_{label}_item")
+    original_items = [item for item in original_items if meaningful(item)]
+    repaired_items = [item for item in repaired_items if meaningful(item)]
+    if len(original_items) != len(repaired_items):
+        raise SemanticPlannerError("constraint_repair_changed_existing_data")
+
+    for original_item, candidate in zip(original_items, repaired_items):
         if not isinstance(original_item, Mapping):
             raise SemanticPlannerError(f"invalid_{label}_item")
         anchored = {
@@ -265,17 +277,13 @@ def _validate_constraint_repair(
             for name in ("kind", "key", "value", "description")
             if (normalized := _normalized_optional_text(original_item.get(name)))
         }
-        if not anchored:
-            continue
         excluded = bool(original_item.get("excluded", False))
-        if not any(
-            isinstance(candidate, Mapping)
-            and bool(candidate.get("excluded", False)) is excluded
+        if not (
+            bool(candidate.get("excluded", False)) is excluded
             and all(
                 _normalized_optional_text(candidate.get(name)) == value
                 for name, value in anchored.items()
             )
-            for candidate in repaired_items
         ):
             raise SemanticPlannerError("constraint_repair_changed_existing_data")
 
@@ -374,7 +382,7 @@ def parse_semantic_decision(
             description_value = " ".join(
                 ("" if item.get("description") is None else str(item.get("description"))).split()
             )
-            if not any((*core_values, description_value)):
+            if not any((*core_values, description_value)) and not bool(item.get("excluded", False)):
                 # A wholly blank optional constraint expresses no condition.
                 continue
             if not all(core_values):
