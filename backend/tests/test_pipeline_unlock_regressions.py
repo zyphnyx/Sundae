@@ -419,9 +419,14 @@ def test_evaluator_judge_auth_error():
     }
     mock_client = MagicMock(spec=httpx.Client)
 
-    with patch("evaluation.run_archetype_benchmark.GEMINI_API_KEY", None):
+    # Clear every credential source when a concurrent runner supports key
+    # rotation; retain compatibility with revisions using a single key.
+    with patch("evaluation.run_archetype_benchmark.GEMINI_API_KEY", None), patch(
+        "evaluation.run_archetype_benchmark.GEMINI_API_KEYS", [], create=True
+    ):
         metrics = evaluate_with_gemini(case_result, mock_client)
         assert metrics["judge_status"] == "auth_error"
+        mock_client.post.assert_not_called()
         assert metrics["passed"] is False
 
 
