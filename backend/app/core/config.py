@@ -211,6 +211,8 @@ class Settings(BaseSettings):
     rag_lean_max_claims: int = Field(default=12, ge=1, le=20)
     rag_lean_output_tokens: int = Field(default=1536, ge=256, le=4096)
     rag_lean_semantic_review: bool = True
+    rag_lean_top_k: int = Field(default=5, ge=1, le=20)
+    rag_lean_min_rerank_score: float = Field(default=0.0, ge=0.0, le=1.0)
 
     # ── Chunking (Parent-Child) ──────────────────────────────────
     parent_chunk_size: int = 1500

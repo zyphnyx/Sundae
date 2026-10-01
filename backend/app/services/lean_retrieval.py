@@ -7,10 +7,12 @@ scope remain hard boundaries; lean_answer proves the delivered claims.
 from __future__ import annotations
 
 import inspect
+import math
 from dataclasses import replace
 from time import perf_counter
 from typing import Any
 
+from app.core.config import get_settings
 from app.services.ai_models import get_reranker_service
 from app.services.locator_navigation import StructuralNavigationStatus
 from app.services.query_transformer import fallback_transformed_query
@@ -51,6 +53,11 @@ async def plan_lean_retrieval(
 
     if not organization_id.strip() or not bot_id.strip():
         raise ValueError("lean retrieval requires an organization and bot")
+    settings = get_settings()
+    # This setting belongs only to the experimental path; legacy callers keep
+    # their existing top-k policy. Public requests cannot change it.
+    rerank_top_k = settings.rag_lean_top_k
+    relevance_floor = settings.rag_lean_min_rerank_score
     started = perf_counter()
     query = plan.retrieval_query or plan.standalone_query
     transformed = fallback_transformed_query(query, "lean_semantic_query")
@@ -186,13 +193,27 @@ async def plan_lean_retrieval(
         rankings = []
     selected = []
     seen = set()
+    invalid_score = False
     for ranking in rankings:
-        index = ranking.original_index
-        if 0 <= index < len(parents) and index not in seen:
-            selected.append(replace(parents[index], reranker_score=ranking.score))
+        index = getattr(ranking, "original_index", None)
+        score = getattr(ranking, "score", None)
+        valid_score = (isinstance(score, (int, float)) and not isinstance(score, bool)
+                       and math.isfinite(score) and 0 <= score <= 1)
+        if not valid_score:
+            invalid_score = True
+        if isinstance(index, int) and not isinstance(index, bool) and 0 <= index < len(parents) and index not in seen:
+            selected.append(replace(parents[index], reranker_score=score if valid_score else None))
             seen.add(index)
+    overview = plan.effective_intent in {QueryIntent.DOCUMENT_SUMMARY, QueryIntent.DOCUMENT_OUTLINE}
+    if relevance_floor > 0 and not overview:
+        if invalid_score:
+            return result([], "lean_relevance_score_invalid", retrieved=retrieved, embedding=embedding)
+        if not selected:
+            return result([], "lean_relevance_score_missing", retrieved=retrieved, embedding=embedding)
+        if max(parent.reranker_score for parent in selected) < relevance_floor:
+            return result([], "lean_relevance_floor", retrieved=retrieved, embedding=embedding)
     if not selected:
         selected = parents[:max(1, rerank_top_k)]
-    if plan.effective_intent in {QueryIntent.DOCUMENT_SUMMARY, QueryIntent.DOCUMENT_OUTLINE}:
+    if overview:
         selected = _select_overview_coverage(parents, limit=max(1, rerank_top_k))
     return result(selected, "lean_ranked_candidates", retrieved=retrieved, embedding=embedding)
