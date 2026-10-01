@@ -168,3 +168,28 @@ async def test_natural_quote_and_count_requests_keep_strict_scope(query):
     result = await lean.finalize_lean_response(draft(source, source, status="partial"),
         planned(source, query=query), review_fn=reviewer(True, complete=False))
     assert result.rejection_reason == "lean_required_scope_incomplete"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source,claim", [
+    ("Pump capacity is 2litres.", "Pump capacity is 75litres."),
+    ("Pressure2bar is the maximum.", "Pressure75bar is the maximum."),
+    ("แรงดันไม่เกินสองบาร์", "แรงดันไม่เกินสามบาร์"),
+])
+async def test_numeric_checks_cover_joined_units_and_thai_word_claims(source, claim):
+    review = reviewer(True)
+    result = await lean.finalize_lean_response(draft(claim, source), planned(source), review_fn=review)
+    assert result.rejection_reason == "lean_unsupported_number"
+    review.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", ["ZX42", "ZX-42", "zx42", "ZX 4 2"])
+async def test_identifier_values_cannot_prove_a_measurement_and_aliases_remain_valid(code):
+    source = "Pump ZX42 capacity is 2litres."
+    result = await lean.finalize_lean_response(draft(f"Pump {code} capacity is 2litres.", source),
+        planned(source), review_fn=reviewer(True))
+    assert result.answer
+    result = await lean.finalize_lean_response(draft("Pump capacity is 42litres.", source),
+        planned(source), review_fn=reviewer(True))
+    assert result.rejection_reason == "lean_unsupported_number"

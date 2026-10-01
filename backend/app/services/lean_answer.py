@@ -99,7 +99,7 @@ _REVIEW_PROMPT = (
     '{"supported":[true],"query_satisfied":true,"scope_complete":true}.'
 )
 _THAI_DIGITS = str.maketrans("๐๑๒๓๔๕๖๗๘๙", "0123456789")
-_NUMBER = re.compile(r"(?<![A-Za-z0-9_])[-+]?\d+(?:,\d{3})*(?:\.\d+)?(?![A-Za-z0-9_])")
+_NUMBER = re.compile(r"(?<![0-9])[-+]?\d+(?:,\d{3})*(?:\.\d+)?(?![0-9])")
 
 _CITATION_WITH_SPACE = re.compile(r"\s*\[\d+\]")
 _ZERO_WIDTH = re.compile(r"[​-‍⁠﻿]")
@@ -124,8 +124,18 @@ def _surface(text: str) -> str:
 
 def _numbers(text: str) -> set[str]:
     text = text.translate(_THAI_DIGITS)
+    # Mask recognized identifiers in their raw spacing/separator forms before
+    # scanning measurements. Numbers beside English units are still values,
+    # just as numbers beside Thai units are; identifier digits are not values.
     for identifier in extract_normalized_identifiers(text):
-        text = text.replace(identifier, " ")
+        parts = re.fullmatch(r"([A-Z]{2,10}|[\u0e00-\u0e7f]{1,10}\.)(\d{2,8})", identifier)
+        if not parts:
+            continue
+        prefix, digits = parts.groups()
+        pattern = (r"(?<![A-Za-z0-9])" + re.escape(prefix)
+                   + r"[\s.\-_/–—]*" + r"\s*".join(re.escape(digit) for digit in digits)
+                   + r"(?![A-Za-z0-9])")
+        text = re.sub(pattern, " ", text, flags=re.IGNORECASE)
     return {str(Decimal(match.group().replace(",", "")).normalize()) for match in _NUMBER.finditer(text)}
 
 
@@ -410,7 +420,7 @@ def _check_claim(
     )
     if not set(extract_normalized_identifiers(text)).issubset(allowed_identifiers):
         return None, "unsupported_identifier"
-    if not _numbers(text).issubset(allowed_numbers):
+    if not (_numbers(text) | _thai_word_numbers(text)).issubset(allowed_numbers):
         return None, "unsupported_number"
     return claim.model_copy(update={"text": text, "evidence": links}), None
 
