@@ -428,6 +428,9 @@ _PARENT_BINDER_STOPWORDS = frozenset(
         "accordingto",
     }
 )
+# FROZEN: do not add entries. Several keys came from earlier evaluation cases,
+# and the lean answer path replaces this map. Handle new wording generically
+# (retrieval, reranking, semantic planning), never by growing this table.
 _PARENT_BINDER_PROPERTY_ALIASES = {
     "revenue": ("revenue", "income", "รายได้"),
     "budget": ("budget", "งบประมาณ", "วงเงิน"),
