@@ -234,3 +234,131 @@ async def test_decoding_schema_avoids_large_repeats_but_server_still_enforces_qu
     result = await finalize_lean_response(raw, p, review_fn=review)
     assert result.rejection_reason == "lean_invalid_schema"
     review.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_quote_normalizes_and_strips_synthetic_table_locator_tags():
+    source = (
+        "[Table row p1.t1.r6]\n"
+        "Total budget: 179,600.00\n"
+        "[/Table row p1.t1.r6]"
+    )
+    quote_with_tag = "[Table row p1.t1.r6]\nTotal budget: 179,600.00"
+    claim = "Total budget is 179600.00"
+    result = await finalize_lean_response(
+        draft(claim, quote_with_tag),
+        planned(source),
+        review_fn=reviewer(True),
+    )
+    assert result.answer is not None
+    assert "179600.00" in result.answer
+
+
+@pytest.mark.asyncio
+async def test_multiline_quote_cannot_skip_substantive_table_cells():
+    source = "Item: Thermal Scanner\nQ2: 100.00\nQ3: 150.00\nStatus: Active"
+    result = await finalize_lean_response(
+        draft("Q3 is 150.00", "Item: Thermal Scanner\nQ3: 150.00"),
+        planned(source), review_fn=reviewer(True),
+    )
+    assert result.rejection_reason == "lean_quote_not_in_source"
+
+
+def test_review_schema_enforces_exact_claim_count_constraint():
+    from app.services.lean_answer import _review_schema
+
+    schema = _review_schema(3)
+    assert schema["properties"]["supported"]["minItems"] == 3
+    assert schema["properties"]["supported"]["maxItems"] == 3
+
+
+@pytest.mark.asyncio
+async def test_multiline_quote_rejects_reversed_lines():
+    source = (
+        "Item: GPU Cluster\n"
+        "Q2: 100.00\n"
+        "Q3: 150.00\n"
+        "Status: Active"
+    )
+    quote_reversed = "Q3: 150.00\nItem: GPU Cluster"
+    claim = "Q3 is 150.00"
+    result = await finalize_lean_response(
+        draft(claim, quote_reversed),
+        planned(source),
+        review_fn=reviewer(True),
+    )
+    assert result.rejection_reason == "lean_quote_not_in_source"
+
+
+@pytest.mark.asyncio
+async def test_multiline_quote_rejects_cross_table_row_lines():
+    source = (
+        "[Table row 1]\n"
+        "Item: GPU Cluster\n"
+        "Revenue: 50.00\n"
+        "[/Table row 1]\n"
+        "[Table row 2]\n"
+        "Item: TPU Pod\n"
+        "Revenue: 150.00\n"
+        "[/Table row 2]"
+    )
+    quote_cross_row = "Item: GPU Cluster\nRevenue: 150.00"
+    claim = "GPU Cluster has revenue of 150.00"
+    result = await finalize_lean_response(
+        draft(claim, quote_cross_row),
+        planned(source),
+        review_fn=reviewer(True),
+    )
+    assert result.rejection_reason == "lean_quote_not_in_source"
+
+
+@pytest.mark.asyncio
+async def test_verbatim_quotation_request_rejects_noncontiguous_quote():
+    source = (
+        "Item: GPU Cluster\n"
+        "Q2: 100.00\n"
+        "Q3: 150.00\n"
+        "Status: Active"
+    )
+    quote_skipped_lines = "Item: GPU Cluster\nQ3: 150.00"
+    claim = "Item: GPU Cluster Q3: 150.00"
+    result = await finalize_lean_response(
+        draft(claim, quote_skipped_lines),
+        planned(source, query="Quote the sentence verbatim:"),
+        review_fn=reviewer(True),
+    )
+    assert result.rejection_reason == "lean_quote_not_in_source"
+
+    # When quote is contiguous in source, but claim text alters/skips words from quote
+    contiguous_quote = "Item: GPU Cluster\nQ2: 100.00\nQ3: 150.00\nStatus: Active"
+    paraphrased_claim = "Item: GPU Cluster is active at 150.00"
+    result2 = await finalize_lean_response(
+        draft(paraphrased_claim, contiguous_quote),
+        planned(source, query="Quote the sentence verbatim:"),
+        review_fn=reviewer(True),
+    )
+    assert result2.rejection_reason == "lean_nonverbatim_quotation"
+
+
+@pytest.mark.asyncio
+async def test_english_word_number_supports_translated_numbers():
+    source = "Key capabilities include Three foundational pillars with a six-month roadmap."
+    claim = "ระบบมีทั้งหมด 3 เสาหลัก ในระยะเวลา 6 เดือน"
+    result = await finalize_lean_response(
+        draft(claim, source),
+        planned(source),
+        review_fn=reviewer(True),
+    )
+    assert result.answer is not None
+    assert "3 เสาหลัก" in result.answer
+
+
+@pytest.mark.asyncio
+async def test_truncation_error_code_preserved_over_invalid_schema():
+    source = "Some text."
+    trace = {"lean_error_code": "lean_output_truncated"}
+    p = planned(source)
+    result = await finalize_lean_response("", p, trace=trace, review_fn=reviewer(True))
+    assert result.rejection_reason == "lean_output_truncated"
+
+
