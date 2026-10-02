@@ -1,0 +1,271 @@
+"""Server-owned source spans for lean answer generation.
+
+The catalog exposes half-open character offsets into each retrieved parent's
+original text.  It does not claim page geometry or OCR coordinates that are not
+present in that text.  Table rows stay atomic, and ordinary text is split at
+blank paragraphs and recognized role headers.
+
+Role ownership is intentionally conservative.  A quote must have one unique,
+contiguous occurrence after normalization and that occurrence must fit wholly
+inside a block owned by the requested role.
+"""
+
+from __future__ import annotations
+
+import re
+import unicodedata
+from dataclasses import dataclass
+from typing import Any, Callable, Sequence
+
+
+NormalizeText = Callable[[str], str]
+
+
+_ROLE_LABELS: dict[str, frozenset[str]] = {
+    "reviewer": frozenset(
+        {
+            "reviewer",
+            "reviewed by",
+            "ผู้ตรวจสอบ",
+            "ผู้ทบทวน",
+        }
+    ),
+    "approver": frozenset(
+        {
+            "approver",
+            "approved by",
+            "ผู้อนุมัติ",
+        }
+    ),
+    "signatory": frozenset(
+        {
+            "signatory",
+            "signer",
+            "signed by",
+            "ผู้ลงนาม",
+        }
+    ),
+    "preparer": frozenset(
+        {
+            "preparer",
+            "prepared by",
+            "ผู้จัดทำ",
+        }
+    ),
+    "requester": frozenset(
+        {
+            "requester",
+            "requested by",
+            "ผู้ขอ",
+            "ผู้ร้องขอ",
+        }
+    ),
+    "witness": frozenset(
+        {
+            "witness",
+            "witnessed by",
+            "พยาน",
+        }
+    ),
+}
+_ROLE_BY_LABEL = {
+    label: role for role, labels in _ROLE_LABELS.items() for label in labels
+}
+_ROLE_HEADER = re.compile(r"^\s*(?P<label>[^:：\r\n]{1,64})\s*[:：]")
+_TABLE_ROW = re.compile(
+    r"\[Table row (?P<row_id>[^\]\r\n]+)\]"
+    r"[\s\S]*?"
+    r"\[/Table row (?P=row_id)\]",
+    re.IGNORECASE,
+)
+_LINE = re.compile(r"[^\r\n]*(?:\r\n|\r|\n|$)")
+
+
+@dataclass(frozen=True, slots=True)
+class _SourceBlock:
+    start: int
+    end: int
+    role: str | None = None
+
+
+def _normalized_label(value: str) -> str:
+    return " ".join(unicodedata.normalize("NFKC", value).casefold().split())
+
+
+def _canonical_role(value: str | None) -> str | None:
+    label = _normalized_label(str(value or ""))
+    if not label:
+        return None
+    if label in _ROLE_LABELS:
+        return label
+    return _ROLE_BY_LABEL.get(label)
+
+
+def _role_header(line: str) -> str | None:
+    match = _ROLE_HEADER.match(line)
+    if match is None:
+        return None
+    return _canonical_role(match.group("label"))
+
+
+def _trim_span(text: str, start: int, end: int) -> tuple[int, int] | None:
+    while start < end and text[start].isspace():
+        start += 1
+    while end > start and text[end - 1].isspace():
+        end -= 1
+    return (start, end) if start < end else None
+
+
+def _plain_blocks(text: str, start: int, end: int) -> list[_SourceBlock]:
+    """Split one table-free range without extending a role across a blank line."""
+
+    blocks: list[_SourceBlock] = []
+    block_start: int | None = None
+    block_end = start
+    block_role: str | None = None
+
+    def flush() -> None:
+        nonlocal block_start, block_end, block_role
+        if block_start is not None:
+            trimmed = _trim_span(text, block_start, block_end)
+            if trimmed is not None:
+                blocks.append(_SourceBlock(*trimmed, role=block_role))
+        block_start = None
+        block_end = start
+        block_role = None
+
+    segment = text[start:end]
+    for line_match in _LINE.finditer(segment):
+        if line_match.start() == line_match.end():
+            continue
+        line_start = start + line_match.start()
+        line_end = start + line_match.end()
+        line = line_match.group(0).rstrip("\r\n")
+        if not line.strip():
+            flush()
+            continue
+
+        role = _role_header(line)
+        if role is not None:
+            flush()
+            block_start = line_start
+            block_role = role
+        elif block_start is None:
+            block_start = line_start
+        block_end = line_end
+    flush()
+    return blocks
+
+
+def _single_role(text: str) -> str | None:
+    roles = {
+        role
+        for line in text.splitlines()
+        if (role := _role_header(line)) is not None
+    }
+    return next(iter(roles)) if len(roles) == 1 else None
+
+
+def _source_blocks(text: str) -> list[_SourceBlock]:
+    """Return ordered, non-overlapping blocks with parent-local offsets."""
+
+    blocks: list[_SourceBlock] = []
+    cursor = 0
+    for row in _TABLE_ROW.finditer(text):
+        blocks.extend(_plain_blocks(text, cursor, row.start()))
+        trimmed = _trim_span(text, row.start(), row.end())
+        if trimmed is not None:
+            row_start, row_end = trimmed
+            blocks.append(
+                _SourceBlock(
+                    row_start,
+                    row_end,
+                    role=_single_role(text[row_start:row_end]),
+                )
+            )
+        cursor = row.end()
+    blocks.extend(_plain_blocks(text, cursor, len(text)))
+    return blocks
+
+
+def catalog_source_spans(parents: Sequence[Any]) -> list[dict[str, Any]]:
+    """Catalog stable source blocks without duplicating parent text.
+
+    ``start`` and ``end`` are half-open offsets into ``parents[source - 1].text``.
+    The catalog deliberately omits a ``text`` field; callers resolve the exact
+    substring from the server-owned parent.  IDs are deterministic for the
+    ordered parents and their current text: ``s{source}.b{block}``.
+    """
+
+    catalog: list[dict[str, Any]] = []
+    for source, parent in enumerate(parents, start=1):
+        text = str(getattr(parent, "text", "") or "")
+        for block_number, block in enumerate(_source_blocks(text), start=1):
+            item: dict[str, Any] = {
+                "span_id": f"s{source}.b{block_number}",
+                "source": source,
+                "start": block.start,
+                "end": block.end,
+            }
+            if block.role is not None:
+                item["role"] = block.role
+            catalog.append(item)
+    return catalog
+
+
+def _default_normalize(value: str) -> str:
+    """Normalize Unicode composition and whitespace, but no factual tokens."""
+
+    return " ".join(unicodedata.normalize("NFC", str(value or "")).split())
+
+
+def _occurrence_count(haystack: str, needle: str) -> int:
+    count = 0
+    cursor = 0
+    while True:
+        found = haystack.find(needle, cursor)
+        if found < 0:
+            return count
+        count += 1
+        cursor = found + 1
+
+
+def quote_owned_by_role(
+    quote: str,
+    parent_text: str,
+    requested_role: str | None,
+    *,
+    normalize: NormalizeText | None = None,
+) -> bool:
+    """Return whether one unique contiguous quote belongs to a requested role.
+
+    Supplying ``normalize`` lets the caller use its existing conservative quote
+    normalizer without creating a dependency on ``lean_answer``.  Normalization
+    is applied independently to every block, so it cannot join text across a
+    paragraph, role boundary, or table row.
+    """
+
+    normalizer = normalize or _default_normalize
+    normalized_quote = normalizer(str(quote or ""))
+    if not normalized_quote:
+        return False
+
+    canonical_role = _canonical_role(requested_role)
+    if requested_role is not None and canonical_role is None:
+        return False
+
+    matches: list[_SourceBlock] = []
+    occurrence_count = 0
+    source = str(parent_text or "")
+    for block in _source_blocks(source):
+        normalized_block = normalizer(source[block.start : block.end])
+        block_count = _occurrence_count(normalized_block, normalized_quote)
+        occurrence_count += block_count
+        if block_count:
+            matches.extend([block] * block_count)
+
+    if occurrence_count != 1:
+        return False
+    if canonical_role is None:
+        return True
+    return matches[0].role == canonical_role

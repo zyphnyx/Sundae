@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import math
 import re
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 import unicodedata
 from typing import Any, List, Sequence
@@ -220,6 +220,9 @@ class RerankedResult:
     selected_topic_ids: tuple[str, ...] = ()
     required_topic_ids: tuple[str, ...] = ()
     omitted_topic_ids: tuple[str, ...] = ()
+    # Lean retrieval records ownership and coverage decisions here so later
+    # context preparation (which uses dataclasses.replace) preserves the audit.
+    retrieval_trace: dict[str, Any] = field(default_factory=dict)
 
     @property
     def omitted_topic_count(self) -> int:
