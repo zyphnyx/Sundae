@@ -38,3 +38,32 @@ the removed legacy byline path is not restored.
 Validation: initial focused run 107 passed, including lean finalization, budgets,
 claim auditing and leakage checks. Further adversarial checks and final suite
 results are recorded below as implementation completes.
+
+## P2/P4: bounded generation and source references
+
+Failure classes: source/quote-reference confusion, invented quote spans and
+uncaptured output truncation. Generation now uses separate bounded source
+numbers, server-owned span IDs and positive quote-array indexes. The finalizer
+checks exact declared-span containment and explicit document/subject/role scope;
+legacy-shaped drafts remain supported only through exact server-resolved spans.
+Generation and review receive document/run/page/ownership metadata. Source
+blocks expose offsets rather than duplicate their text.
+
+There is at most one shared retry within a 120-second generation deadline.
+Reference repair freezes claim text, quote text, derivations, status and missing
+fields; only addresses may change. A truncated response can instead receive one
+concise regeneration from the original request. Both attempts keep the observed
+2,048-token budget; no third call is possible. Review and strict completeness
+still apply afterward. Prompt-budget, truncation and deadline failures remain
+distinct from schema or engine failures.
+
+Full AnswerSpec, selection/omission identities, ownership decisions, finish
+reasons and truncated content are retained in private diagnostics. Public trace
+projection excludes source-bearing private keys. Per-stage token estimates and
+runtime counts remain provisional until measured against the served model.
+
+Validation: 133 focused tests passed after integration, including warehouse and
+laboratory retries, unchanged facts, shared retry exhaustion/deadline, role notes,
+span addresses, source identity, conservative OCR, citation compaction and leakage.
+The source-boundary foundation separately passed 27 tests. Layout coordinates
+are never reconstructed from flattened text; unclear role ownership fails closed.

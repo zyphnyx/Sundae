@@ -7,18 +7,22 @@ checks those relationships against the surrounding retrieved source text.
 
 from __future__ import annotations
 
+import asyncio
 import json
+from copy import deepcopy
 import math
 import re
 import unicodedata
 from dataclasses import dataclass, replace
 from decimal import Decimal
-from typing import Any, Awaitable, Callable, Literal
+from typing import Annotated, Any, Awaitable, Callable, Literal, Mapping
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.core.config import get_settings
+from app.services.evidence_ownership import assess_evidence_ownership
+from app.services.lean_source_spans import catalog_source_spans, quote_owned_by_role
 from app.services.vector_search import RetrievedParentChunk
 from app.utils.text_normalization import extract_normalized_identifiers
 
@@ -27,6 +31,7 @@ class LeanQuote(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     source: int = Field(ge=1)
     quote: str = Field(min_length=1, max_length=12_000)
+    span_id: str | None = None
 
 
 class CountDerivation(BaseModel):
@@ -38,7 +43,7 @@ class CountDerivation(BaseModel):
 class LeanClaim(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     text: str = Field(min_length=1, max_length=2000)
-    evidence: list[int] = Field(min_length=1, max_length=24)
+    evidence: list[Annotated[int, Field(ge=1, le=24)]] = Field(min_length=1, max_length=24)
     derivation: CountDerivation | None = None
 
 
@@ -78,6 +83,8 @@ _GENERATION_PROMPT = (
     "technical terms or tokens. Link each claim to its evidence indexes (1-based index in the evidence array); "
     "do NOT confuse evidence indexes with source numbers (e.g. if the second quote has source:3, reference it as 2). "
     "Every quote that provides facts or numbers in the claim must be linked in claim.evidence. "
+    "Copy the server's span_id for the block containing each quote. Source numbers, span IDs and "
+    "quote-array indexes are separate reference types. Never join distinct blocks into one quote. "
     "Include conditions, exceptions, negation, units and entity ownership. Do not add citation markers yourself. "
     "Do not treat a question's premise as evidence. Use status not_found with empty evidence/claims if unsupported. "
     "Use partial and missing_fields (requested field keys only) when coverage is incomplete. Do not claim an "
@@ -222,8 +229,56 @@ def _user_payload(planned: Any, parents: list | tuple) -> str:
         "coverage": planned.rag_result.coverage_mode,
         "context_selection": planned.rag_result.context_budget_status,
         "omitted_source_count": len(planned.rag_result.context_omitted_parent_ids),
-        "sources": [{"source": index, "text": parent.text} for index, parent in enumerate(parents, 1)],
+        "source_spans": catalog_source_spans(parents),
+        "sources": [{
+            "source": index, "parent_id": parent.id, "document_id": parent.document_id,
+            "document_name": parent.document_name, "page_start": parent.page_start,
+            "page_end": parent.page_end, "ingestion_run_id": parent.ingestion_run_id,
+            "source_start_offset": parent.source_start_offset,
+            "source_end_offset": parent.source_end_offset,
+            "ownership": _parent_ownership(planned, parent).to_dict(), "text": parent.text,
+        } for index, parent in enumerate(parents, 1)],
     }, ensure_ascii=False)
+
+
+def _parent_ownership(planned: Any, parent: RetrievedParentChunk):
+    spec = planned.plan.answer_spec
+    return assess_evidence_ownership(
+        scope=spec.scope if spec else {}, document_id=parent.document_id,
+        document_name=parent.document_name, text_surfaces=(parent.text,),
+        query_text=planned.plan.standalone_query,
+        resolved_document_ids=tuple(document.id for document in planned.plan.resolved_documents),
+    )
+
+
+def _record_private_context(planned: Any, trace: dict[str, Any] | None) -> None:
+    if trace is None:
+        return
+    parents = planned.rag_result.parent_chunks
+    trace["_lean_private_evidence"] = {
+        "answer_specification": planned.plan.answer_spec.to_dict() if planned.plan.answer_spec else None,
+        "retrieval": planned.rag_result.retrieval_trace,
+        "source_spans": catalog_source_spans(parents),
+        "sources": [{"source": index, "parent_id": parent.id, "document_id": parent.document_id,
+                     "document_name": parent.document_name, "ingestion_run_id": parent.ingestion_run_id,
+                     "page_start": parent.page_start, "page_end": parent.page_end,
+                     "ownership": _parent_ownership(planned, parent).to_dict()}
+                    for index, parent in enumerate(parents, 1)],
+        "selected_parent_ids": [parent.id for parent in parents],
+        "omitted_parent_ids": list(planned.rag_result.context_omitted_parent_ids),
+    }
+
+
+def _quote_in_declared_span(quote: LeanQuote, spans: list[dict], parents: list | tuple) -> bool:
+    if not 1 <= quote.source <= len(parents) or not _quote_key(quote.quote):
+        return False
+    for span in spans:
+        if span["source"] != quote.source or (quote.span_id is not None and span["span_id"] != quote.span_id):
+            continue
+        block = parents[quote.source - 1].text[span["start"]:span["end"]]
+        if _is_quote_in_parent(quote.quote, block):
+            return True
+    return False
 
 
 def estimate_tokens(text: str) -> int:
@@ -289,39 +344,228 @@ def prepare_lean_context(planned: Any, system_prompt: str | None = None) -> Any:
     return replace(planned, rag_result=rag)
 
 
-async def _chat(messages: list[dict], schema: dict, *, output_tokens: int,
-                trace: dict[str, Any] | None = None, stage: str = "generation") -> str:
+_LEAN_GENERATION_TIMEOUT_SECONDS = 120.0
+_CONCISE_REGENERATION_INSTRUCTION = (
+    "Regenerate the complete JSON answer within the same output limit. Use the "
+    "shortest exact source spans that prove each claim, omit duplicate evidence "
+    "and duplicate wording, and keep claims atomic and concise. Preserve every "
+    "requested field, count operand, condition, and exhaustive boundary. Do not "
+    "mark the request answered if strict scope is incomplete. Return JSON only."
+)
+_PROTOCOL_REPAIR_INSTRUCTION = (
+    "Repair only the JSON reference protocol. You may change only "
+    "evidence[].source, evidence[].span_id, and claims[].evidence. Preserve the "
+    "number and order of evidence and claims, every quote, every claim text, every "
+    "derivation item, status, and missing_fields exactly. Do not add facts, claims, "
+    "quotes, source scope, or requested coverage. Return the full JSON object only."
+)
+
+@dataclass(frozen=True)
+class _ChatCompletion:
+    content: str
+    finish_reason: str | None
+
+    @property
+    def truncated(self) -> bool:
+        return self.finish_reason == "length"
+
+
+@dataclass(frozen=True)
+class _ProtocolCheck:
+    payload: dict[str, Any] | None
+    draft: LeanDraft | None
+    error_code: str | None
+    repairable: bool = False
+
+
+def _private_generation_attempt(
+    trace: dict[str, Any] | None,
+    *,
+    stage: str,
+    completion: _ChatCompletion,
+) -> None:
+    """Keep source-bearing partial output out of public trace projection.
+
+    `grounded_trace_metadata` uses an explicit allowlist and does not project the
+    underscore-prefixed key. Raw/private evaluation artifacts may retain it.
+    """
+    if trace is None:
+        return
+    item: dict[str, Any] = {
+        "stage": stage,
+        "finish_reason": completion.finish_reason,
+    }
+    if completion.truncated:
+        item["partial_output"] = completion.content
+    trace.setdefault("_lean_private_generation", []).append(item)
+
+
+def _reference_error_location(location: tuple[Any, ...]) -> bool:
+    """Only reference-address validation failures qualify for repair."""
+    return (
+        len(location) >= 3
+        and location[0] == "evidence"
+        and isinstance(location[1], int)
+        and location[2] in {"source", "span_id"}
+    ) or (
+        len(location) >= 3
+        and location[0] == "claims"
+        and isinstance(location[1], int)
+        and location[2] == "evidence"
+    )
+
+
+def _span_owners(request_payload: Mapping[str, Any]) -> dict[str, int]:
+    result: dict[str, int] = {}
+    spans = request_payload.get("source_spans", [])
+    if not isinstance(spans, list):
+        return result
+    for item in spans:
+        if not isinstance(item, Mapping):
+            continue
+        span_id, source = item.get("span_id"), item.get("source")
+        if isinstance(span_id, str) and span_id and isinstance(source, int) and source >= 1:
+            result[span_id] = source
+    return result
+
+
+def _reference_invariant(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Erase only protocol addresses, leaving all semantic content comparable."""
+    value = deepcopy(dict(payload))
+    evidence = value.get("evidence")
+    claims = value.get("claims")
+    if not isinstance(evidence, list) or not isinstance(claims, list):
+        # Such shapes are never repairable, but keep this helper total.
+        return value
+    for item in evidence:
+        if isinstance(item, dict):
+            # Normalize presence as well as value so a missing optional span_id may
+            # be supplied by repair without appearing to change facts.
+            item["source"] = "<reference>"
+            item["span_id"] = "<reference>"
+    for item in claims:
+        if isinstance(item, dict):
+            item["evidence"] = "<references>"
+    return value
+
+
+def _check_generation_protocol(
+    raw: str,
+    *,
+    source_count: int,
+    request_payload: Mapping[str, Any],
+) -> _ProtocolCheck:
+    try:
+        payload = json.loads(raw)
+    except (TypeError, ValueError):
+        # With no parseable object there is no trustworthy fact set to freeze.
+        return _ProtocolCheck(None, None, "lean_invalid_schema")
+    if not isinstance(payload, dict):
+        return _ProtocolCheck(None, None, "lean_invalid_schema")
+
+    try:
+        draft = LeanDraft.model_validate(payload)
+    except ValidationError as exc:
+        errors = exc.errors()
+        repairable = bool(errors) and all(
+            _reference_error_location(tuple(error.get("loc", ()))) for error in errors
+        )
+        return _ProtocolCheck(payload, None, "lean_invalid_reference_protocol" if repairable else "lean_invalid_schema", repairable)
+
+    if any(quote.source > source_count for quote in draft.evidence):
+        return _ProtocolCheck(payload, draft, "lean_invalid_reference_protocol", True)
+    if any(
+        reference > len(draft.evidence)
+        for claim in draft.claims
+        for reference in claim.evidence
+    ):
+        return _ProtocolCheck(payload, draft, "lean_invalid_reference_protocol", True)
+
+    owners = _span_owners(request_payload)
+    spans = {span["span_id"]: span for span in request_payload.get("source_spans", [])}
+    sources = {source["source"]: source["text"] for source in request_payload.get("sources", [])}
+    for quote in draft.evidence:
+        span_id = getattr(quote, "span_id", None)
+        if owners and span_id is None:
+            return _ProtocolCheck(payload, draft, "lean_invalid_reference_protocol", True)
+        if span_id is not None and owners.get(span_id) != quote.source:
+            return _ProtocolCheck(payload, draft, "lean_invalid_reference_protocol", True)
+        if span_id is not None:
+            span = spans[span_id]
+            if not _is_quote_in_parent(quote.quote, sources[quote.source][span["start"]:span["end"]]):
+                # An address may be repaired, but the frozen quote cannot change.
+                return _ProtocolCheck(payload, draft, "lean_invalid_reference_protocol", True)
+    return _ProtocolCheck(payload, draft, None)
+
+async def _chat_completion(
+    messages: list[dict],
+    schema: dict,
+    *,
+    output_tokens: int,
+    trace: dict[str, Any] | None = None,
+    stage: str = "generation",
+) -> _ChatCompletion:
     settings = get_settings()
     if not _prompt_fits(messages, output_tokens):
         raise ValueError("lean_prompt_budget_exceeded")
-    async with httpx.AsyncClient(timeout=120.0) as client:
+    async with httpx.AsyncClient(timeout=_LEAN_GENERATION_TIMEOUT_SECONDS) as client:
         response = await client.post(settings.ollama_base_url.rstrip("/") + "/api/chat", json={
-            "model": settings.llm_model, "messages": messages, "format": schema,
-            "stream": False, "think": False,
-            "options": {"temperature": 0.0, "num_ctx": settings.ollama_num_ctx, "num_predict": output_tokens},
+            "model": settings.llm_model,
+            "messages": messages,
+            "format": schema,
+            "stream": False,
+            "think": False,
+            "options": {
+                "temperature": 0.0,
+                "num_ctx": settings.ollama_num_ctx,
+                "num_predict": output_tokens,
+            },
             "keep_alive": "4h",
         })
         response.raise_for_status()
         data = response.json()
     if trace is not None and isinstance(data, dict):
+        # Deliberately source-free: this object is projected into public metadata.
         trace.setdefault("lean_ollama", []).append({
-            "stage": stage, "model": settings.llm_model, "num_ctx": settings.ollama_num_ctx,
+            "stage": stage,
+            "model": settings.llm_model,
+            "num_ctx": settings.ollama_num_ctx,
             "estimated_prompt_tokens": _estimated_prompt_tokens(messages),
             "output_token_budget": output_tokens,
             "prompt_eval_count": data.get("prompt_eval_count"),
             "eval_count": data.get("eval_count"),
+            "finish_reason": data.get("done_reason"),
+            "estimated_output_tokens": estimate_tokens(str(data.get("message", {}).get("content", "")))
+                if isinstance(data.get("message"), dict) else None,
         })
     if not isinstance(data, dict) or not isinstance(data.get("message"), dict):
         raise ValueError("lean_invalid_model_response")
-    if data.get("done_reason") == "length":
-        raise ValueError("lean_output_truncated")
     content = data["message"].get("content")
     if not isinstance(content, str):
         raise ValueError("lean_invalid_model_content")
-    return content.strip()
+    completion = _ChatCompletion(content.strip(), data.get("done_reason"))
+    if stage.startswith("generation"):
+        _private_generation_attempt(trace, stage=stage, completion=completion)
+    return completion
 
 
-def _generation_schema(field_keys: tuple[str, ...] = ()) -> dict:
+async def _chat(
+    messages: list[dict],
+    schema: dict,
+    *,
+    output_tokens: int,
+    trace: dict[str, Any] | None = None,
+    stage: str = "generation",
+) -> str:
+    completion = await _chat_completion(
+        messages, schema, output_tokens=output_tokens, trace=trace, stage=stage,
+    )
+    if completion.truncated:
+        raise ValueError("lean_output_truncated")
+    return completion.content
+
+def _generation_schema(field_keys: tuple[str, ...] = (), *, source_count: int | None = None,
+                       span_ids: tuple[str, ...] = ()) -> dict:
     """Keep server length limits out of Ollama's bounded-repeat grammar.
 
     Large maxLength values can exceed the runtime's grammar repetition limit.
@@ -342,6 +586,12 @@ def _generation_schema(field_keys: tuple[str, ...] = ()) -> dict:
                 visit(value)
 
     visit(schema)
+    if source_count is not None:
+        schema['$defs']['LeanQuote']['properties']['source']['maximum'] = source_count
+    if span_ids:
+        quote_schema = schema["$defs"]["LeanQuote"]
+        quote_schema["properties"]["span_id"] = {"type": "string", "enum": list(span_ids)}
+        quote_schema["required"].append("span_id")
     missing = schema["properties"]["missing_fields"]
     if field_keys:
         missing["items"] = {"type": "string", "enum": list(dict.fromkeys(field_keys))}
@@ -351,26 +601,117 @@ def _generation_schema(field_keys: tuple[str, ...] = ()) -> dict:
 
 
 
-async def generate_lean_response(planned: Any, *, system_prompt: str | None = None,
-                                 trace: dict[str, Any] | None = None) -> str:
+async def generate_lean_response(
+    planned: Any,
+    *,
+    system_prompt: str | None = None,
+    trace: dict[str, Any] | None = None,
+) -> str:
+    _record_private_context(planned, trace)
     if not planned.rag_result.parent_chunks:
-        return json.dumps({"status": "not_found", "evidence": [], "claims": [], "missing_fields": []})
-    prompt = _GENERATION_PROMPT + ("\nStyle preferences: " + system_prompt if system_prompt else "")
+        return json.dumps({
+            "status": "not_found", "evidence": [], "claims": [], "missing_fields": [],
+        })
+
+    settings = get_settings()
+    source_count = len(planned.rag_result.parent_chunks)
+    prompt = _GENERATION_PROMPT + (
+        "\nStyle preferences: " + system_prompt if system_prompt else ""
+    )
+    request_content = _user_payload(planned, planned.rag_result.parent_chunks)
+    request_payload = json.loads(request_content)
+    base_messages = [
+        {"role": "system", "content": prompt},
+        {"role": "user", "content": request_content},
+    ]
+    schema = _generation_schema(
+        _requested_field_keys(planned), source_count=source_count,
+        span_ids=tuple(span["span_id"] for span in request_payload["source_spans"]),
+    )
+
     try:
-        return await _chat([
-            {"role": "system", "content": prompt},
-            {"role": "user", "content": _user_payload(planned, planned.rag_result.parent_chunks)},
-        ], _generation_schema(_requested_field_keys(planned)),
-            output_tokens=get_settings().rag_lean_output_tokens, trace=trace, stage="generation")
-    except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+        # One wall-clock deadline owns both attempts. Per-request client timeouts
+        # cannot accidentally turn this into two independent 120-second waits.
+        async with asyncio.timeout(_LEAN_GENERATION_TIMEOUT_SECONDS):
+            first = await _chat_completion(
+                base_messages,
+                schema,
+                output_tokens=settings.rag_lean_output_tokens,
+                trace=trace,
+                stage="generation",
+            )
+
+            original_protocol: _ProtocolCheck | None = None
+            if first.truncated:
+                retry_reason = "truncation"
+                retry_messages = [
+                    *base_messages,
+                    {"role": "user", "content": _CONCISE_REGENERATION_INSTRUCTION},
+                ]
+            else:
+                original_protocol = _check_generation_protocol(
+                    first.content,
+                    source_count=source_count,
+                    request_payload=request_payload,
+                )
+                if original_protocol.error_code is None:
+                    return first.content
+                if not original_protocol.repairable or original_protocol.payload is None:
+                    raise ValueError(original_protocol.error_code)
+                retry_reason = "protocol"
+                retry_messages = [
+                    *base_messages,
+                    {"role": "assistant", "content": first.content},
+                    {"role": "user", "content": _PROTOCOL_REPAIR_INSTRUCTION},
+                ]
+
+            if trace is not None:
+                trace["lean_generation_retry"] = {
+                    "attempted": True,
+                    "reason": retry_reason,
+                }
+            second = await _chat_completion(
+                retry_messages,
+                schema,
+                output_tokens=settings.rag_lean_output_tokens,
+                trace=trace,
+                stage=(
+                    "generation_concise_retry"
+                    if retry_reason == "truncation"
+                    else "generation_protocol_repair"
+                ),
+            )
+            if second.truncated:
+                raise ValueError("lean_output_truncated")
+            repaired = _check_generation_protocol(
+                second.content,
+                source_count=source_count,
+                request_payload=request_payload,
+            )
+            if repaired.error_code is not None or repaired.payload is None:
+                # Shared retry is exhausted. A truncation retry that returns a bad
+                # protocol never receives a third call, and vice versa.
+                raise ValueError(repaired.error_code or "lean_invalid_schema")
+            if retry_reason == "protocol":
+                assert original_protocol is not None and original_protocol.payload is not None
+                if _reference_invariant(original_protocol.payload) != _reference_invariant(
+                    repaired.payload
+                ):
+                    raise ValueError("lean_protocol_repair_changed_facts")
+            return second.content
+    except TimeoutError as exc:
+        if trace is not None:
+            trace["lean_error"] = "generation_failed"
+            trace["lean_error_type"] = type(exc).__name__
+            trace["lean_error_code"] = "lean_generation_timeout"
+        return ""
+    except (httpx.HTTPError, ValueError, ValidationError, KeyError, TypeError) as exc:
         if trace is not None:
             trace["lean_error"] = "generation_failed"
             trace["lean_error_type"] = type(exc).__name__
             if isinstance(exc, ValueError) and str(exc).startswith("lean_"):
                 trace["lean_error_code"] = str(exc)
         return ""
-
-
 
 def _review_schema(claim_count: int) -> dict:
     schema = SupportReview.model_json_schema()
@@ -542,6 +883,7 @@ async def finalize_lean_response(
     trace: dict[str, Any] | None = None,
     review_fn: Callable[[Any, LeanDraft], Awaitable[SupportReview]] | None = None,
 ) -> LeanAnswerResult:
+    _record_private_context(planned, trace)
     try:
         draft = LeanDraft.model_validate_json(raw_answer)
     except (ValidationError, ValueError):
@@ -561,10 +903,19 @@ async def finalize_lean_response(
         return LeanAnswerResult(None, rejection_reason="lean_unknown_missing_field")
 
     parents = planned.rag_result.parent_chunks
+    spans = catalog_source_spans(parents)
+    ownership = {index: _parent_ownership(planned, parent)
+                 for index, parent in enumerate(parents, 1)}
+    requested_role = (planned.plan.answer_spec.scope.get("role")
+                      if planned.plan.answer_spec else None)
     is_quotation_request = bool(_QUOTATION_REQUEST.search(planned.plan.standalone_query))
     valid_quotes = {
         index for index, quote in enumerate(draft.evidence, 1)
-        if quote.source <= len(parents)
+        if quote.source <= len(parents) and ownership[quote.source].accepted
+        and _quote_in_declared_span(quote, spans, parents)
+        and (requested_role is None or quote_owned_by_role(
+            quote.quote, parents[quote.source - 1].text, requested_role, normalize=_quote_key,
+        ))
         and (
             _quote_key(quote.quote) in _quote_key(parents[quote.source - 1].text)
             if is_quotation_request

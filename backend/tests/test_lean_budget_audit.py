@@ -46,8 +46,12 @@ def test_budget_omissions_have_separate_source_identity(monkeypatch):
 @pytest.mark.asyncio
 async def test_generation_records_model_and_actual_token_counts(monkeypatch):
     source = "Pump capacity is 2 litres."
+    # Match the server-owned generation schema; legacy finalizer fixtures keep
+    # their optional span IDs for compatibility coverage.
+    payload = json.loads(draft(source, source))
+    payload["evidence"][0]["span_id"] = "s1.b1"
     client = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(200, json={
-        "message": {"content": draft(source, source)}, "prompt_eval_count": 75, "eval_count": 42})))
+        "message": {"content": json.dumps(payload)}, "prompt_eval_count": 75, "eval_count": 42})))
     monkeypatch.setattr(lean.httpx, "AsyncClient", lambda **kwargs: client)
     trace = {}
     assert await lean.generate_lean_response(planned(source), trace=trace)

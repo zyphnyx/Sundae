@@ -205,8 +205,9 @@ async def test_malformed_or_truncated_model_output_fails_closed(monkeypatch, res
     import httpx
     from app.services import lean_answer
 
-    client = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(200, json=response)))
-    monkeypatch.setattr(lean_answer.httpx, "AsyncClient", lambda **kwargs: client)
+    client_class = httpx.AsyncClient
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, json=response))
+    monkeypatch.setattr(lean_answer.httpx, "AsyncClient", lambda **kwargs: client_class(transport=transport, **kwargs))
     trace = {}
     result = await lean_answer.generate_lean_response(planned("Pump capacity is 2 litres."), trace=trace)
     assert result == ""
@@ -360,5 +361,3 @@ async def test_truncation_error_code_preserved_over_invalid_schema():
     p = planned(source)
     result = await finalize_lean_response("", p, trace=trace, review_fn=reviewer(True))
     assert result.rejection_reason == "lean_output_truncated"
-
-
