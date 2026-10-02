@@ -24,6 +24,10 @@ def choose_answer_path(
         raise ValueError("answer_path must be legacy or lean")
     if override is not None or mode == "legacy":
         return mode
+    # Lexical ownership does not prove a claim's property or relation. Keep
+    # reviewer-off accessible through the internal evaluation override only.
+    if not getattr(settings, "rag_lean_semantic_review", True):
+        return "legacy"
     key = f"answer-v1:{organization_id.strip()}:{bot_id.strip()}".encode("utf-8")
     bucket = int.from_bytes(hashlib.sha256(key).digest()[:8], "big") % 10_000
     return "lean" if bucket < settings.rag_answer_lean_percent * 100 else "legacy"

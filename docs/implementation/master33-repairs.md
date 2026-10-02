@@ -77,3 +77,14 @@ identity boundaries; continuous prose without visible separation remains unprove
 An atomic table row receives a role only when its first content line declares it
 and no competing role exists. Mixed rows remain unowned rather than guessing.
 Validation: 45 focused ownership, finalizer, rollout and leakage tests passed.
+
+## Reviewer-off experiment boundary
+
+Failure class: automatic lean selection could disable the only property/relation
+review while lexical ownership explicitly reports that it has not assessed them.
+Two organization/bot regressions failed before the fix. Automatic rollout now
+requires semantic review; an explicit internal lean override retains the requested
+reviewer-off evaluation experiment. Direct experimental finalization is therefore
+not a property-safety or qualification proof. Production remains legacy at 0%.
+Validation: the same 45-test focused run covers review-off fallback, explicit
+override and review-enabled rollout. No public schema exposes the override.
