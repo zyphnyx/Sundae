@@ -2,6 +2,8 @@
 
 from types import SimpleNamespace
 
+import pytest
+
 from app.services.lean_source_spans import (
     catalog_source_spans,
     quote_owned_by_role,
@@ -156,3 +158,16 @@ def test_table_row_with_multiple_role_headers_does_not_guess_ownership():
     assert "role" not in catalog[0]
     assert not quote_owned_by_role("Lot accepted.", source, "reviewer")
     assert not quote_owned_by_role("Release authorized.", source, "approver")
+
+
+@pytest.mark.parametrize("prefix,note", [
+    ("Hazard: Supplier identity unverified.", "Release purchase order."),
+    ("Deviation: Assay must be repeated.", "Release sample batch."),
+])
+def test_table_prefix_cannot_inherit_later_role(prefix, note):
+    row = f"[Table row synthetic.r1]\n{prefix}\nApprover: {note}\n[/Table row synthetic.r1]"
+    assert "role" not in catalog_source_spans([_parent(row)])[0]
+    assert not quote_owned_by_role(prefix, row, "approver")
+    # A mixed row stays atomic and unowned; a role-led row remains supported.
+    role_led = f"[Table row synthetic.r2]\nApprover: {note}\n[/Table row synthetic.r2]"
+    assert quote_owned_by_role(note, role_led, "approver")

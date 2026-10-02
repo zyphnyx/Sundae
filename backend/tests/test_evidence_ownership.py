@@ -40,3 +40,17 @@ def test_unauthorized_document_is_rejected_even_with_exact_identity():
     decision = assess_evidence_ownership(scope={"document": "Cedar Harbor Policy"},
         document_id="other", document_name="Cedar Harbor Policy.pdf", resolved_document_ids=("authorized",))
     assert not decision.accepted and decision.reason == "document_not_authorized"
+
+
+@pytest.mark.parametrize("requested,other,spaced", [
+    ("โรงพยาบาลนคร", "โรงพยาบาลนครินทร์", "โรง พยาบาล นคร"),
+    ("บริษัทแสง", "บริษัทแสงดาว", "บริษัท แสง"),
+])
+def test_thai_identity_requires_outer_boundaries_even_when_ocr_spaces_are_joined(requested, other, spaced):
+    def accepted(text):
+        return assess_evidence_ownership(scope={"subject": requested}, document_id="d",
+            document_name="Policy.pdf", text_surfaces=(text,)).accepted
+    assert not accepted(f"{other} รายงานประจำปี")
+    assert not accepted(f"ข้อมูล{requested} รายงานประจำปี")
+    assert accepted(f"{spaced} รายงานประจำปี")
+    assert accepted(requested)

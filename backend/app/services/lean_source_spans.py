@@ -158,9 +158,13 @@ def _plain_blocks(text: str, start: int, end: int) -> list[_SourceBlock]:
 
 
 def _single_role(text: str) -> str | None:
+    content = [line.strip() for line in text.splitlines() if line.strip()
+               and not re.fullmatch(r"\[/?Table row [^\]]+\]", line.strip(), re.IGNORECASE)]
+    if not content or _role_header(content[0]) is None:
+        return None
     roles = {
         role
-        for line in text.splitlines()
+        for line in content
         if (role := _role_header(line)) is not None
     }
     return next(iter(roles)) if len(roles) == 1 else None

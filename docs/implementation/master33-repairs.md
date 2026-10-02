@@ -67,3 +67,13 @@ laboratory retries, unchanged facts, shared retry exhaustion/deadline, role note
 span addresses, source identity, conservative OCR, citation compaction and leakage.
 The source-boundary foundation separately passed 27 tests. Layout coordinates
 are never reconstructed from flattened text; unclear role ownership fails closed.
+
+## P1 review: identity and role boundaries
+
+Failure class: prefix identities and earlier table notes inherited a later role.
+Four new red synthetic cases reproduced the bug across hospital/company names
+and purchasing/laboratory forms. Thai OCR joining now retains the original outer
+identity boundaries; continuous prose without visible separation remains unproven.
+An atomic table row receives a role only when its first content line declares it
+and no competing role exists. Mixed rows remain unowned rather than guessing.
+Validation: 45 focused ownership, finalizer, rollout and leakage tests passed.

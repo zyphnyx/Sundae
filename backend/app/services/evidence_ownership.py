@@ -49,14 +49,26 @@ class OwnershipDecision:
         }
 
 
-def _normalized_phrase(value: str) -> str:
+def _unjoined_phrase(value: str) -> str:
     normalized = unicodedata.normalize(
         "NFKC",
         normalize_known_ocr_artifacts(str(value or "")),
     ).casefold()
     normalized = re.sub(r"[^0-9a-z\u0e00-\u0e7f]+", " ", normalized)
     normalized = " ".join(normalized.split())
-    return _THAI_SPACE_RE.sub("", normalized)
+    return normalized
+
+
+def _normalized_phrase(value: str) -> str:
+    return _THAI_SPACE_RE.sub("", _unjoined_phrase(value))
+
+
+def _joined_with_offsets(value: str) -> tuple[str, list[int]]:
+    """Join OCR gaps while retaining the original outer identity boundaries."""
+    removed = {index for match in _THAI_SPACE_RE.finditer(value)
+               for index in range(match.start(), match.end())}
+    offsets = [index for index in range(len(value)) if index not in removed]
+    return "".join(value[index] for index in offsets), offsets
 
 
 def _document_stem(value: str) -> str:
@@ -66,13 +78,24 @@ def _document_stem(value: str) -> str:
 
 def _full_phrase_in(needle: str, haystack: str) -> bool:
     wanted = _normalized_phrase(needle)
-    available = _normalized_phrase(haystack)
+    unjoined = _unjoined_phrase(haystack)
+    available, offsets = _joined_with_offsets(unjoined)
     if not wanted or not available:
         return False
     escaped = re.escape(wanted).replace(r"\ ", r"\s+")
     left = r"(?<![a-z0-9])" if _LATIN_OR_DIGIT_RE.search(wanted[:1]) else ""
     right = r"(?![a-z0-9])" if _LATIN_OR_DIGIT_RE.search(wanted[-1:]) else ""
-    return re.search(f"{left}{escaped}{right}", available) is not None
+    for match in re.finditer(f"{left}{escaped}{right}", available):
+        start, end = offsets[match.start()], offsets[match.end() - 1] + 1
+        # Thai prose has no reliable lexical boundary without segmentation.
+        # Require visible separation at the identity's outer edges; joining
+        # internal OCR gaps must never turn a longer name into the requested one.
+        if "\u0e00" <= wanted[0] <= "\u0e7f" and start and not unjoined[start - 1].isspace():
+            continue
+        if "\u0e00" <= wanted[-1] <= "\u0e7f" and end < len(unjoined) and not unjoined[end].isspace():
+            continue
+        return True
+    return False
 
 
 def _distinctive_document_phrase(value: str) -> bool:
