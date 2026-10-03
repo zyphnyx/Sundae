@@ -67,6 +67,7 @@ from app.services.rag_pipeline import retrieve_and_rerank
 from evaluation.benchmark_reliability import (
     answer_paths_from_trace,
     build_run_provenance,
+    judge_score_consistency,
     judged_quality_outcome,
     new_run_id,
     numeric_support_diagnostics,
@@ -76,13 +77,34 @@ from evaluation.benchmark_reliability import (
     stable_fingerprint,
     unsupported_numbers,
     validate_output_paths,
+    validate_judge_assessment,
     validate_resume_compatibility,
     validate_raw_split,
 )
 
 load_dotenv(BACKEND_DIR / ".env")
 
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
+
+def load_gemini_api_keys() -> List[str]:
+    keys = []
+    primary = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
+    if primary and primary.strip():
+        keys.append(primary.strip())
+    backup = os.getenv("GEMINI_API_KEY_BACKUP")
+    if backup and backup.strip() and backup.strip() not in keys:
+        keys.append(backup.strip())
+    multi = os.getenv("GEMINI_API_KEYS")
+    if multi:
+        for key in multi.split(","):
+            clean = key.strip()
+            if clean and clean not in keys:
+                keys.append(clean)
+    return keys
+
+
+GEMINI_API_KEYS = load_gemini_api_keys()
+GEMINI_API_KEY = GEMINI_API_KEYS[0] if GEMINI_API_KEYS else None
+_INITIAL_GEMINI_API_KEY = GEMINI_API_KEY
 OPENAI_COMPAT_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
 JUDGE_MODEL = "gemini-3.5-flash-lite"
 
@@ -438,8 +460,9 @@ async def run_bot_query(
 def evaluate_with_gemini(
     case_result: Dict[str, Any],
     client: httpx.Client,
+    preferred_key_index: int = 0,
 ) -> Dict[str, Any]:
-    """Call Gemini 3.5 Flash Lite as an impartial evaluator judge."""
+    """Call Gemini 3.5 Flash Lite as an impartial evaluator judge with key rotation and failover."""
     fingerprint = compute_judge_fingerprint(case_result)
     base_result = {
         "judge_model": JUDGE_MODEL,
@@ -451,9 +474,14 @@ def evaluate_with_gemini(
         "passed": False,
     }
 
-    if not GEMINI_API_KEY:
+    api_keys = list(GEMINI_API_KEYS)
+    if GEMINI_API_KEY != _INITIAL_GEMINI_API_KEY:
+        api_keys = [GEMINI_API_KEY] if GEMINI_API_KEY else []
+    elif not api_keys and GEMINI_API_KEY:
+        api_keys = [GEMINI_API_KEY]
+    if not api_keys:
         base_result["judge_status"] = "auth_error"
-        base_result["judge_explanation"] = "GEMINI_API_KEY not configured"
+        base_result["judge_explanation"] = "Neither GEMINI_API_KEY nor GEMINI_API_KEY_BACKUP configured"
         return base_result
 
     query = case_result["query"]
@@ -506,10 +534,6 @@ def evaluate_with_gemini(
             f"System Generated Answer:\n{generated_answer}\n"
         )
 
-    headers = {
-        "Authorization": f"Bearer {GEMINI_API_KEY}",
-        "Content-Type": "application/json",
-    }
     payload = {
         "model": JUDGE_MODEL,
         "messages": [
@@ -520,62 +544,88 @@ def evaluate_with_gemini(
         "response_format": {"type": "json_object"},
     }
 
-    max_retries = 2
-    for attempt in range(max_retries):
-        try:
-            res = client.post(OPENAI_COMPAT_URL, headers=headers, json=payload, timeout=30.0)
-            if res.status_code == 200:
-                try:
-                    data = res.json()
-                    content = data["choices"][0]["message"]["content"]
-                    parsed = json.loads(content)
+    keys_in_priority = [
+        api_keys[(preferred_key_index + index) % len(api_keys)]
+        for index in range(len(api_keys))
+    ]
+    for key_index, current_api_key in enumerate(keys_in_priority):
+        headers = {
+            "Authorization": f"Bearer {current_api_key}",
+            "Content-Type": "application/json",
+        }
+        max_retries = 2
+        for attempt in range(max_retries):
+            try:
+                res = client.post(OPENAI_COMPAT_URL, headers=headers, json=payload, timeout=30.0)
+                if res.status_code == 200:
+                    try:
+                        data = res.json()
+                        content = data["choices"][0]["message"]["content"]
+                        parsed = json.loads(content)
+                        faithfulness, answer_relevance, reported_passed = validate_judge_assessment(parsed)
+                        passed = reported_passed
+                        explanation = parsed.get("explanation", "")
+                        consistency = judge_score_consistency(
+                            faithfulness=faithfulness,
+                            answer_relevance=answer_relevance,
+                            reported_passed=reported_passed,
+                            threshold=None if is_negative else 0.70,
+                        )
 
-                    faithfulness = float(parsed.get("faithfulness", 0.0))
-                    answer_relevance = float(parsed.get("answer_relevance", 0.0))
-                    passed = bool(parsed.get("passed", False))
-                    explanation = parsed.get("explanation", "")
+                        # Enforce that answerable refusals fail correctness unconditionally.
+                        if not is_negative and refusal_detected:
+                            passed = False
+                            answer_relevance = 0.0
+                            explanation = f"[Answerable refusal failed]: {explanation}"
 
-                    # Enforce that answerable refusals fail correctness unconditionally
-                    if not is_negative and refusal_detected:
-                        passed = False
-                        answer_relevance = 0.0
-                        explanation = f"[Answerable refusal failed]: {explanation}"
-
-                    return {
-                        "judge_model": JUDGE_MODEL,
-                        "judge_status": "completed",
-                        "judge_input_fingerprint": fingerprint,
-                        "faithfulness": faithfulness,
-                        "answer_relevance": answer_relevance,
-                        "judge_explanation": explanation,
-                        "passed": passed,
-                    }
-                except Exception as parse_exc:
-                    base_result["judge_status"] = "parse_error"
-                    base_result["judge_explanation"] = f"JSON parse error: {parse_exc} - raw: {res.text[:200]}"
+                        return {
+                            "judge_model": JUDGE_MODEL,
+                            "judge_status": "completed",
+                            "judge_input_fingerprint": fingerprint,
+                            "faithfulness": faithfulness,
+                            "answer_relevance": answer_relevance,
+                            "judge_explanation": explanation,
+                            "passed": passed,
+                            "judge_policy_overrode_reported_boolean": passed != reported_passed,
+                            **consistency,
+                        }
+                    except Exception as parse_exc:
+                        base_result["judge_status"] = "parse_error"
+                        base_result["judge_explanation"] = (
+                            f"JSON parse/contract error: {parse_exc} - raw: {res.text[:200]}"
+                        )
+                        return base_result
+                if res.status_code == 429:
+                    if key_index < len(keys_in_priority) - 1:
+                        break
+                    if attempt < max_retries - 1:
+                        time.sleep(8.0)
+                        continue
+                    base_result["judge_status"] = "quota_error"
+                    base_result["judge_explanation"] = (
+                        f"HTTP 429 Quota Exceeded across all {len(api_keys)} keys: {res.text[:200]}"
+                    )
                     return base_result
-            elif res.status_code == 429:
-                if attempt < max_retries - 1:
-                    time.sleep(8.0)
-                    continue
-                base_result["judge_status"] = "quota_error"
-                base_result["judge_explanation"] = f"HTTP 429 Quota Exceeded: {res.text[:200]}"
-                return base_result
-            elif res.status_code in (401, 403):
-                base_result["judge_status"] = "auth_error"
-                base_result["judge_explanation"] = f"HTTP {res.status_code} Auth Error: {res.text[:200]}"
-                return base_result
-            else:
+                if res.status_code in (401, 403):
+                    if key_index < len(keys_in_priority) - 1:
+                        break
+                    base_result["judge_status"] = "auth_error"
+                    base_result["judge_explanation"] = f"HTTP {res.status_code} Auth Error: {res.text[:200]}"
+                    return base_result
+                if key_index < len(keys_in_priority) - 1:
+                    break
                 base_result["judge_status"] = "api_error"
                 base_result["judge_explanation"] = f"HTTP {res.status_code}: {res.text[:200]}"
                 return base_result
-        except Exception as exc:
-            if attempt < max_retries - 1:
-                time.sleep(3.0)
-                continue
-            base_result["judge_status"] = "api_error"
-            base_result["judge_explanation"] = f"Judge network/client error: {str(exc)}"
-            return base_result
+            except Exception as exc:
+                if attempt < max_retries - 1:
+                    time.sleep(3.0)
+                    continue
+                if key_index < len(keys_in_priority) - 1:
+                    break
+                base_result["judge_status"] = "api_error"
+                base_result["judge_explanation"] = f"Judge network/client error: {str(exc)}"
+                return base_result
 
     return base_result
 
@@ -753,8 +803,10 @@ async def main():
     # 3. Evaluator Judge Phase
     interrupted_early = False
     if not args.skip_judge:
+        keys_count = len(GEMINI_API_KEYS)
+        pacing_delay = 2.5 if keys_count > 1 else 4.5
         print(f"⚖️ Step 2: Running Evaluator Judge ({JUDGE_MODEL})...")
-        print("Pacing: 4.5s delay per call (<= 13 RPM to preserve Free Tier quota)...")
+        print(f"Pacing: {pacing_delay}s delay per call ({keys_count} API keys available, <= 13 RPM/key)...")
 
         with httpx.Client() as client:
             for idx, res in enumerate(raw_results, 1):
@@ -772,7 +824,7 @@ async def main():
                     continue
 
                 print(f"[{idx}/{len(raw_results)}] Judging {case_label}...", end=" ", flush=True)
-                eval_metrics = evaluate_with_gemini(res, client)
+                eval_metrics = evaluate_with_gemini(res, client, preferred_key_index=(idx - 1))
                 res.update(eval_metrics)
                 status = res.get("judge_status")
                 if status == "completed":
@@ -795,7 +847,7 @@ async def main():
                     interrupted_early = True
                     break
 
-                time.sleep(4.5)  # Strict rate limit protection
+                time.sleep(pacing_delay)  # Strict rate limit protection
     else:
         for res in raw_results:
             res["judge_status"] = "skipped"

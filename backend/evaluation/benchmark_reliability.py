@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -19,6 +20,7 @@ from decimal import Decimal
 THAI_DIGITS = str.maketrans("๐๑๒๓๔๕๖๗๘๙", "0123456789")
 _NUMBER_RE = re.compile(r"(?<![A-Za-z0-9_])[-+]?\d+(?:,\d{3})*(?:\.\d+)?(?![A-Za-z0-9_])")
 _CITATION_RE = re.compile(r"\[(\d+)\]")
+JUDGE_SCORE_THRESHOLD = 0.70
 
 
 def stable_fingerprint(value: Any) -> str:
@@ -145,6 +147,53 @@ def answer_paths_from_trace(trace: Mapping[str, Any], requested: str) -> tuple[s
 def quality_rate(passed: int, judged: int) -> float | None:
     """Accuracy is undefined until an independent quality judgment exists."""
     return round((passed / judged) * 100, 1) if judged else None
+
+
+def judge_score_consistency(
+    *,
+    faithfulness: float,
+    answer_relevance: float,
+    reported_passed: bool,
+    threshold: float | None = JUDGE_SCORE_THRESHOLD,
+) -> dict[str, Any]:
+    """Expose a judge boolean/score disagreement without changing the verdict."""
+    if threshold is None:
+        return {
+            "judge_reported_passed": bool(reported_passed),
+            "judge_score_threshold": None,
+            "judge_score_implied_pass": None,
+            "judge_boolean_score_inconsistent": False,
+            "judge_adjudication_status": "not_applicable",
+        }
+    score_implied_pass = faithfulness >= threshold and answer_relevance >= threshold
+    inconsistent = bool(reported_passed) != score_implied_pass
+    return {
+        "judge_reported_passed": bool(reported_passed),
+        "judge_score_threshold": threshold,
+        "judge_score_implied_pass": score_implied_pass,
+        "judge_boolean_score_inconsistent": inconsistent,
+        "judge_adjudication_status": "required" if inconsistent else "not_required",
+    }
+
+
+def validate_judge_assessment(payload: Mapping[str, Any]) -> tuple[int | float, int | float, bool]:
+    """Validate judge JSON types and ranges without coercing its verdict or scores."""
+    scores = []
+    for field in ("faithfulness", "answer_relevance"):
+        value = payload.get(field)
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+            or not 0 <= value <= 1
+        ):
+            raise ValueError(f"{field} must be a finite number from 0 to 1")
+        scores.append(value)
+
+    reported_passed = payload.get("passed")
+    if type(reported_passed) is not bool:
+        raise ValueError("passed must be a JSON boolean")
+    return scores[0], scores[1], reported_passed
 
 
 def judged_quality_outcome(*, judge_status: str | None, independent_passed: bool,

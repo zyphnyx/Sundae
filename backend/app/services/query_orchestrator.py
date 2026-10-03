@@ -399,6 +399,33 @@ def _has_explicit_topic_constraint(plan: EvidenceSlotPlan) -> bool:
     return False
 
 
+def _is_unresolved_deictic_reference(query: str) -> bool:
+    """Check if query is solely an unresolved deictic reference to 'this document' without descriptive content."""
+    q = query.strip().casefold()
+    prefix_pat = r"^(?:ช่วย(?:บอก|อธิบาย|ดู|หา)?|อยาก(?:จะ)?(?:ทราบ|รู้)|ขอ(?:ทราบ|ถาม|ดู)?|บอก(?:ให้)?หน่อย(?:ว่า)?)\s*"
+    topic_prefix = r"^(?:สรุป)?(?:ภาพรวม|เนื้อหา|สาระสำคัญ|ข้อมูล)?(?:ของ)?\s*"
+    suffix_pat = r"\s*(?:(?:ให้)?หน่อย(?:ครับ|ค่ะ|คะ|นะครับ|นะคะ)?|ครับ|ค่ะ|คะ|นะครับ|นะคะ|เกี่ยวกับอะไร|คืออะไร|มีอะไรบ้าง|ว่าอย่างไร|เป็นอย่างไร|\?)*$"
+    core = re.sub(prefix_pat, "", q, flags=re.IGNORECASE).strip()
+    core = re.sub(topic_prefix, "", core, flags=re.IGNORECASE).strip()
+    core = re.sub(suffix_pat, "", core, flags=re.IGNORECASE).strip()
+
+    deictic_cores = {
+        "เอกสารนี้", "เอกสารนั้น", "เอกสารดังกล่าว", "เอกสารที่แนบมา", "เอกสารที่แนบ",
+        "ไฟล์นี้", "ไฟล์นั้น", "ไฟล์ดังกล่าว", "ไฟล์ที่แนบมา", "ไฟล์ที่แนบ",
+        "ฉบับนี้", "ฉบับนั้น", "ฉบับดังกล่าว",
+        "pdf นี้", "pdf นั้น", "deck นี้", "deck นั้น",
+        "เอกสาร", "ไฟล์", "ฉบับ",
+        "this document", "the document", "the attached document", "this file", "the file", "the attached file", "this pdf", "this deck",
+    }
+    if core in deictic_cores:
+        return True
+    en_patterns = [
+        r"^(?:what\s+is\s+)?(?:this|the\s+attached|attached|the)\s+(?:document|file|pdf|deck)(?:\s+about|\s+summary|\s+content)?\??$",
+        r"^(?:summarize|overview\s+of|tell\s+me\s+about)\s+(?:this|the\s+attached|attached|the)\s+(?:document|file|pdf|deck)\??$",
+    ]
+    return any(re.search(pat, q, re.IGNORECASE) for pat in en_patterns)
+
+
 def _synthesize_document_level_summary_slots(
     plan: QueryPlan,
     result: RerankedResult,
@@ -1573,6 +1600,17 @@ async def build_semantic_query_plan(
         )
     elif (
         decision.intent == "clarify"
+        and decision.clarification_reason == "multiple_documents"
+        and not _is_unresolved_deictic_reference(user_query)
+    ):
+        decision = replace(
+            decision,
+            intent="fact_qa",
+            clarification_reason=None,
+            evidence_domains=("document_content",) if not decision.evidence_domains else decision.evidence_domains,
+        )
+    elif (
+        decision.intent == "clarify"
         and decision.clarification_reason == "ambiguous_reference"
         and previous_query
         and decision.standalone_query.strip().casefold()
@@ -1599,12 +1637,13 @@ async def build_semantic_query_plan(
         is_document_overview_query(user_query)
         and decision.intent in {"fact_qa", "clarify"}
         and not extract_query_locators(user_query)
+        and not (decision.intent == "clarify" and _is_unresolved_deictic_reference(user_query))
     ):
         decision = replace(
             decision,
             intent="document_overview",
             operation="summarize",
-            answer_shape="bullet_list",
+            answer_shape="summary",
             evidence_domains=("document_content",),
             clarification_reason=None,
         )
@@ -1619,6 +1658,29 @@ async def build_semantic_query_plan(
         and decision.cardinality == "many"
     ):
         selected_ids.clear()
+    elif decision.intent in {"document_overview", "document_outline"} and selected_ids:
+        # The planner proposes document_ids based only on its prompt schema, but
+        # has not read document contents. If none of the selected document names
+        # or stems appear in the user query, check if any other document is mentioned.
+        # If no documents are mentioned by name, clear selected_ids to let content
+        # retrieval and reranking find the right document instead of locking into a guess.
+        user_query_lower = user_query.casefold()
+        matching_docs = {
+            doc.id
+            for doc in documents
+            for name in (doc.name.strip().casefold(),)
+            for stem in (re.sub(r"\.[^./\\]+$", "", name),)
+            for clean_stem in (re.sub(r"^[\d._\s-]+", "", stem).strip(),)
+            if (stem and stem in user_query_lower)
+            or (name and name in user_query_lower)
+            or (clean_stem and len(clean_stem) >= 3 and clean_stem in user_query_lower)
+        }
+        if matching_docs:
+            selected_ids = matching_docs
+            decision = replace(decision, document_ids=tuple(matching_docs))
+        else:
+            selected_ids.clear()
+            decision = replace(decision, document_ids=())
     resolved_documents = tuple(
         document for document in documents
         if not selected_ids or document.id in selected_ids
