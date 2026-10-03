@@ -46,20 +46,24 @@ async def test_requested_role_cannot_inherit_other_role_note(source, wrong, corr
     ("Warehouse permit\n\nIssued at Cedar Dock.", "Issued at Cedar Dock."),
     ("Laboratory record\n\nValidated by Ember Clinic.", "Validated by Ember Clinic."),
 ])
-async def test_declared_span_must_contain_exact_quote(source, quote):
+async def test_server_resolves_declared_span_but_requires_exact_quote(source, quote):
     p = planned(source)
     payload = json.loads(draft(quote, quote))
     payload["evidence"][0]["span_id"] = "s1.b1"
-    assert (await lean.finalize_lean_response(json.dumps(payload), p, review_fn=reviewer(True))).answer is None
+    review = reviewer(True)
+    assert (await lean.finalize_lean_response(json.dumps(payload), p, review_fn=review)).answer
+    assert review.call_args.args[1].evidence[0].span_id == "s1.b2"
     payload["evidence"][0]["span_id"] = "s1.b2"
     assert (await lean.finalize_lean_response(json.dumps(payload), p, review_fn=reviewer(True))).answer
+    payload["evidence"][0]["quote"] = "An invented issuance location."
+    assert (await lean.finalize_lean_response(json.dumps(payload), p, review_fn=reviewer(True))).answer is None
 
 
 def test_decoding_schema_has_distinct_bounded_reference_types():
-    schema = lean._generation_schema(("signer",), source_count=2, span_ids=("s1.b1", "s2.b1"))
+    schema = lean._generation_schema(("signer",), source_count=2)
     quote = schema["$defs"]["LeanQuote"]
     assert quote["properties"]["source"]["maximum"] == 2
-    assert quote["properties"]["span_id"]["enum"] == ["s1.b1", "s2.b1"]
-    assert "span_id" in quote["required"]
+    assert "span_id" not in quote["properties"]
+    assert "span_id" not in quote["required"]
     reference = schema["$defs"]["LeanClaim"]["properties"]["evidence"]["items"]
     assert reference["minimum"] == 1 and reference["maximum"] == 24
