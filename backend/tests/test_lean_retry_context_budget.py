@@ -1,66 +1,92 @@
-"""Synthetic context limits for the bounded lean protocol retry."""
+"""Synthetic context limits for bounded lean protocol repair."""
 
 import json
-import math
 from types import SimpleNamespace
 
 import pytest
 
 from app.services import lean_answer as lean
-from tests.test_lean_answer import planned
+from tests.test_lean_generation_retry import (
+    _count_draft,
+    _mock_generation_transport,
+    _strict_count_plan,
+)
 
 
-def _near_limit_candidate(token: str, domain: str):
-    quote = (f"{token} " * 950).strip()
-    malformed = json.dumps({
-        "evidence": [{"source": 1, "span_id": "s1.b1", "quote": quote}],
-        "claims": [{"text": f"{token} is authorized.", "evidence": [0]}],
-        "status": "answered",
-        "missing_fields": [],
-    })
-    old_reserve = max(2048 + 1024, math.ceil(2048 * 1.7) + 256)
-    for padding in range(0, 20_001, 100):
-        source = quote + (f" {domain} context." * padding)
-        candidate = planned(source, query=f"Is {token} authorized for {domain}?")
-        request = lean._user_payload(candidate, candidate.rag_result.parent_chunks)
-        base = [
-            {"role": "system", "content": lean._GENERATION_PROMPT},
-            {"role": "user", "content": request},
-        ]
-        repair = [
-            *base,
-            {"role": "assistant", "content": malformed},
-            {"role": "user", "content": lean._PROTOCOL_REPAIR_INSTRUCTION},
-        ]
-        if (
-            lean._estimated_prompt_tokens(base) + old_reserve <= 8000
-            and not lean._prompt_fits(repair, 2048)
-        ):
-            return candidate, base, repair
-    raise AssertionError("failed to build near-limit synthetic context")
+def _repeat_to_size(text: str, size: int) -> str:
+    return (text * (size // len(text) + 1))[:size]
 
 
 @pytest.mark.parametrize(
-    ("token", "domain"),
+    ("fact", "filler", "query", "claim", "items"),
     [
-        ("Quartz", "greenhouse calibration"),
-        ("Indigo", "harbor inspection"),
+        (
+            "Approved warehouse bins: Amber, Birch, Cedar.",
+            "Warehouse handling controls apply to every inspected aisle. ",
+            "How many approved warehouse bins are listed?",
+            "There are 3 approved warehouse bins.",
+            ["Amber", "Birch", "Cedar"],
+        ),
+        (
+            "Validated laboratory markers: cobalt, neon.",
+            "Laboratory handling controls apply to every retained sample. ",
+            "How many validated laboratory markers are listed?",
+            "There are 2 validated laboratory markers.",
+            ["cobalt", "neon"],
+        ),
     ],
+    ids=["warehouse", "laboratory"],
 )
-def test_context_selection_reserves_complete_protocol_retry_envelope(
+@pytest.mark.asyncio
+async def test_retained_near_limit_parent_and_protocol_retry_each_fit_context(
     monkeypatch,
-    token,
-    domain,
+    fact,
+    filler,
+    query,
+    claim,
+    items,
 ):
-    settings = SimpleNamespace(ollama_num_ctx=8000, rag_lean_output_tokens=2048)
+    source = fact + "\n\n" + _repeat_to_size(filler, 9_000 - len(fact) - 2)
+    candidate = _strict_count_plan(source, query)
+    base_settings = lean.get_settings()
+    settings = SimpleNamespace(
+        ollama_num_ctx=8192,
+        rag_lean_output_tokens=2048,
+        ollama_base_url=base_settings.ollama_base_url,
+        llm_model=base_settings.llm_model,
+    )
     monkeypatch.setattr(lean, "get_settings", lambda: settings)
-    candidate, base, repair = _near_limit_candidate(token, domain)
-
-    assert lean._estimated_prompt_tokens(base) + 3738 <= settings.ollama_num_ctx
-    assert not lean._prompt_fits(repair, settings.rag_lean_output_tokens)
-
     bounded = lean.prepare_lean_context(candidate)
+    malformed = _count_draft(
+        quote=fact,
+        claim=claim,
+        items=items,
+        reference=0,
+    )
+    repaired = _count_draft(
+        quote=fact,
+        claim=claim,
+        items=items,
+        reference=1,
+    )
+    calls = _mock_generation_transport(
+        monkeypatch,
+        [
+            {"message": {"content": malformed}, "done_reason": "stop"},
+            {"message": {"content": repaired}, "done_reason": "stop"},
+        ],
+    )
 
-    assert bounded.rag_result.parent_chunks == []
-    assert bounded.rag_result.context_omitted_parent_ids == ("p0",)
-    assert bounded.rag_result.context_budget_status == "lean_whole_units_selected"
+    raw = await lean.generate_lean_response(bounded)
+
+    assert [parent.id for parent in bounded.rag_result.parent_chunks] == ["p0"]
+    assert bounded.rag_result.context_omitted_parent_ids == ()
+    assert json.loads(raw)["claims"][0]["text"] == claim
+    assert len(calls) == 2
+    for call in calls:
+        requested_output = call["options"]["num_predict"]
+        assert requested_output >= 128
+        assert (
+            lean._estimated_prompt_tokens(call["messages"]) + requested_output
+            <= call["options"]["num_ctx"]
+        )

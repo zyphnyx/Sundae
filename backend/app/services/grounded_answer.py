@@ -172,6 +172,10 @@ def grounded_trace_metadata(
         "lean_support": (generation_trace or {}).get("lean_support"),
         "lean_partial": (generation_trace or {}).get("lean_partial"),
         "lean_ollama": (generation_trace or {}).get("lean_ollama"),
+        "lean_budget": (generation_trace or {}).get("lean_budget"),
+        "lean_context_budget_status": rag_result.context_budget_status,
+        "lean_context_selected_count": len(rag_result.parent_chunks),
+        "lean_context_chars_used": rag_result.context_chars_used,
         "lean_dropped_reasons": [reason for _, reason in (generation_trace or {}).get("lean_dropped_claims", ())],
         "lean_context_omitted_count": len(rag_result.context_omitted_parent_ids),
         "evidence_slot_plan": planned.plan.evidence_slot_plan.to_dict(),
@@ -885,11 +889,11 @@ async def finalize_response_for_path(
             ),
         )
     error_code = generation_trace.get("lean_error_code")
-    if result.refused:
-        message = NO_EVIDENCE_MESSAGE
-    elif error_code in {"lean_output_truncated", "lean_prompt_budget_exceeded"}:
+    if error_code in {"lean_output_truncated", "lean_prompt_budget_exceeded", "lean_context_budget_empty"}:
         # The model service is reachable; the verified answer did not fit.
         message = LEAN_ANSWER_TOO_LONG_MESSAGE
+    elif result.refused:
+        message = NO_EVIDENCE_MESSAGE
     elif generation_trace.get("lean_error"):
         message = FALLBACK_MESSAGE
     else:

@@ -38,3 +38,29 @@ end-to-end locator tests passed. Evaluation leakage scanner: clean.
 Qualification remains pending. Production defaults remain `legacy`, lean 0%,
 semantic review enabled, top-k 5, relevance floor 0, context 8192/output 2048.
 No live model, database, benchmark, holdout, deployment or migration was executed.
+
+## Context capacity
+
+Failure class: duplicated catalog/provenance and a hypothetical full repair
+envelope excluded complete useful chunks before generation.
+
+- Model payloads contain numbered document text, without server-only offsets,
+  ownership decisions and duplicated span catalogs. Server catalogs remain
+  available for resolution and private capture.
+- Selection reserves generation output plus a small framing margin. Each actual
+  generation/review/repair request sizes output against the available window.
+- One bounded address repair receives the draft and possible source addresses;
+  it does not echo the full source envelope. Review receives used sources only.
+- Per-candidate budget omissions are distinct from absent retrieval. Public
+  metadata includes source-free selection/omission counts and runtime budgets.
+  A zero-context budget failure receives a capacity message.
+
+Synthetic evidence: whole 9000-character warehouse and laboratory chunks fit
+context 8192/output 2048. An oversized appendix remains explicitly omitted;
+both requests in a near-limit repair stay within their window. Actual token
+calibration remains provisional until measured against the configured model.
+
+Intentional fixture change: replace the old exact oversized retry-reserve/drop
+expectation with useful context retention and both-call capacity assertions.
+Validation: 41 initial focused tests passed; budget and draft compatibility run
+passed 86 tests after intended fixture updates; leakage scan clean.

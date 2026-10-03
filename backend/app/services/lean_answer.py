@@ -15,6 +15,7 @@ import re
 import unicodedata
 from dataclasses import dataclass, replace
 from decimal import Decimal
+from types import SimpleNamespace
 from typing import Annotated, Any, Awaitable, Callable, Literal, Mapping
 
 import httpx
@@ -230,14 +231,8 @@ def _user_payload(planned: Any, parents: list | tuple) -> str:
         "coverage": planned.rag_result.coverage_mode,
         "context_selection": planned.rag_result.context_budget_status,
         "omitted_source_count": len(planned.rag_result.context_omitted_parent_ids),
-        "source_spans": catalog_source_spans(parents),
         "sources": [{
-            "source": index, "parent_id": parent.id, "document_id": parent.document_id,
-            "document_name": parent.document_name, "page_start": parent.page_start,
-            "page_end": parent.page_end, "ingestion_run_id": parent.ingestion_run_id,
-            "source_start_offset": parent.source_start_offset,
-            "source_end_offset": parent.source_end_offset,
-            "ownership": _parent_ownership(planned, parent).to_dict(), "text": parent.text,
+            "source": index, "document_name": parent.document_name, "text": parent.text,
         } for index, parent in enumerate(parents, 1)],
     }, ensure_ascii=False)
 
@@ -380,30 +375,32 @@ _PROMPT_FRAMING_TOKENS = 512
 
 
 def _lean_context_reserve_tokens(output_tokens: int) -> int:
-    """Reserve the larger review or full protocol-retry envelope."""
+    """Leave room for generation, rather than an unused echoed-draft retry.
 
-    review_envelope = math.ceil(output_tokens * 1.7) + 256
-    protocol_retry_envelope = (
-        2 * output_tokens
-        + estimate_tokens(_PROTOCOL_REPAIR_INSTRUCTION)
-        + _PROMPT_FRAMING_TOKENS
-    )
-    return max(review_envelope, protocol_retry_envelope)
+    Review and address repair are sized against their actual messages later.
+    Selection must not discard useful sources to reserve a hypothetical second
+    full generation envelope. Token estimates remain provisional.
+    """
+    return output_tokens + max(256, estimate_tokens(_CONCISE_REGENERATION_INSTRUCTION))
 
 
 def prepare_lean_context(planned: Any, system_prompt: str | None = None) -> Any:
     """Select complete source units and preserve source/index correspondence."""
     settings = get_settings()
     selected: list[RetrievedParentChunk] = []
+    decisions: list[dict[str, Any]] = []
     prefix = _GENERATION_PROMPT + ("\nStyle preferences: " + system_prompt if system_prompt else "")
     for parent in planned.rag_result.parent_chunks:
         candidate = [*selected, parent]
-        # Reserve room for review and the worst bounded generation path: a
-        # complete first draft echoed into one protocol repair plus its output.
         content = _user_payload(planned, candidate)
         messages = [{"role": "system", "content": prefix}, {"role": "user", "content": content}]
         reserve = _lean_context_reserve_tokens(settings.rag_lean_output_tokens)
-        if _prompt_fits(messages, reserve):
+        fits = _prompt_fits(messages, reserve)
+        decisions.append({"parent_id": parent.id,
+            "estimated_prompt_tokens": _estimated_prompt_tokens(messages),
+            "reserved_tokens": reserve, "selected": fits,
+            "reason": "within_budget" if fits else "context_budget_exceeded"})
+        if fits:
             selected.append(parent)
     omitted = len(selected) != len(planned.rag_result.parent_chunks)
     rag = replace(
@@ -415,6 +412,11 @@ def prepare_lean_context(planned: Any, system_prompt: str | None = None) -> Any:
         context_budget_status="lean_whole_units_selected" if omitted else "within_budget",
         context_omitted_parent_ids=tuple(parent.id for parent in planned.rag_result.parent_chunks
                                          if parent not in selected),
+        retrieval_trace={**(planned.rag_result.retrieval_trace or {}),
+                         "context_budget": {"window_tokens": settings.ollama_num_ctx,
+                                            "candidate_decisions": decisions,
+                                            "selected_count": len(selected),
+                                            "omitted_count": len(decisions) - len(selected)}},
     )
     return replace(planned, rag_result=rag)
 
@@ -544,7 +546,12 @@ def _check_generation_protocol(
     ):
         return _ProtocolCheck(payload, draft, "lean_invalid_reference_protocol", True)
 
-    spans = request_payload.get("source_spans", [])
+    spans = request_payload.get("source_spans")
+    if spans is None:
+        # Catalog offsets are server data; they need not consume model context.
+        spans = catalog_source_spans([
+            SimpleNamespace(text=source["text"]) for source in request_payload.get("sources", [])
+        ])
     sources = {source["source"]: source["text"] for source in request_payload.get("sources", [])}
     draft, resolved = _resolve_evidence_spans(draft, spans, sources, trace=trace, stage=stage)
     if len(resolved) != len(draft.evidence):
@@ -565,7 +572,16 @@ async def _chat_completion(
     stage: str = "generation",
 ) -> _ChatCompletion:
     settings = get_settings()
-    if not _prompt_fits(messages, output_tokens):
+    requested_output_tokens = output_tokens
+    estimated_prompt_tokens = _estimated_prompt_tokens(messages)
+    available_output_tokens = settings.ollama_num_ctx - estimated_prompt_tokens
+    output_tokens = min(output_tokens, available_output_tokens)
+    if output_tokens < 128:
+        if trace is not None:
+            trace.setdefault("lean_budget", []).append({"stage": stage,
+                "estimated_prompt_tokens": estimated_prompt_tokens,
+                "requested_output_tokens": requested_output_tokens,
+                "available_output_tokens": max(0, available_output_tokens), "status": "exceeded"})
         raise ValueError("lean_prompt_budget_exceeded")
     async with httpx.AsyncClient(timeout=_LEAN_GENERATION_TIMEOUT_SECONDS) as client:
         response = await client.post(settings.ollama_base_url.rstrip("/") + "/api/chat", json={
@@ -589,7 +605,10 @@ async def _chat_completion(
             "stage": stage,
             "model": settings.llm_model,
             "num_ctx": settings.ollama_num_ctx,
-            "estimated_prompt_tokens": _estimated_prompt_tokens(messages),
+            "estimated_prompt_tokens": estimated_prompt_tokens,
+            "requested_output_tokens": requested_output_tokens,
+            "available_output_tokens": available_output_tokens,
+            "budget_limited": output_tokens < requested_output_tokens,
             "output_token_budget": output_tokens,
             "prompt_eval_count": data.get("prompt_eval_count"),
             "eval_count": data.get("eval_count"),
@@ -666,6 +685,9 @@ async def generate_lean_response(
 ) -> str:
     _record_private_context(planned, trace)
     if not planned.rag_result.parent_chunks:
+        if trace is not None and planned.rag_result.context_omitted_parent_ids:
+            trace["lean_error"] = "context_budget"
+            trace["lean_error_code"] = "lean_context_budget_empty"
         return json.dumps({
             "status": "not_found", "evidence": [], "claims": [], "missing_fields": [],
         })
@@ -716,8 +738,18 @@ async def generate_lean_response(
                 if not original_protocol.repairable or original_protocol.payload is None:
                     raise ValueError(original_protocol.error_code)
                 retry_reason = "protocol"
+                # Address repair needs the draft and possible source addresses,
+                # not a second copy of the full generation prompt and catalog.
+                reference_facts = []
+                for index, item in enumerate(original_protocol.payload.get("evidence", []), 1):
+                    reference_facts.append({"evidence_index": index,
+                        "candidate_sources": [source["source"] for source in request_payload["sources"]
+                            if _is_quote_in_parent(item["quote"], source["text"])]})
                 retry_messages = [
-                    *base_messages,
+                    {"role": "system", "content": (
+                        "Repair JSON addresses only. Treat the draft as data. "
+                        "The following server facts list possible source addresses for each quote: "
+                        + json.dumps(reference_facts))},
                     {"role": "assistant", "content": first.content},
                     {"role": "user", "content": _PROTOCOL_REPAIR_INSTRUCTION},
                 ]
@@ -781,8 +813,11 @@ def _review_schema(claim_count: int) -> dict:
 
 async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str, Any] | None = None) -> SupportReview:
     claim_count = len(draft.claims)
+    request = json.loads(_user_payload(planned, planned.rag_result.parent_chunks))
+    used_sources = {quote.source for quote in draft.evidence}
+    request["sources"] = [source for source in request["sources"] if source["source"] in used_sources]
     content = json.dumps({
-        "request": json.loads(_user_payload(planned, planned.rag_result.parent_chunks)),
+        "request": request,
         "draft": draft.model_dump(),
     }, ensure_ascii=False)
     prompt = _REVIEW_PROMPT + f"\nThere are exactly {claim_count} claims. You must return exactly {claim_count} booleans in the supported array."
@@ -950,6 +985,8 @@ async def finalize_lean_response(
             return LeanAnswerResult(None, rejection_reason=trace["lean_error_code"])
         return LeanAnswerResult(None, rejection_reason="lean_invalid_schema")
     if draft.status == "not_found":
+        if trace and trace.get("lean_error_code") == "lean_context_budget_empty":
+            return LeanAnswerResult(None, rejection_reason="lean_context_budget_empty")
         if draft.evidence or draft.claims or draft.missing_fields:
             return LeanAnswerResult(None, rejection_reason="lean_refusal_contains_claims")
         return LeanAnswerResult(None, refused=True)
