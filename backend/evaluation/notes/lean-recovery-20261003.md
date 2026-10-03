@@ -102,3 +102,22 @@ clean. These are offline usability checks, not evidence of a higher live score.
 The complete run exposed the pre-existing mixed-reference recovery contract;
 101 claim/span/retry tests passed after preserving that behavior. Semantic review
 remains enabled in production; reviewer-off is an unqualified evaluation mode.
+
+## Refusal normalization
+
+Failure class: a model-emitted `not_found` draft contains dangling arrays, so a
+truthful refusal fails schema validation before downstream cleanup.
+
+Normalize only `not_found` evidence, claims and missing fields to empty arrays
+before schema validation, both in generation protocol and direct finalization.
+Privately retain discarded content. Refusals do not invoke support review or
+expose discarded facts.
+
+Synthetic evidence: warehouse/laboratory refusals carry invalid zero addresses;
+both clean successfully before validation and stay factual refusals. Remove one
+obsolete parameter asserting `lean_refusal_contains_claims`, replaced by the
+two-domain protocol/direct-finalization recovery tests. General unsupported
+fact, wrong-entity, count and completeness tests remain.
+
+Validation: refusal tests are included in the 86- and 114-test focused runs.
+Leakage scanner is clean. No live score improvement is claimed.

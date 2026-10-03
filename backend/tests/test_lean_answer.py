@@ -57,7 +57,6 @@ async def test_quote_and_claim_keep_source_metadata_and_server_citations():
     (draft("Capacity is 75 litres.", "Capacity is 20 litres."), "Capacity is 20 litres.", "lean_unsupported_number"),
     (draft("ZX-43 has 7 litres.", "ZX-42 has 7 litres."), "ZX-42 has 7 litres.", "lean_unsupported_identifier"),
     (draft("Capacity is 2 litres.", "Capacity is 2 litres.", source=8), "Capacity is 2 litres.", "lean_quote_not_in_source"),
-    (draft("Capacity is 2 litres.", "Capacity is 2 litres.", status="not_found"), "Capacity is 2 litres.", "lean_refusal_contains_claims"),
 ])
 async def test_invalid_evidence_never_reaches_semantic_reviewer(raw, source, reason):
     review = reviewer(True)

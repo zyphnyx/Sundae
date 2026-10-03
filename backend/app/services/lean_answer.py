@@ -539,6 +539,8 @@ def _check_generation_protocol(
     if not isinstance(payload, dict):
         return _ProtocolCheck(None, None, "lean_invalid_schema")
 
+    payload = _sanitize_refusal_payload(payload, trace=trace, stage=stage)
+
     try:
         draft = LeanDraft.model_validate(payload)
     except ValidationError as exc:
@@ -587,6 +589,15 @@ def _check_generation_protocol(
         item["span_id"] = quote.span_id
     return _ProtocolCheck(payload, draft, None)
 
+
+def _sanitize_refusal_payload(payload: dict[str, Any], *, trace=None, stage="finalization") -> dict[str, Any]:
+    if payload.get("status") != "not_found":
+        return payload
+    fields = ("evidence", "claims", "missing_fields")
+    discarded = {key: payload.get(key) for key in fields if payload.get(key)}
+    if discarded and trace is not None:
+        trace.setdefault("_lean_private_refusal_cleanup", []).append({"stage": stage, "discarded": discarded})
+    return {**payload, **{key: [] for key in fields}}
 
 async def _chat_completion(
     messages: list[dict],
@@ -1035,16 +1046,17 @@ async def finalize_lean_response(
 ) -> LeanAnswerResult:
     _record_private_context(planned, trace)
     try:
-        draft = LeanDraft.model_validate_json(raw_answer)
-    except (ValidationError, ValueError):
+        payload = json.loads(raw_answer)
+        if not isinstance(payload, dict):
+            raise ValueError("lean_invalid_schema")
+        draft = LeanDraft.model_validate(_sanitize_refusal_payload(payload, trace=trace))
+    except (ValidationError, ValueError, TypeError):
         if trace and trace.get("lean_error_code"):
             return LeanAnswerResult(None, rejection_reason=trace["lean_error_code"])
         return LeanAnswerResult(None, rejection_reason="lean_invalid_schema")
     if draft.status == "not_found":
         if trace and trace.get("lean_error_code") == "lean_context_budget_empty":
             return LeanAnswerResult(None, rejection_reason="lean_context_budget_empty")
-        if draft.evidence or draft.claims or draft.missing_fields:
-            return LeanAnswerResult(None, rejection_reason="lean_refusal_contains_claims")
         return LeanAnswerResult(None, refused=True)
     if not draft.claims or len(draft.claims) > get_settings().rag_lean_max_claims:
         return LeanAnswerResult(None, rejection_reason="lean_claim_limit")
