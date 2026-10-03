@@ -68,17 +68,22 @@ from evaluation.benchmark_reliability import (
     answer_paths_from_trace,
     build_run_provenance,
     display_path,
+    judge_score_consistency,
     judged_quality_outcome,
     load_benchmark_cases,
     new_run_id,
     numeric_support_diagnostics,
     public_provenance,
+    public_provenance_diagnostics,
+    provenance_diagnostics,
     quality_rate,
     report_case_details,
     resolve_dataset_path,
     safe_setting,
     stable_fingerprint,
     unsupported_numbers,
+    validate_judge_assessment,
+    validate_cached_judge_result,
     validate_resume_compatibility,
     validate_raw_split,
 )
@@ -182,9 +187,48 @@ def get_environment_metadata(
             check=True, capture_output=True, text=True, timeout=5).stdout.strip()
         git_dirty = bool(subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"],
             cwd=BACKEND_DIR, check=True, capture_output=True, text=True, timeout=5).stdout.strip())
+        tracked_source_paths_output = subprocess.run(
+            ["git", "diff", "--name-only", "HEAD", "--"],
+            cwd=BACKEND_DIR,
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        ).stdout
+        untracked_source_paths_output = subprocess.run(
+            ["git", "ls-files", "--others", "--exclude-standard", "--"],
+            cwd=BACKEND_DIR,
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        ).stdout
+        dirty_source_paths = []
+        for paths_output in (tracked_source_paths_output, untracked_source_paths_output):
+            for raw_path in paths_output.splitlines():
+                normalized = raw_path.replace("\\", "/")
+                if normalized.startswith("backend/"):
+                    normalized = normalized[len("backend/"):]
+                captures_deleted_source = (
+                    (normalized.startswith("app/") and normalized.endswith(".py"))
+                    or (normalized.startswith("migrations/") and normalized.endswith(".sql"))
+                    or normalized in {
+                        "evaluation/benchmark_reliability.py",
+                        "evaluation/run_archetype_benchmark.py",
+                        "migrations/manifest.json",
+                        "models.lock.json",
+                    }
+                    or (
+                        normalized.startswith("requirements")
+                        and normalized.endswith(".txt")
+                    )
+                )
+                if normalized in file_hashes or captures_deleted_source:
+                    dirty_source_paths.append(normalized)
     except (OSError, subprocess.SubprocessError):
         git_commit, git_dirty = None, None
-    return {
+        dirty_source_paths = []
+    environment = {
         "dataset_path": str(target_dataset),
         "dataset_hash": dataset_hash,
         "source_file_hashes": file_hashes,
@@ -193,10 +237,13 @@ def get_environment_metadata(
         "settings": safe_settings,
         "git_commit": git_commit,
         "tracked_worktree_dirty": git_dirty,
+        "dirty_source_paths": sorted(set(dirty_source_paths)),
         "runtime_model_digest": None,
         "active_corpus_fingerprint": None,
         "deployed_schema_fingerprint": None,
     }
+    environment["provenance_diagnostics"] = provenance_diagnostics(environment)
+    return environment
 
 
 def compute_judge_fingerprint(case_result: Dict[str, Any]) -> str:
@@ -237,6 +284,7 @@ async def run_bot_query(
     retrieved_source_metadata = []
     plan_dict = {}
     evidence_slot_plan_dict = {}
+    answer_spec_dict = {}
     retrieval_diagnostics = {}
     generation_trace = {}
     finalization_decisions = {}
@@ -325,6 +373,9 @@ async def run_bot_query(
         evidence_slot_plan = getattr(turn.planned.plan, "evidence_slot_plan", None)
         if evidence_slot_plan and hasattr(evidence_slot_plan, "to_dict"):
             evidence_slot_plan_dict = evidence_slot_plan.to_dict()
+        answer_spec = getattr(turn.planned.plan, "answer_spec", None)
+        if answer_spec and hasattr(answer_spec, "to_dict"):
+            answer_spec_dict = answer_spec.to_dict()
 
         finalization_decisions = {
             "strategy": strategy,
@@ -430,6 +481,7 @@ async def run_bot_query(
         "retrieved_source_metadata": retrieved_source_metadata,
         "retrieval_diagnostics": retrieval_diagnostics,
         "plan": plan_dict,
+        "answer_spec": answer_spec_dict,
         "evidence_slot_plan": evidence_slot_plan_dict,
         "generation_trace": generation_trace,
         "answer_path_requested": requested_answer_path,
@@ -455,6 +507,10 @@ def evaluate_with_gemini(
         "answer_relevance": 0.0,
         "judge_explanation": "",
         "passed": False,
+        "judge_reported_passed": None,
+        "judge_score_implied_pass": None,
+        "judge_boolean_score_inconsistent": None,
+        "judge_adjudication_status": "unavailable",
     }
 
     if not GEMINI_API_KEY:
@@ -536,10 +592,17 @@ def evaluate_with_gemini(
                     content = data["choices"][0]["message"]["content"]
                     parsed = json.loads(content)
 
-                    faithfulness = float(parsed.get("faithfulness", 0.0))
-                    answer_relevance = float(parsed.get("answer_relevance", 0.0))
-                    passed = bool(parsed.get("passed", False))
+                    faithfulness, answer_relevance, reported_passed = (
+                        validate_judge_assessment(parsed)
+                    )
+                    passed = reported_passed
                     explanation = parsed.get("explanation", "")
+                    consistency = judge_score_consistency(
+                        faithfulness=faithfulness,
+                        answer_relevance=answer_relevance,
+                        reported_passed=reported_passed,
+                        threshold=None if is_negative else 0.70,
+                    )
 
                     # Enforce that answerable refusals fail correctness unconditionally
                     if not is_negative and refusal_detected:
@@ -555,10 +618,14 @@ def evaluate_with_gemini(
                         "answer_relevance": answer_relevance,
                         "judge_explanation": explanation,
                         "passed": passed,
+                        "judge_policy_overrode_reported_boolean": passed != reported_passed,
+                        **consistency,
                     }
                 except Exception as parse_exc:
                     base_result["judge_status"] = "parse_error"
-                    base_result["judge_explanation"] = f"JSON parse error: {parse_exc} - raw: {res.text[:200]}"
+                    base_result["judge_explanation"] = (
+                        f"JSON parse/contract error: {parse_exc} - raw: {res.text[:200]}"
+                    )
                     return base_result
             elif res.status_code == 429:
                 if attempt < max_retries - 1:
@@ -700,6 +767,7 @@ async def main():
         answer_path=args.answer_path,
         selected_case_ids=(str(case["id"]) for case in cases),
     )
+    run_provenance["provenance_diagnostics"] = env_meta["provenance_diagnostics"]
     # Path validation is complete; creating output directories is now safe.
     raw_results_path.parent.mkdir(parents=True, exist_ok=True)
     report_path.parent.mkdir(parents=True, exist_ok=True)
@@ -773,6 +841,7 @@ async def main():
         )
 
     # 3. Independent Judge Phase
+    raw_results = [validate_cached_judge_result(res) for res in raw_results]
     interrupted_early = False
     if not args.skip_judge:
         print(f"⚖️ Step 2: Running Independent Judge ({JUDGE_MODEL})...")
@@ -861,6 +930,7 @@ async def main():
     total_unsupported_number_answers = 0
     total_with_source_page = 0
     total_retrieval_hits = 0
+    judge_inconsistency_case_ids = []
 
     for res in raw_results:
         arch = res["archetype"]
@@ -920,6 +990,8 @@ async def main():
 
         passed: Optional[bool] = None
         if is_judged:
+            if res.get("judge_boolean_score_inconsistent"):
+                judge_inconsistency_case_ids.append(str(res.get("id") or "unknown"))
             total_judged += 1
             archetype_stats[arch]["judged"] += 1
             raw_passed = bool(res.get("passed", False))
@@ -1041,6 +1113,10 @@ async def main():
     )
     if is_holdout:
         generation_provenance = public_provenance(generation_provenance)
+    report_provenance_diagnostics = (
+        public_provenance_diagnostics(env_meta["provenance_diagnostics"])
+        if is_holdout else env_meta["provenance_diagnostics"]
+    )
     report_generation_provenance = {
         "run_id": run_id,
         "split": args.split,
@@ -1048,6 +1124,7 @@ async def main():
         "report_duration_sec": round(time.perf_counter() - benchmark_start_time, 2),
         "judge_model": JUDGE_MODEL if not args.skip_judge else None,
         "environment": public_provenance(run_provenance) if is_holdout else env_meta,
+        "provenance_diagnostics": report_provenance_diagnostics,
         "cli_args": {
             "split": args.split,
             "label": args.label,
@@ -1096,6 +1173,7 @@ async def main():
         "generation_provenance": generation_provenance,
         "report_generation_provenance": report_generation_provenance,
         "environment": public_provenance(run_provenance) if is_holdout else env_meta,
+        "provenance_diagnostics": report_provenance_diagnostics,
         "completed": is_complete,
         "status": "complete" if is_complete else "incomplete",
         "judge_model": JUDGE_MODEL if not args.skip_judge else None,
@@ -1109,6 +1187,13 @@ async def main():
         "pending_cases": total_pending,
         "judged_cases": total_judged,
         "judge_errors": judge_error_counts,
+        "judge_consistency": {
+            "boolean_score_inconsistency_count": len(judge_inconsistency_case_ids),
+            "adjudication_required": bool(judge_inconsistency_case_ids),
+            **({} if is_holdout else {
+                "case_ids": judge_inconsistency_case_ids,
+            }),
+        },
         "overall_pass_rate_pct": quality_rate(total_passed, overall_denom),
         "overall_avg_anchor_recall": round((total_recall / total_cases) * 100, 1) if total_cases else 0.0,
         "overall_avg_faithfulness": round(total_faithfulness / total_judged, 2) if total_judged else None,

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -19,6 +20,12 @@ from decimal import Decimal
 THAI_DIGITS = str.maketrans("๐๑๒๓๔๕๖๗๘๙", "0123456789")
 _NUMBER_RE = re.compile(r"(?<![A-Za-z0-9_])[-+]?\d+(?:,\d{3})*(?:\.\d+)?(?![A-Za-z0-9_])")
 _CITATION_RE = re.compile(r"\[(\d+)\]")
+JUDGE_SCORE_THRESHOLD = 0.70
+REQUIRED_PROVENANCE_FINGERPRINTS = (
+    "runtime_model_digest",
+    "active_corpus_fingerprint",
+    "deployed_schema_fingerprint",
+)
 
 
 def stable_fingerprint(value: Any) -> str:
@@ -256,6 +263,167 @@ def quality_rate(passed: int, judged: int) -> float | None:
     return round((passed / judged) * 100, 1) if judged else None
 
 
+def judge_score_consistency(
+    *,
+    faithfulness: float,
+    answer_relevance: float,
+    reported_passed: bool,
+    threshold: float | None = JUDGE_SCORE_THRESHOLD,
+) -> dict[str, Any]:
+    """Expose a judge boolean/score disagreement without changing the verdict."""
+    if threshold is None:
+        return {
+            "judge_reported_passed": bool(reported_passed),
+            "judge_score_threshold": None,
+            "judge_score_implied_pass": None,
+            "judge_boolean_score_inconsistent": False,
+            "judge_adjudication_status": "not_applicable",
+        }
+    score_implied_pass = faithfulness >= threshold and answer_relevance >= threshold
+    inconsistent = bool(reported_passed) != score_implied_pass
+    return {
+        "judge_reported_passed": bool(reported_passed),
+        "judge_score_threshold": threshold,
+        "judge_score_implied_pass": score_implied_pass,
+        "judge_boolean_score_inconsistent": inconsistent,
+        "judge_adjudication_status": "required" if inconsistent else "not_required",
+    }
+
+
+def validate_judge_assessment(payload: Mapping[str, Any]) -> tuple[int | float, int | float, bool]:
+    """Validate judge JSON types and ranges without coercing its verdict or scores."""
+    scores = []
+    for field in ("faithfulness", "answer_relevance"):
+        value = payload.get(field)
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+            or not 0 <= value <= 1
+        ):
+            raise ValueError(f"{field} must be a finite number from 0 to 1")
+        scores.append(value)
+
+    reported_passed = payload.get("passed")
+    if type(reported_passed) is not bool:
+        raise ValueError("passed must be a JSON boolean")
+    return scores[0], scores[1], reported_passed
+
+
+def validate_cached_judge_result(result: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate resumed judgments before scoring; retain their original contract."""
+    assessed = dict(result)
+    if result.get("judge_status") != "completed":
+        return assessed
+    try:
+        faithfulness, relevance, reported = validate_judge_assessment(result)
+    except ValueError as error:
+        assessed.update(
+            judge_status="parse_error",
+            judge_contract_error=str(error),
+            judge_contract_original=dict(result),
+            faithfulness=None,
+            answer_relevance=None,
+            passed=None,
+            judge_reported_passed=None,
+            judge_score_implied_pass=None,
+            judge_boolean_score_inconsistent=None,
+            judge_adjudication_status="invalid_contract",
+        )
+        return assessed
+    if result.get("judge_boolean_score_inconsistent") is None:
+        answerable = result.get("answerable")
+        negative = (answerable is False if answerable is not None else
+                    result.get("archetype") == "negative_guardrail"
+                    or result.get("expected_answer_shape") == "refusal")
+        assessed.update(judge_score_consistency(
+            faithfulness=faithfulness, answer_relevance=relevance,
+            reported_passed=reported,
+            threshold=None if negative else JUDGE_SCORE_THRESHOLD,
+        ))
+    return assessed
+
+
+def provenance_diagnostics(environment: Mapping[str, Any]) -> dict[str, Any]:
+    """Make missing run identity and dirty-source divergence explicit."""
+    missing_fingerprints = sorted(
+        key for key in REQUIRED_PROVENANCE_FINGERPRINTS if not environment.get(key)
+    )
+    source_hashes = environment.get("source_file_hashes")
+    missing_source_hashes = sorted(
+        str(path)
+        for path, digest in (source_hashes.items() if isinstance(source_hashes, Mapping) else ())
+        if not digest
+    )
+    if not isinstance(source_hashes, Mapping) or not source_hashes:
+        missing_source_hashes.append("source_file_hashes")
+
+    dirty = environment.get("tracked_worktree_dirty")
+    dirty_source_paths = sorted(
+        {
+            str(path)
+            for path in (environment.get("dirty_source_paths") or ())
+            if path
+        }
+    )
+    captured_mismatch_paths = sorted(
+        {
+            str(path)
+            for path in (environment.get("captured_source_mismatch_paths") or ())
+            if path
+        }
+    )
+    # The path list includes tracked diffs and untracked source files.  An
+    # untracked executable source can diverge from HEAD even when the tracked
+    # worktree itself is clean.
+    source_differs_from_head = bool(dirty_source_paths)
+    captured_source_mismatch = bool(captured_mismatch_paths)
+    flags = [f"missing_{key}" for key in missing_fingerprints]
+    if missing_source_hashes:
+        flags.append("missing_source_file_hashes")
+    if source_differs_from_head:
+        flags.append("dirty_source_uncommitted")
+    if captured_source_mismatch:
+        flags.append("captured_source_mismatch")
+    if dirty is None:
+        flags.append("tracked_worktree_state_unavailable")
+
+    provenance_complete = not flags
+    return {
+        "status_flags": flags,
+        "missing_fingerprints": missing_fingerprints,
+        "missing_source_hashes": missing_source_hashes,
+        "tracked_worktree_dirty": dirty,
+        "source_differs_from_head": source_differs_from_head,
+        "dirty_source_paths": dirty_source_paths,
+        "captured_source_mismatch": captured_source_mismatch,
+        "captured_source_mismatch_paths": captured_mismatch_paths,
+        "provenance_complete": provenance_complete,
+        "replay_parity_proven": (
+            provenance_complete and environment.get("replay_parity_verified") is True
+        ),
+    }
+
+
+def public_provenance_diagnostics(diagnostics: Mapping[str, Any]) -> dict[str, Any]:
+    """Return provenance status without source paths or other private identifiers."""
+    missing_source_hashes = diagnostics.get("missing_source_hashes") or ()
+    dirty_source_paths = diagnostics.get("dirty_source_paths") or ()
+    mismatch_paths = diagnostics.get("captured_source_mismatch_paths") or ()
+    return {
+        "status_flags": list(diagnostics.get("status_flags") or ()),
+        "missing_fingerprints": list(diagnostics.get("missing_fingerprints") or ()),
+        "missing_source_hash_count": len(missing_source_hashes),
+        "tracked_worktree_dirty": diagnostics.get("tracked_worktree_dirty"),
+        "source_differs_from_head": bool(diagnostics.get("source_differs_from_head")),
+        "dirty_source_count": len(dirty_source_paths),
+        "captured_source_mismatch": bool(diagnostics.get("captured_source_mismatch")),
+        "captured_source_mismatch_count": len(mismatch_paths),
+        "provenance_complete": bool(diagnostics.get("provenance_complete")),
+        "replay_parity_proven": bool(diagnostics.get("replay_parity_proven")),
+    }
+
+
 def judged_quality_outcome(*, judge_status: str | None, independent_passed: bool,
                            answered: bool, refused: bool, answerable: bool) -> bool | None:
     """Local acceptance or a single judge dimension cannot replace its verdict."""
@@ -276,6 +444,9 @@ def report_case_details(split: str, raw_results: Sequence[Mapping[str, Any]]) ->
             "id", "archetype", "latency_sec", "status", "acceptance_status",
             "judge_status", "faithfulness", "answer_relevance", "anchor_recall",
             "passed", "answerable", "answered", "refused", "quality_passed",
+            "judge_reported_passed", "judge_score_implied_pass",
+            "judge_score_threshold", "judge_boolean_score_inconsistent",
+            "judge_adjudication_status",
         }
         return [{key: value for key, value in item.items() if key in public_fields
                  and isinstance(value, (str, int, float, bool, type(None)))} for item in raw_results]
@@ -360,4 +531,8 @@ def public_provenance(provenance: Mapping[str, Any]) -> dict[str, Any]:
         "answer_path_requested",
         "answer_path_actual",
     }
-    return {key: provenance[key] for key in allowed if key in provenance}
+    public = {key: provenance[key] for key in allowed if key in provenance}
+    diagnostics = provenance.get("provenance_diagnostics")
+    if isinstance(diagnostics, Mapping):
+        public["provenance_diagnostics"] = public_provenance_diagnostics(diagnostics)
+    return public

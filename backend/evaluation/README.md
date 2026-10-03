@@ -227,6 +227,23 @@ unique private raw/public aggregate report paths. The curator supplies aggregate
 results; developers never inspect cases. Generation-only `--skip-judge` runs
 remain unqualified until independent judgments are complete.
 
+Before the next paired dev run, resolve the three pending source-label disputes
+using `notes/source-label-adjudication-v1.md`; require matching authoritative
+corpus/page fingerprints and record any new dataset/rubric version. Original
+reports remain immutable. Do not merge original and adjudicated scores.
+
+The repaired runner records full AnswerSpec and source-span/role/ownership
+diagnostics privately. Inspect pre/post retrieval selection, bounded document
+pool coverage, omissions and generation finish reasons to locate the first
+failure. A pool of up to 48 parents is not proof of whole-document completeness.
+Check `provenance_diagnostics` and require explicit replay verification rather
+than inferring parity from complete metadata. Cached judge contracts receive the
+same strict validation as fresh judgments; boolean/score disagreement requires
+adjudication. Automatic lean rollout requires semantic review. Reviewer-off
+remains available only through the internal evaluation override and cannot
+establish property/relation safety. Keep the 2,048-token output limit until
+measured stage/model token calibration justifies a new versioned configuration.
+
 For each run, retain git commit and dirty state, both lockfile hashes, installed
 versions, dataset hash and selected-case fingerprint, corpus/document content
 hashes and active ingestion runs, model digests/runtime versions, all settings

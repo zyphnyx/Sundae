@@ -1,24 +1,436 @@
 """Focused offline tests for benchmark disclosure and scoring contracts."""
 
 import ast
+import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from evaluation.benchmark_reliability import (
     answer_paths_from_trace,
     build_run_provenance,
+    judge_score_consistency,
     judged_quality_outcome,
     new_run_id,
     numeric_support_diagnostics,
     public_provenance,
+    public_provenance_diagnostics,
+    provenance_diagnostics,
     quality_rate,
     report_case_details,
     unsupported_numbers,
+    validate_judge_assessment,
+    validate_cached_judge_result,
     validate_output_paths,
     validate_resume_compatibility,
     validate_raw_split,
 )
+
+
+@pytest.mark.parametrize("domain", ["HarborPolicy", "LaboratoryManual"])
+@pytest.mark.parametrize("invalid", [{"passed": "false"}, {"faithfulness": float("nan")}])
+def test_cached_invalid_judgment_has_no_quality_verdict(domain, invalid):
+    cached = {"id": domain, "judge_status": "completed", "faithfulness": 0.8,
+              "answer_relevance": 1.0, "passed": False, **invalid}
+    assessed = validate_cached_judge_result(cached)
+    assert assessed["judge_status"] == "parse_error"
+    assert assessed["passed"] is None
+    assert assessed["judge_contract_original"] == cached
+    assert cached["judge_status"] == "completed"
+    assert judged_quality_outcome(judge_status=assessed["judge_status"],
+        independent_passed=assessed["passed"], answered=True, refused=False, answerable=True) is None
+
+
+def test_cached_valid_judgment_preserves_boolean_and_flags_disagreement():
+    cached = {"judge_status": "completed", "faithfulness": 0.8,
+              "answer_relevance": 1.0, "passed": False}
+    assessed = validate_cached_judge_result(cached)
+    assert assessed["passed"] is False
+    assert assessed["judge_boolean_score_inconsistent"] is True
+    assert "judge_boolean_score_inconsistent" not in cached
+
+
+def test_judge_boolean_score_disagreement_is_flagged_without_flipping_boolean():
+    diagnostics = judge_score_consistency(
+        faithfulness=0.80,
+        answer_relevance=1.00,
+        reported_passed=False,
+    )
+
+    assert diagnostics["judge_reported_passed"] is False
+    assert diagnostics["judge_score_implied_pass"] is True
+    assert diagnostics["judge_boolean_score_inconsistent"] is True
+    assert diagnostics["judge_adjudication_status"] == "required"
+
+
+def test_judge_boolean_matching_scores_does_not_require_adjudication():
+    diagnostics = judge_score_consistency(
+        faithfulness=0.69,
+        answer_relevance=0.95,
+        reported_passed=False,
+    )
+
+    assert diagnostics["judge_reported_passed"] is False
+    assert diagnostics["judge_score_implied_pass"] is False
+    assert diagnostics["judge_boolean_score_inconsistent"] is False
+
+
+def test_judge_score_consistency_is_not_invented_without_a_score_threshold():
+    diagnostics = judge_score_consistency(
+        faithfulness=0.80,
+        answer_relevance=0.80,
+        reported_passed=False,
+        threshold=None,
+    )
+
+    assert diagnostics["judge_reported_passed"] is False
+    assert diagnostics["judge_score_implied_pass"] is None
+    assert diagnostics["judge_boolean_score_inconsistent"] is False
+    assert diagnostics["judge_adjudication_status"] == "not_applicable"
+
+
+def test_valid_judge_assessment_preserves_original_values():
+    payload = {"faithfulness": 1, "answer_relevance": 0.75, "passed": False}
+
+    assert validate_judge_assessment(payload) == (1, 0.75, False)
+
+
+@pytest.mark.parametrize(
+    "payload,error",
+    [
+        ({"faithfulness": 0.8, "answer_relevance": 1.0, "passed": "false"}, "JSON boolean"),
+        ({"faithfulness": True, "answer_relevance": 1.0, "passed": False}, "finite number"),
+        ({"faithfulness": float("nan"), "answer_relevance": 1.0, "passed": False}, "finite number"),
+        ({"faithfulness": 0.8, "answer_relevance": 1.01, "passed": False}, "finite number"),
+    ],
+)
+def test_invalid_judge_assessment_is_rejected_without_coercion(payload, error):
+    with pytest.raises(ValueError, match=error):
+        validate_judge_assessment(payload)
+
+
+@pytest.mark.parametrize(
+    "case_id,payload",
+    [
+        (
+            "SYNTHETIC-HARBOR-POLICY",
+            {"faithfulness": 0.8, "answer_relevance": 1.0, "passed": "false"},
+        ),
+        (
+            "SYNTHETIC-LAB-MANUAL",
+            {"faithfulness": float("nan"), "answer_relevance": 0.9, "passed": True},
+        ),
+    ],
+)
+def test_invalid_mocked_judge_payload_has_no_quality_verdict(monkeypatch, case_id, payload):
+    from evaluation import run_archetype_benchmark as runner
+
+    class FakeResponse:
+        status_code = 200
+
+        def __init__(self, result):
+            self._content = json.dumps(result)
+            self.text = self._content
+
+        def json(self):
+            return {"choices": [{"message": {"content": self._content}}]}
+
+    class FakeClient:
+        def post(self, *args, **kwargs):
+            del args, kwargs
+            return FakeResponse(payload)
+
+    monkeypatch.setattr(runner, "GEMINI_API_KEY", "offline-test-key")
+    monkeypatch.setattr(runner, "GEMINI_API_KEYS", ["offline-test-key"], raising=False)
+    result = runner.evaluate_with_gemini(
+        {
+            "id": case_id,
+            "query": "What rule applies?",
+            "ground_truth_answer": "The recorded source rule.",
+            "generated_answer": "The recorded source rule. [1]",
+            "archetype": "synthetic_policy",
+            "retrieved_contexts": ["The recorded source rule."],
+            "answerable": True,
+        },
+        FakeClient(),
+    )
+
+    assert result["judge_status"] == "parse_error"
+    assert result["judge_reported_passed"] is None
+    assert result["passed"] is False
+    assert judged_quality_outcome(
+        judge_status=result["judge_status"],
+        independent_passed=result["passed"],
+        answered=True,
+        refused=False,
+        answerable=True,
+    ) is None
+
+
+@pytest.mark.parametrize(
+    "case_id,payload",
+    [
+        (
+            "SYNTHETIC-HARBOR-POLICY",
+            {"faithfulness": 0.8, "answer_relevance": 1.0, "passed": False},
+        ),
+        (
+            "SYNTHETIC-LAB-MANUAL",
+            {"faithfulness": 0.4, "answer_relevance": 0.5, "passed": True},
+        ),
+    ],
+)
+def test_valid_mocked_judge_payload_preserves_reported_verdict(monkeypatch, case_id, payload):
+    from evaluation import run_archetype_benchmark as runner
+
+    class FakeResponse:
+        status_code = 200
+
+        def __init__(self, result):
+            self._content = json.dumps(result)
+            self.text = self._content
+
+        def json(self):
+            return {"choices": [{"message": {"content": self._content}}]}
+
+    class FakeClient:
+        def post(self, *args, **kwargs):
+            del args, kwargs
+            return FakeResponse(payload)
+
+    monkeypatch.setattr(runner, "GEMINI_API_KEY", "offline-test-key")
+    monkeypatch.setattr(runner, "GEMINI_API_KEYS", ["offline-test-key"], raising=False)
+    result = runner.evaluate_with_gemini(
+        {
+            "id": case_id,
+            "query": "What rule applies?",
+            "ground_truth_answer": "The recorded source rule.",
+            "generated_answer": "The recorded source rule. [1]",
+            "archetype": "synthetic_policy",
+            "retrieved_contexts": ["The recorded source rule."],
+            "answerable": True,
+        },
+        FakeClient(),
+    )
+
+    assert result["judge_status"] == "completed"
+    assert result["judge_reported_passed"] is payload["passed"]
+    assert result["passed"] is payload["passed"]
+    assert result["judge_boolean_score_inconsistent"] is True
+
+
+def test_provenance_flags_missing_fingerprints_and_dirty_captured_sources():
+    diagnostics = provenance_diagnostics(
+        {
+            "source_file_hashes": {"app/service.py": "abc"},
+            "tracked_worktree_dirty": True,
+            "dirty_source_paths": ["app/service.py"],
+            "runtime_model_digest": None,
+            "active_corpus_fingerprint": None,
+            "deployed_schema_fingerprint": "schema-v2",
+        }
+    )
+
+    assert diagnostics["missing_fingerprints"] == [
+        "active_corpus_fingerprint",
+        "runtime_model_digest",
+    ]
+    assert diagnostics["source_differs_from_head"] is True
+    assert diagnostics["captured_source_mismatch"] is False
+    assert "dirty_source_uncommitted" in diagnostics["status_flags"]
+    assert diagnostics["provenance_complete"] is False
+    assert diagnostics["replay_parity_proven"] is False
+
+
+def test_complete_clean_provenance_has_no_flags():
+    diagnostics = provenance_diagnostics(
+        {
+            "source_file_hashes": {"app/service.py": "abc"},
+            "tracked_worktree_dirty": False,
+            "dirty_source_paths": [],
+            "runtime_model_digest": "model-sha256",
+            "active_corpus_fingerprint": "corpus-sha256",
+            "deployed_schema_fingerprint": "schema-sha256",
+        }
+    )
+
+    assert diagnostics["status_flags"] == []
+    assert diagnostics["provenance_complete"] is True
+    assert diagnostics["replay_parity_proven"] is False
+
+
+def test_complete_provenance_needs_explicit_replay_parity_verification():
+    diagnostics = provenance_diagnostics(
+        {
+            "source_file_hashes": {"app/service.py": "abc"},
+            "tracked_worktree_dirty": False,
+            "dirty_source_paths": [],
+            "runtime_model_digest": "model-sha256",
+            "active_corpus_fingerprint": "corpus-sha256",
+            "deployed_schema_fingerprint": "schema-sha256",
+            "replay_parity_verified": True,
+        }
+    )
+
+    assert diagnostics["provenance_complete"] is True
+    assert diagnostics["replay_parity_proven"] is True
+
+
+@pytest.mark.parametrize(
+    "source_path",
+    [
+        "app/services/synthetic_employee_handbook.py",
+        "app/services/synthetic_laboratory_manual.py",
+    ],
+)
+def test_dirty_source_provenance_is_flagged_across_synthetic_domains(source_path):
+    diagnostics = provenance_diagnostics(
+        {
+            "source_file_hashes": {source_path: "captured-sha256"},
+            "tracked_worktree_dirty": True,
+            "dirty_source_paths": [source_path],
+            "runtime_model_digest": "model-sha256",
+            "active_corpus_fingerprint": "corpus-sha256",
+            "deployed_schema_fingerprint": "schema-sha256",
+        }
+    )
+
+    assert diagnostics["dirty_source_paths"] == [source_path]
+    assert diagnostics["source_differs_from_head"] is True
+    assert diagnostics["captured_source_mismatch"] is False
+    assert diagnostics["provenance_complete"] is False
+    assert diagnostics["replay_parity_proven"] is False
+
+
+def test_untracked_source_divergence_is_dirty_when_tracked_worktree_is_clean():
+    diagnostics = provenance_diagnostics(
+        {
+            "source_file_hashes": {"app/services/new_source.py": "sha256"},
+            "tracked_worktree_dirty": False,
+            "dirty_source_paths": ["app/services/new_source.py"],
+            "runtime_model_digest": "model-sha256",
+            "active_corpus_fingerprint": "corpus-sha256",
+            "deployed_schema_fingerprint": "schema-sha256",
+        }
+    )
+
+    assert diagnostics["source_differs_from_head"] is True
+    assert diagnostics["status_flags"] == ["dirty_source_uncommitted"]
+    assert diagnostics["provenance_complete"] is False
+
+
+def test_captured_source_mismatch_is_separate_from_worktree_divergence():
+    diagnostics = provenance_diagnostics(
+        {
+            "source_file_hashes": {"app/service.py": "current-sha256"},
+            "tracked_worktree_dirty": False,
+            "dirty_source_paths": [],
+            "captured_source_mismatch_paths": ["app/service.py"],
+            "runtime_model_digest": "model-sha256",
+            "active_corpus_fingerprint": "corpus-sha256",
+            "deployed_schema_fingerprint": "schema-sha256",
+        }
+    )
+
+    assert diagnostics["source_differs_from_head"] is False
+    assert diagnostics["captured_source_mismatch"] is True
+    assert diagnostics["status_flags"] == ["captured_source_mismatch"]
+    assert diagnostics["provenance_complete"] is False
+
+
+def test_environment_metadata_records_tracked_and_untracked_source_paths(monkeypatch):
+    from evaluation import run_archetype_benchmark as runner
+
+    settings = SimpleNamespace(
+        llm_model="llm",
+        query_transform_model=None,
+        embedding_model="embedding",
+        reranker_model="reranker",
+        ollama_num_ctx=4096,
+        rag_retrieval_rollout_mode="legacy",
+        rag_retrieval_rollout_percent=0,
+        rag_retrieval_score_threshold=0.0,
+        rag_context_max_chars=1000,
+        retrieval_child_pool_multiplier=1,
+        retrieval_children_per_parent=1,
+        rag_lean_max_claims=3,
+        rag_lean_output_tokens=512,
+        rag_answer_path="legacy",
+        rag_answer_lean_percent=0,
+    )
+    monkeypatch.setattr(runner, "get_settings", lambda: settings)
+
+    def fake_run(args, **kwargs):
+        del kwargs
+        command = tuple(args[1:])
+        if command == ("rev-parse", "HEAD"):
+            return SimpleNamespace(stdout="head-sha\n")
+        if command == ("status", "--porcelain", "--untracked-files=no"):
+            return SimpleNamespace(stdout=" M backend/evaluation/benchmark_reliability.py\n")
+        if command == ("diff", "--name-only", "HEAD", "--"):
+            return SimpleNamespace(
+                stdout=(
+                    "backend/app/services/retired_source.py\n"
+                    "backend/evaluation/benchmark_reliability.py\n"
+                )
+            )
+        if command == ("ls-files", "--others", "--exclude-standard", "--"):
+            return SimpleNamespace(stdout="backend/evaluation/run_archetype_benchmark.py\n")
+        raise AssertionError(f"unexpected git command: {args}")
+
+    monkeypatch.setattr(runner.subprocess, "run", fake_run)
+
+    metadata = runner.get_environment_metadata()
+
+    assert metadata["dirty_source_paths"] == [
+        "app/services/retired_source.py",
+        "evaluation/benchmark_reliability.py",
+        "evaluation/run_archetype_benchmark.py",
+    ]
+    assert metadata["provenance_diagnostics"]["source_differs_from_head"] is True
+    assert "dirty_source_uncommitted" in metadata["provenance_diagnostics"]["status_flags"]
+
+
+def test_public_provenance_diagnostics_redact_source_paths():
+    diagnostics = provenance_diagnostics(
+        {
+            "source_file_hashes": {"private/absolute/source.py": None},
+            "tracked_worktree_dirty": True,
+            "dirty_source_paths": ["private/absolute/source.py"],
+            "captured_source_mismatch_paths": ["private/absolute/captured.py"],
+            "runtime_model_digest": None,
+            "active_corpus_fingerprint": "corpus-sha256",
+            "deployed_schema_fingerprint": "schema-sha256",
+        }
+    )
+
+    public = public_provenance_diagnostics(diagnostics)
+
+    assert public["missing_source_hash_count"] == 1
+    assert public["dirty_source_count"] == 1
+    assert public["captured_source_mismatch_count"] == 1
+    assert "dirty_source_paths" not in public
+    assert "missing_source_hashes" not in public
+    assert "captured_source_mismatch_paths" not in public
+    assert "private/absolute/source.py" not in str(public)
+    assert "private/absolute/captured.py" not in str(public)
+
+    wrapped = public_provenance({"provenance_diagnostics": diagnostics})
+    assert wrapped["provenance_diagnostics"] == public
+    assert "private/absolute/source.py" not in str(wrapped)
+
+
+def test_adjudication_v1_keeps_all_suspected_labels_pending():
+    procedure = (
+        Path(__file__).with_name("notes") / "source-label-adjudication-v1.md"
+    ).read_text(encoding="utf-8")
+
+    assert "SCANNED-OCR-02" in procedure
+    assert "REAL-NT-SCHOLARSHIP-02" in procedure
+    assert "REAL-NT-ORG-01" in procedure
+    assert procedure.count("pending_source_fingerprint") >= 3
+    assert "never overwrite the original files" in procedure
 
 
 def test_single_digit_and_query_only_number_are_unsupported():

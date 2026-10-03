@@ -117,3 +117,22 @@ Two near-limit synthetic documents demonstrate complete-unit omission where the
 old reserve admitted an impossible retry. Normal Thai-context retention tests pass.
 Validation: included in the 175-test run. Token estimates remain provisional;
 actual served-model token counts must calibrate them before qualification.
+
+## P0: evaluator interpretation and provenance
+
+Failure classes: coerced judge booleans/scores, missing run identity and assumed
+replay parity. Fresh and cached judgments now require JSON booleans and finite
+scores in [0,1]. Invalid cached contracts retain their original private values,
+become parse errors, and contribute no quality verdict. Valid disagreements
+between boolean and rubric scores are flagged without flipping the judgment.
+Negative-case rubrics do not receive an invented positive-score threshold.
+Dirty source and captured-source mismatch are distinct from missing fingerprints;
+provenance completeness alone never proves replay parity. Holdout diagnostics
+expose counts/status only. Full AnswerSpec is captured privately.
+
+Three source-label disputes have a versioned adjudication procedure at
+`backend/evaluation/notes/source-label-adjudication-v1.md`. No labels or original
+reports were changed: matching corpus/page fingerprints are still absent.
+Validation: 81 offline evaluation/input-integrity/pipeline tests passed; the
+earlier 63-test evaluator-only run also passed. Existing API-key rotation edits
+were excluded from the evaluation commit and preserved in the working tree.
