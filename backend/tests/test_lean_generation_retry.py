@@ -96,6 +96,7 @@ async def test_truncation_gets_one_concise_retry_with_private_partial_and_strict
     assert trace["_lean_private_generation"][0] == {
         "stage": "generation",
         "finish_reason": "length",
+        "output": partial,
         "partial_output": partial,
     }
     assert partial not in json.dumps(trace["lean_ollama"])

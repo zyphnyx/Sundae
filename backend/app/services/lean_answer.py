@@ -286,31 +286,36 @@ def _record_private_context(planned: Any, trace: dict[str, Any] | None) -> None:
     }
 
 
-def _resolve_quote_span(quote: LeanQuote, spans: list[dict], sources: Mapping[int, str]) -> str | None:
-    """Resolve one unique contiguous occurrence in the declared source only.
+def _quote_span_resolution(
+    quote: LeanQuote, spans: list[dict], sources: Mapping[int, str],
+) -> tuple[str | None, str, list[str]]:
+    """Locate literal support; repeated wording is usable within one role.
 
-    A model-supplied span ID is a hint, never ownership proof. Neither that hint
-    nor a quote's presence in another source can change the declared source.
+    Sources never change. Presentation-only edge punctuation may vary, but
+    factual tokens, paragraph/table units and conflicting roles remain intact.
     """
-    normalized_quote = _quote_key(quote.quote)
+    normalized_quote = _quote_match_key(quote.quote)
     text = sources.get(quote.source)
     if text is None or not normalized_quote:
-        return None
-    matches: list[str] = []
+        return None, "source_missing" if text is None else "empty_quote", []
+    matches: list[dict] = []
     for span in spans:
         if span["source"] != quote.source:
             continue
         block = text[span["start"]:span["end"]]
         if not _is_quote_in_parent(quote.quote, block):
             continue
-        normalized_block = _quote_key(block)
-        cursor = 0
-        while (found := normalized_block.find(normalized_quote, cursor)) >= 0:
-            matches.append(span["span_id"])
-            if len(matches) > 1:
-                return None
-            cursor = found + 1
-    return matches[0] if matches else None
+        matches.append(span)
+    candidates = [span["span_id"] for span in matches]
+    if not matches:
+        return None, "quote_not_in_source_unit", candidates
+    if len({span.get("role") for span in matches}) > 1:
+        return None, "conflicting_roles", candidates
+    return matches[0]["span_id"], "matched" if len(matches) == 1 else "repeated_same_role", candidates
+
+
+def _resolve_quote_span(quote: LeanQuote, spans: list[dict], sources: Mapping[int, str]) -> str | None:
+    return _quote_span_resolution(quote, spans, sources)[0]
 
 
 def _resolve_evidence_spans(
@@ -324,7 +329,7 @@ def _resolve_evidence_spans(
     evidence: list[LeanQuote] = []
     resolved_indexes: set[int] = set()
     for index, quote in enumerate(draft.evidence, 1):
-        span_id = _resolve_quote_span(quote, spans, sources)
+        span_id, reason, candidates = _quote_span_resolution(quote, spans, sources)
         evidence.append(quote.model_copy(update={"span_id": span_id}))
         if span_id is not None:
             resolved_indexes.add(index)
@@ -333,6 +338,7 @@ def _resolve_evidence_spans(
                 "stage": stage, "evidence_index": index, "source": quote.source,
                 "supplied_span_id": quote.span_id, "resolved_span_id": span_id,
                 "status": "unique" if span_id is not None else "unresolved",
+                "reason": reason, "candidate_span_ids": candidates, "quote": quote.quote,
             })
     return draft.model_copy(update={"evidence": evidence}), resolved_indexes
 
@@ -461,7 +467,7 @@ def _private_generation_attempt(
     stage: str,
     completion: _ChatCompletion,
 ) -> None:
-    """Keep source-bearing partial output out of public trace projection.
+    """Keep every raw draft out of public trace projection.
 
     `grounded_trace_metadata` uses an explicit allowlist and does not project the
     underscore-prefixed key. Raw/private evaluation artifacts may retain it.
@@ -471,6 +477,7 @@ def _private_generation_attempt(
     item: dict[str, Any] = {
         "stage": stage,
         "finish_reason": completion.finish_reason,
+        "output": completion.content,
     }
     if completion.truncated:
         item["partial_output"] = completion.content
@@ -522,8 +529,12 @@ def _check_generation_protocol(
 ) -> _ProtocolCheck:
     try:
         payload = json.loads(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError) as exc:
         # With no parseable object there is no trustworthy fact set to freeze.
+        if trace is not None:
+            trace.setdefault("_lean_private_protocol_errors", []).append({
+                "stage": stage, "type": type(exc).__name__, "detail": str(exc),
+            })
         return _ProtocolCheck(None, None, "lean_invalid_schema")
     if not isinstance(payload, dict):
         return _ProtocolCheck(None, None, "lean_invalid_schema")
@@ -531,19 +542,31 @@ def _check_generation_protocol(
     try:
         draft = LeanDraft.model_validate(payload)
     except ValidationError as exc:
-        errors = exc.errors()
+        errors = exc.errors(include_context=False, include_url=False)
+        if trace is not None:
+            trace.setdefault("_lean_private_protocol_errors", []).append({
+                "stage": stage, "errors": errors,
+            })
         repairable = bool(errors) and all(
             _reference_error_location(tuple(error.get("loc", ()))) for error in errors
         )
         return _ProtocolCheck(payload, None, "lean_invalid_reference_protocol" if repairable else "lean_invalid_schema", repairable)
 
-    if any(quote.source > source_count for quote in draft.evidence):
-        return _ProtocolCheck(payload, draft, "lean_invalid_reference_protocol", True)
-    if any(
-        reference > len(draft.evidence)
-        for claim in draft.claims
-        for reference in claim.evidence
-    ):
+    address_errors = [
+        {"location": ["evidence", index, "source"], "actual": quote.source,
+         "maximum": source_count}
+        for index, quote in enumerate(draft.evidence) if quote.source > source_count
+    ] + [
+        {"location": ["claims", index, "evidence", position], "actual": reference,
+         "maximum": len(draft.evidence)}
+        for index, claim in enumerate(draft.claims)
+        for position, reference in enumerate(claim.evidence) if reference > len(draft.evidence)
+    ]
+    if address_errors:
+        if trace is not None:
+            trace.setdefault("_lean_private_protocol_errors", []).append({
+                "stage": stage, "errors": address_errors,
+            })
         return _ProtocolCheck(payload, draft, "lean_invalid_reference_protocol", True)
 
     spans = request_payload.get("source_spans")
@@ -553,15 +576,17 @@ def _check_generation_protocol(
             SimpleNamespace(text=source["text"]) for source in request_payload.get("sources", [])
         ])
     sources = {source["source"]: source["text"] for source in request_payload.get("sources", [])}
-    draft, resolved = _resolve_evidence_spans(draft, spans, sources, trace=trace, stage=stage)
-    if len(resolved) != len(draft.evidence):
-        return _ProtocolCheck(payload, draft, "lean_invalid_reference_protocol", True)
+    draft, _ = _resolve_evidence_spans(draft, spans, sources, trace=trace, stage=stage)
+    # Unsupported/ambiguous quotes are grounding failures, not JSON address
+    # failures. Let finalization retain supported claims and enforce completeness
+    # for the requested answer shape, rather than rejecting the entire draft.
     # Canonicalize only addresses. Keep the original quote, claim and JSON field
     # presence intact for the bounded repair's fact-invariance comparison.
     payload = deepcopy(payload)
     for item, quote in zip(payload["evidence"], draft.evidence):
         item["span_id"] = quote.span_id
     return _ProtocolCheck(payload, draft, None)
+
 
 async def _chat_completion(
     messages: list[dict],
@@ -851,10 +876,41 @@ def _quote_key(text: str) -> str:
     return value.casefold()
 
 
+def _quote_match_key(text: str) -> str:
+    """Ignore quotation/sentence wrappers, never a factual character."""
+    value = _quote_key(text).strip(" \"'“”‘’")
+    if value.endswith(".") and not value.endswith(".."):
+        value = value[:-1].rstrip()
+    return value
+
+
+def _quote_occurrences(quote: str, block: str):
+    wanted = _quote_match_key(quote)
+    available = _quote_key(block)
+    if not wanted:
+        return
+    for match in re.finditer(re.escape(wanted), available):
+        before = available[match.start() - 1:match.start()] if match.start() else ""
+        after = available[match.end():match.end() + 1]
+        if wanted[0].isascii() and wanted[0].isalpha() and before and before.isascii() and before.isalnum():
+            continue
+        if wanted[-1].isascii() and wanted[-1].isalpha() and after and after.isascii() and after.isalnum():
+            continue
+        starts_number = bool(re.match(r"[-+]?(?:\d|\.\d)", wanted))
+        if starts_number and before and (
+            (before.isascii() and before.isalnum()) or before in ".,+-"
+        ):
+            continue
+        if wanted[-1].isdigit() and after and (after.isdigit() or (
+            after in ".," and available[match.end() + 1:match.end() + 2].isdigit()
+        ) or (after.isascii() and after.isalnum())):
+            continue
+        yield match
+
+
 def _is_quote_in_block(quote: str, block: str) -> bool:
     """Presentation normalization must not omit intervening source content."""
-    normalized = _quote_key(quote)
-    return bool(normalized) and normalized in _quote_key(block)
+    return next(_quote_occurrences(quote, block), None) is not None
 
 
 def _is_quote_in_parent(quote: str, parent: str) -> bool:
@@ -1013,7 +1069,7 @@ async def finalize_lean_response(
         index for index, quote in enumerate(draft.evidence, 1)
         if index in resolved_quotes and quote.source <= len(parents) and ownership[quote.source].accepted
         and (requested_role is None or quote_owned_by_role(
-            quote.quote, parents[quote.source - 1].text, requested_role, normalize=_quote_key,
+            quote.quote, parents[quote.source - 1].text, requested_role, normalize=_quote_match_key,
         ))
         and (
             _quote_key(quote.quote) in _quote_key(parents[quote.source - 1].text)

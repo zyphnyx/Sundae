@@ -894,6 +894,10 @@ async def finalize_response_for_path(
         message = LEAN_ANSWER_TOO_LONG_MESSAGE
     elif result.refused:
         message = NO_EVIDENCE_MESSAGE
+    elif error_code and error_code.startswith("lean_") and error_code not in {
+        "lean_generation_timeout",
+    }:
+        message = INSUFFICIENT_EVIDENCE_MESSAGE
     elif generation_trace.get("lean_error"):
         message = FALLBACK_MESSAGE
     else:

@@ -5,9 +5,8 @@ original text.  It does not claim page geometry or OCR coordinates that are not
 present in that text.  Table rows stay atomic, and ordinary text is split at
 blank paragraphs and recognized role headers.
 
-Role ownership is intentionally conservative.  A quote must have one unique,
-contiguous occurrence after normalization and that occurrence must fit wholly
-inside a block owned by the requested role.
+Role ownership requires contiguous support wholly inside a block owned by the
+requested role. Repeated wording is usable when every match has the same role.
 """
 
 from __future__ import annotations
@@ -223,17 +222,6 @@ def _default_normalize(value: str) -> str:
     return " ".join(unicodedata.normalize("NFC", str(value or "")).split())
 
 
-def _occurrence_count(haystack: str, needle: str) -> int:
-    count = 0
-    cursor = 0
-    while True:
-        found = haystack.find(needle, cursor)
-        if found < 0:
-            return count
-        count += 1
-        cursor = found + 1
-
-
 def quote_owned_by_role(
     quote: str,
     parent_text: str,
@@ -241,7 +229,7 @@ def quote_owned_by_role(
     *,
     normalize: NormalizeText | None = None,
 ) -> bool:
-    """Return whether one unique contiguous quote belongs to a requested role.
+    """Return whether every matching block belongs to one requested role.
 
     Supplying ``normalize`` lets the caller use its existing conservative quote
     normalizer without creating a dependency on ``lean_answer``.  Normalization
@@ -259,16 +247,13 @@ def quote_owned_by_role(
         return False
 
     matches: list[_SourceBlock] = []
-    occurrence_count = 0
     source = str(parent_text or "")
     for block in _source_blocks(source):
         normalized_block = normalizer(source[block.start : block.end])
-        block_count = _occurrence_count(normalized_block, normalized_quote)
-        occurrence_count += block_count
-        if block_count:
-            matches.extend([block] * block_count)
+        if normalized_quote in normalized_block:
+            matches.append(block)
 
-    if occurrence_count != 1:
+    if not matches or len({block.role for block in matches}) != 1:
         return False
     if canonical_role is None:
         return True

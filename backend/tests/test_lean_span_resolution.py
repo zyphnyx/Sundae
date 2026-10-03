@@ -1,4 +1,4 @@
-"""Span addresses are resolved from unique quotes within the declared source."""
+"""Span addresses are resolved within the declared source and semantic role."""
 import json
 from dataclasses import replace
 
@@ -52,17 +52,18 @@ async def test_generation_resolves_exact_quote_without_model_address_repair(monk
 @pytest.mark.parametrize("header,quote", CASES)
 @pytest.mark.parametrize("duplicate", ["other_block", "same_block"])
 @pytest.mark.asyncio
-async def test_ambiguous_quotes_cannot_be_resolved_by_model_span_hint(header, quote, duplicate):
+async def test_repeated_same_role_quotes_resolve_to_server_canonical_span(header, quote, duplicate):
     source = header + "\n\n" + (quote + "\n\n" + quote if duplicate == "other_block" else quote + " " + quote)
     p = planned(source)
     review = reviewer(True)
     raw = _draft(quote, "s1.b2")
     check = lean._check_generation_protocol(raw, source_count=1,
         request_payload=json.loads(lean._user_payload(p, p.rag_result.parent_chunks)))
-    assert check.error_code == "lean_invalid_reference_protocol"
+    assert check.error_code is None
+    assert check.draft.evidence[0].span_id == "s1.b2"
     result = await lean.finalize_lean_response(raw, p, review_fn=review)
-    assert result.answer is None
-    review.assert_not_awaited()
+    assert result.answer == f"- {quote} [1]"
+    review.assert_awaited_once()
 
 
 @pytest.mark.parametrize("header,quote", CASES)
@@ -72,9 +73,10 @@ async def test_server_resolution_never_searches_another_source(monkeypatch, head
     raw = _draft(quote, "s2.b1")
     requests = _mock_generation_transport(monkeypatch, [{"message": {"content": raw}}] * 2)
     trace = {}
-    assert await lean.generate_lean_response(p, trace=trace) == ""
-    assert trace["lean_error_code"] == "lean_invalid_reference_protocol"
-    assert len(requests) == 2  # Existing bounded LLM repair is exhausted unchanged.
+    generated = await lean.generate_lean_response(p, trace=trace)
+    assert json.loads(generated)["evidence"][0]["span_id"] is None
+    assert "lean_error_code" not in trace
+    assert len(requests) == 1  # Grounding is handled claim by claim, without address repair.
     assert all(item["source"] == 1 and item["resolved_span_id"] is None
                for item in trace["_lean_private_span_resolution"])
     review = reviewer(True)
@@ -95,7 +97,8 @@ async def test_resolution_cannot_join_rows_or_paragraphs_or_invent_quotes(header
             raw = _draft(wrong_quote, "s1.b1")
             check = lean._check_generation_protocol(raw, source_count=1,
                 request_payload=json.loads(lean._user_payload(p, p.rag_result.parent_chunks)))
-            assert check.error_code
+            assert check.error_code is None
+            assert check.draft.evidence[0].span_id is None
             assert (await lean.finalize_lean_response(raw, p, review_fn=review)).answer is None
         review.assert_not_awaited()
 

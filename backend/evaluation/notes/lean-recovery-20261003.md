@@ -64,3 +64,41 @@ Intentional fixture change: replace the old exact oversized retry-reserve/drop
 expectation with useful context retention and both-call capacity assertions.
 Validation: 41 initial focused tests passed; budget and draft compatibility run
 passed 86 tests after intended fixture updates; leakage scan clean.
+
+## Quote/reference recovery and private diagnostics
+
+Failure class: source membership failures were escalated into whole-draft
+protocol errors, while ordinary failed drafts were discarded and surfaced as
+connection failures.
+
+- Quotes resolve server-side within their declared source and source unit.
+  Presentation punctuation and line wrapping are tolerated. Repeated wording
+  with a single role resolves canonically; conflicting roles stay unresolved.
+- Unresolved quotes reach claim-level checks. Drop only dependent claims and
+  compact surviving evidence/citations when the specification permits partial
+  answers. Counts, comparisons, quotations, locators and exhaustive scope stay
+  strict. Review checks claims against their surviving usable references;
+  unsupported factual additions are rejected, while extraneous unresolved
+  references alone do not invalidate an otherwise grounded claim.
+- Normal and truncated raw drafts, exact quote/candidate mismatches and schema/
+  address error locations are captured in private trace keys, excluded from
+  public metadata. Validation and capacity errors use distinct visible messages.
+- Numeric/sign/decimal/exponent/identifier fragments and joined Latin words are
+  not accepted as standalone quotations. This preserves factual boundaries.
+
+Synthetic evidence: warehouse/laboratory multi-claim partial recovery, reviewed
+multi-evidence claim dropping, same-role repetition, cross-role ambiguity,
+changed quantities and row/paragraph boundaries. A read-only review exposed
+numeric-fragment and repeated-role inconsistencies, and a multi-evidence review
+case. Regression coverage verifies all three without adding a gate that refuses
+a supported claim because it carried an extraneous unresolved reference.
+
+Intentional fixture changes: same-role repetitions are usable; unresolved quotes
+do not trigger address repair, but remain rejected as delivered facts. Cross-
+source, invented-number and row-joining assertions remain. Private truncation
+capture now includes the raw output as well as the compatibility partial field.
+Validation: 114 combined ownership/draft/span/budget tests passed; leakage scan
+clean. These are offline usability checks, not evidence of a higher live score.
+The complete run exposed the pre-existing mixed-reference recovery contract;
+101 claim/span/retry tests passed after preserving that behavior. Semantic review
+remains enabled in production; reviewer-off is an unqualified evaluation mode.
