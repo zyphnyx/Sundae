@@ -308,11 +308,26 @@ def estimate_tokens(text: str) -> int:
 
 
 def _estimated_prompt_tokens(messages: list[dict]) -> int:
-    return sum(estimate_tokens(message["content"]) for message in messages) + 512
+    return sum(estimate_tokens(message["content"]) for message in messages) + _PROMPT_FRAMING_TOKENS
 
 
 def _prompt_fits(messages: list[dict], output_tokens: int) -> bool:
     return _estimated_prompt_tokens(messages) + output_tokens <= get_settings().ollama_num_ctx
+
+
+_PROMPT_FRAMING_TOKENS = 512
+
+
+def _lean_context_reserve_tokens(output_tokens: int) -> int:
+    """Reserve the larger review or full protocol-retry envelope."""
+
+    review_envelope = math.ceil(output_tokens * 1.7) + 256
+    protocol_retry_envelope = (
+        2 * output_tokens
+        + estimate_tokens(_PROTOCOL_REPAIR_INSTRUCTION)
+        + _PROMPT_FRAMING_TOKENS
+    )
+    return max(review_envelope, protocol_retry_envelope)
 
 
 def prepare_lean_context(planned: Any, system_prompt: str | None = None) -> Any:
@@ -322,12 +337,11 @@ def prepare_lean_context(planned: Any, system_prompt: str | None = None) -> Any:
     prefix = _GENERATION_PROMPT + ("\nStyle preferences: " + system_prompt if system_prompt else "")
     for parent in planned.rag_result.parent_chunks:
         candidate = [*selected, parent]
-        # Reserve room for the quote/claim review as well as generation.
+        # Reserve room for review and the worst bounded generation path: a
+        # complete first draft echoed into one protocol repair plus its output.
         content = _user_payload(planned, candidate)
         messages = [{"role": "system", "content": prefix}, {"role": "user", "content": content}]
-        # Review also repeats the draft, which may contain numeric tables.
-        reserve = max(settings.rag_lean_output_tokens + 1024,
-                      math.ceil(settings.rag_lean_output_tokens * 1.7) + 256)
+        reserve = _lean_context_reserve_tokens(settings.rag_lean_output_tokens)
         if _prompt_fits(messages, reserve):
             selected.append(parent)
     omitted = len(selected) != len(planned.rag_result.parent_chunks)
