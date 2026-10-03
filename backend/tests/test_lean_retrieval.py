@@ -4,10 +4,35 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from app.services.answer_spec import AnswerShape, AnswerSpecification
+from app.services.answer_spec import AnswerShape, AnswerSpecification, RequestedField
+from app.services.evidence_ownership import assess_evidence_ownership
+from app.services.evidence_slots import EvidenceSlot, EvidenceSlotPlan, SlotRequirement
 from app.services.query_orchestrator import build_query_plan, plan_and_retrieve
+from app.services.query_transformer import TransformedQuery
 from app.services.rag_pipeline import RerankedResult, retrieve_and_rerank
+from app.services.semantic_query_planner import AuthorizedDocument
 from app.services.vector_search import RetrievedParentChunk
+from app.utils.query_intent import QueryIntent
+
+
+def _embedding():
+    return SimpleNamespace(embed_query=AsyncMock(return_value=[0.1]))
+
+
+def _empty_reranker(monkeypatch):
+    monkeypatch.setattr(
+        "app.services.lean_retrieval.get_reranker_service",
+        lambda: SimpleNamespace(rerank=AsyncMock(return_value=[])),
+    )
+
+
+def _ready_document(document_id: str, name: str) -> AuthorizedDocument:
+    return AuthorizedDocument(
+        id=document_id,
+        name=name,
+        status="ready",
+        active_ingestion_run_id="active",
+    )
 
 
 @pytest.mark.asyncio
@@ -15,13 +40,17 @@ async def test_lean_retrieval_keeps_authorized_candidates_without_slot_bindings(
     parent = RetrievedParentChunk(id="p", document_id="allowed", text="Pump capacity is 7 litres.")
     search = AsyncMock(return_value=[parent])
     monkeypatch.setattr("app.services.lean_retrieval.search_parent_chunks_hybrid", search)
-    monkeypatch.setattr("app.services.lean_retrieval.get_reranker_service", lambda: SimpleNamespace(rerank=AsyncMock(return_value=[])))
-    embedding = SimpleNamespace(embed_query=AsyncMock(return_value=[0.1]))
+    _empty_reranker(monkeypatch)
     query = "What is the pump capacity?"
-    plan = build_query_plan(query)
-    result = await plan_and_retrieve(user_query=query, query_plan=plan, organization_id="org", bot_id="bot",
-                                     answer_path="lean", embedding_service_factory=lambda: embedding,
-                                     retrieve_fn=retrieve_and_rerank)
+    result = await plan_and_retrieve(
+        user_query=query,
+        query_plan=build_query_plan(query),
+        organization_id="org",
+        bot_id="bot",
+        answer_path="lean",
+        embedding_service_factory=_embedding,
+        retrieve_fn=retrieve_and_rerank,
+    )
     assert result.answer_path == "lean"
     assert result.rag_result.parent_chunks == [parent]
     assert not parent.slot_evidence_bindings
@@ -30,15 +59,69 @@ async def test_lean_retrieval_keeps_authorized_candidates_without_slot_bindings(
 
 
 @pytest.mark.asyncio
-async def test_named_document_scope_survives_lean_ranking(monkeypatch):
-    parents = [RetrievedParentChunk(id="p", document_id="allowed", text="Capacity 7 litres."),
-               RetrievedParentChunk(id="q", document_id="other", text="Capacity 70 litres.")]
+@pytest.mark.parametrize(
+    ("query", "canonical", "lexical"),
+    [
+        ("How does kiln startup work?", "ceramic kiln ignition sequence", "kiln ignition"),
+        ("How are orchard rows closed?", "orchard winter shutdown steps", "winter shutdown"),
+    ],
+)
+async def test_lean_retrieval_executes_custom_transform_for_embedding_and_search(
+    monkeypatch,
+    query,
+    canonical,
+    lexical,
+):
+    transformed = TransformedQuery(
+        original_query=query,
+        canonical_query=canonical,
+        lexical_query=lexical,
+        keywords=lexical.split(),
+        used_llm=True,
+        transform_reason="synthetic_test",
+    )
+    transform = AsyncMock(return_value=transformed)
+    embedding = AsyncMock(return_value=[0.25])
+    search = AsyncMock(return_value=[RetrievedParentChunk(
+        id="p",
+        document_id="d",
+        text=f"Source material for {lexical}.",
+    )])
+    monkeypatch.setattr("app.services.lean_retrieval.search_parent_chunks_hybrid", search)
+    _empty_reranker(monkeypatch)
+    result = await plan_and_retrieve(
+        user_query=query,
+        query_plan=build_query_plan(query),
+        organization_id="org",
+        bot_id="bot",
+        answer_path="lean",
+        transform_fn=transform,
+        embedding_service_factory=lambda: SimpleNamespace(embed_query=embedding),
+    )
+    transform.assert_awaited_once_with(query)
+    embedding.assert_awaited_once_with(canonical)
+    assert search.await_args.kwargs["query_text"] == lexical
+    assert result.transformed_query is transformed
+
+
+@pytest.mark.asyncio
+async def test_named_document_authorization_survives_lean_ranking(monkeypatch):
+    parents = [
+        RetrievedParentChunk(id="p", document_id="allowed", text="Capacity 7 litres."),
+        RetrievedParentChunk(id="q", document_id="other", text="Capacity 70 litres."),
+    ]
     monkeypatch.setattr("app.services.lean_retrieval.search_parent_chunks_hybrid", AsyncMock(return_value=parents))
-    monkeypatch.setattr("app.services.lean_retrieval.get_reranker_service", lambda: SimpleNamespace(rerank=AsyncMock(return_value=[])))
+    _empty_reranker(monkeypatch)
     query = "What is the pump capacity?"
-    plan = replace(build_query_plan(query), resolved_documents=(SimpleNamespace(id="allowed"),))
-    result = await plan_and_retrieve(user_query=query, query_plan=plan, organization_id="org", bot_id="bot",
-                                     answer_path="lean", embedding_service_factory=lambda: SimpleNamespace(embed_query=AsyncMock(return_value=[0.1])))
+    plan = replace(build_query_plan(query), resolved_documents=(SimpleNamespace(id="allowed", name=""),))
+    result = await plan_and_retrieve(
+        user_query=query,
+        query_plan=plan,
+        organization_id="org",
+        bot_id="bot",
+        answer_path="lean",
+        embedding_service_factory=_embedding,
+    )
     assert [parent.document_id for parent in result.rag_result.parent_chunks] == ["allowed"]
 
 
@@ -47,8 +130,17 @@ async def test_unresolved_explicit_document_never_uses_other_documents(monkeypat
     search = AsyncMock(side_effect=AssertionError("must not search outside unresolved document scope"))
     monkeypatch.setattr("app.services.lean_retrieval.search_parent_chunks_hybrid", search)
     query = "What is the pump capacity?"
-    plan = replace(build_query_plan(query), answer_spec=AnswerSpecification(AnswerShape.SCALAR, scope={"document": "Unlinked manual"}))
-    result = await plan_and_retrieve(user_query=query, query_plan=plan, organization_id="org", bot_id="bot", answer_path="lean")
+    plan = replace(
+        build_query_plan(query),
+        answer_spec=AnswerSpecification(AnswerShape.SCALAR, scope={"document": "Unlinked Manual"}),
+    )
+    result = await plan_and_retrieve(
+        user_query=query,
+        query_plan=plan,
+        organization_id="org",
+        bot_id="bot",
+        answer_path="lean",
+    )
     assert result.rag_result.decision == "lean_document_scope_unresolved"
     search.assert_not_awaited()
 
@@ -57,50 +149,800 @@ async def test_unresolved_explicit_document_never_uses_other_documents(monkeypat
 async def test_lean_hybrid_failure_uses_authorized_dense_fallback(monkeypatch):
     parent = RetrievedParentChunk(id="p", document_id="d", text="Capacity 7 litres.")
     dense = AsyncMock(return_value=[parent])
-    monkeypatch.setattr("app.services.lean_retrieval.search_parent_chunks_hybrid", AsyncMock(side_effect=RuntimeError("offline")))
+    monkeypatch.setattr(
+        "app.services.lean_retrieval.search_parent_chunks_hybrid",
+        AsyncMock(side_effect=RuntimeError("offline")),
+    )
     monkeypatch.setattr("app.services.lean_retrieval.search_parent_chunks", dense)
-    monkeypatch.setattr("app.services.lean_retrieval.get_reranker_service", lambda: SimpleNamespace(rerank=AsyncMock(return_value=[])))
+    _empty_reranker(monkeypatch)
     query = "What is the pump capacity?"
-    result = await plan_and_retrieve(user_query=query, query_plan=build_query_plan(query), organization_id="org", bot_id="bot",
-                                     answer_path="lean", embedding_service_factory=lambda: SimpleNamespace(embed_query=AsyncMock(return_value=[0.1])))
+    result = await plan_and_retrieve(
+        user_query=query,
+        query_plan=build_query_plan(query),
+        organization_id="org",
+        bot_id="bot",
+        answer_path="lean",
+        embedding_service_factory=_embedding,
+    )
     assert result.rag_result.parent_chunks == [parent]
     assert dense.await_args.kwargs["organization_id"] == "org"
     assert dense.await_args.kwargs["bot_id"] == "bot"
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("matching", ["unique", "ambiguous", "stale_run"])
-async def test_ambiguous_locator_uses_hybrid_but_requires_one_active_boundary(monkeypatch, matching):
+@pytest.mark.parametrize("matching", ["single_candidate", "ambiguous", "stale_run"])
+async def test_locator_fallback_requires_one_owned_active_boundary(monkeypatch, matching):
     from app.services.locator_navigation import StructuralNavigationResult, StructuralNavigationStatus
     from app.utils.document_structure import LocatorResolution, LocatorResolutionStatus, StructuralAnchor
 
-    query = "Explain section 5 of the pump manual."
+    query = "Explain section 5."
     plan = build_query_plan(query)
     mention = plan.locator_plan.mentions[0]
-    anchors = tuple(StructuralAnchor(document_id=f"d{i}", ingestion_run_id="active",
-        parent_id=f"p{i}", chunk_index=0, raw_heading="Section 5", kind="section",
-        ordinal="5", anchor_id=f"a{i}") for i in range(2))
+    anchor_count = 1 if matching in {"single_candidate", "stale_run"} else 2
+    anchors = tuple(
+        StructuralAnchor(
+            document_id=f"d{i}",
+            document_name=f"Reference Volume {i}.pdf",
+            ingestion_run_id="active",
+            parent_id=f"p{i}",
+            chunk_index=0,
+            raw_heading="Section 5",
+            kind="section",
+            ordinal="5",
+            anchor_id=f"a{i}",
+        )
+        for i in range(anchor_count)
+    )
     locator = plan.locator_plan.with_resolutions((LocatorResolution(
-        mention, LocatorResolutionStatus.AMBIGUOUS, candidates=anchors),))
-    parents = [RetrievedParentChunk(id="p0", document_id="d0", text="Section 5: valve maintenance.",
-                                   ingestion_run_id="old" if matching == "stale_run" else "active")]
-    if matching == "ambiguous":
-        parents.append(RetrievedParentChunk(id="p1", document_id="d1", text="Section 5: pump maintenance.", ingestion_run_id="active"))
-    search = AsyncMock(return_value=parents)
-    monkeypatch.setattr("app.services.lean_retrieval.search_parent_chunks_hybrid", search)
+        mention,
+        LocatorResolutionStatus.AMBIGUOUS,
+        candidates=anchors,
+    ),))
+    parent = RetrievedParentChunk(
+        id="p0",
+        document_id="d0",
+        document_name="Reference Volume 0.pdf",
+        text="Section 5: calibration sequence.",
+        ingestion_run_id="old" if matching == "stale_run" else "active",
+    )
+    monkeypatch.setattr("app.services.lean_retrieval.search_parent_chunks_hybrid", AsyncMock(return_value=[parent]))
     navigation = AsyncMock(side_effect=[
         StructuralNavigationResult(StructuralNavigationStatus.AMBIGUOUS),
-        StructuralNavigationResult(StructuralNavigationStatus.SUFFICIENT, parent_chunks=(parents[0],)),
+        StructuralNavigationResult(StructuralNavigationStatus.SUFFICIENT, parent_chunks=(parent,)),
     ])
-    result = await plan_and_retrieve(user_query=query, query_plan=plan, organization_id="org", bot_id="bot",
-        answer_path="lean", locator_resolver_fn=AsyncMock(return_value=locator), locator_navigation_fn=navigation,
-        embedding_service_factory=lambda: SimpleNamespace(embed_query=AsyncMock(return_value=[0.1])))
-    search.assert_awaited_once()
-    if matching == "unique":
+    result = await plan_and_retrieve(
+        user_query=query,
+        query_plan=plan,
+        organization_id="org",
+        bot_id="bot",
+        answer_path="lean",
+        locator_resolver_fn=AsyncMock(return_value=locator),
+        locator_navigation_fn=navigation,
+        embedding_service_factory=_embedding,
+    )
+    if matching == "single_candidate":
         assert result.rag_result.decision == "lean_hybrid_locator_recovery"
-        assert result.rag_result.parent_chunks == parents
-        assert navigation.await_args.args[0].resolutions[0].selected == (anchors[0],)
+        assert result.rag_result.parent_chunks == [parent]
     else:
+        assert result.rag_result.decision == "lean_locator_ownership_unproven"
         assert result.rag_result.parent_chunks == []
-        assert result.rag_result.decision == "lean_locator_ambiguous_after_hybrid"
         assert navigation.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_shared_anchor_title_word_does_not_prove_document_ownership(monkeypatch):
+    from app.services.locator_navigation import StructuralNavigationResult, StructuralNavigationStatus
+    from app.utils.document_structure import LocatorResolution, LocatorResolutionStatus, StructuralAnchor
+
+    query = "What does section 4 say about safety?"
+    plan = build_query_plan(query)
+    mention = plan.locator_plan.mentions[0]
+    anchors = (
+        StructuralAnchor(
+            document_id="factory",
+            document_name="Compressor Guide.pdf",
+            ingestion_run_id="active",
+            parent_id="factory-p4",
+            chunk_index=4,
+            raw_heading="Section 4",
+            title="Safety controls",
+            kind="section",
+            ordinal="4",
+            anchor_id="factory-a4",
+        ),
+        StructuralAnchor(
+            document_id="museum",
+            document_name="Collections Guide.pdf",
+            ingestion_run_id="active",
+            parent_id="museum-p4",
+            chunk_index=4,
+            raw_heading="Section 4",
+            title="Safety storage",
+            kind="section",
+            ordinal="4",
+            anchor_id="museum-a4",
+        ),
+    )
+    locator = plan.locator_plan.with_resolutions((LocatorResolution(
+        mention,
+        LocatorResolutionStatus.AMBIGUOUS,
+        candidates=anchors,
+    ),))
+    parent = RetrievedParentChunk(
+        id="factory-p4",
+        document_id="factory",
+        document_name="Compressor Guide.pdf",
+        ingestion_run_id="active",
+        text="Section 4 Safety controls",
+    )
+    monkeypatch.setattr("app.services.lean_retrieval.search_parent_chunks_hybrid", AsyncMock(return_value=[parent]))
+    navigation = AsyncMock(side_effect=[
+        StructuralNavigationResult(StructuralNavigationStatus.AMBIGUOUS),
+        StructuralNavigationResult(StructuralNavigationStatus.SUFFICIENT, parent_chunks=(parent,)),
+    ])
+    result = await plan_and_retrieve(
+        user_query=query,
+        query_plan=plan,
+        organization_id="org",
+        bot_id="bot",
+        answer_path="lean",
+        locator_resolver_fn=AsyncMock(return_value=locator),
+        locator_navigation_fn=navigation,
+        embedding_service_factory=_embedding,
+    )
+    assert result.rag_result.decision == "lean_locator_ownership_unproven"
+    assert result.rag_result.parent_chunks == []
+    assert result.rag_result.retrieval_trace["postselection_parent_ids"] == []
+
+
+@pytest.mark.asyncio
+async def test_full_document_name_proves_ambiguous_locator_ownership(monkeypatch):
+    from app.services.locator_navigation import StructuralNavigationResult, StructuralNavigationStatus
+    from app.utils.document_structure import LocatorResolution, LocatorResolutionStatus, StructuralAnchor
+
+    query = "In the Compressor Guide, explain section 4."
+    plan = build_query_plan(query)
+    mention = plan.locator_plan.mentions[0]
+    anchors = (
+        StructuralAnchor(
+            document_id="factory",
+            document_name="Compressor Guide.pdf",
+            ingestion_run_id="active",
+            parent_id="factory-p4",
+            chunk_index=4,
+            raw_heading="Section 4",
+            kind="section",
+            ordinal="4",
+            anchor_id="factory-a4",
+        ),
+        StructuralAnchor(
+            document_id="museum",
+            document_name="Collections Guide.pdf",
+            ingestion_run_id="active",
+            parent_id="museum-p4",
+            chunk_index=4,
+            raw_heading="Section 4",
+            kind="section",
+            ordinal="4",
+            anchor_id="museum-a4",
+        ),
+    )
+    locator = plan.locator_plan.with_resolutions((LocatorResolution(
+        mention,
+        LocatorResolutionStatus.AMBIGUOUS,
+        candidates=anchors,
+    ),))
+    parent = RetrievedParentChunk(
+        id="factory-p4",
+        document_id="factory",
+        document_name="Compressor Guide.pdf",
+        ingestion_run_id="active",
+        text="Section 4 Calibration controls",
+    )
+    monkeypatch.setattr("app.services.lean_retrieval.search_parent_chunks_hybrid", AsyncMock(return_value=[parent]))
+    navigation = AsyncMock(side_effect=[
+        StructuralNavigationResult(StructuralNavigationStatus.AMBIGUOUS),
+        StructuralNavigationResult(StructuralNavigationStatus.SUFFICIENT, parent_chunks=(parent,)),
+    ])
+    result = await plan_and_retrieve(
+        user_query=query,
+        query_plan=plan,
+        organization_id="org",
+        bot_id="bot",
+        answer_path="lean",
+        locator_resolver_fn=AsyncMock(return_value=locator),
+        locator_navigation_fn=navigation,
+        embedding_service_factory=_embedding,
+    )
+    assert result.rag_result.decision == "lean_hybrid_locator_recovery"
+    assert result.rag_result.parent_chunks == [parent]
+    assert result.locator_plan.resolutions[0].selected == (anchors[0],)
+
+
+@pytest.mark.asyncio
+async def test_direct_structural_success_still_requires_document_ownership(monkeypatch):
+    from app.services.locator_navigation import StructuralNavigationResult, StructuralNavigationStatus
+    from app.utils.document_structure import LocatorResolution, LocatorResolutionStatus, StructuralAnchor
+
+    query = "Explain section 8."
+    plan = build_query_plan(query)
+    mention = plan.locator_plan.mentions[0]
+    anchors = tuple(
+        StructuralAnchor(
+            document_id=document_id,
+            document_name=document_name,
+            ingestion_run_id="active",
+            parent_id=f"{document_id}-p8",
+            chunk_index=8,
+            raw_heading="Section 8",
+            kind="section",
+            ordinal="8",
+            anchor_id=f"{document_id}-a8",
+        )
+        for document_id, document_name in (
+            ("orchard", "Orchard Irrigation Manual.pdf"),
+            ("theatre", "Stage Lighting Manual.pdf"),
+        )
+    )
+    locator = plan.locator_plan.with_resolutions((LocatorResolution(
+        mention,
+        LocatorResolutionStatus.AMBIGUOUS,
+        candidates=anchors,
+    ),))
+    parent = RetrievedParentChunk(
+        id="orchard-p8",
+        document_id="orchard",
+        document_name="Orchard Irrigation Manual.pdf",
+        ingestion_run_id="active",
+        text="Section 8 Seasonal shutdown",
+    )
+    navigation = AsyncMock(return_value=StructuralNavigationResult(
+        StructuralNavigationStatus.SUFFICIENT,
+        parent_chunks=(parent,),
+    ))
+    search = AsyncMock(side_effect=AssertionError("direct structural result must decide first"))
+    monkeypatch.setattr("app.services.lean_retrieval.search_parent_chunks_hybrid", search)
+    result = await plan_and_retrieve(
+        user_query=query,
+        query_plan=plan,
+        organization_id="org",
+        bot_id="bot",
+        answer_path="lean",
+        locator_resolver_fn=AsyncMock(return_value=locator),
+        locator_navigation_fn=navigation,
+    )
+    assert result.rag_result.decision == "lean_locator_ownership_unproven"
+    assert result.rag_result.parent_chunks == []
+    search.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("document_id", "run_id", "anchor_id", "continuation_id", "sibling_id"),
+    [
+        ("greenhouse", "run-a", "greenhouse-4", "greenhouse-5", "greenhouse-6"),
+        ("observatory", "run-b", "observatory-11", "observatory-12", "observatory-13"),
+    ],
+)
+def test_locator_owned_parents_keep_only_anchor_boundary(
+    document_id,
+    run_id,
+    anchor_id,
+    continuation_id,
+    sibling_id,
+):
+    from app.services.lean_retrieval import _locator_owned_parents
+
+    anchor = SimpleNamespace(
+        document_id=document_id,
+        ingestion_run_id=run_id,
+        parent_id=anchor_id,
+        continuation_parent_ids=(continuation_id,),
+    )
+    locator = SimpleNamespace(resolutions=(SimpleNamespace(selected=(anchor,)),))
+    parents = [
+        RetrievedParentChunk(id=anchor_id, document_id=document_id, ingestion_run_id=run_id),
+        RetrievedParentChunk(id=continuation_id, document_id=document_id, ingestion_run_id=run_id),
+        RetrievedParentChunk(id=sibling_id, document_id=document_id, ingestion_run_id=run_id),
+        RetrievedParentChunk(id=anchor_id, document_id=document_id, ingestion_run_id="stale"),
+    ]
+    assert [parent.id for parent in _locator_owned_parents(locator, parents)] == [
+        anchor_id,
+        continuation_id,
+    ]
+
+
+def test_document_ownership_uses_full_phrase_and_latin_boundaries():
+    wrong_document = assess_evidence_ownership(
+        scope={"document": "Mango Field Manual"},
+        document_id="horticulture",
+        document_name="Mangosteen Field Manual.pdf",
+        query_text="In the Mango Field Manual, explain section 2.",
+        resolved_document_ids=("horticulture",),
+    )
+    short_subject = assess_evidence_ownership(
+        scope={"entity": "ARC"},
+        document_id="museum",
+        document_name="Collections Handbook.pdf",
+        text_surfaces=("ARCHIVE handling procedure",),
+        resolved_document_ids=("museum",),
+    )
+    assert not wrong_document.accepted
+    assert not short_subject.accepted
+
+
+def test_subject_ownership_normalizes_thai_ocr_spacing_without_altering_latin_tokens():
+    decision = assess_evidence_ownership(
+        scope={"entity": "ศูนย์วิจัยระบบน้ำ X7"},
+        document_id="water-lab",
+        document_name="Laboratory Register.pdf",
+        text_surfaces=("ศูนย์ วิจัย ระบบ น้ำ X7 รายงานประจำปี",),
+        resolved_document_ids=("water-lab",),
+    )
+    assert decision.accepted
+    assert decision.subject_owned
+    assert not decision.property_relation_assessed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("document_id", "document_name", "query", "slot_rows"),
+    [
+        (
+            "observatory",
+            "Observatory Operations Guide.pdf",
+            "From the Observatory Operations Guide, give the startup code and closing authorization.",
+            (
+                ("startup", "startup code", "Opening page: startup code is NOVA-17."),
+                ("authorization", "closing authorization", "Final page: closing authorization is the duty astronomer."),
+            ),
+        ),
+        (
+            "bakery",
+            "Artisan Bakery Handbook.pdf",
+            "From the Artisan Bakery Handbook, give the intake record and final approval.",
+            (
+                ("intake", "intake record", "Opening page: intake record uses batch card B-42."),
+                ("approval", "final approval", "Final page: approval is signed by the shift baker."),
+            ),
+        ),
+    ],
+)
+async def test_owned_document_retrieves_each_missing_slot_at_beginning_and_end(
+    monkeypatch,
+    document_id,
+    document_name,
+    query,
+    slot_rows,
+):
+    slots = tuple(
+        EvidenceSlot(
+            slot_id=slot_id,
+            subject=document_name,
+            property=property_name,
+            request_text=query,
+            retrieval_query=property_name,
+            requirement=SlotRequirement.REQUIRED,
+            ordinal=ordinal,
+        )
+        for ordinal, (slot_id, property_name, _text) in enumerate(slot_rows, start=1)
+    )
+    specification = AnswerSpecification(
+        AnswerShape.RECORD,
+        requested_fields=tuple(
+            RequestedField(slot.property, slot.property, required=True) for slot in slots
+        ),
+        scope={"document": document_name.removesuffix(".pdf")},
+    )
+    plan = replace(
+        build_query_plan(query),
+        answer_spec=specification,
+        evidence_slot_plan=EvidenceSlotPlan(slots=slots),
+        resolved_documents=(_ready_document(document_id, document_name),),
+    )
+    middle = RetrievedParentChunk(
+        id=f"{document_id}-middle",
+        document_id=document_id,
+        document_name=document_name,
+        ingestion_run_id="active",
+        page_start=10,
+        text="Middle pages provide general operating context.",
+    )
+    owned_pool = []
+    for index, (slot_id, _property_name, text) in enumerate(slot_rows):
+        target = RetrievedParentChunk(
+            id=f"{document_id}-{slot_id}",
+            document_id=document_id,
+            document_name=document_name,
+            ingestion_run_id="active",
+            page_start=1 if index == 0 else 24,
+            text=text,
+        )
+        owned_pool.append(target)
+    owned_pool.append(RetrievedParentChunk(
+        id=f"outside-{document_id}",
+        document_id="outside",
+        document_name="Outside Notes.pdf",
+        ingestion_run_id="active",
+        text="A similarly worded fact from another document.",
+    ))
+    search = AsyncMock(return_value=[middle])
+    fetch = AsyncMock(return_value=owned_pool)
+    local_rankings = [
+        [SimpleNamespace(original_index=index + 1, score=0.95)]
+        for index in range(len(slot_rows))
+    ]
+    global_rankings = [SimpleNamespace(original_index=0, score=0.99)]
+    rerank = AsyncMock(side_effect=[*local_rankings, global_rankings])
+    monkeypatch.setattr("app.services.lean_retrieval.search_parent_chunks_hybrid", search)
+    monkeypatch.setattr("app.services.lean_retrieval.fetch_document_overview_chunks", fetch)
+    monkeypatch.setattr(
+        "app.services.lean_retrieval.get_reranker_service",
+        lambda: SimpleNamespace(rerank=rerank),
+    )
+    monkeypatch.setattr(
+        "app.services.lean_retrieval.get_settings",
+        lambda: SimpleNamespace(rag_lean_top_k=3, rag_lean_min_rerank_score=0),
+    )
+    result = await plan_and_retrieve(
+        user_query=query,
+        query_plan=plan,
+        organization_id="org",
+        bot_id="bot",
+        answer_path="lean",
+        embedding_service_factory=_embedding,
+    )
+    selected_ids = {parent.id for parent in result.rag_result.parent_chunks}
+    assert selected_ids == {
+        f"{document_id}-middle",
+        *(f"{document_id}-{slot_id}" for slot_id, _property, _text in slot_rows),
+    }
+    trace = result.rag_result.retrieval_trace
+    assert trace["missing_required_slot_ids"] == []
+    assert set(trace["per_slot_selected_parent_ids"]) == {row[0] for row in slot_rows}
+    assert all(trace["per_slot_selected_parent_ids"][row[0]] for row in slot_rows)
+    assert fetch.await_args.kwargs["document_ids"] == [document_id]
+    assert fetch.await_args.kwargs["max_chunks"] == 48
+    assert all(call.kwargs["top_k"] <= 3 for call in rerank.await_args_list[:-1])
+
+
+@pytest.mark.asyncio
+async def test_missing_signature_slot_stays_explicitly_uncovered(monkeypatch):
+    document_name = "Community Theatre Procedures.pdf"
+    query = "From Community Theatre Procedures, who signed the final page?"
+    slot = EvidenceSlot(
+        slot_id="signature",
+        subject="Community Theatre Procedures",
+        property="signer",
+        request_text=query,
+        retrieval_query="final page signer signature",
+        requirement=SlotRequirement.REQUIRED,
+        ordinal=1,
+    )
+    plan = replace(
+        build_query_plan(query),
+        answer_spec=AnswerSpecification(
+            AnswerShape.SCALAR,
+            requested_fields=(RequestedField("signer", "final page signer", required=True),),
+            scope={"document": "Community Theatre Procedures"},
+        ),
+        evidence_slot_plan=EvidenceSlotPlan(slots=(slot,)),
+        resolved_documents=(_ready_document("theatre", document_name),),
+    )
+    context = RetrievedParentChunk(
+        id="theatre-context",
+        document_id="theatre",
+        document_name=document_name,
+        ingestion_run_id="active",
+        text="General rehearsal procedure.",
+    )
+    search = AsyncMock(return_value=[context])
+    monkeypatch.setattr("app.services.lean_retrieval.search_parent_chunks_hybrid", search)
+    monkeypatch.setattr(
+        "app.services.lean_retrieval.fetch_document_overview_chunks",
+        AsyncMock(return_value=[]),
+    )
+    _empty_reranker(monkeypatch)
+    result = await plan_and_retrieve(
+        user_query=query,
+        query_plan=plan,
+        organization_id="org",
+        bot_id="bot",
+        answer_path="lean",
+        embedding_service_factory=_embedding,
+    )
+    assert result.rag_result.retrieval_trace["missing_required_slot_ids"] == ["signature"]
+    assert result.rag_result.retrieval_trace["per_slot_selected_parent_ids"] == {"signature": []}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("document_id", "document_name", "global_rankings", "expected_decision", "expected_ids"),
+    [
+        (
+            "materials-lab",
+            "Materials Laboratory Guide.pdf",
+            (
+                SimpleNamespace(original_index=0, score=0.82),
+                SimpleNamespace(original_index=1, score=0.76),
+            ),
+            "lean_ranked_candidates",
+            {"materials-lab-target"},
+        ),
+        (
+            "civic-stage",
+            "Civic Stage Procedures.pdf",
+            (SimpleNamespace(original_index=0, score=0.82),),
+            "lean_relevance_score_missing",
+            set(),
+        ),
+    ],
+)
+async def test_required_slot_reservation_obeys_enabled_global_relevance_floor(
+    monkeypatch,
+    document_id,
+    document_name,
+    global_rankings,
+    expected_decision,
+    expected_ids,
+):
+    query = f"From the {document_name.removesuffix('.pdf')}, give the final authorization."
+    slot = EvidenceSlot(
+        slot_id="authorization",
+        subject=document_name,
+        property="final authorization",
+        request_text=query,
+        retrieval_query="final authorization",
+        requirement=SlotRequirement.REQUIRED,
+        ordinal=1,
+    )
+    plan = replace(
+        build_query_plan(query),
+        answer_spec=AnswerSpecification(
+            AnswerShape.SCALAR,
+            requested_fields=(RequestedField(
+                "final authorization",
+                "final authorization",
+                required=True,
+            ),),
+            scope={"document": document_name.removesuffix(".pdf")},
+        ),
+        evidence_slot_plan=EvidenceSlotPlan(slots=(slot,)),
+        resolved_documents=(_ready_document(document_id, document_name),),
+    )
+    context = RetrievedParentChunk(
+        id=f"{document_id}-context",
+        document_id=document_id,
+        document_name=document_name,
+        ingestion_run_id="active",
+        text="General introductory context.",
+    )
+    target = RetrievedParentChunk(
+        id=f"{document_id}-target",
+        document_id=document_id,
+        document_name=document_name,
+        ingestion_run_id="active",
+        text="Final authorization is recorded by the closing officer.",
+    )
+    rerank = AsyncMock(side_effect=[
+        [SimpleNamespace(original_index=1, score=0.91)],
+        list(global_rankings),
+    ])
+    monkeypatch.setattr(
+        "app.services.lean_retrieval.search_parent_chunks_hybrid",
+        AsyncMock(return_value=[context]),
+    )
+    monkeypatch.setattr(
+        "app.services.lean_retrieval.fetch_document_overview_chunks",
+        AsyncMock(return_value=[target]),
+    )
+    monkeypatch.setattr(
+        "app.services.lean_retrieval.get_reranker_service",
+        lambda: SimpleNamespace(rerank=rerank),
+    )
+    monkeypatch.setattr(
+        "app.services.lean_retrieval.get_settings",
+        lambda: SimpleNamespace(rag_lean_top_k=1, rag_lean_min_rerank_score=0.4),
+    )
+    result = await plan_and_retrieve(
+        user_query=query,
+        query_plan=plan,
+        organization_id="org",
+        bot_id="bot",
+        answer_path="lean",
+        embedding_service_factory=_embedding,
+    )
+    assert result.rag_result.decision == expected_decision
+    assert {parent.id for parent in result.rag_result.parent_chunks} == expected_ids
+    assert rerank.await_args_list[-1].kwargs["top_k"] == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("document_id", "document_name", "section_names"),
+    [
+        (
+            "marine",
+            "Marine Survey Manual.pdf",
+            ("Mission", "Equipment", "Sampling", "Navigation", "Safety", "Reporting"),
+        ),
+        (
+            "archive",
+            "City Archive Guide.pdf",
+            ("Purpose", "Accession", "Cataloguing", "Storage", "Access", "Preservation"),
+        ),
+    ],
+)
+async def test_overview_fetches_bounded_section_and_page_coverage_after_document_proof(
+    monkeypatch,
+    document_id,
+    document_name,
+    section_names,
+):
+    query = f"Summarize the {document_name.removesuffix('.pdf')}."
+    base_plan = build_query_plan(query)
+    summary_classification = replace(base_plan.effective_classification, intent=QueryIntent.DOCUMENT_SUMMARY)
+    plan = replace(
+        base_plan,
+        effective_classification=summary_classification,
+        answer_spec=AnswerSpecification(
+            AnswerShape.SUMMARY,
+            operation="summarize",
+            scope={"document": document_name.removesuffix(".pdf")},
+        ),
+        evidence_slot_plan=EvidenceSlotPlan(),
+        resolved_documents=(_ready_document(document_id, document_name),),
+    )
+    heading_formats = (
+        "# {name}",
+        "2. {name}",
+        "{name}",
+        "### {name}",
+        "V. {name}",
+        "{name}",
+    )
+    coverage = [
+        RetrievedParentChunk(
+            id=f"{document_id}-s{index}",
+            document_id=document_id,
+            document_name=document_name,
+            ingestion_run_id="active",
+            chunk_index=index,
+            page_start=index,
+            page_end=index,
+            text=f"{heading_formats[index - 1].format(name=section_name)}\nDetails for {section_name}.",
+        )
+        for index, section_name in enumerate(section_names, start=1)
+    ]
+    continuations = [
+        replace(
+            parent,
+            id=f"{parent.id}-continued",
+            chunk_index=parent.chunk_index + 100,
+            text=f"{parent.text.splitlines()[0]}\nAdditional details for this section.",
+        )
+        for parent in coverage
+    ]
+    unrelated = RetrievedParentChunk(
+        id="other-section",
+        document_id="other",
+        document_name="Other Guide.pdf",
+        ingestion_run_id="active",
+        page_start=1,
+        text="## 1. Other\nUnrelated material.",
+    )
+    search = AsyncMock(return_value=[coverage[2], unrelated])
+    fetch = AsyncMock(return_value=[
+        item
+        for pair in zip(coverage, continuations)
+        for item in pair
+    ] + [unrelated])
+    monkeypatch.setattr("app.services.lean_retrieval.search_parent_chunks_hybrid", search)
+    monkeypatch.setattr("app.services.lean_retrieval.fetch_document_overview_chunks", fetch)
+    result = await plan_and_retrieve(
+        user_query=query,
+        query_plan=plan,
+        organization_id="org",
+        bot_id="bot",
+        answer_path="lean",
+        embedding_service_factory=_embedding,
+    )
+    assert [parent.id for parent in result.rag_result.parent_chunks] == [
+        f"{document_id}-s{index}" for index in range(1, 7)
+    ]
+    assert fetch.await_args.kwargs["document_ids"] == [document_id]
+    trace = result.rag_result.retrieval_trace
+    assert trace["preselection_parent_ids"] == [coverage[2].id, unrelated.id]
+    assert trace["postselection_parent_ids"] == [parent.id for parent in coverage]
+    assert replace(result.rag_result).retrieval_trace == trace
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("target_id", "target_name", "other_id", "other_name"),
+    [
+        (
+            "alpine-orchard",
+            "Alpine Orchard Handbook.pdf",
+            "coastal-foundry",
+            "Coastal Foundry Handbook.pdf",
+        ),
+        (
+            "river-museum",
+            "River Museum Operations.pdf",
+            "desert-clinic",
+            "Desert Clinic Operations.pdf",
+        ),
+    ],
+)
+async def test_full_name_overview_excludes_other_authorized_document_from_initial_pool(
+    monkeypatch,
+    target_id,
+    target_name,
+    other_id,
+    other_name,
+):
+    query = f"Summarize the {target_name.removesuffix('.pdf')}."
+    base_plan = build_query_plan(query)
+    plan = replace(
+        base_plan,
+        effective_classification=replace(
+            base_plan.effective_classification,
+            intent=QueryIntent.DOCUMENT_SUMMARY,
+        ),
+        answer_spec=AnswerSpecification(
+            AnswerShape.SUMMARY,
+            operation="summarize",
+            scope={},
+        ),
+        evidence_slot_plan=EvidenceSlotPlan(),
+        resolved_documents=(
+            _ready_document(target_id, target_name),
+            _ready_document(other_id, other_name),
+        ),
+    )
+    wrong_first = RetrievedParentChunk(
+        id=f"{other_id}-ranked-first",
+        document_id=other_id,
+        document_name=other_name,
+        ingestion_run_id="active",
+        page_start=1,
+        text="# Unrelated overview\nThis belongs to the other authorized document.",
+    )
+    target_initial = RetrievedParentChunk(
+        id=f"{target_id}-initial",
+        document_id=target_id,
+        document_name=target_name,
+        ingestion_run_id="active",
+        page_start=3,
+        text="### Initial target section\nTarget context.",
+    )
+    coverage = [
+        RetrievedParentChunk(
+            id=f"{target_id}-section-{index}",
+            document_id=target_id,
+            document_name=target_name,
+            ingestion_run_id="active",
+            chunk_index=index,
+            page_start=index,
+            text=f"# Topic {index}\nTarget section {index}.",
+        )
+        for index in range(1, 7)
+    ]
+    search = AsyncMock(return_value=[wrong_first, target_initial])
+    fetch = AsyncMock(return_value=coverage)
+    monkeypatch.setattr("app.services.lean_retrieval.search_parent_chunks_hybrid", search)
+    monkeypatch.setattr("app.services.lean_retrieval.fetch_document_overview_chunks", fetch)
+    result = await plan_and_retrieve(
+        user_query=query,
+        query_plan=plan,
+        organization_id="org",
+        bot_id="bot",
+        answer_path="lean",
+        embedding_service_factory=_embedding,
+    )
+    selected = result.rag_result.parent_chunks
+    assert selected
+    assert {parent.document_id for parent in selected} == {target_id}
+    assert wrong_first.id not in result.rag_result.retrieval_trace["postselection_parent_ids"]
+    assert result.rag_result.retrieval_trace["owned_document_ids"] == [target_id]
+    assert fetch.await_args.kwargs["document_ids"] == [target_id]

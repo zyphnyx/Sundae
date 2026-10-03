@@ -88,3 +88,32 @@ reviewer-off evaluation experiment. Direct experimental finalization is therefor
 not a property-safety or qualification proof. Production remains legacy at 0%.
 Validation: the same 45-test focused run covers review-off fallback, explicit
 override and review-enabled rollout. No public schema exposes the override.
+
+## P3: bounded owned-document coverage
+
+Failure classes: unrelated documents sharing locator ordinals, missing requested
+footer/condition evidence, and one-excerpt summaries. Retrieval now resolves full
+document/subject ownership, reserves ranked candidates for requested slots, and
+selects representative heading/page units from the proven overview document.
+Slot searches use an authorized, active-run document pool capped at 48 parents;
+at most eight slot queries each select three candidates. Overview pools are also
+capped at 48. Pool bounds are candidate coverage, never completeness proof;
+later pages can remain missing and strict requests still require independent review.
+No aliases, document-specific binders or replacement byline parser were added.
+
+Enabled relevance floors validate scores on every selected unit, including
+reserved slot candidates and overview coverage. The old overview bypass test
+was intentionally corrected: missing/invalid scores now refuse. Default floor
+zero keeps source coverage selection available for calibration.
+Validation: 175 integrated offline tests passed, including two-domain late-slot,
+six-section overview, competing-document, locator and relevance-floor regressions.
+
+## P4 review: retry envelope
+
+Failure class: context admitted for the first generation had no room for its draft
+to be echoed into protocol repair. Preparation now reserves the larger review or
+full repair envelope: two output budgets, estimated repair instruction and framing.
+Two near-limit synthetic documents demonstrate complete-unit omission where the
+old reserve admitted an impossible retry. Normal Thai-context retention tests pass.
+Validation: included in the 175-test run. Token estimates remain provisional;
+actual served-model token counts must calibrate them before qualification.

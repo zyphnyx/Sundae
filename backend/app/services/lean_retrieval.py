@@ -1,23 +1,27 @@
-"""Authorized retrieval candidates without legacy slot-completeness vetoes.
+"""Owned, bounded retrieval candidates for the experimental lean path.
 
-Ranking establishes relevance, never factual support. Document and structural
-scope remain hard boundaries; lean_answer proves the delivered claims.
+Ranking establishes relevance, never factual support. Document and subject
+ownership are proved before structural fallback or coverage expansion;
+``lean_answer`` still proves delivered properties, roles, and relations.
 """
 
 from __future__ import annotations
 
 import inspect
 import math
+import re
 from dataclasses import replace
 from time import perf_counter
-from typing import Any
+from typing import Any, Iterable, Mapping, Sequence
 
 from app.core.config import get_settings
 from app.services.ai_models import get_reranker_service
+from app.services.evidence_ownership import assess_evidence_ownership
 from app.services.locator_navigation import StructuralNavigationStatus
 from app.services.query_transformer import fallback_transformed_query
-from app.services.rag_pipeline import RerankedResult, _select_overview_coverage, retrieve_and_rerank
+from app.services.rag_pipeline import RerankedResult, retrieve_and_rerank
 from app.services.vector_search import (
+    RetrievedParentChunk,
     fetch_document_overview_chunks,
     search_parent_chunks,
     search_parent_chunks_hybrid,
@@ -26,11 +30,509 @@ from app.utils.document_structure import LocatorResolutionStatus
 from app.utils.query_intent import QueryIntent
 
 
+_DOCUMENT_SCOPE_KEYS = frozenset({"document", "document_name", "file", "file_name"})
+_OWNERSHIP_SCOPE_KEYS = _DOCUMENT_SCOPE_KEYS | frozenset({"entity", "subject", "organization"})
+_MAX_SLOT_RETRIEVALS = 8
+_MAX_SLOT_CANDIDATES = 3
+_MAX_OWNED_DOCUMENT_POOL = 48
+_MAX_OVERVIEW_CANDIDATES = 48
+_OVERVIEW_HEADING_PREFIX_RE = re.compile(
+    r"^(?:#{1,6}\s*|(?:\d+(?:\.\d+)*|[A-Z]|[IVXLCDM]+)[.)\-:]?\s+)",
+    re.IGNORECASE,
+)
+
+
 async def _status(callback: Any, stage: str) -> None:
     if callback is not None:
         result = callback(stage, {})
         if inspect.isawaitable(result):
             await result
+
+
+def _scope(plan: Any, *, keys: frozenset[str] | None = None) -> dict[str, str]:
+    specification = getattr(plan, "answer_spec", None)
+    values: Mapping[str, str] = getattr(specification, "scope", {}) or {}
+    if keys is None:
+        return {str(key): str(value) for key, value in values.items()}
+    return {
+        str(key): str(value)
+        for key, value in values.items()
+        if str(key).casefold() in keys
+    }
+
+
+def _authorized_document_ids(plan: Any) -> tuple[str, ...]:
+    return tuple(
+        dict.fromkeys(
+            str(document.id)
+            for document in getattr(plan, "resolved_documents", ())
+            if getattr(document, "id", None)
+        )
+    )
+
+
+def _parent_surfaces(parent: Any) -> tuple[str, ...]:
+    return tuple(
+        value
+        for value in (
+            str(getattr(parent, "document_name", "") or ""),
+            str(getattr(parent, "text", "") or ""),
+        )
+        if value.strip()
+    )
+
+
+def _candidate_trace(
+    *,
+    stage: str,
+    candidate_id: str,
+    document_id: str,
+    decision: Any,
+) -> dict[str, Any]:
+    return {
+        "stage": stage,
+        "candidate_id": candidate_id,
+        "document_id": document_id,
+        **decision.to_dict(),
+    }
+
+
+def _merge_children(*groups: Sequence[Any]) -> list[Any]:
+    merged: list[Any] = []
+    seen: set[str] = set()
+    for group in groups:
+        for child in group:
+            key = str(getattr(child, "id", "") or id(child))
+            if key in seen:
+                continue
+            seen.add(key)
+            merged.append(child)
+    return merged
+
+
+def _merge_parent_chunks(
+    existing: Sequence[RetrievedParentChunk],
+    additions: Iterable[RetrievedParentChunk],
+) -> list[RetrievedParentChunk]:
+    merged = list(existing)
+    positions = {parent.id: index for index, parent in enumerate(merged)}
+    for parent in additions:
+        position = positions.get(parent.id)
+        if position is None:
+            positions[parent.id] = len(merged)
+            merged.append(parent)
+            continue
+        current = merged[position]
+        merged[position] = replace(
+            current,
+            document_name=current.document_name or parent.document_name,
+            best_child_similarity=max(current.best_child_similarity, parent.best_child_similarity),
+            best_vector_similarity=max(current.best_vector_similarity, parent.best_vector_similarity),
+            best_lexical_score=max(current.best_lexical_score, parent.best_lexical_score),
+            best_hybrid_score=max(current.best_hybrid_score, parent.best_hybrid_score),
+            matched_children=_merge_children(current.matched_children, parent.matched_children),
+            source_children=_merge_children(current.source_children, parent.source_children),
+            evidence_slot_ids=tuple(dict.fromkeys((*current.evidence_slot_ids, *parent.evidence_slot_ids))),
+            slot_evidence_bindings=tuple(dict.fromkeys((*current.slot_evidence_bindings, *parent.slot_evidence_bindings))),
+        )
+    return merged
+
+
+def _narrow_locator_by_ownership(
+    *,
+    locator: Any,
+    parents: Sequence[RetrievedParentChunk],
+    plan: Any,
+    authorized_document_ids: Sequence[str],
+    trace: dict[str, Any],
+) -> Any | None:
+    narrowed = []
+    scope = _scope(plan)
+    for resolution in locator.resolutions:
+        all_candidates = tuple(resolution.candidates or resolution.selected)
+        require_document = len({anchor.document_id for anchor in all_candidates}) > 1
+        eligible: list[Any] = []
+        for anchor in all_candidates:
+            matching_parents = [
+                parent for parent in parents
+                if parent.document_id == anchor.document_id
+                and parent.ingestion_run_id == anchor.ingestion_run_id
+                and parent.id in {anchor.parent_id, *anchor.continuation_parent_ids}
+            ]
+            if not matching_parents:
+                trace["candidate_decisions"].append({
+                    "stage": "locator_ownership",
+                    "candidate_id": anchor.anchor_id,
+                    "document_id": anchor.document_id,
+                    "accepted": False,
+                    "document_owned": False,
+                    "subject_owned": False,
+                    "reason": "active_boundary_not_retrieved",
+                    "matched_requirements": [],
+                    "missing_requirements": ["active_boundary"],
+                    "property_relation_assessed": False,
+                })
+                continue
+            decision = assess_evidence_ownership(
+                scope=scope,
+                document_id=anchor.document_id,
+                document_name=anchor.document_name or matching_parents[0].document_name,
+                text_surfaces=(
+                    str(anchor.raw_heading or ""),
+                    str(anchor.title or ""),
+                    *(parent.text for parent in matching_parents),
+                ),
+                query_text=plan.standalone_query,
+                resolved_document_ids=authorized_document_ids,
+                require_document=require_document,
+            )
+            trace["candidate_decisions"].append(_candidate_trace(
+                stage="locator_ownership",
+                candidate_id=anchor.anchor_id,
+                document_id=anchor.document_id,
+                decision=decision,
+            ))
+            if decision.accepted:
+                eligible.append(anchor)
+        if len(eligible) != 1:
+            return None
+        anchor = eligible[0]
+        scopes = tuple(
+            scope_item
+            for scope_item in resolution.candidate_scopes
+            if scope_item.anchor.anchor_id == anchor.anchor_id
+        )
+        narrowed.append(replace(
+            resolution,
+            status=LocatorResolutionStatus.RESOLVED,
+            selected=(anchor,),
+            selected_scopes=scopes,
+        ))
+    if len(narrowed) != len(locator.mentions):
+        return None
+    return locator.with_resolutions(narrowed)
+
+
+def _locator_owned_parents(locator: Any, parents: Sequence[RetrievedParentChunk]) -> list[RetrievedParentChunk]:
+    selected = [anchor for resolution in locator.resolutions for anchor in resolution.selected]
+    return [
+        parent
+        for parent in parents
+        if any(
+            parent.document_id == anchor.document_id
+            and parent.ingestion_run_id == anchor.ingestion_run_id
+            and parent.id in {anchor.parent_id, *anchor.continuation_parent_ids}
+            for anchor in selected
+        )
+    ]
+
+
+def _overview_section_key(parent: RetrievedParentChunk) -> str | None:
+    """Return a conservative heading key without requiring numbered sections."""
+
+    lines = [line.strip() for line in str(parent.text or "").splitlines() if line.strip()]
+    if not lines:
+        return None
+    first = lines[0]
+    explicit_heading = first.startswith("#") or bool(_OVERVIEW_HEADING_PREFIX_RE.match(first))
+    heading = _OVERVIEW_HEADING_PREFIX_RE.sub("", first).strip(" \t:-–—")
+    if not heading:
+        return None
+    if not explicit_heading and (len(heading) > 120 or len(heading.split()) > 14):
+        return None
+    normalized = " ".join(re.findall(r"[\w\u0e00-\u0e7f]+", heading.casefold()))
+    return normalized or None
+
+
+def _select_lean_overview_coverage(
+    parents: Sequence[RetrievedParentChunk],
+    *,
+    limit: int,
+) -> list[RetrievedParentChunk]:
+    """Select source-spread parents without requiring uniform heading syntax."""
+
+    if limit <= 0:
+        return []
+    unique = list({parent.id: parent for parent in parents}.values())
+    if len(unique) <= limit:
+        return sorted(
+            unique,
+            key=lambda parent: (
+                parent.document_id,
+                parent.page_start is None,
+                parent.page_start if parent.page_start is not None else 10**9,
+                parent.chunk_index,
+                parent.id,
+            ),
+        )
+
+    by_document: dict[str, list[RetrievedParentChunk]] = {}
+    document_order: list[str] = []
+    for parent in unique:
+        if parent.document_id not in by_document:
+            by_document[parent.document_id] = []
+            document_order.append(parent.document_id)
+        by_document[parent.document_id].append(parent)
+    for document_parents in by_document.values():
+        document_parents.sort(key=lambda parent: (
+            parent.page_start is None,
+            parent.page_start if parent.page_start is not None else 10**9,
+            parent.chunk_index,
+            parent.id,
+        ))
+
+    # Treat a section heading as one coverage unit even when chunk boundaries
+    # repeat it. Unheaded material remains available as a page representative.
+    representatives: dict[str, list[RetrievedParentChunk]] = {}
+    for document_id, document_parents in by_document.items():
+        seen_units: set[tuple[str, Any]] = set()
+        selected_representatives: list[RetrievedParentChunk] = []
+        for parent in document_parents:
+            section_key = _overview_section_key(parent)
+            unit = (
+                ("section", section_key)
+                if section_key is not None
+                else (
+                    "page",
+                    parent.page_start
+                    if parent.page_start is not None
+                    else parent.chunk_index,
+                )
+            )
+            if unit in seen_units:
+                continue
+            seen_units.add(unit)
+            selected_representatives.append(parent)
+        representatives[document_id] = selected_representatives
+
+    selection_pool = representatives
+
+    selected: list[RetrievedParentChunk] = []
+    selected_ids: set[str] = set()
+    while len(selected) < limit:
+        progressed = False
+        for document_id in document_order:
+            candidates = selection_pool[document_id]
+            remaining = [parent for parent in candidates if parent.id not in selected_ids]
+            if not remaining:
+                continue
+            chosen_indexes = [
+                index for index, parent in enumerate(candidates)
+                if parent.id in selected_ids
+            ]
+            if not chosen_indexes:
+                chosen = candidates[0]
+            elif len(chosen_indexes) == 1 and candidates[-1].id not in selected_ids:
+                chosen = candidates[-1]
+            else:
+                def spread(parent: RetrievedParentChunk) -> tuple[int, int]:
+                    index = candidates.index(parent)
+                    distance = min(abs(index - chosen_index) for chosen_index in chosen_indexes)
+                    return distance, -index
+
+                chosen = max(remaining, key=spread)
+            selected.append(chosen)
+            selected_ids.add(chosen.id)
+            progressed = True
+            if len(selected) >= limit:
+                break
+        if not progressed:
+            break
+    return sorted(
+        selected,
+        key=lambda parent: (
+            document_order.index(parent.document_id),
+            parent.page_start is None,
+            parent.page_start if parent.page_start is not None else 10**9,
+            parent.chunk_index,
+            parent.id,
+        ),
+    )
+
+
+def _inventory_document_proof(
+    *,
+    plan: Any,
+    authorized_document_ids: Sequence[str],
+    require_document: bool,
+    trace: dict[str, Any],
+) -> set[str]:
+    proof: set[str] = set()
+    document_scope = _scope(plan, keys=_DOCUMENT_SCOPE_KEYS)
+    for document in getattr(plan, "resolved_documents", ()):
+        decision = assess_evidence_ownership(
+            scope=document_scope,
+            document_id=str(document.id),
+            document_name=str(getattr(document, "name", "") or ""),
+            query_text=plan.standalone_query,
+            resolved_document_ids=authorized_document_ids,
+            require_document=require_document and not document_scope,
+        )
+        trace["candidate_decisions"].append(_candidate_trace(
+            stage="document_inventory_ownership",
+            candidate_id=str(document.id),
+            document_id=str(document.id),
+            decision=decision,
+        ))
+        if decision.accepted and decision.document_owned:
+            proof.add(str(document.id))
+    return proof
+
+
+async def _retrieve_missing_slots(
+    *,
+    plan: Any,
+    parents: Sequence[RetrievedParentChunk],
+    owned_document_ids: set[str],
+    organization_id: str,
+    bot_id: str,
+    supabase: Any,
+    authorized_document_ids: Sequence[str],
+    trace: dict[str, Any],
+) -> tuple[list[RetrievedParentChunk], int]:
+    if len(owned_document_ids) != 1:
+        return list(parents), 0
+    required_slots = tuple(getattr(plan.evidence_slot_plan, "required_slots", ()))
+    max_subqueries = min(
+        _MAX_SLOT_RETRIEVALS,
+        max(0, int(getattr(plan.evidence_slot_plan, "max_subqueries", _MAX_SLOT_RETRIEVALS))),
+    )
+    covered = {
+        slot_id
+        for parent in parents
+        for slot_id in (
+            *parent.evidence_slot_ids,
+            *(binding.slot_id for binding in parent.slot_evidence_bindings),
+        )
+    }
+    missing = [slot for slot in required_slots if slot.slot_id not in covered][:max_subqueries]
+    if not missing:
+        trace["slots_without_ranked_candidates"] = []
+        return list(parents), 0
+
+    merged = list(parents)
+    target_document_id = next(iter(owned_document_ids))
+    scope = _scope(plan)
+    per_slot_candidates: dict[str, list[str]] = {}
+    try:
+        owned_pool = await fetch_document_overview_chunks(
+            organization_id=organization_id,
+            bot_id=bot_id,
+            max_chunks=_MAX_OWNED_DOCUMENT_POOL,
+            document_ids=[target_document_id],
+            supabase=supabase,
+        )
+    except Exception as exc:
+        trace["slot_pool_error"] = type(exc).__name__
+        owned_pool = []
+    owned_pool = [parent for parent in owned_pool if parent.document_id == target_document_id]
+    pool = _merge_parent_chunks(parents, owned_pool)
+    trace["owned_document_pool_ids"] = [parent.id for parent in pool]
+    for slot in missing:
+        query = " ".join(str(slot.retrieval_query or slot.request_text or "").split())
+        if not query:
+            per_slot_candidates[slot.slot_id] = []
+            continue
+        try:
+            rankings = await get_reranker_service().rerank(
+                query=query,
+                passages=[parent.text for parent in pool],
+                top_k=max(1, min(_MAX_SLOT_CANDIDATES, len(pool))),
+                score_threshold=0.0,
+            )
+        except RuntimeError:
+            rankings = []
+        candidates: list[RetrievedParentChunk] = []
+        seen_indexes: set[int] = set()
+        for ranking in rankings:
+            index = getattr(ranking, "original_index", None)
+            if (
+                isinstance(index, int)
+                and not isinstance(index, bool)
+                and 0 <= index < len(pool)
+                and index not in seen_indexes
+            ):
+                seen_indexes.add(index)
+                candidates.append(pool[index])
+        accepted: list[RetrievedParentChunk] = []
+        for parent in candidates:
+            decision = assess_evidence_ownership(
+                scope=scope,
+                document_id=parent.document_id,
+                document_name=parent.document_name,
+                text_surfaces=_parent_surfaces(parent),
+                query_text=plan.standalone_query,
+                resolved_document_ids=authorized_document_ids,
+            )
+            in_owned_document = parent.document_id == target_document_id
+            trace["candidate_decisions"].append({
+                **_candidate_trace(
+                    stage=f"slot_ownership:{slot.slot_id}",
+                    candidate_id=parent.id,
+                    document_id=parent.document_id,
+                    decision=decision,
+                ),
+                "accepted": decision.accepted and in_owned_document,
+                "reason": decision.reason if in_owned_document else "outside_owned_document",
+            })
+            if not decision.accepted or not in_owned_document:
+                continue
+            accepted.append(replace(
+                parent,
+                evidence_slot_ids=tuple(dict.fromkeys((*parent.evidence_slot_ids, slot.slot_id))),
+            ))
+        per_slot_candidates[slot.slot_id] = [parent.id for parent in accepted]
+        merged = _merge_parent_chunks(merged, accepted)
+
+    trace["per_slot_candidate_ids"] = per_slot_candidates
+    trace["slots_without_ranked_candidates"] = [
+        slot.slot_id for slot in missing if not per_slot_candidates.get(slot.slot_id)
+    ]
+    return merged, len(owned_pool)
+
+
+def _parent_slot_ids(parent: RetrievedParentChunk) -> tuple[str, ...]:
+    return tuple(dict.fromkeys((
+        *parent.evidence_slot_ids,
+        *(binding.slot_id for binding in parent.slot_evidence_bindings),
+    )))
+
+
+def _select_with_required_slot_coverage(
+    *,
+    parents: Sequence[RetrievedParentChunk],
+    ranked: Sequence[RetrievedParentChunk],
+    required_slots: Sequence[Any],
+    limit: int,
+) -> list[RetrievedParentChunk]:
+    """Reserve one available candidate per required slot, then fill by rank."""
+
+    if limit <= 0:
+        return []
+    ordered = _merge_parent_chunks(ranked, parents)
+    selected: list[RetrievedParentChunk] = []
+    selected_ids: set[str] = set()
+    for slot in required_slots:
+        candidate = next(
+            (parent for parent in ordered if slot.slot_id in _parent_slot_ids(parent)),
+            None,
+        )
+        if candidate is None:
+            continue
+        if candidate.id not in selected_ids:
+            selected.append(candidate)
+            selected_ids.add(candidate.id)
+        if len(selected) >= limit:
+            return selected
+    fill_order = ranked if ranked else parents
+    for parent in fill_order:
+        if parent.id in selected_ids:
+            continue
+        selected.append(parent)
+        selected_ids.add(parent.id)
+        if len(selected) >= limit:
+            break
+    return selected
 
 
 async def plan_lean_retrieval(
@@ -54,48 +556,84 @@ async def plan_lean_retrieval(
     if not organization_id.strip() or not bot_id.strip():
         raise ValueError("lean retrieval requires an organization and bot")
     settings = get_settings()
-    # This setting belongs only to the experimental path; legacy callers keep
-    # their existing top-k policy. Public requests cannot change it.
     rerank_top_k = settings.rag_lean_top_k
     relevance_floor = settings.rag_lean_min_rerank_score
     started = perf_counter()
     query = plan.retrieval_query or plan.standalone_query
-    transformed = fallback_transformed_query(query, "lean_semantic_query")
+    if transform_fn is not None:
+        transform_result = transform_fn(query)
+        transformed = (
+            await transform_result
+            if inspect.isawaitable(transform_result)
+            else transform_result
+        )
+    else:
+        transformed = fallback_transformed_query(query, "lean_semantic_query")
     locator = plan.locator_plan
     navigation = None
-    document_ids = {document.id for document in plan.resolved_documents}
+    authorized_document_ids = _authorized_document_ids(plan)
+    authorized_document_id_set = set(authorized_document_ids)
     specification = plan.answer_spec
-    explicit_document = bool(specification and any(
-        key in specification.scope for key in ("document", "document_name", "file", "file_name")
-    ))
+    explicit_document = bool(specification and _scope(plan, keys=_DOCUMENT_SCOPE_KEYS))
+    ownership_required = bool(_scope(plan, keys=_OWNERSHIP_SCOPE_KEYS))
+    overview = plan.effective_intent in {QueryIntent.DOCUMENT_SUMMARY, QueryIntent.DOCUMENT_OUTLINE}
+    trace: dict[str, Any] = {
+        "preselection_parent_ids": [],
+        "postselection_parent_ids": [],
+        "candidate_decisions": [],
+        "owned_document_ids": [],
+        "per_slot_candidate_ids": {},
+        "per_slot_selected_parent_ids": {},
+        "missing_required_slot_ids": [],
+        "property_relation_assessed": False,
+    }
 
-    def result(parents: list, decision: str, *, retrieved: int = 0, embedding: list | None = None) -> Any:
-        filtered = [parent for parent in parents if not document_ids or parent.document_id in document_ids]
+    def result(
+        parents: list[RetrievedParentChunk],
+        decision: str,
+        *,
+        retrieved: int = 0,
+        embedding: list | None = None,
+    ) -> Any:
+        filtered = [
+            parent for parent in parents
+            if not authorized_document_id_set or parent.document_id in authorized_document_id_set
+        ]
+        trace["postselection_parent_ids"] = [parent.id for parent in filtered]
+        rag_result = RerankedResult(
+            parent_chunks=filtered,
+            surviving_texts=[parent.text for parent in filtered],
+            decision=decision,
+            retrieval_count=retrieved,
+            evidence_count=len(filtered),
+            context_budget_chars=context_budget_chars,
+            structural_navigation_status=navigation.status.value if navigation else "not_applicable",
+            structural_reason_code=navigation.reason_code.value if navigation else "NOT_APPLICABLE",
+            coverage_mode="bounded_summary" if overview else None,
+            retrieval_trace=dict(trace),
+        )
         return PlannedRetrieval(
             plan=replace(plan, locator_plan=locator),
             transformed_query=transformed,
             query_embedding=embedding or [],
-            rag_result=RerankedResult(
-                parent_chunks=filtered,
-                surviving_texts=[parent.text for parent in filtered],
-                decision=decision,
-                retrieval_count=retrieved,
-                evidence_count=len(filtered),
-                context_budget_chars=context_budget_chars,
-                structural_navigation_status=navigation.status.value if navigation else "not_applicable",
-                structural_reason_code=navigation.reason_code.value if navigation else "NOT_APPLICABLE",
-                coverage_mode="bounded_summary" if plan.effective_intent in {
-                    QueryIntent.DOCUMENT_SUMMARY, QueryIntent.DOCUMENT_OUTLINE,
-                } else None,
-            ),
+            rag_result=rag_result,
             timings=QueryTimings(total_seconds=perf_counter() - started),
             locator_plan=locator,
             structural_navigation=navigation,
             answer_path="lean",
         )
 
-    if explicit_document and not document_ids:
+    if explicit_document and not authorized_document_ids:
         return result([], "lean_document_scope_unresolved")
+
+    inventory_owned_ids = _inventory_document_proof(
+        plan=plan,
+        authorized_document_ids=authorized_document_ids,
+        require_document=overview,
+        trace=trace,
+    )
+    if explicit_document and len(inventory_owned_ids) != 1:
+        return result([], "lean_document_ownership_unproven")
 
     if locator.mentions:
         await _status(status_callback, "navigating_structure")
@@ -110,18 +648,31 @@ async def plan_lean_retrieval(
         except Exception:
             return result([], "lean_locator_resolution_error")
         if navigation.status is StructuralNavigationStatus.SUFFICIENT:
-            return result(list(navigation.parent_chunks), "lean_structural_candidates",
-                          retrieved=len(navigation.parent_chunks))
+            structural_parents = list(navigation.parent_chunks)
+            trace["preselection_parent_ids"] = [parent.id for parent in structural_parents]
+            narrowed = _narrow_locator_by_ownership(
+                locator=locator,
+                parents=structural_parents,
+                plan=plan,
+                authorized_document_ids=authorized_document_ids,
+                trace=trace,
+            )
+            if narrowed is None:
+                return result([], "lean_locator_ownership_unproven", retrieved=len(structural_parents))
+            locator = narrowed
+            owned_parents = _locator_owned_parents(locator, structural_parents)
+            trace["owned_document_ids"] = sorted({parent.document_id for parent in owned_parents})
+            return result(owned_parents, "lean_structural_candidates", retrieved=len(structural_parents))
         if navigation.status not in {
             StructuralNavigationStatus.AMBIGUOUS, StructuralNavigationStatus.NOT_FOUND,
         }:
             return result([], f"lean_locator_{navigation.status.value}")
 
+    embedding_service = embedding_factory()
     await _status(status_callback, "embedding_query")
-    embedding = await embedding_factory().embed_query(transformed.canonical_query)
+    embedding = await embedding_service.embed_query(transformed.canonical_query)
     await _status(status_callback, "retrieving")
     if retrieve_fn is not retrieve_and_rerank:
-        # Internal test/service injection receives no legacy obligations.
         candidates = await retrieve_fn(
             query_text=transformed.canonical_query, query_embedding=embedding,
             organization_id=organization_id, bot_id=bot_id,
@@ -129,91 +680,225 @@ async def plan_lean_retrieval(
             lexical_query_text=transformed.lexical_query, evidence_query_text=plan.standalone_query,
             query_intent=None, comparison_terms=(), comparison_plan=None, evidence_slot_plan=None,
         )
-        parents = list(candidates.parent_chunks)
+        raw_parents = list(candidates.parent_chunks)
     else:
         try:
-            parents = await search_parent_chunks_hybrid(
+            raw_parents = await search_parent_chunks_hybrid(
                 query_embedding=embedding, query_text=transformed.lexical_query,
                 organization_id=organization_id, bot_id=bot_id,
                 top_k=max(1, retrieval_top_k), supabase=supabase,
             )
         except RuntimeError:
-            parents = await search_parent_chunks(
+            raw_parents = await search_parent_chunks(
                 query_embedding=embedding, organization_id=organization_id, bot_id=bot_id,
                 top_k=max(1, retrieval_top_k), supabase=supabase,
             )
-        if plan.effective_intent in {QueryIntent.DOCUMENT_SUMMARY, QueryIntent.DOCUMENT_OUTLINE}:
-            coverage = await fetch_document_overview_chunks(
-                organization_id=organization_id, bot_id=bot_id,
-                max_chunks=max(24, retrieval_top_k), supabase=supabase,
-            )
-            parents = list({parent.id: parent for parent in [*parents, *coverage]}.values())
-    retrieved = len(parents)
-    parents = [parent for parent in parents if not document_ids or parent.document_id in document_ids]
-    if not parents:
-        return result([], "lean_no_scoped_candidates", retrieved=retrieved, embedding=embedding)
+    retrieved = len(raw_parents)
+    trace["preselection_parent_ids"] = [parent.id for parent in raw_parents]
+    parents = [
+        parent for parent in raw_parents
+        if not authorized_document_id_set or parent.document_id in authorized_document_id_set
+    ]
 
     if locator.mentions:
-        # Hybrid fallback can disambiguate an anchor only by recovering one
-        # uniquely eligible active scope. A matching ordinal in arbitrary
-        # prose or an adjacent section never proves that boundary.
-        narrowed = []
-        for resolution in locator.resolutions:
-            matches = [anchor for anchor in resolution.candidates if any(
-                parent.document_id == anchor.document_id
-                and parent.ingestion_run_id == anchor.ingestion_run_id
-                and parent.id in {anchor.parent_id, *anchor.continuation_parent_ids}
-                for parent in parents
-            )]
-            if len(matches) != 1:
-                return result([], "lean_locator_ambiguous_after_hybrid", retrieved=retrieved, embedding=embedding)
-            anchor = matches[0]
-            scopes = tuple(scope for scope in resolution.candidate_scopes if scope.anchor.anchor_id == anchor.anchor_id)
-            narrowed.append(replace(resolution, status=LocatorResolutionStatus.RESOLVED,
-                                    selected=(anchor,), selected_scopes=scopes))
-        if len(narrowed) != len(locator.mentions):
-            return result([], "lean_locator_scope_unproven", retrieved=retrieved, embedding=embedding)
-        locator = locator.with_resolutions(narrowed)
+        narrowed = _narrow_locator_by_ownership(
+            locator=locator,
+            parents=parents,
+            plan=plan,
+            authorized_document_ids=authorized_document_ids,
+            trace=trace,
+        )
+        if narrowed is None:
+            return result([], "lean_locator_ownership_unproven", retrieved=retrieved, embedding=embedding)
+        locator = narrowed
         navigation = await navigation_fn(
             locator, organization_id=organization_id, bot_id=bot_id,
             context_budget_chars=context_budget_chars, supabase=supabase,
         )
         if navigation.status is not StructuralNavigationStatus.SUFFICIENT:
             return result([], "lean_locator_boundary_unproven", retrieved=retrieved, embedding=embedding)
-        return result(list(navigation.parent_chunks), "lean_hybrid_locator_recovery",
-                      retrieved=retrieved, embedding=embedding)
+        owned_parents = _locator_owned_parents(locator, list(navigation.parent_chunks))
+        trace["owned_document_ids"] = sorted({parent.document_id for parent in owned_parents})
+        return result(owned_parents, "lean_hybrid_locator_recovery", retrieved=retrieved, embedding=embedding)
+
+    owned_document_ids = set(inventory_owned_ids)
+    scoped_parents: list[RetrievedParentChunk] = []
+    for parent in parents:
+        decision = assess_evidence_ownership(
+            scope=_scope(plan),
+            document_id=parent.document_id,
+            document_name=parent.document_name,
+            text_surfaces=_parent_surfaces(parent),
+            query_text=plan.standalone_query,
+            resolved_document_ids=authorized_document_ids,
+        )
+        trace["candidate_decisions"].append(_candidate_trace(
+            stage="semantic_candidate_ownership",
+            candidate_id=parent.id,
+            document_id=parent.document_id,
+            decision=decision,
+        ))
+        if not decision.accepted:
+            continue
+        scoped_parents.append(parent)
+        if decision.document_owned:
+            owned_document_ids.add(parent.document_id)
+    parents = scoped_parents
+    trace["owned_document_ids"] = sorted(owned_document_ids)
+    if not parents:
+        return result(
+            [],
+            "lean_ownership_unproven" if ownership_required else "lean_no_scoped_candidates",
+            retrieved=retrieved,
+            embedding=embedding,
+        )
+
+    if overview:
+        if len(owned_document_ids) != 1:
+            return result([], "lean_document_ownership_unproven", retrieved=retrieved, embedding=embedding)
+        overview_limit = max(1, min(max(1, retrieval_top_k), max(1, rerank_top_k * 2)))
+        coverage_fetch_limit = min(
+            _MAX_OVERVIEW_CANDIDATES,
+            max(retrieval_top_k, overview_limit * 3),
+        )
+        target_document_id = next(iter(owned_document_ids))
+        try:
+            coverage = await fetch_document_overview_chunks(
+                organization_id=organization_id,
+                bot_id=bot_id,
+                max_chunks=coverage_fetch_limit,
+                document_ids=[target_document_id],
+                supabase=supabase,
+            )
+        except Exception as exc:
+            trace["overview_coverage_error"] = type(exc).__name__
+            coverage = []
+        retrieved += len(coverage)
+        coverage = [parent for parent in coverage if parent.document_id == target_document_id]
+        trace["overview_candidate_ids"] = [parent.id for parent in coverage]
+        parents = [
+            parent for parent in parents
+            if parent.document_id == target_document_id
+        ]
+        parents = _merge_parent_chunks(parents, coverage)
+        selected = _select_lean_overview_coverage(parents, limit=overview_limit)
+        if relevance_floor > 0:
+            if not selected:
+                return result([], "lean_relevance_score_missing", retrieved=retrieved, embedding=embedding)
+            await _status(status_callback, "reranking")
+            try:
+                rankings = await get_reranker_service().rerank(
+                    query=plan.standalone_query,
+                    passages=[parent.text for parent in selected],
+                    top_k=max(1, len(selected)),
+                    score_threshold=0.0,
+                )
+            except RuntimeError:
+                rankings = []
+            scores: dict[int, float] = {}
+            invalid_score = False
+            for ranking in rankings:
+                index = getattr(ranking, "original_index", None)
+                score = getattr(ranking, "score", None)
+                valid_score = (
+                    isinstance(score, (int, float))
+                    and not isinstance(score, bool)
+                    and math.isfinite(score)
+                    and 0 <= score <= 1
+                )
+                if not valid_score:
+                    invalid_score = True
+                if (
+                    isinstance(index, int)
+                    and not isinstance(index, bool)
+                    and 0 <= index < len(selected)
+                    and index not in scores
+                    and valid_score
+                ):
+                    scores[index] = float(score)
+            if invalid_score:
+                return result([], "lean_relevance_score_invalid", retrieved=retrieved, embedding=embedding)
+            if len(scores) != len(selected):
+                return result([], "lean_relevance_score_missing", retrieved=retrieved, embedding=embedding)
+            selected = [
+                replace(parent, reranker_score=scores[index])
+                for index, parent in enumerate(selected)
+            ]
+            if max(parent.reranker_score for parent in selected) < relevance_floor:
+                return result([], "lean_relevance_floor", retrieved=retrieved, embedding=embedding)
+        return result(selected, "lean_ranked_candidates", retrieved=retrieved, embedding=embedding)
+
+    parents, slot_observations = await _retrieve_missing_slots(
+        plan=plan,
+        parents=parents,
+        owned_document_ids=owned_document_ids,
+        organization_id=organization_id,
+        bot_id=bot_id,
+        supabase=supabase,
+        authorized_document_ids=authorized_document_ids,
+        trace=trace,
+    )
+    retrieved += slot_observations
 
     await _status(status_callback, "reranking")
+    required_slots = tuple(getattr(plan.evidence_slot_plan, "required_slots", ()))
+    global_rerank_limit = (
+        max(1, len(parents))
+        if required_slots
+        else max(1, rerank_top_k)
+    )
     try:
         rankings = await get_reranker_service().rerank(
-            query=plan.standalone_query, passages=[parent.text for parent in parents],
-            top_k=max(1, rerank_top_k), score_threshold=0.0,
+            query=plan.standalone_query,
+            passages=[parent.text for parent in parents],
+            top_k=global_rerank_limit,
+            score_threshold=0.0,
         )
     except RuntimeError:
         rankings = []
-    selected = []
-    seen = set()
+    ranked: list[RetrievedParentChunk] = []
+    seen: set[int] = set()
     invalid_score = False
     for ranking in rankings:
         index = getattr(ranking, "original_index", None)
         score = getattr(ranking, "score", None)
-        valid_score = (isinstance(score, (int, float)) and not isinstance(score, bool)
-                       and math.isfinite(score) and 0 <= score <= 1)
+        valid_score = (
+            isinstance(score, (int, float))
+            and not isinstance(score, bool)
+            and math.isfinite(score)
+            and 0 <= score <= 1
+        )
         if not valid_score:
             invalid_score = True
         if isinstance(index, int) and not isinstance(index, bool) and 0 <= index < len(parents) and index not in seen:
-            selected.append(replace(parents[index], reranker_score=score if valid_score else None))
+            ranked.append(replace(parents[index], reranker_score=score if valid_score else None))
             seen.add(index)
-    overview = plan.effective_intent in {QueryIntent.DOCUMENT_SUMMARY, QueryIntent.DOCUMENT_OUTLINE}
-    if relevance_floor > 0 and not overview:
+    selected = _select_with_required_slot_coverage(
+        parents=parents,
+        ranked=ranked,
+        required_slots=required_slots,
+        limit=max(1, rerank_top_k),
+    )
+    trace["per_slot_selected_parent_ids"] = {
+        slot.slot_id: [
+            parent.id for parent in selected
+            if slot.slot_id in _parent_slot_ids(parent)
+        ]
+        for slot in required_slots
+    }
+    trace["missing_required_slot_ids"] = [
+        slot.slot_id
+        for slot in required_slots
+        if not trace["per_slot_selected_parent_ids"][slot.slot_id]
+    ]
+    if relevance_floor > 0:
         if invalid_score:
             return result([], "lean_relevance_score_invalid", retrieved=retrieved, embedding=embedding)
-        if not selected:
+        if not selected or any(parent.reranker_score is None for parent in selected):
             return result([], "lean_relevance_score_missing", retrieved=retrieved, embedding=embedding)
-        if max(parent.reranker_score for parent in selected) < relevance_floor:
+        valid_scores = [parent.reranker_score for parent in selected]
+        if max(valid_scores) < relevance_floor:
             return result([], "lean_relevance_floor", retrieved=retrieved, embedding=embedding)
     if not selected:
         selected = parents[:max(1, rerank_top_k)]
-    if overview:
-        selected = _select_overview_coverage(parents, limit=max(1, rerank_top_k))
     return result(selected, "lean_ranked_candidates", retrieved=retrieved, embedding=embedding)
