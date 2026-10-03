@@ -136,3 +136,61 @@ reports were changed: matching corpus/page fingerprints are still absent.
 Validation: 81 offline evaluation/input-integrity/pipeline tests passed; the
 earlier 63-test evaluator-only run also passed. Existing API-key rotation edits
 were excluded from the evaluation commit and preserved in the working tree.
+
+## P5: final deterministic validation and evaluation handoff
+
+Final code candidate: `3fe4bfe`. Python 3.13.3, existing `venv-lock`, both lockfile
+hashes, installed versions, source hashes, settings and the remaining dirty patch
+are recorded privately in `scratch/rag-audit/master33-candidate-provenance.json`.
+The five unrelated dirty source/test files match their frozen pre-fix hashes.
+The benchmark runner retains its earlier API-key rotation changes; its committed
+version was independently loaded and passed all 81 evaluator/pipeline checks.
+
+Full command from `backend/`:
+
+```powershell
+$env:PYTHONDONTWRITEBYTECODE='1'
+$env:HF_HUB_OFFLINE='1'
+$env:TRANSFORMERS_OFFLINE='1'
+$env:HF_DATASETS_OFFLINE='1'
+$env:QUERY_TRANSFORM_MODE='rules'
+.\venv-lock\Scripts\python.exe -m pytest tests evaluation/test_benchmark_reliability.py evaluation/test_benchmark_input_integrity.py -q -p no:cacheprovider --basetemp=C:\Users\zypny\Desktop\Sundae\scratch\rag-audit\master33-final-temp-20261003-01 --junitxml=C:\Users\zypny\Desktop\Sundae\scratch\rag-audit\master33-final.xml
+```
+
+Use a fresh absolute basetemp on every rerun. The rules-only transformer prevents
+unmocked transformation calls; the original baseline did not explicitly set that
+environment override. Test runtimes are not a model latency comparison.
+
+Result: **2,389 passed, eight failed, 294.49 seconds**. All eight failure IDs are
+identical to the local baseline; there are no new failures. Existing failures are:
+
+- readiness model/schema lock check;
+- explicit LINE section follow-up navigation;
+- two migration manifest lineage/checksum checks;
+- production chat planned-record specification;
+- three scalar source qualification-preservation cases.
+
+The XML comparison contains 2,269 baseline cases and 2,397 final cases: 143
+added cases (including evaluator tests absent from the original `tests/` run),
+and 15 removed/renamed IDs. Seven unsafe lean fixture behaviors were replaced:
+implicit companion/prose counts, source-ID remapping, unlinked numeric/phrase
+attachment, skipped table cells and broad decorative-symbol stripping. They now
+have rejection or conservative normalization regressions. Eight retrieval IDs
+were renamed/replaced: authorization, three locator fallback variants, broad
+title matching, unspaced Thai matching, wrong-document handling and overview
+score bypass. General authorization, OCR and locator assertions remain covered;
+ownership requires full identity proof and enabled floors require valid scores.
+The exact ID accounting is in `scratch/rag-audit/master33-validation-comparison.json`.
+
+The standalone leakage scanner is clean (9 denylist, 24 explained allowlist,
+100 factual anchors). The property-alias map is unchanged from `428c7d2` and
+removed byline helpers have no callers. Five delivery channels passed their
+mocked validation/privacy checks. Production settings remain legacy, rollout
+0%, top-k 5, relevance floor 0, semantic review true and output budget 2,048.
+
+The reproducible paired legacy/dev/independent holdout procedure is in
+`backend/evaluation/README.md`. No live runs, model/corpus verification, label
+changes, holdout inspection, deployment, migration or ingestion occurred.
+The observed development outcome stays 19/33 with 14 failures; there is no
+projected repaired score. Runtime/corpus/schema fingerprints, source-label
+adjudication, actual token calibration and independent qualification are pending.
