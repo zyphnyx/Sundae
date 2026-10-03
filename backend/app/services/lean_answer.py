@@ -21,7 +21,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.core.config import get_settings
-from app.services.evidence_ownership import assess_evidence_ownership
+from app.services.evidence_ownership import OwnershipDecision, assess_evidence_ownership
 from app.services.lean_source_spans import catalog_source_spans, quote_owned_by_role
 from app.services.vector_search import RetrievedParentChunk
 from app.utils.text_normalization import extract_normalized_identifiers
@@ -244,11 +244,32 @@ def _user_payload(planned: Any, parents: list | tuple) -> str:
 
 def _parent_ownership(planned: Any, parent: RetrievedParentChunk):
     spec = planned.plan.answer_spec
+    scope = spec.scope if spec else {}
+    authorized = tuple(document.id for document in planned.plan.resolved_documents)
+    proofs = (planned.rag_result.retrieval_trace or {}).get("ownership_proofs_by_parent_id", {})
+    proof = proofs.get(parent.id, {})
+    if (
+        proof.get("accepted") is True
+        and proof.get("parent_id") == parent.id
+        and proof.get("document_id") == parent.document_id
+        and proof.get("ingestion_run_id") == parent.ingestion_run_id
+        and proof.get("scope") == dict(scope)
+        and (not authorized or parent.document_id in authorized)
+    ):
+        # A selected leaf inherits the server's verified section scope. Do not
+        # require the leaf to repeat a heading that proved its ownership.
+        return OwnershipDecision(
+            accepted=True,
+            document_owned=bool(proof.get("document_owned")),
+            subject_owned=bool(proof.get("subject_owned")),
+            reason=proof.get("reason", "inherited_scope_proven"),
+            matched_requirements=tuple(proof.get("matched_requirements", ())),
+        )
     return assess_evidence_ownership(
-        scope=spec.scope if spec else {}, document_id=parent.document_id,
+        scope=scope, document_id=parent.document_id,
         document_name=parent.document_name, text_surfaces=(parent.text,),
         query_text=planned.plan.standalone_query,
-        resolved_document_ids=tuple(document.id for document in planned.plan.resolved_documents),
+        resolved_document_ids=authorized,
     )
 
 

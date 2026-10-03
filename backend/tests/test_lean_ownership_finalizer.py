@@ -15,15 +15,39 @@ from tests.test_lean_answer import planned, draft, reviewer
     ("Cedar Harbor", "Maple Harbor", "Maple Harbor closes at 9."),
     ("Lumen Laboratory", "Lumenite Laboratory", "Lumenite Laboratory stores 7 samples."),
 ])
-async def test_wrong_subject_is_rejected_even_when_reviewer_accepts(requested, other, fact):
+async def test_wrong_explicit_entity_is_rejected_even_when_reviewer_accepts(requested, other, fact):
     p = planned(fact)
     p = replace(p, plan=replace(p.plan, answer_spec=AnswerSpecification(
-        AnswerShape.SCALAR, scope={"subject": requested},
+        AnswerShape.SCALAR, scope={"entity": requested},
     )))
     review = reviewer(True)
     result = await lean.finalize_lean_response(draft(fact, fact), p, review_fn=review)
     assert result.rejection_reason == "lean_quote_not_in_source"
     review.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entity,fact", [
+    ("North Warehouse", "Storage capacity is 17 crates."),
+    ("Central Laboratory", "Sample retention is 23 days."),
+])
+async def test_leaf_finalization_preserves_verified_section_ownership(entity, fact):
+    from app.services.lean_retrieval import _ownership_proofs_for_parents
+    p = planned(entity, fact)
+    parents = [replace(parent, document_id="d0", structural_scope_id="section-1")
+               for parent in p.rag_result.parent_chunks]
+    plan = replace(p.plan, answer_spec=AnswerSpecification(AnswerShape.SCALAR, scope={"entity": entity}))
+    proofs = _ownership_proofs_for_parents(parents=parents, plan=plan, authorized_document_ids=("d0",))
+    leaf = parents[1]
+    assert proofs[leaf.id]["accepted"] and proofs[leaf.id]["proof_kind"] == "hierarchical_inheritance"
+    p = replace(p, plan=plan, rag_result=replace(p.rag_result, parent_chunks=[leaf],
+        surviving_texts=[fact], retrieval_trace={"ownership_proofs_by_parent_id": proofs}))
+    assert (await lean.finalize_lean_response(draft(fact, fact), p, review_fn=reviewer(True))).answer
+    # Proofs may not cross a published ingestion run or a changed explicit entity.
+    stale = replace(p, rag_result=replace(p.rag_result, parent_chunks=[replace(leaf, ingestion_run_id="next-run")]))
+    assert (await lean.finalize_lean_response(draft(fact, fact), stale, review_fn=reviewer(True))).answer is None
+    changed = replace(p, plan=replace(plan, answer_spec=AnswerSpecification(AnswerShape.SCALAR, scope={"entity": entity + " Annex"})))
+    assert (await lean.finalize_lean_response(draft(fact, fact), changed, review_fn=reviewer(True))).answer is None
 
 
 @pytest.mark.asyncio

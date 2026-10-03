@@ -27,11 +27,11 @@ from app.services.vector_search import (
     search_parent_chunks_hybrid,
 )
 from app.utils.document_structure import LocatorResolutionStatus
-from app.utils.query_intent import QueryIntent
+from app.utils.query_intent import QueryIntent, is_full_document_summary
 
 
 _DOCUMENT_SCOPE_KEYS = frozenset({"document", "document_name", "file", "file_name"})
-_OWNERSHIP_SCOPE_KEYS = _DOCUMENT_SCOPE_KEYS | frozenset({"entity", "subject", "organization"})
+_OWNERSHIP_SCOPE_KEYS = _DOCUMENT_SCOPE_KEYS | frozenset({"entity", "organization"})
 _MAX_SLOT_RETRIEVALS = 8
 _MAX_SLOT_CANDIDATES = 3
 _MAX_OWNED_DOCUMENT_POOL = 48
@@ -97,6 +97,94 @@ def _candidate_trace(
     }
 
 
+def _structural_ownership_related(left: Any, right: Any) -> bool:
+    """Return whether two parents share one verified structural boundary."""
+
+    left_run = str(getattr(left, "ingestion_run_id", "") or "")
+    right_run = str(getattr(right, "ingestion_run_id", "") or "")
+    if (
+        not left_run
+        or left_run != right_run
+        or str(getattr(left, "document_id", "")) != str(getattr(right, "document_id", ""))
+    ):
+        return False
+    left_scope = str(getattr(left, "structural_scope_id", "") or "")
+    right_scope = str(getattr(right, "structural_scope_id", "") or "")
+    if left_scope and right_scope:
+        return left_scope == right_scope
+    left_groups = {str(value) for value in getattr(left, "structural_group_ids", ()) if value}
+    right_groups = {str(value) for value in getattr(right, "structural_group_ids", ()) if value}
+    return bool(
+        left_groups & right_groups
+        and getattr(left, "structurally_required", False)
+        and getattr(right, "structurally_required", False)
+    )
+
+
+def _ownership_proofs_for_parents(
+    *,
+    parents: Sequence[RetrievedParentChunk],
+    plan: Any,
+    authorized_document_ids: Sequence[str],
+) -> dict[str, dict[str, Any]]:
+    """Build direct or structurally inherited server ownership proofs.
+
+    Inheritance is limited to the same document, active ingestion run and
+    verified structural scope/group. It never follows same-document adjacency.
+    """
+
+    scope = _scope(plan)
+    direct: dict[str, Any] = {
+        parent.id: assess_evidence_ownership(
+            scope=scope,
+            document_id=parent.document_id,
+            document_name=parent.document_name,
+            text_surfaces=_parent_surfaces(parent),
+            query_text=plan.standalone_query,
+            resolved_document_ids=authorized_document_ids,
+        )
+        for parent in parents
+    }
+    proofs: dict[str, dict[str, Any]] = {}
+    for parent in parents:
+        decision = direct[parent.id]
+        proof_kind = "direct"
+        inherited_from_parent_id: str | None = None
+        if not decision.accepted:
+            for owner in parents:
+                owner_decision = direct[owner.id]
+                if (
+                    owner.id == parent.id
+                    or not owner_decision.accepted
+                    or not owner_decision.subject_owned
+                    or not _structural_ownership_related(owner, parent)
+                ):
+                    continue
+                inherited = assess_evidence_ownership(
+                    scope=scope,
+                    document_id=parent.document_id,
+                    document_name=parent.document_name,
+                    text_surfaces=(*_parent_surfaces(parent), *_parent_surfaces(owner)),
+                    query_text=plan.standalone_query,
+                    resolved_document_ids=authorized_document_ids,
+                )
+                if inherited.accepted:
+                    decision = inherited
+                    proof_kind = "hierarchical_inheritance"
+                    inherited_from_parent_id = owner.id
+                    break
+        proofs[parent.id] = {
+            "parent_id": parent.id,
+            "document_id": parent.document_id,
+            "ingestion_run_id": parent.ingestion_run_id,
+            "scope": dict(scope),
+            "proof_kind": proof_kind,
+            "inherited_from_parent_id": inherited_from_parent_id,
+            **decision.to_dict(),
+        }
+    return proofs
+
+
 def _merge_children(*groups: Sequence[Any]) -> list[Any]:
     merged: list[Any] = []
     seen: set[str] = set()
@@ -145,13 +233,16 @@ def _narrow_locator_by_ownership(
     plan: Any,
     authorized_document_ids: Sequence[str],
     trace: dict[str, Any],
+    proof_context: dict[str, dict[str, Any]],
 ) -> Any | None:
     narrowed = []
+    pending_proofs: dict[str, dict[str, Any]] = {}
     scope = _scope(plan)
     for resolution in locator.resolutions:
         all_candidates = tuple(resolution.candidates or resolution.selected)
         require_document = len({anchor.document_id for anchor in all_candidates}) > 1
         eligible: list[Any] = []
+        eligible_proofs: dict[str, dict[str, dict[str, Any]]] = {}
         for anchor in all_candidates:
             matching_parents = [
                 parent for parent in parents
@@ -194,9 +285,25 @@ def _narrow_locator_by_ownership(
             ))
             if decision.accepted:
                 eligible.append(anchor)
+                eligible_proofs[anchor.anchor_id] = {
+                    parent.id: {
+                        "parent_id": parent.id,
+                        "document_id": parent.document_id,
+                        "ingestion_run_id": parent.ingestion_run_id,
+                        "scope": dict(scope),
+                        "proof_kind": "locator_boundary",
+                        "inherited_from_parent_id": (
+                            anchor.parent_id if parent.id != anchor.parent_id else None
+                        ),
+                        "locator_anchor_id": anchor.anchor_id,
+                        **decision.to_dict(),
+                    }
+                    for parent in matching_parents
+                }
         if len(eligible) != 1:
             return None
         anchor = eligible[0]
+        pending_proofs.update(eligible_proofs[anchor.anchor_id])
         scopes = tuple(
             scope_item
             for scope_item in resolution.candidate_scopes
@@ -210,6 +317,7 @@ def _narrow_locator_by_ownership(
         ))
     if len(narrowed) != len(locator.mentions):
         return None
+    proof_context.update(pending_proofs)
     return locator.with_resolutions(narrowed)
 
 
@@ -389,6 +497,7 @@ async def _retrieve_missing_slots(
     supabase: Any,
     authorized_document_ids: Sequence[str],
     trace: dict[str, Any],
+    proof_context: dict[str, dict[str, Any]],
 ) -> tuple[list[RetrievedParentChunk], int]:
     if len(owned_document_ids) != 1:
         return list(parents), 0
@@ -412,7 +521,6 @@ async def _retrieve_missing_slots(
 
     merged = list(parents)
     target_document_id = next(iter(owned_document_ids))
-    scope = _scope(plan)
     per_slot_candidates: dict[str, list[str]] = {}
     try:
         owned_pool = await fetch_document_overview_chunks(
@@ -427,6 +535,11 @@ async def _retrieve_missing_slots(
         owned_pool = []
     owned_pool = [parent for parent in owned_pool if parent.document_id == target_document_id]
     pool = _merge_parent_chunks(parents, owned_pool)
+    pool_proofs = _ownership_proofs_for_parents(
+        parents=pool,
+        plan=plan,
+        authorized_document_ids=authorized_document_ids,
+    )
     trace["owned_document_pool_ids"] = [parent.id for parent in pool]
     for slot in missing:
         query = " ".join(str(slot.retrieval_query or slot.request_text or "").split())
@@ -456,27 +569,18 @@ async def _retrieve_missing_slots(
                 candidates.append(pool[index])
         accepted: list[RetrievedParentChunk] = []
         for parent in candidates:
-            decision = assess_evidence_ownership(
-                scope=scope,
-                document_id=parent.document_id,
-                document_name=parent.document_name,
-                text_surfaces=_parent_surfaces(parent),
-                query_text=plan.standalone_query,
-                resolved_document_ids=authorized_document_ids,
-            )
+            proof = pool_proofs[parent.id]
             in_owned_document = parent.document_id == target_document_id
             trace["candidate_decisions"].append({
-                **_candidate_trace(
-                    stage=f"slot_ownership:{slot.slot_id}",
-                    candidate_id=parent.id,
-                    document_id=parent.document_id,
-                    decision=decision,
-                ),
-                "accepted": decision.accepted and in_owned_document,
-                "reason": decision.reason if in_owned_document else "outside_owned_document",
+                "stage": f"slot_ownership:{slot.slot_id}",
+                "candidate_id": parent.id,
+                **proof,
+                "accepted": bool(proof["accepted"]) and in_owned_document,
+                "reason": proof["reason"] if in_owned_document else "outside_owned_document",
             })
-            if not decision.accepted or not in_owned_document:
+            if not proof["accepted"] or not in_owned_document:
                 continue
+            proof_context[parent.id] = proof
             accepted.append(replace(
                 parent,
                 evidence_slot_ids=tuple(dict.fromkeys((*parent.evidence_slot_ids, slot.slot_id))),
@@ -586,7 +690,9 @@ async def plan_lean_retrieval(
         "per_slot_selected_parent_ids": {},
         "missing_required_slot_ids": [],
         "property_relation_assessed": False,
+        "ownership_proofs_by_parent_id": {},
     }
+    proof_context: dict[str, dict[str, Any]] = {}
 
     def result(
         parents: list[RetrievedParentChunk],
@@ -599,6 +705,25 @@ async def plan_lean_retrieval(
             parent for parent in parents
             if not authorized_document_id_set or parent.document_id in authorized_document_id_set
         ]
+        generated_proofs = _ownership_proofs_for_parents(
+            parents=filtered,
+            plan=plan,
+            authorized_document_ids=authorized_document_ids,
+        )
+        selected_proofs: dict[str, dict[str, Any]] = {}
+        requested_scope = _scope(plan)
+        for parent in filtered:
+            stored = proof_context.get(parent.id)
+            if not (
+                stored
+                and stored.get("parent_id") == parent.id
+                and stored.get("document_id") == parent.document_id
+                and stored.get("ingestion_run_id") == parent.ingestion_run_id
+                and stored.get("scope") == requested_scope
+            ):
+                stored = generated_proofs[parent.id]
+            selected_proofs[parent.id] = stored
+        trace["ownership_proofs_by_parent_id"] = selected_proofs
         trace["postselection_parent_ids"] = [parent.id for parent in filtered]
         rag_result = RerankedResult(
             parent_chunks=filtered,
@@ -656,6 +781,7 @@ async def plan_lean_retrieval(
                 plan=plan,
                 authorized_document_ids=authorized_document_ids,
                 trace=trace,
+                proof_context=proof_context,
             )
             if narrowed is None:
                 return result([], "lean_locator_ownership_unproven", retrieved=len(structural_parents))
@@ -707,6 +833,7 @@ async def plan_lean_retrieval(
             plan=plan,
             authorized_document_ids=authorized_document_ids,
             trace=trace,
+            proof_context=proof_context,
         )
         if narrowed is None:
             return result([], "lean_locator_ownership_unproven", retrieved=retrieved, embedding=embedding)
@@ -722,26 +849,24 @@ async def plan_lean_retrieval(
         return result(owned_parents, "lean_hybrid_locator_recovery", retrieved=retrieved, embedding=embedding)
 
     owned_document_ids = set(inventory_owned_ids)
+    semantic_proofs = _ownership_proofs_for_parents(
+        parents=parents,
+        plan=plan,
+        authorized_document_ids=authorized_document_ids,
+    )
     scoped_parents: list[RetrievedParentChunk] = []
     for parent in parents:
-        decision = assess_evidence_ownership(
-            scope=_scope(plan),
-            document_id=parent.document_id,
-            document_name=parent.document_name,
-            text_surfaces=_parent_surfaces(parent),
-            query_text=plan.standalone_query,
-            resolved_document_ids=authorized_document_ids,
-        )
-        trace["candidate_decisions"].append(_candidate_trace(
-            stage="semantic_candidate_ownership",
-            candidate_id=parent.id,
-            document_id=parent.document_id,
-            decision=decision,
-        ))
-        if not decision.accepted:
+        proof = semantic_proofs[parent.id]
+        trace["candidate_decisions"].append({
+            "stage": "semantic_candidate_ownership",
+            "candidate_id": parent.id,
+            **proof,
+        })
+        if not proof["accepted"]:
             continue
+        proof_context[parent.id] = proof
         scoped_parents.append(parent)
-        if decision.document_owned:
+        if proof["document_owned"]:
             owned_document_ids.add(parent.document_id)
     parents = scoped_parents
     trace["owned_document_ids"] = sorted(owned_document_ids)
@@ -753,9 +878,18 @@ async def plan_lean_retrieval(
             embedding=embedding,
         )
 
-    if overview:
-        if len(owned_document_ids) != 1:
+    if overview and len(owned_document_ids) != 1:
+        bounded_summary_fallback = (
+            plan.effective_intent is QueryIntent.DOCUMENT_SUMMARY
+            and not is_full_document_summary(plan.standalone_query)
+            and not is_full_document_summary(plan.original_query)
+            and not explicit_document
+        )
+        if not bounded_summary_fallback:
             return result([], "lean_document_ownership_unproven", retrieved=retrieved, embedding=embedding)
+        trace["overview_coverage_fallback"] = "authorized_ranked_context"
+
+    if overview and len(owned_document_ids) == 1:
         overview_limit = max(1, min(max(1, retrieval_top_k), max(1, rerank_top_k * 2)))
         coverage_fetch_limit = min(
             _MAX_OVERVIEW_CANDIDATES,
@@ -837,6 +971,7 @@ async def plan_lean_retrieval(
         supabase=supabase,
         authorized_document_ids=authorized_document_ids,
         trace=trace,
+        proof_context=proof_context,
     )
     retrieved += slot_observations
 

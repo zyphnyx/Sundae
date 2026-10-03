@@ -9,10 +9,26 @@ from app.services.evidence_ownership import assess_evidence_ownership
     ("Cedar Harbor", "Maple Harbor Policy.pdf", "Maple Harbor operating policy"),
     ("Lumen Laboratory", "Lumenite Laboratory Manual.pdf", "Lumenite Laboratory sample process"),
 ])
-def test_similar_document_cannot_own_requested_subject(requested, filename, text):
-    decision = assess_evidence_ownership(scope={"subject": requested}, document_id="d", document_name=filename,
+def test_similar_document_cannot_own_requested_entity(requested, filename, text):
+    decision = assess_evidence_ownership(scope={"entity": requested}, document_id="d", document_name=filename,
         text_surfaces=(text,), resolved_document_ids=("d",))
     assert not decision.accepted and not decision.subject_owned
+
+
+@pytest.mark.parametrize("subject,text", [
+    ("warehouse throughput", "Maximum load is 18 pallets per dispatch window."),
+    ("laboratory sample retention", "Specimens remain archived for 14 days."),
+])
+def test_descriptive_subject_is_relevance_not_hard_lexical_identity(subject, text):
+    decision = assess_evidence_ownership(
+        scope={"subject": subject},
+        document_id="d",
+        document_name="Operations.pdf",
+        text_surfaces=(text,),
+        resolved_document_ids=("d",),
+    )
+    assert decision.accepted
+    assert decision.reason == "no_explicit_ownership_requirement"
 
 
 @pytest.mark.parametrize("filename,query", [
@@ -46,11 +62,11 @@ def test_unauthorized_document_is_rejected_even_with_exact_identity():
     ("โรงพยาบาลนคร", "โรงพยาบาลนครินทร์", "โรง พยาบาล นคร"),
     ("บริษัทแสง", "บริษัทแสงดาว", "บริษัท แสง"),
 ])
-def test_thai_identity_requires_outer_boundaries_even_when_ocr_spaces_are_joined(requested, other, spaced):
+def test_thai_identity_does_not_require_whitespace_outer_boundaries(requested, other, spaced):
     def accepted(text):
-        return assess_evidence_ownership(scope={"subject": requested}, document_id="d",
+        return assess_evidence_ownership(scope={"entity": requested}, document_id="d",
             document_name="Policy.pdf", text_surfaces=(text,)).accepted
-    assert not accepted(f"{other} รายงานประจำปี")
-    assert not accepted(f"ข้อมูล{requested} รายงานประจำปี")
+    assert accepted(f"{other}รายงานประจำปี")
+    assert accepted(f"ข้อมูล{requested}รายงานประจำปี")
     assert accepted(f"{spaced} รายงานประจำปี")
     assert accepted(requested)

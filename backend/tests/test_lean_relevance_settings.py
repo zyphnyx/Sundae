@@ -187,8 +187,62 @@ async def test_overview_coverage_obeys_enabled_relevance_floor(
 
 
 @pytest.mark.asyncio
-async def test_deictic_overview_without_document_identity_refuses_coverage(monkeypatch):
-    query = "Summarize this document."
+@pytest.mark.parametrize(("subject", "text"), [
+    ("warehouse handling", "Receiving checks cover seals, labels, and pallet counts."),
+    ("laboratory operations", "Sample retention and calibration checks are reviewed weekly."),
+])
+async def test_descriptive_overview_without_document_identity_keeps_ranked_context(
+    monkeypatch,
+    subject,
+    text,
+):
+    query = f"Summarize the {subject} guidance."
+    plan = build_query_plan(query)
+    plan = replace(
+        plan,
+        effective_classification=replace(
+            plan.effective_classification,
+            intent=QueryIntent.DOCUMENT_SUMMARY,
+        ),
+        answer_spec=AnswerSpecification(
+            AnswerShape.SUMMARY,
+            operation="summarize",
+            scope={"subject": subject},
+        ),
+    )
+    parents = [RetrievedParentChunk(id="p", document_id="d", text=text)]
+    fetch = AsyncMock(return_value=[])
+    monkeypatch.setattr(lean, "get_settings", lambda: SimpleNamespace(
+        rag_lean_top_k=5,
+        rag_lean_min_rerank_score=0,
+    ))
+    monkeypatch.setattr(
+        lean,
+        "get_reranker_service",
+        lambda: SimpleNamespace(rerank=AsyncMock(return_value=[])),
+    )
+    monkeypatch.setattr(lean, "search_parent_chunks_hybrid", AsyncMock(return_value=parents))
+    monkeypatch.setattr(lean, "fetch_document_overview_chunks", fetch)
+    result = await plan_and_retrieve(
+        user_query=query,
+        query_plan=plan,
+        organization_id="org",
+        bot_id="bot",
+        answer_path="lean",
+        embedding_service_factory=lambda: SimpleNamespace(
+            embed_query=AsyncMock(return_value=[0.1]),
+        ),
+    )
+    assert result.rag_result.decision == "lean_ranked_candidates"
+    assert result.rag_result.parent_chunks == parents
+    assert result.rag_result.coverage_mode == "bounded_summary"
+    assert result.rag_result.retrieval_trace["overview_coverage_fallback"] == "authorized_ranked_context"
+    fetch.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_full_overview_without_document_identity_still_refuses_coverage(monkeypatch):
+    query = "Summarize the entire document in full."
     plan = build_query_plan(query)
     parents = [RetrievedParentChunk(id="p", document_id="d", text="One isolated excerpt.")]
     monkeypatch.setattr(lean, "get_settings", lambda: SimpleNamespace(

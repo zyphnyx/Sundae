@@ -7,6 +7,7 @@ import pytest
 from app.services.answer_spec import AnswerShape, AnswerSpecification, RequestedField
 from app.services.evidence_ownership import assess_evidence_ownership
 from app.services.evidence_slots import EvidenceSlot, EvidenceSlotPlan, SlotRequirement
+from app.services.lean_retrieval import _ownership_proofs_for_parents
 from app.services.query_orchestrator import build_query_plan, plan_and_retrieve
 from app.services.query_transformer import TransformedQuery
 from app.services.rag_pipeline import RerankedResult, retrieve_and_rerank
@@ -56,6 +57,106 @@ async def test_lean_retrieval_keeps_authorized_candidates_without_slot_bindings(
     assert not parent.slot_evidence_bindings
     assert search.await_args.kwargs["organization_id"] == "org"
     assert search.await_args.kwargs["bot_id"] == "bot"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("subject", "text"), [
+    ("warehouse throughput", "Maximum load is 18 pallets per dispatch window."),
+    ("laboratory sample retention", "Specimens remain archived for 14 days."),
+])
+async def test_descriptive_subject_keeps_authorized_ranked_candidate(monkeypatch, subject, text):
+    parent = RetrievedParentChunk(
+        id="p",
+        document_id="authorized",
+        document_name="Operations.pdf",
+        ingestion_run_id="active",
+        text=text,
+    )
+    monkeypatch.setattr(
+        "app.services.lean_retrieval.search_parent_chunks_hybrid",
+        AsyncMock(return_value=[parent]),
+    )
+    _empty_reranker(monkeypatch)
+    query = f"What does the {subject} guidance require?"
+    plan = replace(
+        build_query_plan(query),
+        answer_spec=AnswerSpecification(AnswerShape.SCALAR, scope={"subject": subject}),
+        resolved_documents=(_ready_document("authorized", "Operations.pdf"),),
+    )
+    result = await plan_and_retrieve(
+        user_query=query,
+        query_plan=plan,
+        organization_id="org",
+        bot_id="bot",
+        answer_path="lean",
+        embedding_service_factory=_embedding,
+    )
+    assert result.rag_result.parent_chunks == [parent]
+    proof = result.rag_result.retrieval_trace["ownership_proofs_by_parent_id"]["p"]
+    assert proof["accepted"] is True
+    assert proof["scope"] == {"subject": subject}
+
+
+def test_structural_heading_ownership_inherits_to_leaf_but_not_unrelated_header():
+    plan = replace(
+        build_query_plan("What is the Cedar Warehouse capacity?"),
+        answer_spec=AnswerSpecification(
+            AnswerShape.SCALAR,
+            scope={"entity": "Cedar Warehouse"},
+        ),
+    )
+    anchor = RetrievedParentChunk(
+        id="warehouse-heading",
+        document_id="operations",
+        document_name="Operations.pdf",
+        ingestion_run_id="active",
+        chunk_index=10,
+        text="# Cedar Warehouse",
+        structurally_required=True,
+        structural_group_ids=("warehouse-group",),
+        structural_scope_id="warehouse-scope",
+        evidence_provenance=("structural_anchor",),
+    )
+    leaf = RetrievedParentChunk(
+        id="warehouse-capacity",
+        document_id="operations",
+        document_name="Operations.pdf",
+        ingestion_run_id="active",
+        chunk_index=11,
+        text="Maximum load is 18 pallets.",
+        structurally_required=True,
+        structural_group_ids=("warehouse-group",),
+        structural_scope_id="warehouse-scope",
+        evidence_provenance=("structural_expansion",),
+    )
+    collision = RetrievedParentChunk(
+        id="laboratory-heading",
+        document_id="operations",
+        document_name="Operations.pdf",
+        ingestion_run_id="active",
+        chunk_index=12,
+        text="# Lumenite Laboratory",
+        structurally_required=True,
+        structural_group_ids=("warehouse-group",),
+        structural_scope_id="laboratory-scope",
+        evidence_provenance=("structural_anchor",),
+    )
+    stale_leaf = replace(
+        leaf,
+        id="warehouse-capacity-stale",
+        ingestion_run_id="stale",
+    )
+    proofs = _ownership_proofs_for_parents(
+        parents=(anchor, leaf, collision, stale_leaf),
+        plan=plan,
+        authorized_document_ids=("operations",),
+    )
+    assert proofs["warehouse-heading"]["accepted"] is True
+    assert proofs["warehouse-capacity"]["accepted"] is True
+    assert proofs["warehouse-capacity"]["proof_kind"] == "hierarchical_inheritance"
+    assert proofs["warehouse-capacity"]["inherited_from_parent_id"] == "warehouse-heading"
+    assert proofs["laboratory-heading"]["accepted"] is False
+    assert proofs["warehouse-capacity-stale"]["accepted"] is False
 
 
 @pytest.mark.asyncio
@@ -227,6 +328,104 @@ async def test_locator_fallback_requires_one_owned_active_boundary(monkeypatch, 
         assert result.rag_result.decision == "lean_locator_ownership_unproven"
         assert result.rag_result.parent_chunks == []
         assert navigation.await_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["direct", "hybrid"])
+@pytest.mark.parametrize(("entity", "fact"), [
+    ("Cedar Warehouse", "Maximum load is 18 pallets."),
+    ("Lumen Laboratory", "Samples remain archived for 14 days."),
+])
+async def test_locator_anchor_entity_proof_survives_on_continuation_leaf(
+    monkeypatch,
+    route,
+    entity,
+    fact,
+):
+    from app.services.locator_navigation import StructuralNavigationResult, StructuralNavigationStatus
+    from app.utils.document_structure import LocatorResolution, LocatorResolutionStatus, StructuralAnchor
+
+    query = "What does section 5 require?"
+    plan = replace(
+        build_query_plan(query),
+        answer_spec=AnswerSpecification(AnswerShape.SCALAR, scope={"entity": entity}),
+    )
+    mention = plan.locator_plan.mentions[0]
+    anchor = StructuralAnchor(
+        document_id="operations",
+        document_name="Operations.pdf",
+        ingestion_run_id="active",
+        parent_id="heading",
+        chunk_index=5,
+        raw_heading=f"Section 5 — {entity}",
+        title=entity,
+        kind="section",
+        ordinal="5",
+        anchor_id="section-5",
+        continuation_parent_ids=("leaf",),
+    )
+    locator = plan.locator_plan.with_resolutions((LocatorResolution(
+        mention,
+        LocatorResolutionStatus.AMBIGUOUS,
+        candidates=(anchor,),
+    ),))
+    leaf = RetrievedParentChunk(
+        id="leaf",
+        document_id="operations",
+        document_name="Operations.pdf",
+        ingestion_run_id="active",
+        chunk_index=6,
+        text=fact,
+    )
+    unselected = RetrievedParentChunk(
+        id="other-boundary",
+        document_id="operations",
+        document_name="Operations.pdf",
+        ingestion_run_id="active",
+        chunk_index=7,
+        text=f"Unselected material mentioning {entity}.",
+    )
+    sufficient = StructuralNavigationResult(
+        StructuralNavigationStatus.SUFFICIENT,
+        parent_chunks=(leaf, unselected),
+    )
+    if route == "direct":
+        navigation = AsyncMock(return_value=sufficient)
+        search = AsyncMock(side_effect=AssertionError("direct navigation must not search"))
+    else:
+        navigation = AsyncMock(side_effect=[
+            StructuralNavigationResult(StructuralNavigationStatus.AMBIGUOUS),
+            sufficient,
+        ])
+        search = AsyncMock(return_value=[leaf, unselected])
+    monkeypatch.setattr("app.services.lean_retrieval.search_parent_chunks_hybrid", search)
+    result = await plan_and_retrieve(
+        user_query=query,
+        query_plan=plan,
+        organization_id="org",
+        bot_id="bot",
+        answer_path="lean",
+        locator_resolver_fn=AsyncMock(return_value=locator),
+        locator_navigation_fn=navigation,
+        embedding_service_factory=_embedding,
+    )
+    assert result.rag_result.parent_chunks == [leaf]
+    assert result.rag_result.decision == (
+        "lean_structural_candidates" if route == "direct" else "lean_hybrid_locator_recovery"
+    )
+    proof = result.rag_result.retrieval_trace["ownership_proofs_by_parent_id"]["leaf"]
+    assert proof["accepted"] is True
+    assert proof["proof_kind"] == "locator_boundary"
+    assert proof["inherited_from_parent_id"] == "heading"
+    assert proof["document_id"] == leaf.document_id
+    assert proof["ingestion_run_id"] == leaf.ingestion_run_id
+    assert proof["scope"] == {"entity": entity}
+    assert "other-boundary" not in result.rag_result.retrieval_trace["ownership_proofs_by_parent_id"]
+    from app.services.lean_answer import finalize_lean_response
+    from tests.test_lean_answer import draft, reviewer
+
+    answer = await finalize_lean_response(draft(fact, fact), result, review_fn=reviewer(True))
+    assert answer.answer == f"- {fact} [1]"
 
 
 @pytest.mark.asyncio
@@ -600,6 +799,11 @@ async def test_owned_document_retrieves_each_missing_slot_at_beginning_and_end(
     assert trace["missing_required_slot_ids"] == []
     assert set(trace["per_slot_selected_parent_ids"]) == {row[0] for row in slot_rows}
     assert all(trace["per_slot_selected_parent_ids"][row[0]] for row in slot_rows)
+    assert set(trace["ownership_proofs_by_parent_id"]) == selected_ids
+    assert all(
+        proof["accepted"]
+        for proof in trace["ownership_proofs_by_parent_id"].values()
+    )
     assert fetch.await_args.kwargs["document_ids"] == [document_id]
     assert fetch.await_args.kwargs["max_chunks"] == 48
     assert all(call.kwargs["top_k"] <= 3 for call in rerank.await_args_list[:-1])
@@ -853,6 +1057,13 @@ async def test_overview_fetches_bounded_section_and_page_coverage_after_document
     trace = result.rag_result.retrieval_trace
     assert trace["preselection_parent_ids"] == [coverage[2].id, unrelated.id]
     assert trace["postselection_parent_ids"] == [parent.id for parent in coverage]
+    assert set(trace["ownership_proofs_by_parent_id"]) == {
+        parent.id for parent in result.rag_result.parent_chunks
+    }
+    assert all(
+        proof["accepted"]
+        for proof in trace["ownership_proofs_by_parent_id"].values()
+    )
     assert replace(result.rag_result).retrieval_trace == trace
 
 

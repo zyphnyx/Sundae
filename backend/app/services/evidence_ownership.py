@@ -1,8 +1,9 @@
 """Generic document and subject ownership checks for retrieved evidence.
 
 Ownership is stricter than relevance.  A candidate can discuss the requested
-topic without belonging to the requested document or subject, so callers must
-prove explicit scope with full phrases before accepting the candidate.
+topic without belonging to an explicitly requested document or entity, so
+callers must prove those constraints with full phrases before accepting it.
+Descriptive ``subject`` scope is a retrieval relevance hint, not an identity.
 
 This module deliberately does not prove properties, roles, or relations.  Those
 claims need source-unit validation after retrieval.
@@ -20,7 +21,7 @@ from app.utils.text_normalization import normalize_known_ocr_artifacts
 
 
 _DOCUMENT_SCOPE_KEYS = frozenset({"document", "document_name", "file", "file_name"})
-_SUBJECT_SCOPE_KEYS = frozenset({"entity", "subject", "organization"})
+_SUBJECT_SCOPE_KEYS = frozenset({"entity", "organization"})
 _THAI_SPACE_RE = re.compile(r"(?<=[\u0e00-\u0e7f])\s+(?=[\u0e00-\u0e7f])")
 _LATIN_OR_DIGIT_RE = re.compile(r"[a-z0-9]")
 
@@ -63,14 +64,6 @@ def _normalized_phrase(value: str) -> str:
     return _THAI_SPACE_RE.sub("", _unjoined_phrase(value))
 
 
-def _joined_with_offsets(value: str) -> tuple[str, list[int]]:
-    """Join OCR gaps while retaining the original outer identity boundaries."""
-    removed = {index for match in _THAI_SPACE_RE.finditer(value)
-               for index in range(match.start(), match.end())}
-    offsets = [index for index in range(len(value)) if index not in removed]
-    return "".join(value[index] for index in offsets), offsets
-
-
 def _document_stem(value: str) -> str:
     name = PurePath(str(value or "").replace("\\", "/")).name
     return re.sub(r"\.[a-z0-9]{1,12}$", "", name, flags=re.IGNORECASE).strip()
@@ -78,24 +71,13 @@ def _document_stem(value: str) -> str:
 
 def _full_phrase_in(needle: str, haystack: str) -> bool:
     wanted = _normalized_phrase(needle)
-    unjoined = _unjoined_phrase(haystack)
-    available, offsets = _joined_with_offsets(unjoined)
+    available = _normalized_phrase(haystack)
     if not wanted or not available:
         return False
     escaped = re.escape(wanted).replace(r"\ ", r"\s+")
     left = r"(?<![a-z0-9])" if _LATIN_OR_DIGIT_RE.search(wanted[:1]) else ""
     right = r"(?![a-z0-9])" if _LATIN_OR_DIGIT_RE.search(wanted[-1:]) else ""
-    for match in re.finditer(f"{left}{escaped}{right}", available):
-        start, end = offsets[match.start()], offsets[match.end() - 1] + 1
-        # Thai prose has no reliable lexical boundary without segmentation.
-        # Require visible separation at the identity's outer edges; joining
-        # internal OCR gaps must never turn a longer name into the requested one.
-        if "\u0e00" <= wanted[0] <= "\u0e7f" and start and not unjoined[start - 1].isspace():
-            continue
-        if "\u0e00" <= wanted[-1] <= "\u0e7f" and end < len(unjoined) and not unjoined[end].isspace():
-            continue
-        return True
-    return False
+    return re.search(f"{left}{escaped}{right}", available) is not None
 
 
 def _distinctive_document_phrase(value: str) -> bool:
@@ -127,7 +109,7 @@ def assess_evidence_ownership(
     resolved_document_ids: Sequence[str] = (),
     require_document: bool = False,
 ) -> OwnershipDecision:
-    """Prove explicit document/subject scope for one evidence candidate.
+    """Prove explicit document/entity scope for one evidence candidate.
 
     ``resolved_document_ids`` is an authorization boundary only.  Even one
     authorized document does not prove that it is the user's intended target.
