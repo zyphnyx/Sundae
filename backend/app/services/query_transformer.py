@@ -146,10 +146,19 @@ _NOISY_PREFIXES = (
 )
 
 _DETERMINISTIC_THAI_POLITE_PREFIX_RE = re.compile(
-    r"^(?:ช่วย(?:บอก|อธิบาย)(?:ให้)?(?:หน่อย)?(?:ว่า)?|"
-    r"อยาก(?:จะ)?ทราบ(?:ว่า)?|ขอ(?:ทราบ|ถาม)(?:ว่า)?|บอก(?:ให้)?หน่อย(?:ว่า)?)\s*",
+    r"^(?:ช่วย(?:บอก|อธิบาย|สรุป(?:ภาพรวม|เนื้อหา|สาระสำคัญ)?(?:ของ(?:เอกสาร)?)?)(?:ให้)?(?:หน่อย)?(?:ว่า)?|"
+    r"อยาก(?:จะ)?(?:ทราบ|รู้)(?:ว่า)?|"
+    r"ขอ(?:ทราบ|ถาม|ดู|สรุป(?:ภาพรวม|เนื้อหา|สาระสำคัญ)?(?:ของ(?:เอกสาร)?)?)(?:ว่า)?|"
+    r"สรุป(?:ภาพรวม|เนื้อหา|สาระสำคัญ)?(?:ของ(?:เอกสาร)?)?|"
+    r"บอก(?:ให้)?หน่อย(?:ว่า)?)\s*",
     re.IGNORECASE,
 )
+
+_DETERMINISTIC_THAI_POLITE_SUFFIX_RE = re.compile(
+    r"\s*(?:(?:ให้)?หน่อย(?:ครับ|ค่ะ|คะ)?|ครับ|ค่ะ|คะ|นะครับ|นะคะ)\s*$",
+    re.IGNORECASE,
+)
+
 
 _GENERIC_KEYWORDS = {
     "please",
@@ -205,10 +214,12 @@ def _clean_query(query: str) -> str:
 
 
 def _strip_deterministic_polite_prefix(query: str) -> str:
-    """Remove only anchored, closed-list Thai conversational prefixes."""
+    """Remove only anchored, closed-list Thai conversational prefixes and suffixes."""
 
     stripped = _DETERMINISTIC_THAI_POLITE_PREFIX_RE.sub("", query, count=1).strip()
+    stripped = _DETERMINISTIC_THAI_POLITE_SUFFIX_RE.sub("", stripped, count=1).strip()
     return stripped or query
+
 
 
 def _query_hash(query: str) -> str:

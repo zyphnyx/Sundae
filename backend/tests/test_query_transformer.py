@@ -116,6 +116,39 @@ async def test_thai_polite_prefix_is_removed_without_llm_or_typo_guessing():
 
 
 @pytest.mark.asyncio
+async def test_thai_summary_prefix_and_polite_suffix_are_stripped_deterministically():
+    query1 = "ช่วยสรุปภาพรวมของข้อบังคับคณะกรรมการบริหารสถาบันให้หน่อยครับ"
+    with patch(
+        "app.services.query_transformer.get_settings",
+        return_value=_settings(),
+    ), patch(
+        "app.services.query_transformer._transform_with_ollama",
+        new_callable=AsyncMock,
+    ) as mock_ollama:
+        result1 = await transform_query(query1)
+
+    mock_ollama.assert_not_awaited()
+    assert result1.canonical_query == "ข้อบังคับคณะกรรมการบริหารสถาบัน"
+    assert result1.used_llm is False
+
+
+    query2 = "สรุปสาระสำคัญของเอกสารแนวปฏิบัติการรักษาความปลอดภัยข้อมูลให้หน่อย"
+    with patch(
+        "app.services.query_transformer.get_settings",
+        return_value=_settings(),
+    ), patch(
+        "app.services.query_transformer._transform_with_ollama",
+        new_callable=AsyncMock,
+    ) as mock_ollama:
+        result2 = await transform_query(query2)
+
+    mock_ollama.assert_not_awaited()
+    assert result2.canonical_query == "แนวปฏิบัติการรักษาความปลอดภัยข้อมูล"
+    assert result2.used_llm is False
+
+
+@pytest.mark.asyncio
+
 async def test_rules_mode_normalizes_layout_spaced_identifier():
     with patch(
         "app.services.query_transformer.get_settings",
