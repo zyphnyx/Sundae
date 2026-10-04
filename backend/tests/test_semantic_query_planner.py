@@ -344,6 +344,75 @@ async def test_multiple_documents_use_server_owned_clarification() -> None:
 
 
 @pytest.mark.asyncio
+async def test_descriptive_content_query_defers_multiple_documents_clarification() -> None:
+    second = AuthorizedDocument(
+        id="doc-2",
+        name="คู่มือพนักงาน.pdf",
+        status="ready",
+        active_ingestion_run_id="run-2",
+    )
+
+    async def planner(**_kwargs):
+        return _decision(
+            intent="clarify",
+            operation="show",
+            answer_shape="scalar",
+            cardinality="one",
+            evidence_domains=("document_content",),
+            clarification_reason="multiple_documents",
+            retrieval_query="ข้อกำหนดโครงการ รหัสระบบ",
+        )
+
+    plan = await build_semantic_query_plan(
+        "เอกสารข้อกำหนดโครงการพัฒนาระบบ มีรหัสอะไร และกำหนดให้เชื่อมต่อกับระบบใดบ้าง",
+        organization_id="org-1",
+        bot_id="bot-1",
+        authorized_documents=(READY_DOCUMENT, second),
+        semantic_plan_fn=planner,
+    )
+
+    assert plan.direct_answer is None
+    assert plan.clarification_reason is None
+    assert plan.classification.intent.value == "FACT_QA"
+    # Searches all authorized documents without locking into a guess
+    assert len(plan.resolved_documents) == 2
+
+
+@pytest.mark.asyncio
+async def test_conversational_deictic_queries_retain_multiple_documents_clarification() -> None:
+    second = AuthorizedDocument(
+        id="doc-2",
+        name="คู่มือพนักงาน.pdf",
+        status="ready",
+        active_ingestion_run_id="run-2",
+    )
+
+    async def planner(**_kwargs):
+        return _decision(
+            intent="clarify",
+            operation="show",
+            answer_shape="scalar",
+            cardinality="one",
+            evidence_domains=("document_content",),
+            clarification_reason="multiple_documents",
+            retrieval_query="",
+        )
+
+    for deictic_q in ("ช่วยสรุปเอกสารนี้หน่อยครับ", "สรุปเนื้อหาของเอกสารนี้", "what is this document about?"):
+        plan = await build_semantic_query_plan(
+            deictic_q,
+            organization_id="org-1",
+            bot_id="bot-1",
+            authorized_documents=(READY_DOCUMENT, second),
+            semantic_plan_fn=planner,
+        )
+        assert plan.answer_contract.value == "CLARIFY"
+        assert plan.clarification_reason == "multiple_documents"
+
+
+
+
+@pytest.mark.asyncio
 async def test_single_metadata_record_cannot_bind_multiple_documents() -> None:
     second = AuthorizedDocument(
         id="doc-2",
