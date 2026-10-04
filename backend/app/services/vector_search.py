@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from typing import List, Optional
+from typing import List, Optional, Sequence
 
 from supabase import AsyncClient
 
@@ -379,6 +379,7 @@ async def fetch_active_document_parent_chunks(
     *,
     max_chunks: int | None = None,
     retrieval_source: str = "active_document",
+    document_ids: Sequence[str] | None = None,
     supabase: Optional[AsyncClient] = None,
 ) -> List[RetrievedParentChunk]:
     """Fetch only parents from ready documents' currently published runs.
@@ -391,6 +392,7 @@ async def fetch_active_document_parent_chunks(
     documents = await fetch_active_document_runs(
         organization_id=organization_id,
         bot_id=bot_id,
+        document_ids=document_ids,
         supabase=supabase,
     )
     if not documents:
@@ -422,18 +424,22 @@ async def fetch_active_document_runs(
     organization_id: str,
     bot_id: str,
     *,
+    document_ids: Sequence[str] | None = None,
     supabase: Optional[AsyncClient] = None,
 ) -> List[ActiveDocumentRun]:
     """Resolve authorized active-run keys without reading parent text."""
 
     client = supabase or get_supabase()
-    documents_response = await (
+    query = (
         client.table("documents")
         .select("id, name, active_ingestion_run_id")
         .eq("organization_id", organization_id)
         .contains("bot_ids", [bot_id])
         .eq("status", "ready")
-    ).execute()
+    )
+    if document_ids:
+        query = query.in_("id", list(document_ids))
+    documents_response = await query.execute()
     return [
         ActiveDocumentRun(
             document_id=str(document["id"]),
@@ -509,6 +515,7 @@ async def fetch_document_overview_chunks(
     bot_id: str,
     *,
     max_chunks: int | None = None,
+    document_ids: Sequence[str] | None = None,
     supabase: Optional[AsyncClient] = None,
 ) -> List[RetrievedParentChunk]:
     """Fetch active linked-document parents for whole-document coverage."""
@@ -518,8 +525,10 @@ async def fetch_document_overview_chunks(
         bot_id=bot_id,
         max_chunks=max_chunks,
         retrieval_source="document_coverage",
+        document_ids=document_ids,
         supabase=supabase,
     )
+
 
 
 async def fetch_active_parent_page(
