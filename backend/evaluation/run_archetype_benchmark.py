@@ -46,6 +46,7 @@ sys.path.insert(0, str(BACKEND_DIR))
 from app.core.config import get_settings
 from app.core.database import get_supabase, init_supabase
 from app.services.ai_models import get_embedding_service
+from app.services.answer_outcome import AnswerOutcome, outcome_from_record, retry_metadata
 from app.services.citation_utils import finalize_grounded_answer_detailed
 from app.services.grounded_answer import (
     INSUFFICIENT_EVIDENCE_MESSAGE,
@@ -307,6 +308,7 @@ async def run_bot_query(
     retrieval_diagnostics = {}
     generation_trace = {}
     finalization_decisions = {}
+    outcome = None
     claims_count = 0
     citations = []
 
@@ -381,6 +383,7 @@ async def run_bot_query(
             citations.extend(int(m) for m in re.findall(r"\[(\d+)\]", generated_answer))
 
         generation_trace = turn.generation_trace or {}
+        outcome = turn.outcome.value if getattr(turn, "outcome", None) else None
         if hasattr(turn.planned.plan, "to_dict"):
             plan_dict = turn.planned.plan.to_dict()
         elif hasattr(turn.planned.plan, "__dict__"):
@@ -421,24 +424,14 @@ async def run_bot_query(
 
     anchor_recall = len(anchors_found) / max(len(anchors), 1)
 
-    completed = error_msg is None
-    refusal_detected = (
-        is_pure_refusal(generated_answer, query_text=query)
-        or any(
-            m in (generated_answer or "")
-            for m in (
-                NO_EVIDENCE_MESSAGE,
-                INSUFFICIENT_EVIDENCE_MESSAGE,
-                STRUCTURE_BOUNDARY_INCOMPLETE_MESSAGE,
-                STRUCTURAL_GENERATION_FAILED_MESSAGE,
-            )
-        )
-        or acceptance_status == "refusal"
-        or strategy in ("no_evidence", "insufficient_evidence", "valid_refusal")
-        or (strategy == "system_metadata" and acceptance_status == "fail")
-    )
-    answered = completed and acceptance_status == "pass" and (not refusal_detected) and bool(generated_answer and generated_answer.strip())
-    refused = completed and refusal_detected
+    final_outcome = outcome_from_record({
+        "outcome": outcome, "generated_answer": generated_answer, "strategy": strategy,
+        "rejection_reason": rejection_reason, "error": error_msg,
+        "generation_trace": generation_trace,
+    })
+    completed = final_outcome is not AnswerOutcome.SYSTEM_ERROR
+    answered = final_outcome.answered
+    refused = final_outcome.refused
     raw_model_response = generation_trace.get("raw_model_response") or raw_answer
 
     numeric_diagnostics = numeric_support_diagnostics(generated_answer or "", citation_contexts)
@@ -482,6 +475,9 @@ async def run_bot_query(
         "has_unsupported_numbers": bool(unsupported_numbers_list),
         "numeric_support_diagnostics": numeric_diagnostics,
         "completed": completed,
+        "outcome": final_outcome.value,
+        "system_error": final_outcome is AnswerOutcome.SYSTEM_ERROR,
+        "retry": retry_metadata(generation_trace),
         "answered": answered,
         "refused": refused,
         "quality_pass": None,
@@ -967,6 +963,10 @@ async def main():
     total_completed = 0
     total_answered = 0
     total_refused = 0
+    total_system_errors = 0
+    total_retries = 0
+    total_recovered_retries = 0
+    retry_reasons: Dict[str, int] = {}
     total_unsupported_number_answers = 0
     total_with_source_page = 0
     total_retrieval_hits = 0
@@ -1000,25 +1000,21 @@ async def main():
         else:
             is_neg = arch == "negative_guardrail" or res.get("expected_answer_shape") == "refusal"
 
-        refusal_detected = (
-            is_pure_refusal(res.get("generated_answer"), query_text=res.get("query"))
-            or any(
-                m in (res.get("generated_answer") or "")
-                for m in (
-                    NO_EVIDENCE_MESSAGE,
-                    INSUFFICIENT_EVIDENCE_MESSAGE,
-                    STRUCTURE_BOUNDARY_INCOMPLETE_MESSAGE,
-                    STRUCTURAL_GENERATION_FAILED_MESSAGE,
-                )
-            )
-            or res.get("acceptance_status") == "refusal"
-            or res.get("strategy") in ("no_evidence", "insufficient_evidence", "valid_refusal")
-            or (res.get("strategy") == "system_metadata" and res.get("acceptance_status") == "fail")
-        )
-
-        is_completed = bool(res.get("completed", res.get("error") is None))
-        is_refused = bool(is_completed and refusal_detected)
-        is_answered = bool(is_completed and res.get("acceptance_status") == "pass" and not is_refused and res.get("generated_answer"))
+        final_outcome = outcome_from_record(res)
+        is_system_error = final_outcome is AnswerOutcome.SYSTEM_ERROR
+        is_completed = not is_system_error
+        is_refused = final_outcome.refused
+        is_answered = final_outcome.answered
+        total_system_errors += int(is_system_error)
+        retry = retry_metadata(res.get("generation_trace") or {})
+        total_retries += retry["attempts"]
+        total_recovered_retries += int(retry["recovered"])
+        if retry["reason"]:
+            retry_reasons[retry["reason"]] = retry_reasons.get(retry["reason"], 0) + 1
+        res["outcome"] = final_outcome.value
+        res["system_error"] = is_system_error
+        res["retry_attempts"] = retry["attempts"]
+        res["retry_recovered"] = retry["recovered"]
 
         if is_answered and res.get("has_unsupported_numbers"):
             total_unsupported_number_answers += 1
@@ -1036,7 +1032,8 @@ async def main():
             archetype_stats[arch]["judged"] += 1
             raw_passed = bool(res.get("passed", False))
             passed = judged_quality_outcome(judge_status=j_status, independent_passed=raw_passed,
-                answered=is_answered, refused=is_refused, answerable=not is_neg)
+                answered=is_answered, refused=is_refused, answerable=not is_neg,
+                system_error=is_system_error)
 
             if is_neg:
                 negative_cases += 1
@@ -1141,6 +1138,7 @@ async def main():
     is_complete = (
         not interrupted_early
         and total_errors == 0
+        and total_system_errors == 0
         and total_pending == 0
         and (total_completed == total_cases if args.skip_judge else total_judged == total_cases)
     )
@@ -1194,7 +1192,7 @@ async def main():
     unsupported_number_rate_pct = round((total_unsupported_number_answers / total_answered) * 100, 1) if total_answered else 0.0
     retrieval_hit_rate_pct = round((total_retrieval_hits / total_with_source_page) * 100, 1) if total_with_source_page else None
 
-    completed_latencies = sorted([float(r.get("latency_sec", 0.0)) for r in raw_results if r.get("completed")])
+    completed_latencies = sorted([float(r["latency_sec"]) for r in raw_results if r.get("latency_sec") is not None])
     p50_latency = 0.0
     p95_latency = 0.0
     if completed_latencies:
@@ -1221,6 +1219,13 @@ async def main():
         "completed_cases": total_completed,
         "answered_cases": total_answered,
         "refused_cases": total_refused,
+        "unrecovered_system_errors": total_system_errors,
+        "retries": {
+            "attempts": total_retries,
+            "recovered": total_recovered_retries,
+            "recovery_rate_pct": round(100 * total_recovered_retries / total_retries, 1) if total_retries else None,
+            "reasons": retry_reasons,
+        },
         "quality_pass_cases": total_passed if total_judged else None,
         "completed_judgments": total_judged,
         "error_judgments": total_errors,

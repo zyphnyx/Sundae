@@ -41,6 +41,7 @@ from app.services.ai_models import get_embedding_service
 from app.services.bot_access import get_group_accessible_bot_ids
 from app.services.llm_generator import FALLBACK_MESSAGE, NO_EVIDENCE_MESSAGE, generate_response
 from app.services.grounded_answer import execute_grounded_turn
+from app.services.answer_outcome import delivery_outcome_metadata
 from app.services.query_orchestrator import (
     build_semantic_query_plan,
     load_previous_user_query,
@@ -669,7 +670,7 @@ async def _process_line_message(
         answer = "ขออภัยค่ะ ระบบไม่สามารถประมวลผลได้ในขณะนี้ กรุณาลองใหม่อีกครั้ง"
 
     metadata = {
-        "answer_strategy": answer_strategy.value,
+        "answer_strategy": answer_strategy.value, **(delivery_outcome_metadata(turn) if "turn" in locals() else {"answer_outcome": "SYSTEM_ERROR"}),
         "answer_rejection_reason": answer_rejection_reason,
         "answer_acceptance": answer_acceptance,
     }

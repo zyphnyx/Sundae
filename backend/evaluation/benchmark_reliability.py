@@ -425,11 +425,12 @@ def public_provenance_diagnostics(diagnostics: Mapping[str, Any]) -> dict[str, A
 
 
 def judged_quality_outcome(*, judge_status: str | None, independent_passed: bool,
-                           answered: bool, refused: bool, answerable: bool) -> bool | None:
+                           answered: bool, refused: bool, answerable: bool,
+                           system_error: bool = False) -> bool | None:
     """Local acceptance or a single judge dimension cannot replace its verdict."""
     if judge_status != "completed":
         return None
-    return bool(independent_passed and (answered if answerable else refused))
+    return bool(not system_error and independent_passed and (answered if answerable else refused))
 
 
 def report_case_details(split: str, raw_results: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]] | None:
@@ -447,6 +448,7 @@ def report_case_details(split: str, raw_results: Sequence[Mapping[str, Any]]) ->
             "judge_reported_passed", "judge_score_implied_pass",
             "judge_score_threshold", "judge_boolean_score_inconsistent",
             "judge_adjudication_status",
+            "outcome", "system_error", "retry_attempts", "retry_recovered",
         }
         return [{key: value for key, value in item.items() if key in public_fields
                  and isinstance(value, (str, int, float, bool, type(None)))} for item in raw_results]

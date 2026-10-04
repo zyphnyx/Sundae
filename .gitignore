@@ -117,6 +117,7 @@ backend/uvicorn.log
 # ── Local scratch / helper ไม่ใช่ส่วนหนึ่งของโปรเจกต์ ───────────
 scratch_out/
 scratch/rag-audit/
+scratch/plan5-implementation-*/
 frontend/render_svg.mjs
 
 # Raw benchmark outputs can contain case text and retrieved evidence.

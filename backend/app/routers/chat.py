@@ -40,6 +40,7 @@ from app.core.telemetry import get_request_id, log_event, new_trace_id
 from app.core.utils import sanitize_user_input
 from app.services.ai_models import get_embedding_service
 from app.services.bot_access import can_user_access_bot
+from app.services.answer_outcome import delivery_outcome_metadata
 from app.services.grounded_answer import (
     execute_grounded_turn,
     finalize_generated_answer,
@@ -119,6 +120,7 @@ class ChatResponse(BaseModel):
     answer: str
     session_id: Optional[str] = None
     sources: list[SourceChunk] = []
+    answer_outcome: Optional[str] = None
 
 
 # ── Bot Validation ───────────────────────────────────────────────
@@ -385,7 +387,7 @@ async def ask_question(
                         "query_intent": planned.plan.intent.value,
                         "effective_query_intent": planned.plan.effective_intent.value,
                         "answer_contract": planned.plan.answer_contract.value,
-                        "answer_strategy": answer_strategy.value,
+                        "answer_strategy": answer_strategy.value, **delivery_outcome_metadata(turn),
                         "answer_rejection_reason": answer_rejection_reason,
                         "answer_acceptance": (
                             turn.answer_acceptance.to_dict()
@@ -415,6 +417,7 @@ async def ask_question(
             answer=answer,
             session_id=session_id,
             sources=sources,
+            **delivery_outcome_metadata(turn),
         )
 
     except HTTPException:
@@ -646,7 +649,7 @@ async def _ask_question_stream_legacy(
                             "query_intent": planned.plan.intent.value,
                             "effective_query_intent": planned.plan.effective_intent.value,
                             "answer_contract": planned.plan.answer_contract.value,
-                            "answer_strategy": answer_strategy.value,
+                            "answer_strategy": answer_strategy.value, **delivery_outcome_metadata(finalized),
                             "answer_rejection_reason": answer_rejection_reason,
                             "answer_acceptance": (
                                 finalized.acceptance.to_dict()
@@ -689,7 +692,7 @@ async def _ask_question_stream_legacy(
             )
 
         # ALWAYS send done signal — even if streaming errored
-        yield f"data: {json.dumps({'type': 'done'})}\n\n"
+        yield f"data: {json.dumps({'type': 'done', **delivery_outcome_metadata(finalized)})}\n\n"
 
     return StreamingResponse(
         event_stream(),
@@ -1035,7 +1038,7 @@ async def ask_question_stream(
                             "query_intent": planned.plan.intent.value,
                             "effective_query_intent": planned.plan.effective_intent.value,
                             "answer_contract": planned.plan.answer_contract.value,
-                            "answer_strategy": finalized.strategy.value,
+                            "answer_strategy": finalized.strategy.value, **delivery_outcome_metadata(finalized),
                             "answer_rejection_reason": finalized.rejection_reason,
                             "answer_acceptance": (
                                 finalized.acceptance.to_dict()
@@ -1113,7 +1116,7 @@ async def ask_question_stream(
                 "total_seconds": round(total_seconds, 6),
             },
         )
-        yield _sse_frame({"type": "done"})
+        yield _sse_frame({"type": "done", **delivery_outcome_metadata(finalized)})
 
     return StreamingResponse(
         event_stream(),

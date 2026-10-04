@@ -38,6 +38,7 @@ from app.core.database import get_supabase
 from app.core.limiter import limiter
 from app.core.utils import sanitize_user_input
 from app.services.ai_models import get_embedding_service
+from app.services.answer_outcome import delivery_outcome_metadata
 from app.services.grounded_answer import (
     finalize_generated_answer,
     grounded_trace_metadata,
@@ -495,7 +496,7 @@ async def widget_chat(
                         "query_intent": planned.plan.intent.value,
                         "effective_query_intent": planned.plan.effective_intent.value,
                         "answer_contract": planned.plan.answer_contract.value,
-                        "answer_strategy": answer_strategy.value,
+                        "answer_strategy": answer_strategy.value, **delivery_outcome_metadata(finalized),
                         "answer_rejection_reason": answer_rejection_reason,
                         "answer_acceptance": (
                             finalized.acceptance.to_dict()
@@ -539,7 +540,7 @@ async def widget_chat(
         logger.info("[Widget] Stream complete: %.1fs total (bot=%s)", time.time() - t0, bot_id)
 
         # The protocol-completion event must be the final SSE frame.
-        yield f"data: {json.dumps({'type': 'done', 'session_id': session_id, 'session_token': _sign_session(session_id), 'session_status': 'active'})}\n\n"
+        yield f"data: {json.dumps({'type': 'done', 'session_id': session_id, 'session_token': _sign_session(session_id), 'session_status': 'active', **delivery_outcome_metadata(finalized)})}\n\n"
 
     return StreamingResponse(
         event_stream(),

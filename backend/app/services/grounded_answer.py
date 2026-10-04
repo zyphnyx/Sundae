@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Awaitable, Callable, Mapping, Sequence
 
 from app.services.answer_acceptance import (
@@ -19,6 +19,7 @@ from app.services.answer_acceptance import (
     SourceQuality,
 )
 from app.services.answer_rollout import choose_answer_path
+from app.services.answer_outcome import AnswerOutcome, classify_answer_outcome, retry_metadata
 from app.services.citation_utils import (
     GroundedAnswerStrategy,
     build_extractive_fallback_answer,
@@ -119,6 +120,14 @@ class FinalizedGeneratedAnswer:
     claim_answer: ClaimEvidenceAnswer | None = None
     repair_trace: RepairTrace = RepairTrace()
     canonical_draft: CanonicalAnswerDraft | None = None
+    outcome: AnswerOutcome | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "outcome", classify_answer_outcome(
+            answer=self.answer, strategy=self.strategy,
+            rejection_reason=self.rejection_reason, acceptance=self.acceptance,
+            outcome=self.outcome,
+        ))
 
     @property
     def has_evidence(self) -> bool:
@@ -141,6 +150,14 @@ class GroundedTurnResult:
     canonical_draft: CanonicalAnswerDraft | None = None
     raw_answer: str | None = None
     generation_trace: dict[str, Any] = field(default_factory=dict)
+    outcome: AnswerOutcome | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "outcome", classify_answer_outcome(
+            answer=self.answer, strategy=self.answer_strategy,
+            rejection_reason=self.answer_rejection_reason,
+            acceptance=self.answer_acceptance, outcome=self.outcome,
+        ))
 
     @property
     def surviving_texts(self) -> list[str]:
@@ -173,6 +190,8 @@ def grounded_trace_metadata(
         "lean_partial": (generation_trace or {}).get("lean_partial"),
         "lean_ollama": (generation_trace or {}).get("lean_ollama"),
         "lean_budget": (generation_trace or {}).get("lean_budget"),
+        "lean_retry": retry_metadata(generation_trace or {}),
+        "lean_stage_seconds": (generation_trace or {}).get("lean_stage_seconds"),
         "lean_context_budget_status": rag_result.context_budget_status,
         "lean_context_selected_count": len(rag_result.parent_chunks),
         "lean_context_chars_used": rag_result.context_chars_used,
@@ -831,6 +850,7 @@ async def execute_grounded_turn(
         canonical_draft=finalized.canonical_draft,
         raw_answer=raw_answer,
         generation_trace=generation_trace,
+        outcome=finalized.outcome,
     )
 
 
@@ -871,11 +891,14 @@ async def finalize_response_for_path(
     actual_path = getattr(planned, "answer_path", "legacy")
     generation_trace["answer_path"] = actual_path
     if actual_path != "lean":
-        return finalize_generated_answer(
+        finalized = finalize_generated_answer(
             raw_answer, planned,
             canonical_draft=generation_trace.get("canonical_answer_draft"),
             canonical_proof_attempt=generation_trace.get("canonical_proof_attempt"),
         )
+        if raw_answer.strip() == FALLBACK_MESSAGE and not finalized.outcome.answered:
+            return replace(finalized, outcome=AnswerOutcome.SYSTEM_ERROR)
+        return finalized
     from app.services.lean_answer import finalize_lean_response
     result = await finalize_lean_response(raw_answer, planned, trace=generation_trace)
     if result.answer is not None:
@@ -907,6 +930,12 @@ async def finalize_response_for_path(
         parent_chunks=(),
         strategy=GroundedAnswerStrategy.VALID_REFUSAL if result.refused else GroundedAnswerStrategy.INSUFFICIENT_EVIDENCE,
         rejection_reason=result.rejection_reason,
+        outcome=classify_answer_outcome(
+            answer=message,
+            strategy=GroundedAnswerStrategy.VALID_REFUSAL if result.refused else GroundedAnswerStrategy.INSUFFICIENT_EVIDENCE,
+            rejection_reason=error_code or result.rejection_reason,
+            operational_error=bool(generation_trace.get("lean_error")),
+        ),
     )
 
 
