@@ -237,9 +237,9 @@ observed deployed schema/RLS/ACL, and served-model/runtime/hardware hashes with
 no capture failures. Original Phase 1 format-1 captures remain unchanged.
 
 Initial full offline baseline: 2,453 passed and eight failed, zero real HTTP.
-Latest full backend comparison: 2,504 passed with only two unchanged historical
-migration checksum failures. All 153 evaluation-integrity tests subsequently
-pass separately, zero real HTTP. The earlier LINE fixture failure is resolved
+The final combined backend/evaluation comparison on `ca4a318` has 2,746 passes
+and two unchanged historical migration checksum failures, with zero real HTTP
+requests. The earlier LINE fixture failure is resolved
 through real planning/generation/finalization characterization in two domains,
 without weakening source assertions. Applied migration hashes and historical
 checksum expectations remain unchanged. Disposable PostgreSQL verified title
@@ -272,9 +272,9 @@ or stale rows. Failed attempts, v1 quarantine and rollback data remain private.
 The new controlled full corpus freeze includes deployed-schema evidence;
 it cannot retrospectively qualify the Phase 1 diagnostic.
 
-All 136 runtime source files match the actual committed candidate's canonical
-Git blobs for candidate `3c679127a056bf6145c03b765fd4fb1e43ba5e37`, with no
-missing, unexpected, mismatched or dirty runtime source. Existing Python schemas
+The earlier frozen pair's 136 runtime source files match its committed
+`3c679127a056bf6145c03b765fd4fb1e43ba5e37` canonical Git blobs, with no missing,
+unexpected, mismatched or dirty runtime source. Existing Python schemas
 previously hidden by the model-weight ignore rule are versioned unchanged; E1
 uses LF to preserve its frozen bytes across Windows checkouts.
 
@@ -288,6 +288,33 @@ characterizations match intended behavior. These observations do not establish
 quality improvement. Token/latency calibration and fresh candidate measurements
 remain necessary; semantic review and retained budgets stay enabled.
 
+The completed earlier Phase 2 diagnostic reports legacy 8/33 and lean 10/33,
+with archetype passes 5/23 and 8/23, answered negatives one and three, zero
+unrecovered serving errors, and p95 101.92 s and 72.39 s. zyphnyx adjudicated all
+fourteen new flagged outputs as zero accepted wrong or unsupported facts.
+Original scores and answered-negative counts remain unchanged. The legacy
+after-capture was delayed, and this candidate omitted planner-repair counters;
+equal runtime snapshots cannot erase these diagnostic limitations. The private
+packet retains direct decisions without inventing missing PDF/page references.
+These results precede the subsequent title changes and do not measure them.
+
+The latest candidate preserves actual active-run title provenance, exact bounded
+named references and topical content queries. It excludes page furniture on
+both ingestion and persisted-input paths. Revised typed planner instructions
+give seven intended outcomes in eight served synthetic cases; the remaining
+unwritten topical document scope is corrected and both changed served cases
+then pass. Eight served exact quote-fragment/semantic-review cases pass in two
+non-evaluation domains. These characterize individual stages rather than
+development accuracy. Existing one-attempt planner repairs now appear in final
+delivery, live failed-handler telemetry and benchmark reporting; private
+exception objects do not enter operational log records. No retry or deadline
+is added. A fresh paired 33-case diagnostic will measure this frozen candidate.
+
+The final `ca4a3187bf3c00bcbb78a6032df142b5661942d5` source proof matches all
+136 canonical runtime files with no missing, unexpected, mismatched or dirty
+runtime source. The reused managed measurement checkout is clean and detached
+at this candidate; the two earlier paired runs and their artifacts are preserved.
+
 Formal qualification, two ≥80% development runs, judge variability,
 independent holdouts and production rollout remain pending. The curator is
 unassigned. Current candidate outputs require their own human adjudications.
@@ -296,31 +323,33 @@ unassigned. Current candidate outputs require their own human adjudications.
 |---|---|
 | 1. Integrate/commit/merge/push and recover historical source | Logical commits and merge preserved; review candidate published |
 | 2. Absolute fresh development target plus independent gates | Implemented in the qualification utility; achievement pending |
-| 3. M1 first with explicit buckets | Historical table and immutable private traces preserved |
+| 3. M1 first with explicit buckets | Historical and refreshed Phase 2 buckets regenerated; all nine newer quote refusals traced privately |
 | 4. Independent contiguous ellipsis fragments | Implemented and verified with non-evaluation examples |
 | 5. Source-title identity before ambiguity | Migration/forward ACL deployed; v2 publication and full corpus freeze verified |
-| 6. Human adjudication for alleged factual errors | Eleven Phase 1 decisions recorded; zero accepted wrong facts there; future-run decisions required |
+| 6. Human adjudication for alleged factual errors | Eleven Phase 1 and fourteen earlier Phase 2 decisions recorded separately; zero accepted wrong facts in those flagged outputs; future-run decisions required |
 | 7. Named owners and first holdout size | zyphnyx assigned; external curator unassigned; preliminary30/final60 retained |
 | 8. Measure after Phase 1, schedule by refreshed failures | Paired diagnostic audited; reliability/negative safety/latency first, then largest quote-failure class |
-| 9. System errors after permitted retry | Shared final outcomes and separate serving/judge retry counters implemented |
+| 9. System errors after permitted retry | Shared final outcomes and generation/planner/judge retry counters; recovered/error conflicts fail closed; live failure metadata preserved |
 | 10. Repository-relative, commit-pinned references | Published references below; private raw files excluded |
 
 ## Repository references
 
-Implementation and current evidence reference:
+Latest implementation reference:
+`ca4a3187bf3c00bcbb78a6032df142b5661942d5`. Earlier Phase 2 diagnostic source:
 `3c679127a056bf6145c03b765fd4fb1e43ba5e37`. Historical source-manifest reference:
 `d139fbbe2a2561b1f6fdb10936c246e3fa706a04`. Earlier
 private scratch references and unpushed historical notes are not external review
 links. Raw benchmark files are never published.
 
 - [docs/implementation/plan5-historical-source-manifest.json](https://github.com/zyphnyx/Sundae/blob/d139fbbe2a2561b1f6fdb10936c246e3fa706a04/docs/implementation/plan5-historical-source-manifest.json) — exact historical hashes.
-- [docs/implementation/plan5-experiments.md](https://github.com/zyphnyx/Sundae/blob/5eb6e0332617a4a3e072917424c84a07da9e5b80/docs/implementation/plan5-experiments.md) — failure classes, synthetic tests and served characterizations.
+- [docs/implementation/plan5-experiments.md](https://github.com/zyphnyx/Sundae/blob/dae3661337a220b640e739296554462459686b98/docs/implementation/plan5-experiments.md) — failure classes, synthetic tests and retry telemetry, including the corrected privacy test count.
 - [docs/implementation/plan5-qualification-runbook.md](https://github.com/zyphnyx/Sundae/blob/5eb6e0332617a4a3e072917424c84a07da9e5b80/docs/implementation/plan5-qualification-runbook.md) — operator evidence procedure.
-- [docs/implementation/plan5-title-experiments.md](https://github.com/zyphnyx/Sundae/blob/5eb6e0332617a4a3e072917424c84a07da9e5b80/docs/implementation/plan5-title-experiments.md) — corrected active publication and maintenance evidence.
+- [docs/implementation/plan5-title-experiments.md](https://github.com/zyphnyx/Sundae/blob/ca4a3187bf3c00bcbb78a6032df142b5661942d5/docs/implementation/plan5-title-experiments.md) — publication, persisted-input guards and served title/quote characterization.
 - [docs/implementation/plan5-phase1-diagnostic-20261005.md](https://github.com/zyphnyx/Sundae/blob/5eb6e0332617a4a3e072917424c84a07da9e5b80/docs/implementation/plan5-phase1-diagnostic-20261005.md) — immutable diagnostic metrics and completed human factual review.
+- [docs/implementation/plan5-phase2-diagnostic-20261005.md](https://github.com/zyphnyx/Sundae/blob/cbb716f2f939c7f8cf29d938890522a683dc25ba/docs/implementation/plan5-phase2-diagnostic-20261005.md) — earlier frozen pair, refreshed M1 and fourteen separate human factual decisions.
 - [backend/evaluation/notes/plan5-phase2-lean-verification-20261004.md](https://github.com/zyphnyx/Sundae/blob/3c679127a056bf6145c03b765fd4fb1e43ba5e37/backend/evaluation/notes/plan5-phase2-lean-verification-20261004.md) — quote/review evidence.
 - [backend/app/services/lean_verification.py](https://github.com/zyphnyx/Sundae/blob/3c679127a056bf6145c03b765fd4fb1e43ba5e37/backend/app/services/lean_verification.py) — exact resolution/reference contracts.
 - [backend/sql/029_source_title_identity.sql](https://github.com/zyphnyx/Sundae/blob/3c679127a056bf6145c03b765fd4fb1e43ba5e37/backend/sql/029_source_title_identity.sql) — additive title publication and backfill claims.
-- [backend/evaluation/plan5_qualification.py](https://github.com/zyphnyx/Sundae/blob/3c679127a056bf6145c03b765fd4fb1e43ba5e37/backend/evaluation/plan5_qualification.py) — immutable independent evidence gates and approval chronology.
+- [backend/evaluation/plan5_qualification.py](https://github.com/zyphnyx/Sundae/blob/ca4a3187bf3c00bcbb78a6032df142b5661942d5/backend/evaluation/plan5_qualification.py) — immutable independent evidence gates, stage-specific retry bounds and approval chronology.
 - [backend/evaluation/capture_runtime_manifest.py](https://github.com/zyphnyx/Sundae/blob/3c679127a056bf6145c03b765fd4fb1e43ba5e37/backend/evaluation/capture_runtime_manifest.py) — full indexed-corpus and observed deployed-schema custody.
 - [Phase 1 outcome contract, pinned d21fbda](https://github.com/zyphnyx/Sundae/blob/d21fbda2bf2281c9d17ed4aab71d00f5e2250f48/backend/app/services/answer_outcome.py).
