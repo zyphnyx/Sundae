@@ -101,7 +101,7 @@ from app.services.semantic_query_planner import (
     SemanticPlannerError,
     plan_semantic_query,
 )
-from app.services.title_identity import TITLE_IDENTITY_VERSION, SourceTitleIdentity, matching_document_ids, normalize_title_identity
+from app.services.title_identity import TITLE_IDENTITY_VERSION, SourceTitleIdentity, matching_document_ids, normalize_title_identity, title_phrase_in_query
 from app.utils.overview_evidence import extract_overview_topics, overview_topic_key
 
 logger = logging.getLogger(__name__)
@@ -1682,6 +1682,13 @@ async def build_semantic_query_plan(
         )
     identity_matches = matching_document_ids(user_query, documents,
         reference_text=(decision.document_reference_text if decision.document_reference_kind == "named" else None))
+    if decision.document_reference_kind == "topical" and not identity_matches:
+        # A document name proposed from inventory is not identity evidence for
+        # a topical request. Retain any name the user actually wrote so an
+        # unproven explicit reference still clarifies instead of broadening.
+        decision = replace(decision, scope={key: value for key, value in decision.scope.items()
+            if str(key).casefold() not in {"document", "document_name", "file", "file_name"}
+            or title_phrase_in_query(str(value), user_query)})
     if decision.document_reference_kind == "named" and decision.document_reference_text and not any(
         str(key).casefold() in {"document", "document_name", "file", "file_name"} for key in decision.scope
     ):

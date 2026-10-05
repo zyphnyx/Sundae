@@ -248,3 +248,34 @@ original runtime and corpus captures remain unchanged.
   Preserve the original served probe; a subsequent characterization measures
   this changed instruction rather than replacing its failed observations.
 
+## Topical scope follows user identity proof
+
+- The revised typed prompt produces seven intended results in eight fresh
+  served synthetic cases. Confidence violations are gone. The remaining
+  orchard topical request declares `topical` correctly but proposes an unwritten
+  inventory title in `scope.document`; the server treats that guess as an
+  explicit document request and incorrectly clarifies before retrieval.
+- Harbor and orchard reproductions each fail through the real planner-to-plan
+  boundary. Named-title controls retain their scope. For declared topical
+  requests with no proven identity, discard proposed document scopes absent
+  from the user query; preserve a written unknown name so it still clarifies.
+  Existing overview normalization removes a guessed title-only subject, while
+  the content question and bounded authorized retrieval stay intact.
+- This removes an unsupported scope proposal, without weakening exact name,
+  source ownership or independent semantic review. No alias, name exception or
+  retry is added. Validation: 119 focused checks pass with zero real/blocked
+  HTTP; additional unknown-written-name controls are retained. Served evidence
+  for this new correction is required before fresh benchmark execution.
+
+## Served quote fragment path
+
+- Eight non-evaluation harbor/orchard drafts pass through the real resolver,
+  claim guards and local semantic reviewer: all eight intended decisions match.
+  Ordered exact fragments support the full qualified claim; an unresolved
+  nonessential fragment can be dropped after review of surviving evidence and
+  surrounding context. Missing a required condition is rejected; reversed
+  fragments are rejected before semantic review.
+- This measures finalization of injected drafts, not generation, retrieval or
+  development accuracy. The original failed probes and diagnostic outputs stay
+  immutable; production evidence boundaries and semantic review remain enabled.
+
