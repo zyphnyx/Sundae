@@ -36,6 +36,12 @@ migration provenance and leaves deployed DDL/RLS unverified. It skips the known
 unavailable direct database probe. Such measurements remain diagnostic;
 qualification requires actual verified deployed-schema evidence.
 
+Capture format 2 binds indexed vectors, complete chunk evidence metadata,
+document identity and active-run titles in addition to original PDF/text hashes.
+Missing title storage remains a capture failure. Freeze a new format-2 manifest
+after the controlled migration/backfill; do not replace or relabel earlier
+format-1 diagnostic captures as complete qualification evidence.
+
 The isolated Phase 1 measurement checkout is pinned to `d21fbda`, preceding
 Phase 2 changes. Its reports are diagnostic historical measurements; current
 gate/CLI features are not retroactively claimed to have run there. The private

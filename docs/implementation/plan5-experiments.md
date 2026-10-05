@@ -63,3 +63,10 @@
 - Forward migration checksum uses the runner's source-path-prefixed canonical payload, separately from the raw SQL byte hash used during disposable PostgreSQL testing. Historical checksums remain unchanged.
 - Full integration comparison: 2,587 passed, three failed, zero real HTTP. Remaining original failures are LINE explicit-section grounding and two historical migration-lineage checks. New artifact CLI checks are verified separately after this comparison.
 - Actual collector/Git-tree comparison found `models/` excluded two existing application schema files. Restore only `backend/app/models/*.py` to version control, preserving their bytes and keeping model weights ignored. Do not hide uncaptured executable source by weakening the manifest predicate.
+
+## Corpus fingerprint completeness
+
+- Failure class: a corpus pin covering original PDFs and chunk text can miss changed embeddings, layout/role metadata or active title identities while retrieval and grounding behavior changes.
+- Falsification: identical harbor/laboratory source text with exchanged vector components or reviewer/approver metadata must have different corpus fingerprints. JSON key order alone must not change them.
+- Capture version 2 hashes full indexed parent/child rows, source document identity and active-run title rows while retaining source-free public projections. Missing title storage is an explicit capture failure. This new format requires a new controlled corpus freeze; it is not retrospectively substituted into the existing Phase 1 diagnostic capture.
+- Validation: 62 capture/measurement tests pass with zero real HTTP. No additional live capture or model generation is triggered by this change.

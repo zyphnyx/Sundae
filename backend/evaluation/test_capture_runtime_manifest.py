@@ -29,3 +29,14 @@ def test_declared_schema_cannot_be_promoted_to_verified_capture():
     from evaluation.plan5_qualification import _validate_runtime_capture
     with pytest.raises(ValueError, match="incomplete"):
         _validate_runtime_capture(projected, "after")
+
+
+@pytest.mark.parametrize("domain", ["Harbor permit", "Laboratory release"])
+def test_identical_text_with_changed_vectors_or_roles_changes_corpus_pin(domain):
+    from evaluation.capture_runtime_manifest import corpus_row_fingerprint
+    row = {"id": "synthetic-parent", "text": domain + " requires approval.",
+           "embedding": [0.1, 0.2], "metadata": {"role": "reviewer", "paragraph": 2}}
+    original = corpus_row_fingerprint(row)
+    assert corpus_row_fingerprint(dict(reversed(list(row.items())))) == original
+    assert corpus_row_fingerprint({**row, "embedding": [0.2, 0.1]}) != original
+    assert corpus_row_fingerprint({**row, "metadata": {"role": "approver", "paragraph": 2}}) != original

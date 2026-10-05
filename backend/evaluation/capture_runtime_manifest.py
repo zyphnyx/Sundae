@@ -35,6 +35,11 @@ def qualification_capture(runtime, *, candidate_sha, run_id, position):
             "run_id": run_id, "capture_position": position, **{key: runtime.get(key) for key in fields}}
 
 
+def corpus_row_fingerprint(row):
+    """Bind indexed vectors and evidence metadata as well as source text."""
+    return stable_fingerprint(row)
+
+
 async def capture(args):
     settings = get_settings()
     failures = []
@@ -43,6 +48,7 @@ async def capture(args):
               "active_corpus_fingerprint": None, "deployed_schema_fingerprint": None,
               "runtime_model_digest": None, "runtime_fingerprint": None,
               "hardware_fingerprint": None}
+    output["corpus_capture_version"] = 2
     if args.schema_manifest is not None:
         manifest_bytes = args.schema_manifest.read_bytes()
         manifest = json.loads(manifest_bytes)
@@ -108,17 +114,30 @@ async def capture(args):
             for table in ("document_parent_chunks", "document_child_chunks"):
                 offset = 0
                 while True:
-                    query = (client.table(table).select("id,text,chunk_index,page_start,page_end")
+                    query = (client.table(table).select("*")
                         .eq("organization_id", args.org_id).eq("document_id", document["id"])
                         .eq("ingestion_run_id", run).order("chunk_index").range(offset, offset + 499))
                     rows = list((await query.execute()).data or [])
                     chunks.extend({"table": table, "id": row["id"], "text_sha256": hashlib.sha256(row["text"].encode()).hexdigest(),
-                        "chunk_index": row["chunk_index"], "page_start": row.get("page_start"), "page_end": row.get("page_end")} for row in rows)
+                        "chunk_index": row["chunk_index"], "page_start": row.get("page_start"), "page_end": row.get("page_end"),
+                        "indexed_row_sha256": corpus_row_fingerprint(row)} for row in rows)
                     if len(rows) < 500:
                         break
                     offset += 500
+            title_rows = []
+            try:
+                title_rows = list((await (client.table("document_title_identities").select("*")
+                    .eq("organization_id", args.org_id).eq("document_id", document["id"])
+                    .eq("ingestion_run_id", run).order("candidate_order")).execute()).data or [])
+            except Exception as exc:
+                if str(getattr(exc, "code", "")) not in {"42P01", "PGRST205"}:
+                    raise
+                if "title_identity_schema_unavailable" not in failures:
+                    failures.append("title_identity_schema_unavailable")
             corpus.append({"document_id": document["id"], "ingestion_run_id": run,
-                           "source_sha256": source_digest, "chunks": chunks})
+                           "document_identity_sha256": corpus_row_fingerprint(document),
+                           "source_sha256": source_digest, "chunks": chunks,
+                           "active_titles_sha256": corpus_row_fingerprint(title_rows)})
         if not args.full_authorized_corpus and seen_sources != set(pinned_files):
             raise ValueError("evaluation documents do not cover the pinned corpus exactly")
         output["active_corpus_fingerprint"] = stable_fingerprint(corpus)
