@@ -89,6 +89,7 @@
 - Observed Phase 1 lean output has all 33 completed judgments but two unrecovered serving errors. Its incomplete-report warning incorrectly blames missing judgments. Print serving completion, final errors and judge completion separately; preserve the original report unchanged.
 - Synthetic harbor/laboratory runs exercise the real measurement CLI with all judgments complete and a final serving failure. The gate-compatible aggregate still rejects reliability; the warning identifies the actual missing serving result. Focused reporting/diagnostic checks: 62 passed, zero real HTTP.
 - The schema capture imports `backend/scripts/migrate.py`; include that actual fingerprint implementation in the shared collector/Git-source predicate instead of leaving an executable provenance dependency unpinned.
+- Actual Git/collector comparison then detected that the source enumerator still omitted this script despite the updated predicate. Add it to enumeration and test actual raw/canonical file hashes through the real collector; a predicate-only assertion cannot establish capture coverage.
 - The connected Supabase project matches the approved runtime URL. A read-only repeatable-read catalog capture observed deployed relations, columns, function definitions/ACLs, RLS flags/policies, indexes, constraints and triggers after Phase 1. Retain complete evidence privately. This later observation cannot retroactively qualify earlier captures. Source-title storage is absent; no deployed DDL or corpus backfill was performed.
 
 ## LINE generation handoff characterization

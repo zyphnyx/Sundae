@@ -708,8 +708,15 @@ def test_fresh_generation_refuses_existing_evidence_before_loading_cases(monkeyp
 
 @pytest.mark.parametrize("path", ["backend/evaluation/capture_runtime_manifest.py", "backend/scripts/migrate.py"])
 def test_schema_capture_implementation_is_in_candidate_source_manifest(path):
+    import hashlib
     from evaluation.benchmark_reliability import is_runtime_source_path
+    from evaluation import run_archetype_benchmark as runner
     assert is_runtime_source_path(path)
+    environment = runner.get_environment_metadata()
+    content = (runner.BACKEND_DIR.parent / path).read_bytes()
+    assert environment["source_file_hashes"][path] == hashlib.sha256(content).hexdigest()
+    canonical = content.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+    assert environment["source_canonical_file_hashes"][path] == hashlib.sha256(canonical).hexdigest()
 
 
 @pytest.mark.asyncio

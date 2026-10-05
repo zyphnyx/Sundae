@@ -175,6 +175,7 @@ def get_environment_metadata(
     source_files.extend(sorted((BACKEND_DIR / "evaluation").glob("requirements*.txt")))
     source_files.extend(sorted((BACKEND_DIR / "evaluation").glob("plan5*.py")))
     source_files.append(BACKEND_DIR / "evaluation" / "capture_runtime_manifest.py")
+    source_files.append(BACKEND_DIR / "scripts" / "migrate.py")
     file_hashes = {}
     canonical_hashes = {}
     for p in source_files:
