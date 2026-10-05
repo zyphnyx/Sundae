@@ -25,7 +25,10 @@ The current harness separates serving completion, errors and judge completion;
 the original artifacts remain unchanged.
 
 Development overall/archetype targets, negative safety, reliability and latency
-all fail on this diagnostic source. Factual safety awaits zyphnyx adjudication;
+all fail on this diagnostic source. zyphnyx completed all eleven flagged
+run/case factual adjudications, confirming zero accepted wrong or unsupported
+facts. This finding does not change original quality scores, final outcomes,
+or answered-negative counts;
 numeric membership is not proof of numeric relation correctness. Independent
 relative improvement awaits the unseen holdout and cannot be claimed from dev.
 
@@ -77,9 +80,17 @@ format 2 requires a controlled freeze after title migration/backfill.
 A private queue contains eleven run/case safety-review entries (seven legacy,
 four lean), including every factual allegation, answered negative, numeric
 membership signal and judge disagreement. It binds original raw/judgment
-fingerprints and source locations. No human decisions or attestations are
-invented. Curator appointment, two qualifying fresh dev pairs, independent
-holdout, adjudication and exact-candidate release approval remain pending.
+fingerprints and source locations. The private packet now records all eleven
+formal decisions, their source/page rationale and the direct human attestation
+received at 2026-10-05T12:33:42+00:00. Exact pre-adjudication packet copies and
+original judge/raw/report/runtime hashes are preserved. Separate historical
+factual attestations bind seven legacy and four lean decisions; they are not
+release qualification artifacts. Incomplete answers and answerable refusals
+remain incomplete or refused despite having no false factual claim.
+
+Curator appointment, two qualifying fresh dev pairs, independent holdout,
+future-run factual adjudication and exact-candidate release approval remain
+pending. Current source changes require their own measurements and decisions.
 
 ```text
 OBSERVED_LIVE_RESULT=Legacy7/33; lean13/33; all33 judgments; lean2 final errors

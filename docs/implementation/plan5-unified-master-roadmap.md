@@ -228,30 +228,34 @@ gemini-3.5-flash-lite. Dataset/rubric hashes and tenant IDs stay in private run
 manifests. `backend/migrations/manifest.json` is user-supplied declared schema
 provenance; it does not assert verified deployed DDL/RLS.
 
-Corpus capture version 2 also fingerprints indexed vectors, complete evidence
-metadata, document identity and active-run title rows. Its 62 focused capture and
-measurement tests pass with real HTTP blocked. Missing title storage remains an
-explicit capture failure. Create a new controlled freeze after migration and
-backfill; the running Phase 1 pair retains its original format-1 diagnostic
-captures and cannot be retroactively qualified with the new format.
+Corpus capture version 2 fingerprints indexed vectors, complete evidence
+metadata, document identity and active-run title rows. It includes every
+authorized document, requires readiness and uses immutable row IDs to break
+pagination ties. Missing title storage remains an explicit capture failure.
+The corrected maintenance freeze now contains nine authorized documents, actual
+observed deployed schema/RLS/ACL, and served-model/runtime/hardware hashes with
+no capture failures. Original Phase 1 format-1 captures remain unchanged.
 
-Phase 0 tracing and freeze preparation are recorded privately. Initial full
-offline baseline: 2,453 passed, eight failed, zero real HTTP. Focused contracts:
-156 passed, zero real HTTP. Full integration comparison: 2,587 passed, three
-original failures (LINE explicit-section grounding and two migration-lineage
-checks), zero real HTTP. Disposable PostgreSQL verified migration 029 with
-synthetic tenant/run/lease/rollback/publication cases. Full historical migration
-lineage remains unresolved. Fresh Phase 1 diagnostic
-measurements use an isolated worktree pinned to `d21fbda`; later Phase 2 edits
-cannot contaminate that source state. Formal qualification, ≥80% development
-achievement, external holdouts and production rollout remain pending.
+Initial full offline baseline: 2,453 passed and eight failed, zero real HTTP.
+Latest full backend comparison: 2,504 passed with only two unchanged historical
+migration checksum failures. All 153 evaluation-integrity tests subsequently
+pass separately, zero real HTTP. The earlier LINE fixture failure is resolved
+through real planning/generation/finalization characterization in two domains,
+without weakening source assertions. Applied migration hashes and historical
+checksum expectations remain unchanged. Disposable PostgreSQL verified title
+tenant/run/lease/rollback/publication boundaries; actual deployed ACL checks
+supplement this evidence. Full historical migration lineage remains unresolved.
 
 The completed Phase 1 diagnostic reports legacy 7/33 and lean 13/33, with lean
 8/23 on the archetype stratum, two final serving errors, two answered negatives
 versus legacy's one, and serving p95 68.55 s versus 38.57 s. All 33 judgments
 completed on each side. Raw quality-pass counts agree with the reports. The lean
-report is incomplete because of serving failures, and all release gates remain
-unmet or pending. Eleven private run/case safety-review entries await zyphnyx.
+report is incomplete because of serving failures. zyphnyx has completed all
+eleven flagged factual adjudications, confirming zero accepted wrong or
+unsupported facts across those items. The packet and separate historical
+attestations preserve source/page rationale, fingerprints, original judgments
+and scores. This factual finding does not reclassify original answered negatives
+or qualify the earlier runtime. Other release gates remain unmet or pending.
 The thirteen answerable quote refusals were individually traced without
 regenerating or re-scoring answers. Reliability, negative safety and latency
 precede further answerability work; quote failures remain its largest class.
@@ -260,23 +264,33 @@ zyphnyx explicitly approved the shared Supabase maintenance target. Migration
 029 is deployed. Actual privilege checks found a default service-role write
 grant; preserve 029 and correct it with forward `20261005_0004`. Live synthetic
 insertion attempts are denied, and only SELECT plus guarded RPC execution remain
-available. The source-pinned nine-document backfill is running sequentially,
-with original PDFs and old chunk/vector metadata backed up privately. Capture a
-new full corpus freeze when every replacement run is published. Later observed
-schema evidence cannot retrospectively qualify the Phase 1 diagnostic.
+available. Corrected `source-title-v2` maintenance completed on all nine
+documents. Original PDFs are unchanged; active runs, source/block provenance,
+parent/child hashes and vectors are independently verified. Three printed
+title candidates survive in three documents, without generated layout markers
+or stale rows. Failed attempts, v1 quarantine and rollback data remain private.
+The new controlled full corpus freeze includes deployed-schema evidence;
+it cannot retrospectively qualify the Phase 1 diagnostic.
 
 All 136 runtime source files match the actual committed candidate's canonical
-Git blobs. Two existing Python schema files accidentally ignored by `models/`
-are now versioned without changing their contents. E1 frozen JSON uses LF to
-retain the original byte fingerprint across Windows checkouts. Final artifact
-checks passed (129 tests); the final qualification refinement passed 45 tests,
-and the real measurement entry-point suite passed 57 tests, all with real HTTP
-blocked. Subsequent serving/source/gate checks passed 109 tests. The corrected
-LINE fixture passes seven tests through real generation handoff in two domains
-and both explain/summary modes. Focused forward-migration checks pass 12 tests
-with the two historical checksum discrepancies preserved; the source enumeration
-and benchmark reliability suite passes 61 tests. A full comparison after these
-follow-ups remains pending until maintenance finishes.
+Git blobs for candidate `3c679127a056bf6145c03b765fd4fb1e43ba5e37`, with no
+missing, unexpected, mismatched or dirty runtime source. Existing Python schemas
+previously hidden by the model-weight ignore rule are versioned unchanged; E1
+uses LF to preserve its frozen bytes across Windows checkouts.
+
+Phase 2 generic corrections include RPC-only title metadata isolation, layout
+marker exclusion, bounded protocol repair and an all-requested-fields-missing
+coverage guard. The latter passes 71 focused tests with no real/blocked HTTP;
+proper partial coverage still survives. One local served protocol probe in each
+of two domains yields two bounded repairs but only one correct link; the other
+fails number support. Eight served entity/property/explicit-negative/value
+characterizations match intended behavior. These observations do not establish
+quality improvement. Token/latency calibration and fresh candidate measurements
+remain necessary; semantic review and retained budgets stay enabled.
+
+Formal qualification, two ≥80% development runs, judge variability,
+independent holdouts and production rollout remain pending. The curator is
+unassigned. Current candidate outputs require their own human adjudications.
 
 | PLAN5 checklist item | Implementation status |
 |---|---|
@@ -284,8 +298,8 @@ follow-ups remains pending until maintenance finishes.
 | 2. Absolute fresh development target plus independent gates | Implemented in the qualification utility; achievement pending |
 | 3. M1 first with explicit buckets | Historical table and immutable private traces preserved |
 | 4. Independent contiguous ellipsis fragments | Implemented and verified with non-evaluation examples |
-| 5. Source-title identity before ambiguity | Migration and forward ACL correction deployed; pinned backfill running |
-| 6. Human adjudication for alleged factual errors | Owners, queue signals and immutable bindings implemented; human decisions pending |
+| 5. Source-title identity before ambiguity | Migration/forward ACL deployed; v2 publication and full corpus freeze verified |
+| 6. Human adjudication for alleged factual errors | Eleven Phase 1 decisions recorded; zero accepted wrong facts there; future-run decisions required |
 | 7. Named owners and first holdout size | zyphnyx assigned; external curator unassigned; preliminary30/final60 retained |
 | 8. Measure after Phase 1, schedule by refreshed failures | Paired diagnostic audited; reliability/negative safety/latency first, then largest quote-failure class |
 | 9. System errors after permitted retry | Shared final outcomes and separate serving/judge retry counters implemented |
@@ -294,7 +308,7 @@ follow-ups remains pending until maintenance finishes.
 ## Repository references
 
 Implementation and current evidence reference:
-`254afae8e282c26d78433682b4e8b0b2bcab72ed`. Historical source-manifest reference:
+`3c679127a056bf6145c03b765fd4fb1e43ba5e37`. Historical source-manifest reference:
 `d139fbbe2a2561b1f6fdb10936c246e3fa706a04`. Earlier
 private scratch references and unpushed historical notes are not external review
 links. Raw benchmark files are never published.

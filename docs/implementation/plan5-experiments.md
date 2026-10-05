@@ -144,9 +144,13 @@
 - [Ollama structured outputs](https://docs.ollama.com/capabilities/structured-outputs)
   accept a JSON schema. The [upstream grammar guide](https://github.com/ggml-org/llama.cpp/blob/master/grammars/README.md)
   documents integer bounds and bounded arrays, but unsupported constraints can
-  be skipped. Server validation remains authoritative; the actual served-model
-  probe and fresh development measurements remain pending. No quality gain is
-  claimed from these synthetic tests.
+  be skipped. Server validation remains authoritative. A single actual local
+  served probe in each synthetic domain produced valid bounded references and
+  unchanged facts, but only one of two selected the correct quote. The other
+  selected an in-range unrelated quote and is rejected by the existing numeric
+  support guard before semantic review. Protocol validity is not factual
+  recovery; no recovery-rate or quality gain is claimed. Fresh development
+  measurements remain separate evidence.
 
 ## Release approval chronology
 
@@ -203,3 +207,15 @@
   passes with 100 banned phrases, nine denylist and 24 explained allowlist
   entries. Served semantic characterization and quality measurement remain
   separate evidence.
+
+## Served semantic scope characterization
+
+- One local qwen3.5:9b finalization/reviewer execution per synthetic case,
+  context 8,192 with semantic review enabled. Harbor/orchard missing-property,
+  explicit-negative, wrong-entity and supported-value pairs match all eight
+  intended delivery decisions. Preserve full private traces and latency.
+- Inferred absence and wrong entity/value claims are rejected; documented
+  negative assertions and supported values survive. No prompt change is
+  justified by this characterization. It injects completed drafts and does not
+  prove the generator chooses the correct status, full retrieval behavior,
+  development accuracy, judge stability or independent qualification.

@@ -118,6 +118,18 @@ original runtime and corpus captures remain unchanged.
   test rejects v1 manifests. Applied SQL, historical manifests and checksums are
   preserved.
 - Validation: 111 focused ingestion, parser and title tests pass, with zero real
-  or blocked HTTP requests. The newly pinned correction must independently
-  verify authorized active-run publication and absence of generated markers.
+  or blocked HTTP requests.
+- Authorized corrected maintenance completed at 2026-10-05T12:40:41+00:00,
+  pinned to `ea29126d1b413c71830d9fd2dcf47fdd324b04c6`. Read-only verification
+  confirms all nine authorized documents ready on replacement active runs,
+  unchanged original PDF hashes, consistent canonical/embedding hashes,
+  parent/child integrity and 1,024-dimensional vectors. Three source-observed
+  candidates in three documents have active-run, page-one and block provenance;
+  no generated table/row/column markers or stale title rows remain.
+- Preserve each attempt, the quarantined v1 snapshot and both rollback backups
+  privately. Missing title candidates remain missing; successful publication
+  does not establish document-selection accuracy or justify fabricated aliases.
+- A new full authorized-corpus format-2 freeze contains nine documents, actual
+  observed schema/RLS/ACL evidence and served model/runtime/hardware hashes,
+  with no capture failures. It does not retroactively qualify Phase 1.
 
