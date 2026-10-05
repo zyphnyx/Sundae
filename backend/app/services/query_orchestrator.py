@@ -100,7 +100,7 @@ from app.services.semantic_query_planner import (
     SemanticPlannerError,
     plan_semantic_query,
 )
-from app.services.title_identity import SourceTitleIdentity, matching_document_ids
+from app.services.title_identity import SourceTitleIdentity, matching_document_ids, normalize_title_identity
 from app.utils.overview_evidence import extract_overview_topics, overview_topic_key
 
 logger = logging.getLogger(__name__)
@@ -1590,31 +1590,6 @@ async def build_semantic_query_plan(
         previous_query=previous_query,
         authorized_documents=documents,
     )
-    if decision.intent == "document_overview" and decision.document_ids:
-        selected_names = {
-            name.casefold()
-            for document in documents
-            if document.id in decision.document_ids
-            for name in (
-                document.name.strip(),
-                re.sub(r"\.[^./\\]+$", "", document.name.strip()),
-            )
-            if name
-        }
-        if decision.subject and decision.subject.strip().casefold() in selected_names:
-            # The selected document id already owns file identity. A file
-            # name is not a content topic that every paragraph must repeat.
-            decision = replace(decision, subject=None)
-        if decision.standalone_query.strip().casefold() in selected_names:
-            decision = replace(
-                decision,
-                standalone_query=user_query,
-                retrieval_query=(
-                    user_query
-                    if decision.retrieval_query.strip().casefold() in selected_names
-                    else decision.retrieval_query
-                ),
-            )
     # The planner proposes semantic scope, while the server owns inventory
     # facts. A one-document inventory cannot be ambiguous for the reason
     # "multiple_documents"; normalize that contradiction without inspecting
@@ -1714,6 +1689,33 @@ async def build_semantic_query_plan(
             document_ids=(),
             clarification_reason="document_not_found",
         )
+
+    if decision.intent == "document_overview" and decision.document_ids:
+        selected_names = {
+            normalize_title_identity(name)
+            for document in documents
+            if document.id in decision.document_ids
+            for name in (
+                document.name.strip(),
+                re.sub(r"\.[^./\\]+$", "", document.name.strip()),
+                *(identity.title for identity in document.title_identities
+                  if document.active_ingestion_run_id
+                  and identity.ingestion_run_id == document.active_ingestion_run_id),
+            )
+            if name
+        }
+        if decision.subject and normalize_title_identity(decision.subject) in selected_names:
+            # Server-selected identity is not a content topic that every
+            # paragraph must repeat, even when the upload name is unrelated.
+            decision = replace(decision, subject=None)
+        if normalize_title_identity(decision.standalone_query) in selected_names:
+            decision = replace(
+                decision,
+                standalone_query=user_query,
+                retrieval_query=(user_query
+                    if normalize_title_identity(decision.retrieval_query) in selected_names
+                    else decision.retrieval_query),
+            )
 
     classification = _semantic_classification(decision)
     answer_spec = _semantic_answer_spec(decision)

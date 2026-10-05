@@ -133,3 +133,20 @@ original runtime and corpus captures remain unchanged.
   observed schema/RLS/ACL evidence and served model/runtime/hardware hashes,
   with no capture failures. It does not retroactively qualify Phase 1.
 
+## Printed identity must preserve the overview request
+
+- Failure class: overview normalization recognized only upload filenames and
+  ran before the server corrected a model's document guess. A printed-title-only
+  planner draft could replace the summary request and turn the title into a
+  content subject required in every paragraph.
+- Harbor inspection and orchard calibration each reproduce this with both a
+  correct and incorrect model document ID. All four assertions fail before
+  correction. Two actual-content-subject controls must remain unchanged.
+- After authoritative identity selection, normalize active-run printed titles
+  and filename/stem surfaces together. Restore the original overview request
+  when the draft contains identity alone; remove only an identity-only subject.
+  Preserve real content topics and explicit document scope.
+- Validation: 70 focused title/semantic-planner checks pass, zero real or
+  blocked HTTP. The already running paired diagnostic stays pinned to its
+  earlier isolated candidate and does not measure this subsequent change.
+
