@@ -38,7 +38,7 @@ from app.core.database import get_supabase
 from app.core.limiter import limiter
 from app.core.utils import sanitize_user_input
 from app.services.ai_models import get_embedding_service
-from app.services.answer_outcome import delivery_outcome_metadata
+from app.services.answer_outcome import delivery_outcome_metadata, planner_retry_metadata
 from app.services.grounded_answer import (
     finalize_generated_answer,
     grounded_trace_metadata,
@@ -368,7 +368,9 @@ async def widget_chat(
             supabase=supabase,
         )
     except SemanticPlannerError as exc:
-        logger.warning("[Widget] Semantic query planning failed: %s", exc)
+        retry = planner_retry_metadata(getattr(exc, "planner_retry", None))
+        logger.warning("[Widget] Semantic query planning failed: %s; retry=%s", exc, retry,
+            extra={"planner_retry": retry})
         raise HTTPException(
             status_code=503,
             detail="Question planning is temporarily unavailable. Please try again.",

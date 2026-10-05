@@ -40,7 +40,7 @@ from app.core.telemetry import get_request_id, log_event, new_trace_id
 from app.core.utils import sanitize_user_input
 from app.services.ai_models import get_embedding_service
 from app.services.bot_access import can_user_access_bot
-from app.services.answer_outcome import delivery_outcome_metadata
+from app.services.answer_outcome import delivery_outcome_metadata, planner_retry_metadata
 from app.services.grounded_answer import (
     execute_grounded_turn,
     finalize_generated_answer,
@@ -75,7 +75,9 @@ async def _build_live_query_plan(**kwargs):
     try:
         return await build_semantic_query_plan(**kwargs)
     except SemanticPlannerError as exc:
-        logger.warning("Semantic query planning failed: %s", exc)
+        retry = planner_retry_metadata(getattr(exc, "planner_retry", None))
+        logger.warning("Semantic query planning failed: %s; retry=%s", exc, retry,
+            extra={"planner_retry": retry})
         raise HTTPException(
             status_code=503,
             detail="Question planning is temporarily unavailable. Please try again.",

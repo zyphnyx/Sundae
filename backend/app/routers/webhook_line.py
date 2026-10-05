@@ -41,7 +41,7 @@ from app.services.ai_models import get_embedding_service
 from app.services.bot_access import get_group_accessible_bot_ids
 from app.services.llm_generator import FALLBACK_MESSAGE, NO_EVIDENCE_MESSAGE, generate_response
 from app.services.grounded_answer import execute_grounded_turn, grounded_trace_metadata
-from app.services.answer_outcome import delivery_outcome_metadata
+from app.services.answer_outcome import delivery_outcome_metadata, planner_retry_metadata
 from app.services.query_orchestrator import (
     build_semantic_query_plan,
     load_previous_user_query,
@@ -584,7 +584,9 @@ async def _process_line_message(
             supabase=get_supabase(),
         )
     except SemanticPlannerError as exc:
-        logger.warning("[LINE] Semantic query planning failed: %s", exc)
+        retry = planner_retry_metadata(getattr(exc, "planner_retry", None))
+        logger.warning("[LINE] Semantic query planning failed: %s; retry=%s", exc, retry,
+            extra={"planner_retry": retry})
         retry_answer = (
             "ขออภัยค่ะ ระบบวางแผนคำตอบไม่สำเร็จในขณะนี้ "
             "กรุณาลองใหม่อีกครั้ง"
@@ -601,7 +603,8 @@ async def _process_line_message(
             organization_id,
             "assistant",
             retry_answer,
-            {"answer_rejection_reason": "semantic_planner_unavailable", "answer_outcome": "SYSTEM_ERROR"},
+            {"answer_rejection_reason": "semantic_planner_unavailable", "answer_outcome": "SYSTEM_ERROR",
+                **({"planner_retry": retry} if retry is not None else {})},
         )
         await _deliver_line_answer(
             reply_token,

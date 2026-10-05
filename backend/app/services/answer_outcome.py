@@ -101,8 +101,8 @@ def planner_retry_metadata(value: Any) -> dict[str, Any] | None:
     """Project one real planner repair; reject unknown counters and raw fields."""
     if not isinstance(value, Mapping) or type(value.get("attempts")) is not int or value["attempts"] != 1:
         return None
-    recovered = value.get("recovered") is True
     code = value.get("final_error_code")
+    recovered = value.get("recovered") is True and code is None
     codes = {"semantic_planner_timeout", "semantic_planner_transport_error",
         "semantic_planner_malformed_response", "semantic_planner_constraint_repair_failed"}
     return {"attempts": 1, "reason": "semantic_planner_constraint_repair",

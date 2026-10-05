@@ -242,3 +242,16 @@
   compatibility checks also pass; a subsequent full offline milestone remains
   required before fresh candidate measurement.
 
+## Failed planner repairs retain live telemetry
+
+- Independent review found failed repairs were retained in the benchmark but
+  dropped at the live Web/widget HTTP-503 boundaries and LINE error delivery.
+  A persisted `recovered=true` value could also hide a non-null final error.
+- Eight red reproductions in two synthetic domains exercise the real channel
+  failure handlers and persisted-plan reconstruction. Final errors now prevent
+  recovery attribution; each live handler logs the sanitized counter, and LINE
+  stores it with the final SYSTEM_ERROR record. HTTP status and user wording
+  remain unchanged. Raw source/model fields never enter these operational logs.
+- Validation: 89 failure/recovery, outcome and real channel checks pass with
+  zero real or blocked HTTP. No new retry or timing allowance is introduced.
+
