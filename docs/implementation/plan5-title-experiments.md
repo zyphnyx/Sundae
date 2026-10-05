@@ -2,10 +2,12 @@
 
 Status: implemented and verified offline; migration 029 and its forward ACL
 correction are deployed to the explicitly approved shared maintenance project.
-The pinned nine-document corpus backfill stopped before its first publication.
-The old published run was verified and restored; the worker boundary repair is
-verified offline and ready for a separately recorded resumption. Qualification
-remains pending.
+The resumed nine-document backfill published all nine replacement runs with
+matching source hashes, chunk hashes and 1024-dimensional vectors. Subsequent
+identity inspection found generated layout markers among the candidates. All
+37 candidate rows were preserved privately and quarantined; all nine documents
+remain ready. The versioned extractor repair passes offline checks; corrected
+publication remains pending. Qualification remains pending.
 
 ## Failure classes and synthetic evidence
 
@@ -92,4 +94,30 @@ original runtime and corpus captures remain unchanged.
   Restore readiness only with the original tenant and active run still matching,
   with no active claim. All nine authorized development documents are ready.
   Preserve the failed attempt's logs and manifest; record resumption separately.
+
+## Generated layout markers misclassified as printed titles
+
+- Failure class: the v1 extractor treated `structural_owner` as proof of a
+  heading, although the canonical parser uses it for table and column ownership.
+  Its lowercase-only marker filter missed `[Table ...]`, and examining the first
+  three lines promoted ordinary body text. Live inspection found 15 generated
+  table markers among 37 candidates. This is an identity defect, independently
+  of the successful source/vector publication; no benchmark improvement is
+  inferred.
+- Two synthetic domains, harbor inspection and orchard irrigation, each put a
+  table before a printed title, body text in a later column, and an explicit
+  heading. Two column-wrapper cases and one rejected opening-prose case complete
+  the reproduction. All five tests failed before the repair.
+- `source-title-v2` skips table units case-insensitively, removes generated
+  column wrappers, and takes only the first printed opening line or explicit
+  Markdown headings. Layout ownership alone supplies no heading evidence.
+  Source blocks, pages, order and candidate budgets remain unchanged. No
+  document-specific aliases or evaluation literals are introduced.
+- Intentional contract change: worker provenance fixtures expect v2, current
+  manifest validation fixtures use the current extractor version, and a separate
+  test rejects v1 manifests. Applied SQL, historical manifests and checksums are
+  preserved.
+- Validation: 111 focused ingestion, parser and title tests pass, with zero real
+  or blocked HTTP requests. The newly pinned correction must independently
+  verify authorized active-run publication and absence of generated markers.
 

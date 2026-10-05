@@ -17,10 +17,13 @@ from typing import Any, Iterable, Sequence
 from app.utils.text_normalization import normalize_known_ocr_artifacts
 
 
-TITLE_IDENTITY_VERSION = "source-title-v1"
+TITLE_IDENTITY_VERSION = "source-title-v2"
 MAX_TITLE_CANDIDATES = 12
 _THAI_SPACE_RE = re.compile(r"(?<=[\u0e00-\u0e7f])\s+(?=[\u0e00-\u0e7f])")
 _LATIN_OR_DIGIT_RE = re.compile(r"[a-z0-9]")
+_LAYOUT_MARKER_RE = re.compile(r"^\s*\[/?(?:table|row|column)(?:\s[^\]]*)?\]\s*$", re.IGNORECASE)
+_TABLE_UNIT_RE = re.compile(r"^\s*\[(?:table|row)(?:\s[^\]]*)?\]", re.IGNORECASE)
+_HEADING_LINE_RE = re.compile(r"^\s*#{1,6}\s+\S")
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,16 +100,25 @@ def extract_source_title_identities(
             if str(value)
         )
         text = str(getattr(segment, "text", "") or "")
-        # A first-page prose line is not automatically a document title.
-        # Keep only the opening title candidate and explicit heading blocks;
-        # later body paragraphs cannot become filename aliases.
-        is_heading = bool(getattr(segment, "structural_owner", None)) or text.lstrip().startswith("#")
+        # Layout ownership denotes a table/column boundary, not a heading.
+        # A generated table unit cannot supply a title or consume the opening
+        # position. Column wrappers may surround a real printed title.
+        if not block_ids or _TABLE_UNIT_RE.match(text):
+            continue
+        lines = [
+            line for line in text.splitlines()
+            if line.strip() and not _LAYOUT_MARKER_RE.fullmatch(line)
+            and not line.lstrip().startswith("|")
+        ]
+        if not lines:
+            continue
         opening = not first_page_segment_seen
         first_page_segment_seen = True
-        if not block_ids or (not opening and not is_heading):
-            continue
-        for raw_line in text.splitlines()[:3]:
-            if raw_line.lstrip().startswith(("[table", "[row", "[column", "|")):
+        for index, raw_line in enumerate(lines):
+            # Only the first printed opening line is a title candidate. Later
+            # lines need explicit heading syntax; rejecting opening prose must
+            # not promote its next body line into an identity.
+            if not (opening and index == 0) and not _HEADING_LINE_RE.match(raw_line):
                 continue
             title = _candidate_line(raw_line)
             if title is None:

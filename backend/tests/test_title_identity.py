@@ -20,6 +20,7 @@ from app.services.semantic_query_planner import (
     SemanticDecision,
 )
 from app.services.title_identity import (
+    TITLE_IDENTITY_VERSION,
     SourceTitleIdentity,
     extract_source_title_identities,
     matching_document_ids,
@@ -366,7 +367,7 @@ def test_backfill_manifest_requires_pinned_active_runs(tmp_path):
     manifest = tmp_path / "title-backfill.json"
     manifest.write_text(
         """{
-          "title_identity_version": "source-title-v1",
+          "title_identity_version": "VERSION",
           "organization_id": "org-a",
           "documents": [
             {"id": "doc-a", "active_ingestion_run_id": "run-a",
@@ -374,7 +375,7 @@ def test_backfill_manifest_requires_pinned_active_runs(tmp_path):
             {"id": "doc-b", "active_ingestion_run_id": "run-b",
              "source_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
           ]
-        }""",
+        }""".replace("VERSION", TITLE_IDENTITY_VERSION),
         encoding="utf-8",
     )
 
@@ -412,7 +413,7 @@ def test_backfill_manifest_rejects_unpinned_or_duplicate_documents(tmp_path, doc
     manifest = tmp_path / "invalid-title-backfill.json"
     manifest.write_text(
         "{"
-        '"title_identity_version":"source-title-v1",'
+        f'"title_identity_version":"{TITLE_IDENTITY_VERSION}",'
         '"organization_id":"org-a",'
         f'"documents":{documents}'
         "}",
@@ -420,4 +421,11 @@ def test_backfill_manifest_rejects_unpinned_or_duplicate_documents(tmp_path, doc
     )
 
     with pytest.raises(SystemExit):
+        _load_manifest(manifest)
+
+
+def test_backfill_manifest_rejects_superseded_title_extractor(tmp_path):
+    manifest = tmp_path / "stale-title-backfill.json"
+    manifest.write_text('{"title_identity_version":"source-title-v1"}', encoding="utf-8")
+    with pytest.raises(SystemExit, match="version"):
         _load_manifest(manifest)

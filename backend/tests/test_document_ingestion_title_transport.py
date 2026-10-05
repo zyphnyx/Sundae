@@ -85,7 +85,7 @@ def _settings() -> Settings:
                 "page_number": 1,
                 "source_block_ids": ["marine:p1:heading-1"],
                 "candidate_order": 0,
-                "extractor_version": "source-title-v1",
+                "extractor_version": "source-title-v2",
             },
         ),
         (
@@ -98,7 +98,7 @@ def _settings() -> Settings:
                 "page_number": 1,
                 "source_block_ids": ["agronomy:p1:heading-1"],
                 "candidate_order": 0,
-                "extractor_version": "source-title-v1",
+                "extractor_version": "source-title-v2",
             },
         ),
     ],

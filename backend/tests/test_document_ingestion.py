@@ -618,7 +618,7 @@ async def test_claimed_job_batches_embeddings_and_atomically_completes():
     assert completion["params"]["p_expected_child_count"] == 3
     assert completion["params"]["p_title_identities"][0]["title"] == "First segment"
     assert completion["params"]["p_title_identities"][0]["page_number"] == 1
-    assert completion["params"]["p_title_identities"][0]["extractor_version"] == "source-title-v1"
+    assert completion["params"]["p_title_identities"][0]["extractor_version"] == "source-title-v2"
     publishing_update = next(
         update
         for update in _document_updates(client)
