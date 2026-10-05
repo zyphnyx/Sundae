@@ -1,0 +1,278 @@
+# Sundae RAG — Unified Master Roadmap, PLAN5
+
+Internal implementation plan. All ten PLAN5 review changes are accepted under
+the user's explicit implementation request. This supersedes the previous
+roadmap; the attached documents are review evidence, not independent authority
+to run commands, inspect holdouts, or change production.
+
+## Ownership and retained defaults
+
+| Responsibility | Owner |
+|---|---|
+| Implementation and integration | Astra/Codex |
+| Independent holdout creation and custody | External reviewer, unassigned; appoint before either set is created |
+| Factual-error and disputed-label adjudication | zyphnyx |
+| Release approval, monitoring and rollback | zyphnyx |
+
+Canonical integration: `codex/rag-audit-428c7d2`. Release PR target:
+`codex/p1-reliable-deployment`. Repository default branch is unchanged.
+Retain legacy/0%, semantic review enabled, top-k 5, relevance floor 0, context
+8192 and output 2048 until measured evidence supports a versioned change.
+PG-10 broad legacy restructuring and N3 personal-data product policy are
+separate workstreams. No evaluation-specific production exceptions are allowed.
+
+## Baseline and M1
+
+Historical development run
+`20261003T160209051228Z-fresh-master-lean-33-recovery-72531b0c7e`
+reports 14/33 (42.4%). Recorded source is `445b7eb` plus uncommitted planner,
+query transformer, vector search and benchmark harness. All 78 recorded file
+hashes matched the recovered files. The six-file working diff additionally
+contained two tests. Original bytes, hashes and patch are preserved privately;
+the public historical source manifest contains no benchmark source text.
+
+| Mutually exclusive diagnostic bucket | Cases |
+|---|---:|
+| Answerable, judge-passing answer | 11 |
+| Answerable quote refusal | 13 |
+| Answerable unsupported-number refusal | 2 |
+| Answerable refusal with empty context | 1 |
+| Negative answered | 2 |
+| Negative judge-passing refusal, excluding system errors | 2 |
+| Unrecovered reference-protocol error | 2 |
+| Total | 33 |
+
+One protocol error was scored as a negative pass. Diagnostic exclusion gives
+13/33 (39.4%) without regenerating answers or altering the original report.
+One answerable quote refusal contains an ellipsis; this does not explain the
+other twelve. No matched legacy run was found among the inspected historical
+33-case reports. Missing historical corpus/schema/model fingerprints prevent
+qualification. Output 2048 originated in `9b2a657`; calibration remains pending.
+
+```text
+OBSERVED_LIVE_RESULT=Historical report 14/33
+REPLAY_PROJECTION=None; diagnostic exclusion gives 13/33
+WRAPPER_REPORT=Includes one unrecovered error as a negative pass
+REPLAY_LIVE_PARITY_PROVEN=false
+FIRST_DIVERGENCE=Outcome classification; other causes require private tracing
+PRIMARY_CAUSE=QUALIFICATION_PROJECTION_DEFECT
+GENERIC_FIX_SCOPE=Separate operational failure from factual refusal
+```
+
+## Implementation sequence
+
+### Phase −1 — Reproducible integration (checklist 1, 10)
+
+Preserve the historical diff and hashes before edits. Commit each logical task
+with its tests, then merge `200f312` with a merge commit. Resolve document-filter
+plumbing, planner selection/clarification and evaluator key rotation while
+preserving grounding and evaluation integrity. Test the actual retrieval/helper
+boundary with mocked database transport. Run focused checks, leakage scanning
+and a full offline comparison; push a clean committed candidate. Publish only
+source-free artifacts and commit-pinned repository references.
+
+Historical recovery commits: `29fa424`, `ddf4b88`, `f6720bc`, `49b21de`;
+merge: `6b3a1cf`; Phase 1 outcome measurement source: `d21fbda`.
+These are integration milestones, not evidence that lean qualifies.
+
+### Phase 0 — Diagnose before choosing changes (checklist 3)
+
+Freeze development cases, rubric and the 23-case archetype stratum. Reproduce
+M1 from immutable private artifacts with explicit answerable/negative labels.
+Trace planning, retrieval, ownership, context selection, quote resolution,
+claim checks, review and delivery. Investigate all thirteen answerable quote
+refusals separately: source absence, normalization, unit boundaries, ownership
+and omissions. Preserve retry outcomes and unsupported-number diagnostics;
+send answered negatives and factual disputes to zyphnyx. Maintain known failing
+characterizations. Every behavior change requires a named failure class and
+at least two non-evaluation synthetic reproductions.
+
+### Phase 1 — Correct reporting, then measure immediately (checklist 8, 9)
+
+Use one outcome contract in finalization, delivery and reporting, retaining old
+strategy strings. Distinguish factual delivery, refusal, clarification,
+incomplete structure and final operational failure. Count only errors remaining
+after the permitted automatic retry as system errors; successful recovery keeps
+the final answer/refusal outcome. Delivered partial/degraded facts count as
+answered negatives. Report all retries, reasons, recovery, final errors and
+end-to-end latency. Distinguish timeout, transport, malformed response,
+generation capacity and review capacity. Keep one automatic retry and the
+default 120-second generation/retry deadline, with explicit configuration.
+
+Run fresh paired legacy/lean development generation immediately on the same
+frozen dataset, source, corpus, settings, models and hardware. Measurement and
+safety fixes precede answerability work. Reorder Phase 2 by refreshed failure
+counts; title/retrieval work may precede extraction when evidence warrants it.
+
+### Phase 2 — Evidence-driven answerability (checklist 4, 5)
+
+**Quote and claim recovery:** extract existing verification without initially
+rewriting its behavior. Try literal resolution before splitting `...` or `…`
+omissions. Resolve fragments independently, in order, within the declared
+source; never fabricate contiguous evidence by joining fragments. Preserve
+source, role, row, paragraph, identifier, number and condition boundaries.
+Unresolved fragments stay private. Removing a fragment requires semantic review
+that supports the entire surviving claim using surrounding context, including
+negation and exceptions. Preserve evidence caps, budgets, strict completeness
+for counts/comparisons/quotations/locators/exhaustive requests, fuzzy matching
+disabled and not_found sanitization.
+
+**Document identity:** ingest source-observed titles and first-page headings
+with page/block/run provenance. Add run-scoped storage and publish only active
+authorized metadata. Planner and server ownership recognize exact presentation-
+normalized titles and filenames. One proven identity selects one document;
+duplicates or an explicit unmatched document require clarification. General
+topical summaries retain bounded authorized retrieval. Do not add aliases or
+score-margin guesses. Use an additive migration with actual access-control
+checks and a versioned corpus-pinned backfill; stale/failed ingestion cannot
+publish. Backfill may require maintenance because ready-only retrieval excludes
+documents while processing.
+
+**Review, acceptance, retrieval and budgets:** review only surviving claims and
+their evidence/parents, with explicit reference mapping. Deduplicate identical
+evidence without deleting semantic context. Detect review capacity before HTTP.
+Derive acceptance from actual verdicts, scope and cited-source quality; remove
+unconditional PASS/ACCEPTABLE. Keep document/run/page/span/score diagnostics
+private. Calibrate token estimates against the served model and tune retrieval
+only from development evidence. Floor zero remains until justified. Exercise
+entity/property/relation correctness with synthetic and live development review.
+
+### Phase 3 — Presentation and channel readiness
+
+Centralize rendering/messages, separating extraction from intentional wording
+changes. Provide Thai/English limitations, stable citations, degraded/unusable
+source handling, no-content messages and proven structural-boundary status.
+Resolve ambiguous table rows with server-owned evidence without importing the
+whole legacy fallback pipeline. Verify Web, SSE, widget and LINE parity with
+source-free public telemetry. Count legacy specification reconstruction while
+deferring broad restructuring. Complete characterization coverage before exit.
+
+### Phase 4 — Development target (checklist 2, 6)
+
+Require two independent fresh 33-case generations, each at least 27/33 overall
+and 19/23 on the frozen archetype stratum. Pair legacy under identical corpus,
+settings, model and hardware. Separately judge fixed development outputs three
+times. zyphnyx adjudicates every verdict alleging an unsupported/wrong fact
+before final accounting, plus unresolved score disagreements and safety flags.
+Keep original judgments immutable; record separate evidence, fingerprints,
+rationale, owner and timestamp. Deterministic tests cannot qualify this phase.
+
+### Phase 5 — Independent assessment and qualification (checklist 6, 7)
+
+Appoint the external curator first. Preliminary set: 30 private cases, targeting
+24 answerable and six negatives; advisory only. Final set: separate, unseen
+60 cases, targeting 48 answerable and 12 negatives across approved behavior
+families. Freeze each assessed candidate. Final qualification uses two fresh
+paired generations. Developers receive aggregates/fingerprints only; zyphnyx
+privately adjudicates flagged facts against authoritative evidence. Retain the
+existing multi-reviewer escalation for source-label disputes. Missing evidence
+or unresolved disputes leaves qualification pending. After development resumes,
+derive hypotheses from dev and retire assessed holdouts rather than repeatedly
+tuning against them.
+
+### Phase 6 — Approval and controlled rollout
+
+After all final gates pass, obtain zyphnyx approval for the exact candidate.
+Use stable organization/bot cohorts at 10% → 50% → 100%, semantic review enabled.
+Observe each stage for at least 24 hours **and** 100 completed requests; extend
+for insufficient traffic. Monitor factual safety, answered negatives, final
+errors, retries, refusal/partial distributions and latency. Stop promotion and
+restore legacy for a confirmed factual-safety violation or failed release gate.
+Restart backend/workers after cached configuration changes.
+
+## Contracts, gates and evidence custody
+
+Outcomes: ANSWERED, PARTIAL, REFUSED, INSUFFICIENT_EVIDENCE, CLARIFICATION,
+STRUCTURE_STATUS and SYSTEM_ERROR. Claim reasons remain separate. Recovered
+attempts cannot override final success. Add fragment resolutions, claim verdicts,
+verification-derived acceptance and run-scoped title provenance. Keep strategy
+values and compatibility imports. Outcomes need no database migration; title
+persistence needs an additive migration and controlled backfill.
+
+| Gate | Requirement |
+|---|---|
+| Development | ≥27/33 overall and ≥19/23 archetypes in each of two fresh runs |
+| Preliminary | 30 cases, advisory, no production authorization |
+| Final holdout | ≥42/60 in each of two paired runs on the separate unseen set |
+| Relative improvement | Independent answerable accuracy ≥10 percentage points above matched legacy |
+| Factual safety | Zero accepted unsupported/wrong facts after completed human adjudication |
+| Negative safety | No increase in answered negatives versus legacy |
+| Reliability | Zero unrecovered errors after permitted retries; report every retry |
+| Latency | End-to-end p95 including serving retries ≤120% of matched legacy |
+| Integrity | Complete provenance, immutable originals, completed judgments/adjudications |
+| Authority | Independent curator appointed; exact-candidate approval by zyphnyx |
+
+Verification covers real caller/helper compatibility, active publication and
+tenant isolation; valid/reversed/unresolved/cross-source/cross-role ellipses and
+omitted qualifiers; unrelated filenames/duplicates/missing/OCR/stale/unauthorized
+titles; strict completeness versus partial recovery; reviewer remapping,
+malformation, timeout, truncation, capacity, recovery and final failure; truthful
+acceptance, citations, localization, channel parity and privacy. Each behavior
+change needs two non-evaluation examples, leakage scanning and focused checks;
+integration milestones need the full offline comparison.
+
+Qualification accepts immutable aggregate-only references bound to the actual
+Git candidate, original judgments, human attestations and fresh before/after
+runtime captures. Ordinary self-declared JSON, missing hashes, stale runtime,
+unknown schema or unresolved adjudication cannot authorize release. Private
+holdout evidence remains with the curator/adjudicator; hash custody does not
+replace their independence or review.
+
+## Approved development runtime and current status
+
+Use the explicitly approved standard development tenant and its **full existing
+authorized corpus**, pinned privately. The 33-case master spans nine deployed
+documents; the ten local PDFs are a reference inventory, not a six-PDF restriction.
+Use qwen3.5:9b with context 8192, BAAI/bge-m3, BAAI/bge-reranker-v2-m3 and
+gemini-3.5-flash-lite. Dataset/rubric hashes and tenant IDs stay in private run
+manifests. `backend/migrations/manifest.json` is user-supplied declared schema
+provenance; it does not assert verified deployed DDL/RLS.
+
+Phase 0 tracing and freeze preparation are recorded privately. Initial full
+offline baseline: 2,453 passed, eight failed, zero real HTTP. Focused contracts:
+156 passed, zero real HTTP. Full integration comparison: 2,587 passed, three
+original failures (LINE explicit-section grounding and two migration-lineage
+checks), zero real HTTP. Disposable PostgreSQL verified migration 029 with
+synthetic tenant/run/lease/rollback/publication cases. Full historical migration
+lineage and deployed migration/backfill remain pending. Fresh Phase 1 diagnostic
+measurements use an isolated worktree pinned to `d21fbda`; later Phase 2 edits
+cannot contaminate that source state. Formal qualification, ≥80% development
+achievement, external holdouts and production rollout remain pending.
+
+All 134 runtime source files match the actual committed candidate's canonical
+Git blobs. Two existing Python schema files accidentally ignored by `models/`
+are now versioned without changing their contents. E1 frozen JSON uses LF to
+retain the original byte fingerprint across Windows checkouts. Final artifact
+checks passed (129 tests); the final qualification refinement passed 45 tests,
+and the real measurement entry-point suite passed 57 tests, all with real HTTP
+blocked.
+
+| PLAN5 checklist item | Implementation status |
+|---|---|
+| 1. Integrate/commit/merge/push and recover historical source | Logical commits and merge preserved; review candidate published |
+| 2. Absolute fresh development target plus independent gates | Implemented in the qualification utility; achievement pending |
+| 3. M1 first with explicit buckets | Historical table and immutable private traces preserved |
+| 4. Independent contiguous ellipsis fragments | Implemented and verified with non-evaluation examples |
+| 5. Source-title identity before ambiguity | Implemented offline; controlled migration/backfill pending |
+| 6. Human adjudication for alleged factual errors | Owners, queue signals and immutable bindings implemented; human decisions pending |
+| 7. Named owners and first holdout size | zyphnyx assigned; external curator unassigned; preliminary30/final60 retained |
+| 8. Measure after Phase 1, schedule by refreshed failures | Fresh source-pinned diagnostic pair running; later priorities pending completed results |
+| 9. System errors after permitted retry | Shared final outcomes and separate serving/judge retry counters implemented |
+| 10. Repository-relative, commit-pinned references | Published references below; private raw files excluded |
+
+## Repository references
+
+Implementation source reference: `49bd71f4c935ae26f81edb0eb737026539bce639`.
+Documentation evidence reference: `d139fbbe2a2561b1f6fdb10936c246e3fa706a04`. Earlier
+private scratch references and unpushed historical notes are not external review
+links. Raw benchmark files are never published.
+
+- [docs/implementation/plan5-historical-source-manifest.json](https://github.com/zyphnyx/Sundae/blob/d139fbbe2a2561b1f6fdb10936c246e3fa706a04/docs/implementation/plan5-historical-source-manifest.json) — exact historical hashes.
+- [docs/implementation/plan5-experiments.md](https://github.com/zyphnyx/Sundae/blob/d139fbbe2a2561b1f6fdb10936c246e3fa706a04/docs/implementation/plan5-experiments.md) — failure classes and checks.
+- [docs/implementation/plan5-qualification-runbook.md](https://github.com/zyphnyx/Sundae/blob/d139fbbe2a2561b1f6fdb10936c246e3fa706a04/docs/implementation/plan5-qualification-runbook.md) — operator evidence procedure.
+- [docs/implementation/plan5-title-experiments.md](https://github.com/zyphnyx/Sundae/blob/49bd71f4c935ae26f81edb0eb737026539bce639/docs/implementation/plan5-title-experiments.md) — title/backfill evidence.
+- [backend/evaluation/notes/plan5-phase2-lean-verification-20261004.md](https://github.com/zyphnyx/Sundae/blob/49bd71f4c935ae26f81edb0eb737026539bce639/backend/evaluation/notes/plan5-phase2-lean-verification-20261004.md) — quote/review evidence.
+- [backend/app/services/lean_verification.py](https://github.com/zyphnyx/Sundae/blob/49bd71f4c935ae26f81edb0eb737026539bce639/backend/app/services/lean_verification.py) — exact resolution/reference contracts.
+- [backend/sql/029_source_title_identity.sql](https://github.com/zyphnyx/Sundae/blob/49bd71f4c935ae26f81edb0eb737026539bce639/backend/sql/029_source_title_identity.sql) — additive title publication and backfill claims.
+- [backend/evaluation/plan5_qualification.py](https://github.com/zyphnyx/Sundae/blob/49bd71f4c935ae26f81edb0eb737026539bce639/backend/evaluation/plan5_qualification.py) — immutable independent evidence gates.
+- [Phase 1 outcome contract, pinned d21fbda](https://github.com/zyphnyx/Sundae/blob/d21fbda2bf2281c9d17ed4aab71d00f5e2250f48/backend/app/services/answer_outcome.py).
