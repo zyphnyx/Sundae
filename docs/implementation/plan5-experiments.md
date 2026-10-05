@@ -165,3 +165,22 @@
 - Validation: 51 chronology and qualification checks pass, zero real HTTP and
   zero blocked HTTP attempts. The four red reproductions and positive controls
   retain their intended expectations; no historical artifact is changed.
+
+## Complete, deterministic corpus capture
+
+- Failure classes: a ready-only inventory could silently omit an authorized
+  document in maintenance, and pagination ordered only by child chunk index
+  could duplicate or omit rows because those indexes restart within parents.
+- Two synthetic harbor/laboratory transports each reproduce both defects.
+  The real Supabase/PostgREST builders omit a processing document, or lose the
+  501st child when separate statements choose different tie orders. All four
+  integrity assertions fail before the repair; no real HTTP is sent.
+- Inspect every authorized document and require readiness before reading
+  originals. Recheck membership, active runs and status after capture. Add the
+  immutable row ID as the pagination tie-breaker, preserving all indexed-vector
+  and evidence metadata fingerprints. The original Phase 1 captures remain
+  unchanged; these reproductions do not assert historical row loss.
+- Validation: all 153 evaluation-integrity, observed-schema, corpus-capture,
+  variability, qualification and release tests pass, with zero real or blocked
+  HTTP. The previously completed backend comparison passed 2,504 tests with
+  only the two unchanged historical migration checksum failures.

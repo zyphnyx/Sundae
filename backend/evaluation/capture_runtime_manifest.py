@@ -143,8 +143,10 @@ async def capture(args):
     client = await init_supabase()
     try:
         response = await (client.table("documents").select("id,name,file_path,active_ingestion_run_id,status")
-            .eq("organization_id", args.org_id).contains("bot_ids", [args.bot_id]).eq("status", "ready")).execute()
+            .eq("organization_id", args.org_id).contains("bot_ids", [args.bot_id]).order("id")).execute()
         documents = list(response.data or [])
+        if any(document.get("status") != "ready" for document in documents):
+            raise ValueError("every authorized evaluation document must be ready before corpus capture")
         pinned_files = {hashlib.sha256(path.read_bytes()).hexdigest(): path.name for path in args.corpus.glob("*.pdf")}
         if not documents or (not args.full_authorized_corpus and (len(pinned_files) != 6 or len(documents) != 6)):
             raise ValueError("evaluation bot and pinned corpus must each contain exactly six ready PDFs")
@@ -165,7 +167,7 @@ async def capture(args):
                 while True:
                     query = (client.table(table).select("*")
                         .eq("organization_id", args.org_id).eq("document_id", document["id"])
-                        .eq("ingestion_run_id", run).order("chunk_index").range(offset, offset + 499))
+                        .eq("ingestion_run_id", run).order("chunk_index").order("id").range(offset, offset + 499))
                     rows = list((await query.execute()).data or [])
                     chunks.extend({"table": table, "id": row["id"], "text_sha256": hashlib.sha256(row["text"].encode()).hexdigest(),
                         "chunk_index": row["chunk_index"], "page_start": row.get("page_start"), "page_end": row.get("page_end"),
@@ -194,8 +196,8 @@ async def capture(args):
         output["corpus_documents"] = len(corpus)
         output["corpus_contract"] = "full_authorized_development_bot" if args.full_authorized_corpus else "six_pinned_pdfs"
         final = await (client.table("documents").select("id,active_ingestion_run_id,status")
-            .eq("organization_id", args.org_id).contains("bot_ids", [args.bot_id]).eq("status", "ready")).execute()
-        if {(row["id"], row.get("active_ingestion_run_id")) for row in final.data or []} != {(row["id"], row.get("active_ingestion_run_id")) for row in documents}:
+            .eq("organization_id", args.org_id).contains("bot_ids", [args.bot_id])).execute()
+        if {(row["id"], row.get("active_ingestion_run_id"), row.get("status")) for row in final.data or []} != {(row["id"], row.get("active_ingestion_run_id"), row.get("status")) for row in documents}:
             raise ValueError("published corpus changed while fingerprints were being captured")
     finally:
         await close_supabase()
