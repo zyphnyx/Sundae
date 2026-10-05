@@ -15,6 +15,7 @@ def test_legacy_manifest_audit_preserves_checksum_anomaly() -> None:
         "20260810_0001",
         "20260811_0002",
         "20261005_0003",
+        "20261005_0004",
     ]
     assert manifest.migrations[0].name == "p3_baseline"
     assert manifest.migrations[0].integrity_status == "VERIFIED"
@@ -49,7 +50,7 @@ def test_clean_bootstrap_manifest_verifies_as_a_separate_lineage() -> None:
 
     assert manifest.lineage == migrate.CLEAN_BOOTSTRAP_LINEAGE
     assert manifest.integrity_status == "VERIFIED"
-    assert [item.version for item in manifest.migrations] == ["20260818_0001", "20261005_0003"]
+    assert [item.version for item in manifest.migrations] == ["20260818_0001", "20261005_0003", "20261005_0004"]
     assert manifest.migrations[0].name == "clean_bootstrap_v2"
     assert manifest.migrations[0].actual_checksum_sha256 == (
         "577508c5394c563ebaaa8de271963790993009d5538e7f90bb50fc034b9cdf30"

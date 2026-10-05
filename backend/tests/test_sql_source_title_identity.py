@@ -22,10 +22,11 @@ def test_forward_manifest_checksum_uses_migration_runner_payload():
     for name in ("manifest.json", "clean_bootstrap_manifest.json"):
         manifest_path = SQL_DIR.parent / "migrations" / name
         data = json.loads(manifest_path.read_text(encoding="utf-8"))
-        entry = next(item for item in data["migrations"] if item["version"] == "20261005_0003")
-        sources = tuple((manifest_path.parent / value).resolve() for value in entry["sources"])
-        migration = Migration(entry["version"], entry["name"], entry["checksum_sha256"], sources)
-        assert migration_checksum(migration, manifest_path.parent) == entry["checksum_sha256"]
+        for version in ("20261005_0003", "20261005_0004"):
+            entry = next(item for item in data["migrations"] if item["version"] == version)
+            sources = tuple((manifest_path.parent / value).resolve() for value in entry["sources"])
+            migration = Migration(entry["version"], entry["name"], entry["checksum_sha256"], sources)
+            assert migration_checksum(migration, manifest_path.parent) == entry["checksum_sha256"]
 
 
 def test_title_identity_is_run_scoped_and_service_only():

@@ -1,7 +1,8 @@
 # PLAN5 Phase 2B — source title identity evidence
 
-Status: implemented and verified offline. Live database migration, corpus
-backfill, and qualification remain pending.
+Status: implemented and verified offline; migration 029 and its forward ACL
+correction are deployed to the explicitly approved shared maintenance project.
+Corpus backfill and qualification remain pending.
 
 ## Failure classes and synthetic evidence
 
@@ -34,11 +35,34 @@ an atomic tenant/run-qualified claim RPC against every pinned run and reprocesse
 originals sequentially; the old run remains active until the replacement
 completion transaction succeeds.
 
-No live backfill or database benchmark was run during implementation.
+The source-pinned Phase 1 diagnostic pair finished before maintenance. Its
+original runtime and corpus captures remain unchanged.
 # Backfill source custody
 
 - Failure class: source replacement between preflight and ingestion, or a competing worker claiming an unpinned queued job.
 - Synthetic reproductions: frozen harbor and laboratory sources replaced before the worker download. Neither may parse or publish.
 - Fix: atomically queue and claim the backfill in one tenant/run-qualified RPC; preserve its source hash in durable processing metadata across stage updates and crash recovery. Recheck downloaded bytes before parsing.
 - The previous active run pointer remains until atomic publication. Ready-only retrieval can temporarily exclude a document while its replacement is processing; schedule the backfill as controlled maintenance before evaluation.
+
+## Deployed privilege correction
+
+- Live verification after migration 029 found that Supabase default privileges
+  grant direct table writes to `service_role`. `GRANT SELECT` alone does not
+  remove those inherited default grants. The disposable minimal schema did not
+  reproduce this project configuration.
+- Preserve applied migration 029 and its checksum. A CLI-generated forward
+  migration, registered as `20261005_0004`, explicitly revokes every direct
+  `service_role` privilege before restoring SELECT. Guarded SECURITY DEFINER
+  RPCs retain execution and owner privileges for atomic publication.
+- Actual service-role insertion attempts in synthetic harbor/laboratory domains
+  fail with insufficient privilege and roll back. Live checks confirm SELECT
+  and RPC execution remain enabled; INSERT/UPDATE/DELETE/TRUNCATE are denied.
+  Anonymous/authenticated reads and RPC execution remain denied, with RLS on.
+- Both forward checksums pass. Focused migration checks: 12 passed, two unchanged
+  historical checksum failures, zero real HTTP. No historical checksums were
+  rewritten. The nine approved originals and full old chunk/vector metadata
+  are preserved privately before backfill.
+- Security advisor's RLS-without-policy informational notice is intentional:
+  client roles have no grants and this metadata is backend-only. See the
+  [Supabase advisor explanation](https://supabase.com/docs/guides/database/database-linter?lint=0008_rls_enabled_no_policy).
 

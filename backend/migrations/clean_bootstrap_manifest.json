@@ -51,6 +51,14 @@
       "sources": [
         "../sql/029_source_title_identity.sql"
       ]
+    },
+    {
+      "version": "20261005_0004",
+      "name": "plan5_title_identity_readonly_service_acl",
+      "checksum_sha256": "110fdb6b4b37f42cb3ea02296b8e4993f488f85f16d91a6a2cce770fda614967",
+      "sources": [
+        "20261005102737_plan5_title_identity_readonly_service_acl.sql"
+      ]
     }
   ],
   "fingerprint": {
