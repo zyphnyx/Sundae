@@ -22,6 +22,10 @@ from time import monotonic
 from typing import Any, Callable, Iterable
 
 from app.core.config import Settings, get_settings
+from app.services.title_identity import (
+    SourceTitleIdentity,
+    extract_source_title_identities,
+)
 from app.services.chunking import StructuredTextSegment
 from app.services.document_layout_cleanup import (
     retrieval_document_with_clause_boundaries,
@@ -237,12 +241,19 @@ class ParsedDocument:
     parser_name: str = DOCLING_PARSER_NAME
     parser_version: str = DOCLING_PARSER_VERSION
     extraction_profile: tuple[PageExtractionMetadata, ...] = ()
+    title_identities: tuple[SourceTitleIdentity, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.segments:
             raise DoclingParseError(
                 "ParsedDocument requires at least one segment.",
                 failure_kind=DOCLING_FAILURE_NO_INDEXABLE_TEXT,
+            )
+        if not self.title_identities:
+            object.__setattr__(
+                self,
+                "title_identities",
+                extract_source_title_identities(self.segments),
             )
 
         actual_text_char_count = sum(len(segment.text) for segment in self.segments)

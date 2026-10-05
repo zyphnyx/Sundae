@@ -14,9 +14,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import logging
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from time import perf_counter
 from typing import Any, Callable, Iterable, Iterator, TypeVar
@@ -59,6 +60,7 @@ class DocumentIngestionJob:
     claim_owner: str | None = None
     ingestion_run_id: str | None = None
     ingestion_attempt: int = 0
+    expected_source_sha256: str | None = None
 
 
 class DocumentIngestionFailure(RuntimeError):
@@ -93,6 +95,9 @@ async def _update_document(
     values: dict[str, Any],
 ) -> None:
     """Update a document without crossing its tenant or active claim."""
+    if job.expected_source_sha256 is not None and "processing_detail" in values:
+        values = {**values, "processing_detail": {**values["processing_detail"],
+            "pinned_source_sha256": job.expected_source_sha256}}
     if not job.claim_owner or not job.ingestion_run_id:
         raise ValueError("Document updates require an active ingestion claim.")
     update_values = dict(values)
@@ -385,22 +390,35 @@ async def _complete_document_job(
 ) -> bool:
     if not job.claim_owner or not job.ingestion_run_id:
         return False
-    result = await client.rpc(
-        "complete_document_ingestion",
-        {
-            "p_document_id": job.document_id,
-            "p_organization_id": job.organization_id,
-            "p_ingestion_run_id": job.ingestion_run_id,
-            "p_worker_id": job.claim_owner,
-            "p_expected_parent_count": parent_count,
-            "p_expected_child_count": child_count,
-            "p_parser_name": metadata.get("parser_name"),
-            "p_parser_version": metadata.get("parser_version"),
-            "p_page_count": metadata.get("page_count"),
-            "p_failed_pages": metadata.get("failed_pages") or [],
-            "p_text_char_count": metadata.get("text_char_count"),
-        },
-    ).execute()
+    params = {
+        "p_document_id": job.document_id,
+        "p_organization_id": job.organization_id,
+        "p_ingestion_run_id": job.ingestion_run_id,
+        "p_worker_id": job.claim_owner,
+        "p_expected_parent_count": parent_count,
+        "p_expected_child_count": child_count,
+        "p_parser_name": metadata.get("parser_name"),
+        "p_parser_version": metadata.get("parser_version"),
+        "p_page_count": metadata.get("page_count"),
+        "p_failed_pages": metadata.get("failed_pages") or [],
+        "p_text_char_count": metadata.get("text_char_count"),
+        "p_title_identities": metadata.get("title_identities") or [],
+    }
+    try:
+        result = await client.rpc(
+            "complete_document_ingestion", params
+        ).execute()
+    except Exception as exc:
+        if str(getattr(exc, "code", "")) != "PGRST202":
+            raise
+        # Safe rolling-deploy compatibility: the previous RPC has the same
+        # publication checks but no optional title payload. Once migration 029
+        # is present, the first call succeeds and title metadata is atomic.
+        legacy_params = dict(params)
+        legacy_params.pop("p_title_identities")
+        result = await client.rpc(
+            "complete_document_ingestion", legacy_params
+        ).execute()
     return _rpc_row(result) is not None
 
 
@@ -461,6 +479,7 @@ async def process_document_job(
         "failed_pages": [],
         "text_char_count": None,
         "extraction_profile": [],
+        "title_identities": [],
     }
 
     try:
@@ -476,7 +495,7 @@ async def process_document_job(
             return
         result = await (
             client.table("documents")
-            .select("id, organization_id, name, file_path, mime_type, status")
+            .select("id, organization_id, name, file_path, mime_type, status, processing_detail")
             .eq("id", job.document_id)
             .eq("organization_id", job.organization_id)
             .maybe_single()
@@ -487,6 +506,13 @@ async def process_document_job(
         if not row:
             logger.info("Skipping deleted ingestion job %s", job.document_id)
             return
+        persisted_pin = (row.get("processing_detail") or {}).get("pinned_source_sha256")
+        if persisted_pin is not None:
+            if not isinstance(persisted_pin, str) or len(persisted_pin) != 64 or any(char not in "0123456789abcdef" for char in persisted_pin):
+                raise DocumentIngestionFailure("INVALID_SOURCE_PIN", "The persisted backfill source fingerprint is invalid.")
+            if job.expected_source_sha256 is not None and job.expected_source_sha256 != persisted_pin:
+                raise DocumentIngestionFailure("PINNED_SOURCE_CHANGED", "The backfill source fingerprint changed after the claim.")
+            job = replace(job, expected_source_sha256=persisted_pin)
         if row.get("status") not in {"pending", "processing"}:
             logger.info(
                 "Skipping ingestion job %s with status=%s",
@@ -532,6 +558,12 @@ async def process_document_job(
                 "ORIGINAL_FILE_UNAVAILABLE",
                 "The stored original file could not be downloaded for processing.",
             ) from exc
+
+        if job.expected_source_sha256 is not None and hashlib.sha256(document_bytes).hexdigest() != job.expected_source_sha256:
+            raise DocumentIngestionFailure(
+                "PINNED_SOURCE_CHANGED",
+                "The stored original changed after backfill preflight; publication was stopped.",
+            )
 
         parser_mode = active_settings.document_parser_mode.strip().lower()
         if parser_mode != "docling":
@@ -639,6 +671,10 @@ async def process_document_job(
                     }
                     for profile in parsed_document.extraction_profile
                 ],
+                "title_identities": [
+                    identity.to_storage_dict()
+                    for identity in parsed_document.title_identities
+                ],
             }
             if extracted_char_count > active_settings.document_max_extracted_chars:
                 raise DocumentIngestionFailure(
@@ -697,6 +733,7 @@ async def process_document_job(
                     "failed_pages": list(exc.failed_pages),
                     "text_char_count": exc.text_char_count,
                     "extraction_profile": [],
+                    "title_identities": [],
                 }
             logger.warning(
                 "Document parser rejected %s: %s", job.document_id, exc

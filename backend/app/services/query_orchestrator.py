@@ -100,6 +100,7 @@ from app.services.semantic_query_planner import (
     SemanticPlannerError,
     plan_semantic_query,
 )
+from app.services.title_identity import SourceTitleIdentity, matching_document_ids
 from app.utils.overview_evidence import extract_overview_topics, overview_topic_key
 
 logger = logging.getLogger(__name__)
@@ -1217,7 +1218,7 @@ async def load_authorized_documents(
     client = supabase or get_supabase()
     page_size = 200
     start = 0
-    documents: list[AuthorizedDocument] = []
+    document_rows: list[dict[str, Any]] = []
     while True:
         response = await (
             client.table("documents")
@@ -1232,24 +1233,92 @@ async def load_authorized_documents(
             document_id = str(row.get("id") or "").strip()
             if not document_id:
                 continue
-            documents.append(
-                AuthorizedDocument(
-                    id=document_id,
-                    name=str(row.get("name") or "Untitled document").strip(),
-                    status=str(row.get("status") or "unknown").strip().casefold(),
-                    active_ingestion_run_id=(
-                        str(row["active_ingestion_run_id"])
-                        if row.get("active_ingestion_run_id")
-                        else None
-                    ),
-                )
-            )
+            document_rows.append(dict(row))
         if len(rows) < page_size:
             break
         start += page_size
         if start >= 2000:
             raise SemanticPlannerError("document_inventory_too_large")
-    return tuple(documents)
+    active_pairs = {
+        (str(row.get("id") or ""), str(row.get("active_ingestion_run_id") or ""))
+        for row in document_rows
+        if row.get("id") and row.get("active_ingestion_run_id")
+    }
+    identities_by_pair: dict[tuple[str, str], list[SourceTitleIdentity]] = {}
+    if active_pairs:
+        try:
+            identity_rows = []
+            ordered_pairs = sorted(active_pairs)
+            for batch_start in range(0, len(ordered_pairs), 100):
+                batch_pairs = ordered_pairs[batch_start:batch_start + 100]
+                title_offset = 0
+                while True:
+                    identity_response = await (
+                        client.table("document_title_identities")
+                        .select("document_id, ingestion_run_id, title, identity_kind, page_number, source_block_ids, candidate_order")
+                        .eq("organization_id", organization_id)
+                        .in_("document_id", sorted({item[0] for item in batch_pairs}))
+                        .in_("ingestion_run_id", sorted({item[1] for item in batch_pairs}))
+                        .order("document_id").order("candidate_order")
+                        .range(title_offset, title_offset + 199)
+                    ).execute()
+                    title_rows = list(identity_response.data or [])
+                    identity_rows.extend(title_rows)
+                    if len(title_rows) < 200:
+                        break
+                    title_offset += 200
+                    if title_offset > 1200:
+                        raise SemanticPlannerError("document_identity_inventory_too_large")
+            for row in identity_rows:
+                pair = (
+                    str(row.get("document_id") or ""),
+                    str(row.get("ingestion_run_id") or ""),
+                )
+                # The two IN filters form a superset when several documents
+                # are loaded; require the exact active document/run pair here.
+                if pair not in active_pairs:
+                    continue
+                identities_by_pair.setdefault(pair, []).append(
+                    SourceTitleIdentity(
+                        title=str(row.get("title") or "").strip(),
+                        identity_kind=str(row.get("identity_kind") or "first_page_heading"),
+                        page_number=int(row.get("page_number") or 1),
+                        source_block_ids=tuple(
+                            str(value) for value in (row.get("source_block_ids") or ())
+                        ),
+                        candidate_order=int(row.get("candidate_order") or 0),
+                        ingestion_run_id=pair[1],
+                    )
+                )
+        except Exception as exc:
+            if str(getattr(exc, "code", "")) not in {"42P01", "PGRST205"}:
+                raise SemanticPlannerError("document_identity_inventory_unavailable") from exc
+            # Compatibility is limited to the explicitly absent additive table.
+            # Transport, authorization and malformed responses must fail closed.
+            logger.info("Source title identity migration is not deployed; using filename inventory")
+
+    return tuple(
+        AuthorizedDocument(
+            id=str(row.get("id") or ""),
+            name=str(row.get("name") or "Untitled document").strip(),
+            status=str(row.get("status") or "unknown").strip().casefold(),
+            active_ingestion_run_id=(
+                str(row["active_ingestion_run_id"])
+                if row.get("active_ingestion_run_id")
+                else None
+            ),
+            title_identities=tuple(
+                identities_by_pair.get(
+                    (
+                        str(row.get("id") or ""),
+                        str(row.get("active_ingestion_run_id") or ""),
+                    ),
+                    (),
+                )
+            ),
+        )
+        for row in document_rows
+    )
 
 
 def _semantic_classification(decision: SemanticDecision) -> QueryClassification:
@@ -1394,6 +1463,14 @@ def _clarification_answer(
             if thai else "Which document do you mean?"
         )
         return f"{prompt}\n{choices}"
+    if reason == "document_not_found":
+        choices = "\n".join(f"- {item.name}" for item in documents)
+        prompt = (
+            "ไม่พบชื่อเอกสารที่ระบุในเอกสารที่บอทนี้เข้าถึงได้ กรุณาเลือกเอกสารครับ"
+            if thai
+            else "I could not match that title to an accessible document. Please choose a document."
+        )
+        return f"{prompt}\n{choices}" if choices else prompt
     if reason == "application_category":
         return (
             "ต้องการทราบคุณสมบัติผู้สมัคร เอกสารที่ต้องเตรียม หรือขั้นตอนการสมัครครับ?"
@@ -1615,14 +1692,40 @@ async def build_semantic_query_plan(
             evidence_domains=("document_content",),
             clarification_reason=None,
         )
+    identity_matches = matching_document_ids(user_query, documents)
+    explicit_document_scope = any(
+        str(value).strip()
+        for key, value in decision.scope.items()
+        if str(key).casefold() in {"document", "document_name", "file", "file_name"}
+    )
+    if len(identity_matches) == 1:
+        decision = replace(decision, document_ids=identity_matches)
+    elif len(identity_matches) > 1:
+        decision = replace(
+            decision,
+            intent="clarify",
+            document_ids=identity_matches,
+            clarification_reason="multiple_documents",
+        )
+    elif explicit_document_scope:
+        decision = replace(
+            decision,
+            intent="clarify",
+            document_ids=(),
+            clarification_reason="document_not_found",
+        )
+
     classification = _semantic_classification(decision)
     answer_spec = _semantic_answer_spec(decision)
     locator_plan = build_locator_plan(decision.standalone_query)
 
     selected_ids = set(decision.document_ids)
-    if decision.intent == "clarify" or (
+    if decision.intent == "clarify" and identity_matches:
+        selected_ids = set(identity_matches)
+    elif decision.intent == "clarify" or (
         decision.intent == "document_metadata"
         and decision.cardinality == "many"
+        and not identity_matches
     ):
         selected_ids.clear()
     elif decision.intent in {"document_overview", "document_outline"} and selected_ids:
@@ -1631,17 +1734,7 @@ async def build_semantic_query_plan(
         # or stems appear in the user query, check if any other document is mentioned.
         # If no documents are mentioned by name, clear selected_ids to let content
         # retrieval and reranking find the right document instead of locking into a guess.
-        user_query_lower = user_query.casefold()
-        matching_docs = {
-            doc.id
-            for doc in documents
-            for name in (doc.name.strip().casefold(),)
-            for stem in (re.sub(r"\.[^./\\]+$", "", name),)
-            for clean_stem in (re.sub(r"^[\d._\s-]+", "", stem).strip(),)
-            if (stem and stem in user_query_lower)
-            or (name and name in user_query_lower)
-            or (clean_stem and len(clean_stem) >= 3 and clean_stem in user_query_lower)
-        }
+        matching_docs = set(identity_matches)
         if matching_docs:
             selected_ids = matching_docs
             decision = replace(decision, document_ids=tuple(matching_docs))
@@ -1753,6 +1846,25 @@ def query_plan_from_metadata(
                     str(item["active_ingestion_run_id"])
                     if item.get("active_ingestion_run_id")
                     else None
+                ),
+                title_identities=tuple(
+                    SourceTitleIdentity(
+                        title=str(identity.get("title") or ""),
+                        identity_kind=str(identity.get("identity_kind") or "first_page_heading"),
+                        page_number=int(identity.get("page_number") or 1),
+                        source_block_ids=tuple(
+                            str(value)
+                            for value in (identity.get("source_block_ids") or ())
+                        ),
+                        candidate_order=int(identity.get("candidate_order") or 0),
+                        ingestion_run_id=(
+                            str(identity["ingestion_run_id"])
+                            if identity.get("ingestion_run_id")
+                            else None
+                        ),
+                    )
+                    for identity in (item.get("title_identities") or ())
+                    if isinstance(identity, dict) and identity.get("title")
                 ),
             )
             for item in metadata.get("resolved_documents", ())

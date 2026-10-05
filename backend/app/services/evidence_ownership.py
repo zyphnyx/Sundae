@@ -104,6 +104,7 @@ def assess_evidence_ownership(
     scope: Mapping[str, str] | None,
     document_id: str | None,
     document_name: str | None,
+    verified_document_titles: Sequence[str] = (),
     text_surfaces: Sequence[str] = (),
     query_text: str = "",
     resolved_document_ids: Sequence[str] = (),
@@ -134,10 +135,15 @@ def assess_evidence_ownership(
     matched: list[str] = []
     missing: list[str] = []
 
-    metadata_names = tuple(
-        value for value in (str(document_name or ""), _document_stem(str(document_name or "")))
+    metadata_names = tuple(dict.fromkeys(
+        value
+        for value in (
+            str(document_name or ""),
+            _document_stem(str(document_name or "")),
+            *(str(title or "") for title in verified_document_titles),
+        )
         if value.strip()
-    )
+    ))
     if document_requirements:
         document_owned = all(
             any(_full_phrase_in(requirement, metadata) for metadata in metadata_names)

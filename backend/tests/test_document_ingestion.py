@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -22,6 +23,7 @@ from app.services.document_ingestion import (
     DocumentIngestionJob,
     DocumentIngestionService,
     _claim_document_job,
+    _complete_document_job,
     _heartbeat_loop,
     _parse_failure,
     _run_claimed_job_with_heartbeat,
@@ -217,6 +219,80 @@ def _document_updates(client: FakeSupabase) -> list[dict]:
         if operation.get("table") == "documents"
         and operation["operation"] == "update"
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored", [b"Synthetic harbor source changed", b"Synthetic laboratory source changed"])
+async def test_backfill_recovered_worker_checks_persisted_source_pin_before_parsing(stored):
+    row = _document_row("processing")
+    pinned = hashlib.sha256(b"Frozen synthetic source").hexdigest()
+    row["processing_detail"] = {"pinned_source_sha256": pinned}
+    client = FakeSupabase(document_row=row)
+    client.storage = FakeStorage(stored)
+    with patch("app.services.document_ingestion.parse_document_async", new_callable=AsyncMock) as parser:
+        await process_document_job(_claimed_job(), supabase=client, settings=_settings())
+    parser.assert_not_awaited()
+    assert not any(operation.get("name") == "complete_document_ingestion" for operation in client.operations)
+    failure = next(operation for operation in client.operations if operation.get("name") == "fail_document_ingestion")
+    assert failure["params"]["p_error_code"] == "PINNED_SOURCE_CHANGED"
+    downloading = next(update for update in _document_updates(client) if update["payload"].get("processing_stage") == "downloading")
+    assert downloading["payload"]["processing_detail"]["pinned_source_sha256"] == pinned
+
+
+@pytest.mark.asyncio
+async def test_completion_falls_back_only_for_legacy_rpc_signature():
+    calls = []
+
+    class MissingSignatureError(RuntimeError):
+        code = "PGRST202"
+
+    class Client:
+        def rpc(self, name, params):
+            async def execute():
+                calls.append(dict(params))
+                if "p_title_identities" in params:
+                    raise MissingSignatureError("new optional argument is unavailable")
+                return SimpleNamespace(data=[{"active_ingestion_run_id": RUN_ID}])
+
+            return SimpleNamespace(execute=execute)
+
+    completed = await _complete_document_job(
+        Client(),
+        _claimed_job(),
+        parent_count=1,
+        child_count=1,
+        metadata={"title_identities": [{"title": "Synthetic Source"}]},
+    )
+
+    assert completed
+    assert len(calls) == 2
+    assert "p_title_identities" in calls[0]
+    assert "p_title_identities" not in calls[1]
+
+
+@pytest.mark.asyncio
+async def test_completion_does_not_retry_other_rpc_failures():
+    calls = 0
+
+    class Client:
+        def rpc(self, _name, _params):
+            async def execute():
+                nonlocal calls
+                calls += 1
+                raise RuntimeError("database unavailable")
+
+            return SimpleNamespace(execute=execute)
+
+    with pytest.raises(RuntimeError, match="database unavailable"):
+        await _complete_document_job(
+            Client(),
+            _claimed_job(),
+            parent_count=1,
+            child_count=1,
+            metadata={"title_identities": []},
+        )
+
+    assert calls == 1
 
 
 @pytest.mark.asyncio
@@ -475,7 +551,7 @@ async def test_claimed_job_batches_embeddings_and_atomically_completes():
         },
     )
     segments = [
-        StructuredTextSegment("First segment", page_start=1, page_end=1),
+        StructuredTextSegment("First segment", page_start=1, page_end=1, source_block_ids=("page-1-block-1",)),
         StructuredTextSegment("Second segment", page_start=2, page_end=2),
         StructuredTextSegment("Third segment", page_start=3, page_end=3),
     ]
@@ -540,6 +616,9 @@ async def test_claimed_job_batches_embeddings_and_atomically_completes():
     )
     assert completion["params"]["p_expected_parent_count"] == 1
     assert completion["params"]["p_expected_child_count"] == 3
+    assert completion["params"]["p_title_identities"][0]["title"] == "First segment"
+    assert completion["params"]["p_title_identities"][0]["page_number"] == 1
+    assert completion["params"]["p_title_identities"][0]["extractor_version"] == "source-title-v1"
     publishing_update = next(
         update
         for update in _document_updates(client)

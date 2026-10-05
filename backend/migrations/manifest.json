@@ -43,6 +43,14 @@
       "sources": [
         "20260811_0002_parent_aware_retrieval.sql"
       ]
+    },
+    {
+      "name": "source_title_identity",
+      "checksum_sha256": "12e004d479613b418f34c7561fe5f06c63c726e50928941ea3894a7ccfbbb641",
+      "version": "20261005_0003",
+      "sources": [
+        "../sql/029_source_title_identity.sql"
+      ]
     }
   ],
   "fingerprint": {
@@ -62,7 +70,8 @@
       "public.org_access_group_members",
       "public.bot_access_groups",
       "public.ingestion_workers",
-      "public.document_ingestion_attempts"
+      "public.document_ingestion_attempts",
+      "public.document_title_identities"
     ],
     "columns": {
       "documents": [
@@ -76,10 +85,33 @@
         "progress_percent",
         "extraction_profile"
       ],
-      "document_parent_chunks": ["ingestion_run_id", "page_start", "page_end"],
-      "document_child_chunks": ["ingestion_run_id", "page_start", "page_end"],
-      "ingestion_workers": ["worker_id", "status", "last_seen_at"],
-      "document_ingestion_attempts": ["document_id", "attempt_number", "outcome"]
+      "document_parent_chunks": [
+        "ingestion_run_id",
+        "page_start",
+        "page_end"
+      ],
+      "document_child_chunks": [
+        "ingestion_run_id",
+        "page_start",
+        "page_end"
+      ],
+      "ingestion_workers": [
+        "worker_id",
+        "status",
+        "last_seen_at"
+      ],
+      "document_ingestion_attempts": [
+        "document_id",
+        "attempt_number",
+        "outcome"
+      ],
+      "public.document_title_identities": [
+        "document_id",
+        "organization_id",
+        "ingestion_run_id",
+        "title",
+        "source_block_ids"
+      ]
     },
     "functions": [
       "admit_document_ingestion",
@@ -93,7 +125,8 @@
       "match_child_chunks_hybrid",
       "match_child_chunks_parent_aware_v2",
       "match_child_chunks_hybrid_parent_aware_v2",
-      "retry_document_ingestion_with_admission"
+      "retry_document_ingestion_with_admission",
+      "public.claim_title_identity_backfill"
     ],
     "storage_buckets": {
       "documents": false,

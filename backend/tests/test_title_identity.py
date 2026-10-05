@@ -1,0 +1,423 @@
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+
+from app.services.chunking import StructuredTextSegment
+from app.services.docling_parser import (
+    ParsedDocument,
+    _decode_worker_result,
+    _encode_worker_result,
+)
+from app.services.query_orchestrator import (
+    build_semantic_query_plan,
+    load_authorized_documents,
+)
+from app.services.semantic_query_planner import (
+    AuthorizedDocument,
+    PlannedField,
+    SemanticDecision,
+)
+from app.services.title_identity import (
+    SourceTitleIdentity,
+    extract_source_title_identities,
+    matching_document_ids,
+)
+from scripts.backfill_source_title_identities import _load_manifest
+
+
+def _identity(title: str, *, run_id: str = "run-1") -> SourceTitleIdentity:
+    return SourceTitleIdentity(
+        title=title,
+        identity_kind="source_title",
+        page_number=1,
+        source_block_ids=("pymupdf:p1:b0:l0",),
+        ingestion_run_id=run_id,
+    )
+
+
+def _document(
+    document_id: str,
+    filename: str,
+    title: str,
+    *,
+    run_id: str = "run-1",
+) -> AuthorizedDocument:
+    return AuthorizedDocument(
+        id=document_id,
+        name=filename,
+        status="ready",
+        active_ingestion_run_id=run_id,
+        title_identities=(_identity(title, run_id=run_id),),
+    )
+
+
+def _overview(*, document_ids=(), scope=None) -> SemanticDecision:
+    return SemanticDecision(
+        intent="document_overview",
+        operation="summarize",
+        answer_shape="summary",
+        cardinality="one",
+        evidence_domains=("document_content",),
+        retrieval_query="requested document overview",
+        standalone_query="requested document overview",
+        requested_fields=(PlannedField("summary", "key points"),),
+        scope=scope or {},
+        document_ids=tuple(document_ids),
+        confidence=0.98,
+    )
+
+
+@pytest.mark.parametrize(
+    ("title", "query"),
+    (
+        ("Aurora Transit Resilience Plan", "Summarize Aurora Transit Resilience Plan"),
+        ("คู่มือ ระบบ คลังสินค้า", "ช่วยสรุปคู่มือระบบคลังสินค้า"),
+    ),
+)
+def test_exact_source_title_matches_despite_unrelated_filename(title: str, query: str):
+    document = _document("doc-a", "upload-7f31.pdf", title)
+
+    assert matching_document_ids(query, (document,)) == ("doc-a",)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("requested_title", "filename"),
+    (
+        ("Aurora Transit Resilience Plan", "scan-001.pdf"),
+        ("คู่มือระบบคลังสินค้า", "archive-002.pdf"),
+    ),
+)
+async def test_server_title_match_overrides_model_filename_guess(
+    requested_title: str,
+    filename: str,
+):
+    intended = _document("doc-a", filename, requested_title)
+    other = _document("doc-b", "named-by-user.pdf", "Other Source", run_id="run-2")
+
+    async def planner(**_kwargs):
+        return _overview(
+            document_ids=(other.id,),
+            scope={"document": requested_title},
+        )
+
+    plan = await build_semantic_query_plan(
+        f"Summarize {requested_title}",
+        organization_id="org-a",
+        bot_id="bot-a",
+        authorized_documents=(intended, other),
+        semantic_plan_fn=planner,
+    )
+
+    assert plan.resolved_documents == (intended,)
+    assert plan.direct_answer is None
+
+
+@pytest.mark.asyncio
+async def test_duplicate_source_title_requires_clarification():
+    first = _document("doc-a", "upload-a.pdf", "Northwind Safety Manual")
+    second = _document("doc-b", "upload-b.pdf", "Northwind Safety Manual", run_id="run-2")
+
+    async def planner(**_kwargs):
+        return _overview(document_ids=(first.id,), scope={"document": "Northwind Safety Manual"})
+
+    plan = await build_semantic_query_plan(
+        "Summarize Northwind Safety Manual",
+        organization_id="org-a",
+        bot_id="bot-a",
+        authorized_documents=(first, second),
+        semantic_plan_fn=planner,
+    )
+
+    assert plan.answer_contract.value == "CLARIFY"
+    assert plan.resolved_documents == (first, second)
+
+
+@pytest.mark.asyncio
+async def test_exact_title_limits_metadata_many_to_the_proven_document():
+    first = _document("doc-a", "opaque-a.pdf", "Aurora Transit Plan")
+    second = _document("doc-b", "opaque-b.pdf", "Cobalt Warehouse Guide", run_id="run-2")
+
+    async def planner(**_kwargs):
+        return SemanticDecision(
+            intent="document_metadata",
+            operation="show",
+            answer_shape="records",
+            cardinality="many",
+            evidence_domains=("document_metadata",),
+            retrieval_query="",
+            standalone_query="Show Aurora Transit Plan",
+            document_ids=(),
+            confidence=0.97,
+        )
+
+    plan = await build_semantic_query_plan(
+        "Show Aurora Transit Plan",
+        organization_id="org-a",
+        bot_id="bot-a",
+        authorized_documents=(first, second),
+        semantic_plan_fn=planner,
+    )
+
+    assert plan.resolved_documents == (first,)
+    assert "opaque-a.pdf" in (plan.direct_answer or "")
+    assert "opaque-b.pdf" not in (plan.direct_answer or "")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "missing_title",
+    ("Silver Orchard Procedures", "คู่มือศูนย์กระจายสินค้าตะวันตก"),
+)
+async def test_explicit_unmatched_title_requires_clarification(missing_title: str):
+    available = _document("doc-a", "available.pdf", "Available Operations Guide")
+
+    async def planner(**_kwargs):
+        return _overview(document_ids=(available.id,), scope={"document": missing_title})
+
+    plan = await build_semantic_query_plan(
+        f"Summarize {missing_title}",
+        organization_id="org-a",
+        bot_id="bot-a",
+        authorized_documents=(available,),
+        semantic_plan_fn=planner,
+    )
+
+    assert plan.answer_contract.value == "CLARIFY"
+    assert plan.clarification_reason == "document_not_found"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "query",
+    ("Summarize warehouse continuity practices", "สรุปแนวทางความปลอดภัยโดยรวม"),
+)
+async def test_generic_topical_summary_remains_bounded_to_authorized_inventory(query: str):
+    first = _document("doc-a", "a.pdf", "Aurora Transit Plan")
+    second = _document("doc-b", "b.pdf", "Cobalt Warehouse Guide", run_id="run-2")
+
+    async def planner(**_kwargs):
+        return _overview(document_ids=(first.id,))
+
+    plan = await build_semantic_query_plan(
+        query,
+        organization_id="org-a",
+        bot_id="bot-a",
+        authorized_documents=(first, second),
+        semantic_plan_fn=planner,
+    )
+
+    assert {document.id for document in plan.resolved_documents} == {"doc-a", "doc-b"}
+    assert plan.direct_answer is None
+
+
+class _InventoryQuery:
+    def __init__(self, client: "_InventoryClient", table: str):
+        self.client = client
+        self.table = table
+        self.filters: list[tuple[str, object]] = []
+
+    def select(self, columns: str):
+        self.columns = columns
+        return self
+
+    def eq(self, column: str, value: object):
+        self.filters.append(("eq", column, value))
+        return self
+
+    def contains(self, column: str, value: object):
+        self.filters.append(("contains", column, value))
+        return self
+
+    def in_(self, column: str, value: object):
+        self.filters.append(("in", column, value))
+        return self
+
+    def order(self, *_args, **_kwargs):
+        return self
+
+    def range(self, *_args):
+        return self
+
+    async def execute(self):
+        self.client.calls.append((self.table, self.columns, tuple(self.filters)))
+        return SimpleNamespace(data=self.client.rows[self.table])
+
+
+class _InventoryClient:
+    def __init__(self):
+        self.calls = []
+        self.rows = {
+            "documents": [
+                {
+                    "id": "doc-a",
+                    "name": "opaque-a.pdf",
+                    "status": "ready",
+                    "active_ingestion_run_id": "run-new",
+                },
+                {
+                    "id": "doc-b",
+                    "name": "opaque-b.pdf",
+                    "status": "ready",
+                    "active_ingestion_run_id": "run-b",
+                },
+            ],
+            "document_title_identities": [
+                {
+                    "document_id": "doc-a",
+                    "ingestion_run_id": "run-new",
+                    "title": "Aurora Active Handbook",
+                    "identity_kind": "source_title",
+                    "page_number": 1,
+                    "source_block_ids": ["p1:b0"],
+                    "candidate_order": 0,
+                },
+                {
+                    "document_id": "doc-a",
+                    "ingestion_run_id": "run-old",
+                    "title": "Stale Handbook",
+                    "identity_kind": "source_title",
+                    "page_number": 1,
+                    "source_block_ids": ["p1:b0"],
+                    "candidate_order": 0,
+                },
+                {
+                    "document_id": "doc-x",
+                    "ingestion_run_id": "run-x",
+                    "title": "Unauthorized Handbook",
+                    "identity_kind": "source_title",
+                    "page_number": 1,
+                    "source_block_ids": ["p1:b0"],
+                    "candidate_order": 0,
+                },
+                {
+                    "document_id": "doc-a",
+                    "ingestion_run_id": "run-b",
+                    "title": "Cross-paired Handbook",
+                    "identity_kind": "source_title",
+                    "page_number": 1,
+                    "source_block_ids": ["p1:b0"],
+                    "candidate_order": 0,
+                },
+            ],
+        }
+
+    def table(self, name: str):
+        return _InventoryQuery(self, name)
+
+
+@pytest.mark.asyncio
+async def test_inventory_transport_exposes_only_authorized_active_run_titles():
+    client = _InventoryClient()
+
+    documents = await load_authorized_documents(
+        organization_id="org-a",
+        bot_id="bot-a",
+        supabase=client,
+    )
+
+    assert [identity.title for identity in documents[0].title_identities] == [
+        "Aurora Active Handbook"
+    ]
+    assert documents[1].title_identities == ()
+    document_call, identity_call = client.calls
+    assert ("eq", "organization_id", "org-a") in document_call[2]
+    assert ("contains", "bot_ids", ["bot-a"]) in document_call[2]
+    assert ("eq", "organization_id", "org-a") in identity_call[2]
+
+
+@pytest.mark.parametrize(
+    "heading",
+    ("Aurora Transit Resilience Plan", "คู่มือ ระบบ คลังสินค้า"),
+)
+def test_parser_helper_transport_reconstructs_title_provenance(heading: str):
+    parsed = ParsedDocument(
+        segments=[
+            StructuredTextSegment(
+                heading,
+                page_start=1,
+                page_end=1,
+                source_block_ids=("pymupdf:p1:b0:l0",),
+            ),
+            StructuredTextSegment(
+                "Body text with a complete sentence.",
+                page_start=2,
+                page_end=2,
+                source_block_ids=("pymupdf:p2:b0:l0",),
+            ),
+        ],
+        text_char_count=len(heading) + len("Body text with a complete sentence."),
+        page_count=2,
+    )
+
+    decoded = _decode_worker_result(
+        _encode_worker_result(parsed, include_canonical_text=False),
+        include_canonical_text=False,
+    )
+
+    assert decoded.title_identities == extract_source_title_identities(decoded.segments)
+    assert decoded.title_identities[0].title == heading
+    assert decoded.title_identities[0].source_block_ids == ("pymupdf:p1:b0:l0",)
+
+
+def test_backfill_manifest_requires_pinned_active_runs(tmp_path):
+    manifest = tmp_path / "title-backfill.json"
+    manifest.write_text(
+        """{
+          "title_identity_version": "source-title-v1",
+          "organization_id": "org-a",
+          "documents": [
+            {"id": "doc-a", "active_ingestion_run_id": "run-a",
+             "source_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+            {"id": "doc-b", "active_ingestion_run_id": "run-b",
+             "source_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
+          ]
+        }""",
+        encoding="utf-8",
+    )
+
+    organization_id, documents = _load_manifest(manifest)
+
+    assert organization_id == "org-a"
+    assert documents == (
+        {
+            "id": "doc-a",
+            "active_ingestion_run_id": "run-a",
+            "source_sha256": "a" * 64,
+        },
+        {
+            "id": "doc-b",
+            "active_ingestion_run_id": "run-b",
+            "source_sha256": "b" * 64,
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    "documents",
+    (
+        '[{"id":"doc-a","active_ingestion_run_id":"run-a",'
+        '"source_sha256":"not-a-sha"}]',
+        '[{"id":"doc-a","active_ingestion_run_id":"",'
+        '"source_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]',
+        '[{"id":"doc-a","active_ingestion_run_id":"run-a",'
+        '"source_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},'
+        '{"id":"doc-a","active_ingestion_run_id":"run-b",'
+        '"source_sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]',
+    ),
+)
+def test_backfill_manifest_rejects_unpinned_or_duplicate_documents(tmp_path, documents):
+    manifest = tmp_path / "invalid-title-backfill.json"
+    manifest.write_text(
+        "{"
+        '"title_identity_version":"source-title-v1",'
+        '"organization_id":"org-a",'
+        f'"documents":{documents}'
+        "}",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(SystemExit):
+        _load_manifest(manifest)

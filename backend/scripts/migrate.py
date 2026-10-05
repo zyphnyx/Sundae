@@ -45,6 +45,7 @@ APPLICATION_RELATIONS = (
     "bot_access_groups",
     "ingestion_workers",
     "document_ingestion_attempts",
+    "document_title_identities",
     "sundae_schema_migrations",
 )
 

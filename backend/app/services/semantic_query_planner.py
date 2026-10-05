@@ -15,6 +15,7 @@ from typing import Any, Awaitable, Callable, Mapping, Sequence
 import httpx
 
 from app.core.config import get_settings
+from app.services.title_identity import SourceTitleIdentity
 
 
 SEMANTIC_PLAN_VERSION = "semantic-v1"
@@ -37,20 +38,32 @@ class AuthorizedDocument:
     name: str
     status: str
     active_ingestion_run_id: str | None = None
+    title_identities: tuple[SourceTitleIdentity, ...] = ()
 
     @property
     def ready(self) -> bool:
         return self.status == "ready" and bool(self.active_ingestion_run_id)
 
-    def prompt_dict(self) -> dict[str, str | None]:
-        return {"id": self.id, "name": self.name, "status": self.status}
+    @property
+    def active_title_identities(self) -> tuple[SourceTitleIdentity, ...]:
+        return tuple(item for item in self.title_identities
+                     if self.active_ingestion_run_id and item.ingestion_run_id == self.active_ingestion_run_id)
 
-    def to_dict(self) -> dict[str, str | None]:
+    def prompt_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "name": self.name,
+            "status": self.status,
+            "verified_titles": [item.title for item in self.active_title_identities],
+        }
+
+    def to_dict(self) -> dict[str, Any]:
         return {
             "id": self.id,
             "name": self.name,
             "status": self.status,
             "active_ingestion_run_id": self.active_ingestion_run_id,
+            "title_identities": [item.to_dict() for item in self.active_title_identities],
         }
 
 
@@ -168,6 +181,10 @@ Rules:
   answer_shape=scalar. Do not classify it as document_overview merely because
   the answer must be found inside a document.
 - Select document_ids only from the supplied inventory. Never invent an id.
+- verified_titles are source-observed identities for the active published run.
+  A user may identify a document by an exact title phrase even when its upload
+  filename differs. Put an explicitly requested title or filename in
+  scope.document. Do not put a content topic or generic document type there.
 - If one ready document exists, a singular phrase such as 'this document' may
   resolve to it. If several could match and the user did not identify one,
   use intent=clarify and clarification_reason=multiple_documents.

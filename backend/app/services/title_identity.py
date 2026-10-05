@@ -1,0 +1,165 @@
+"""Run-scoped, source-observed document title identity.
+
+Titles are metadata candidates, not evidence about document contents.  The
+matching contract is intentionally deterministic: presentation normalization
+may remove case, punctuation and Thai inter-character spacing, but never uses
+fuzzy similarity, aliases or score margins.
+"""
+
+from __future__ import annotations
+
+import re
+import unicodedata
+from dataclasses import dataclass
+from pathlib import PurePath
+from typing import Any, Iterable, Sequence
+
+from app.utils.text_normalization import normalize_known_ocr_artifacts
+
+
+TITLE_IDENTITY_VERSION = "source-title-v1"
+MAX_TITLE_CANDIDATES = 12
+_THAI_SPACE_RE = re.compile(r"(?<=[\u0e00-\u0e7f])\s+(?=[\u0e00-\u0e7f])")
+_LATIN_OR_DIGIT_RE = re.compile(r"[a-z0-9]")
+
+
+@dataclass(frozen=True, slots=True)
+class SourceTitleIdentity:
+    title: str
+    identity_kind: str
+    page_number: int
+    source_block_ids: tuple[str, ...] = ()
+    candidate_order: int = 0
+    ingestion_run_id: str | None = None
+
+    def to_storage_dict(self) -> dict[str, Any]:
+        return {
+            "title": self.title,
+            "normalized_title": normalize_title_identity(self.title),
+            "identity_kind": self.identity_kind,
+            "page_number": self.page_number,
+            "source_block_ids": list(self.source_block_ids),
+            "candidate_order": self.candidate_order,
+            "extractor_version": TITLE_IDENTITY_VERSION,
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        payload = self.to_storage_dict()
+        payload["ingestion_run_id"] = self.ingestion_run_id
+        return payload
+
+
+def normalize_title_identity(value: str) -> str:
+    """Normalize presentation differences without changing lexical identity."""
+
+    normalized = unicodedata.normalize(
+        "NFKC", normalize_known_ocr_artifacts(str(value or ""))
+    ).casefold()
+    normalized = re.sub(r"[^0-9a-z\u0e00-\u0e7f]+", " ", normalized)
+    normalized = " ".join(normalized.split())
+    return _THAI_SPACE_RE.sub("", normalized)
+
+
+def filename_identity_surfaces(filename: str) -> tuple[str, ...]:
+    name = PurePath(str(filename or "").replace("\\", "/")).name.strip()
+    stem = re.sub(r"\.[a-z0-9]{1,12}$", "", name, flags=re.IGNORECASE).strip()
+    return tuple(dict.fromkeys(value for value in (name, stem) if value))
+
+
+def _candidate_line(value: str) -> str | None:
+    text = " ".join(str(value or "").split()).strip()
+    if not 3 <= len(text) <= 180:
+        return None
+    if len(text.split()) > 24:
+        return None
+    if text.endswith((".", "?", "!", "。")):
+        return None
+    normalized = normalize_title_identity(text)
+    if len(normalized.replace(" ", "")) < 3:
+        return None
+    return text
+
+
+def extract_source_title_identities(
+    segments: Iterable[Any],
+) -> tuple[SourceTitleIdentity, ...]:
+    """Capture bounded first-page title/heading candidates with provenance."""
+
+    candidates: list[SourceTitleIdentity] = []
+    seen: set[str] = set()
+    first_page_segment_seen = False
+    for segment in segments:
+        if int(getattr(segment, "page_start", 0) or 0) != 1:
+            continue
+        block_ids = tuple(
+            str(value)
+            for value in (getattr(segment, "source_block_ids", ()) or ())
+            if str(value)
+        )
+        text = str(getattr(segment, "text", "") or "")
+        # A first-page prose line is not automatically a document title.
+        # Keep only the opening title candidate and explicit heading blocks;
+        # later body paragraphs cannot become filename aliases.
+        is_heading = bool(getattr(segment, "structural_owner", None)) or text.lstrip().startswith("#")
+        opening = not first_page_segment_seen
+        first_page_segment_seen = True
+        if not block_ids or (not opening and not is_heading):
+            continue
+        for raw_line in text.splitlines()[:3]:
+            if raw_line.lstrip().startswith(("[table", "[row", "[column", "|")):
+                continue
+            title = _candidate_line(raw_line)
+            if title is None:
+                continue
+            normalized = normalize_title_identity(title)
+            if normalized in seen:
+                continue
+            seen.add(normalized)
+            order = len(candidates)
+            candidates.append(
+                SourceTitleIdentity(
+                    title=title,
+                    identity_kind="first_page_heading",
+                    page_number=1,
+                    source_block_ids=block_ids,
+                    candidate_order=order,
+                )
+            )
+            if len(candidates) >= MAX_TITLE_CANDIDATES:
+                return tuple(candidates)
+    return tuple(candidates)
+
+
+def _distinctive(value: str) -> bool:
+    normalized = normalize_title_identity(value)
+    compact = normalized.replace(" ", "")
+    return bool(normalized) and (len(normalized.split()) >= 2 or len(compact) >= 8)
+
+
+def title_phrase_in_query(title: str, query: str) -> bool:
+    wanted = normalize_title_identity(title)
+    available = normalize_title_identity(query)
+    if not wanted or not available or not _distinctive(title):
+        return False
+    escaped = re.escape(wanted).replace(r"\ ", r"\s+")
+    left = r"(?<![a-z0-9])" if _LATIN_OR_DIGIT_RE.search(wanted[:1]) else ""
+    right = r"(?![a-z0-9])" if _LATIN_OR_DIGIT_RE.search(wanted[-1:]) else ""
+    return re.search(f"{left}{escaped}{right}", available) is not None
+
+
+def matching_document_ids(query: str, documents: Sequence[Any]) -> tuple[str, ...]:
+    """Return every document with an exact normalized identity in ``query``."""
+
+    matches: list[str] = []
+    for document in documents:
+        surfaces = [*filename_identity_surfaces(str(getattr(document, "name", "")))]
+        surfaces.extend(
+            str(getattr(identity, "title", "") or "")
+            for identity in (getattr(document, "title_identities", ()) or ())
+            if getattr(identity, "ingestion_run_id", None) == getattr(document, "active_ingestion_run_id", None)
+            and getattr(document, "active_ingestion_run_id", None)
+        )
+        if any(title_phrase_in_query(surface, query) for surface in surfaces):
+            matches.append(str(document.id))
+    return tuple(dict.fromkeys(matches))
+

@@ -43,10 +43,22 @@
         "../sql/028_ingestion_observability.sql",
         "20260811_0002_parent_aware_retrieval.sql"
       ]
+    },
+    {
+      "name": "source_title_identity",
+      "checksum_sha256": "12e004d479613b418f34c7561fe5f06c63c726e50928941ea3894a7ccfbbb641",
+      "version": "20261005_0003",
+      "sources": [
+        "../sql/029_source_title_identity.sql"
+      ]
     }
   ],
   "fingerprint": {
-    "extensions": ["vector", "uuid-ossp", "pg_trgm"],
+    "extensions": [
+      "vector",
+      "uuid-ossp",
+      "pg_trgm"
+    ],
     "relations": [
       "public.organizations",
       "public.users",
@@ -63,7 +75,8 @@
       "public.org_access_group_members",
       "public.bot_access_groups",
       "public.ingestion_workers",
-      "public.document_ingestion_attempts"
+      "public.document_ingestion_attempts",
+      "public.document_title_identities"
     ],
     "columns": {
       "public.documents": [
@@ -125,6 +138,13 @@
         "concurrency_limit",
         "active_jobs",
         "device"
+      ],
+      "public.document_title_identities": [
+        "document_id",
+        "organization_id",
+        "ingestion_run_id",
+        "title",
+        "source_block_ids"
       ]
     },
     "functions": [
@@ -154,7 +174,8 @@
       "public.match_child_chunks",
       "public.match_child_chunks_hybrid",
       "public.match_child_chunks_parent_aware_v2",
-      "public.match_child_chunks_hybrid_parent_aware_v2"
+      "public.match_child_chunks_hybrid_parent_aware_v2",
+      "public.claim_title_identity_backfill"
     ],
     "indexes": [
       "public.idx_documents_ingestion_claim_fifo",
@@ -172,39 +193,108 @@
       "public.uq_child_chunks_parent_run_index"
     ],
     "constraints": [
-      { "table": "public.documents", "name": "documents_ingestion_attempt_count_check" },
-      { "table": "public.documents", "name": "documents_page_count_check" },
-      { "table": "public.documents", "name": "documents_text_char_count_check" },
-      { "table": "public.document_parent_chunks", "name": "parent_chunks_document_organization_fk" },
-      { "table": "public.document_child_chunks", "name": "child_chunks_parent_document_run_fk" },
-      { "table": "public.document_ingestion_attempts", "name": "fk_document_ingestion_attempt_document" }
+      {
+        "table": "public.documents",
+        "name": "documents_ingestion_attempt_count_check"
+      },
+      {
+        "table": "public.documents",
+        "name": "documents_page_count_check"
+      },
+      {
+        "table": "public.documents",
+        "name": "documents_text_char_count_check"
+      },
+      {
+        "table": "public.document_parent_chunks",
+        "name": "parent_chunks_document_organization_fk"
+      },
+      {
+        "table": "public.document_child_chunks",
+        "name": "child_chunks_parent_document_run_fk"
+      },
+      {
+        "table": "public.document_ingestion_attempts",
+        "name": "fk_document_ingestion_attempt_document"
+      }
     ],
     "policies": [
-      { "table": "public.organizations", "name": "org_read_own" },
-      { "table": "public.organizations", "name": "org_service_role" },
-      { "table": "public.users", "name": "org_isolation" },
-      { "table": "public.bots", "name": "org_isolation" },
-      { "table": "public.documents", "name": "org_isolation" },
-      { "table": "public.document_parent_chunks", "name": "org_isolation" },
-      { "table": "public.document_child_chunks", "name": "org_isolation" },
-      { "table": "public.chat_sessions", "name": "org_isolation" },
-      { "table": "public.chat_messages", "name": "org_isolation" },
-      { "table": "public.user_profiles", "name": "Users can read own profile, support/admin read all" },
-      { "table": "public.user_profiles", "name": "Only support/admin can update profiles" },
-      { "table": "public.user_profiles", "name": "Users can insert own profile on signup" },
-      { "table": "public.org_members", "name": "Users read own memberships" },
-      { "table": "public.org_invitations", "name": "service_role_invitations" }
+      {
+        "table": "public.organizations",
+        "name": "org_read_own"
+      },
+      {
+        "table": "public.organizations",
+        "name": "org_service_role"
+      },
+      {
+        "table": "public.users",
+        "name": "org_isolation"
+      },
+      {
+        "table": "public.bots",
+        "name": "org_isolation"
+      },
+      {
+        "table": "public.documents",
+        "name": "org_isolation"
+      },
+      {
+        "table": "public.document_parent_chunks",
+        "name": "org_isolation"
+      },
+      {
+        "table": "public.document_child_chunks",
+        "name": "org_isolation"
+      },
+      {
+        "table": "public.chat_sessions",
+        "name": "org_isolation"
+      },
+      {
+        "table": "public.chat_messages",
+        "name": "org_isolation"
+      },
+      {
+        "table": "public.user_profiles",
+        "name": "Users can read own profile, support/admin read all"
+      },
+      {
+        "table": "public.user_profiles",
+        "name": "Only support/admin can update profiles"
+      },
+      {
+        "table": "public.user_profiles",
+        "name": "Users can insert own profile on signup"
+      },
+      {
+        "table": "public.org_members",
+        "name": "Users read own memberships"
+      },
+      {
+        "table": "public.org_invitations",
+        "name": "service_role_invitations"
+      }
     ],
     "grants": [
       {
         "table": "public.ingestion_workers",
         "grantee": "service_role",
-        "privileges": ["SELECT", "INSERT", "UPDATE", "DELETE"]
+        "privileges": [
+          "SELECT",
+          "INSERT",
+          "UPDATE",
+          "DELETE"
+        ]
       },
       {
         "table": "public.document_ingestion_attempts",
         "grantee": "service_role",
-        "privileges": ["SELECT", "INSERT", "UPDATE"]
+        "privileges": [
+          "SELECT",
+          "INSERT",
+          "UPDATE"
+        ]
       }
     ],
     "storage_buckets": {

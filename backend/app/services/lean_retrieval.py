@@ -42,6 +42,14 @@ _OVERVIEW_HEADING_PREFIX_RE = re.compile(
 )
 
 
+def _retrieval_metadata(parent: Any) -> dict[str, Any]:
+    """Private stage diagnostics, without copying source text."""
+    return {key: getattr(parent, key, None) for key in (
+        "id", "document_id", "document_name", "ingestion_run_id", "page_start", "page_end",
+        "source_start_offset", "source_end_offset", "best_vector_similarity", "best_lexical_score",
+        "best_hybrid_score", "reranker_score", "retrieval_source")}
+
+
 async def _status(callback: Any, stage: str) -> None:
     if callback is not None:
         result = callback(stage, {})
@@ -134,11 +142,20 @@ def _ownership_proofs_for_parents(
     """
 
     scope = _scope(plan)
+    verified_titles = {
+        str(document.id): tuple(
+            str(identity.title)
+            for identity in (getattr(document, "active_title_identities", ()) or ())
+            if str(getattr(identity, "title", "")).strip()
+        )
+        for document in getattr(plan, "resolved_documents", ())
+    }
     direct: dict[str, Any] = {
         parent.id: assess_evidence_ownership(
             scope=scope,
             document_id=parent.document_id,
             document_name=parent.document_name,
+            verified_document_titles=verified_titles.get(parent.document_id, ()),
             text_surfaces=_parent_surfaces(parent),
             query_text=plan.standalone_query,
             resolved_document_ids=authorized_document_ids,
@@ -164,6 +181,7 @@ def _ownership_proofs_for_parents(
                     scope=scope,
                     document_id=parent.document_id,
                     document_name=parent.document_name,
+                    verified_document_titles=verified_titles.get(parent.document_id, ()),
                     text_surfaces=(*_parent_surfaces(parent), *_parent_surfaces(owner)),
                     query_text=plan.standalone_query,
                     resolved_document_ids=authorized_document_ids,
@@ -268,6 +286,13 @@ def _narrow_locator_by_ownership(
                 scope=scope,
                 document_id=anchor.document_id,
                 document_name=anchor.document_name or matching_parents[0].document_name,
+                verified_document_titles=tuple(
+                    str(identity.title)
+                    for document in getattr(plan, "resolved_documents", ())
+                    if str(document.id) == str(anchor.document_id)
+                    for identity in (getattr(document, "active_title_identities", ()) or ())
+                    if str(getattr(identity, "title", "")).strip()
+                ),
                 text_surfaces=(
                     str(anchor.raw_heading or ""),
                     str(anchor.title or ""),
@@ -472,6 +497,11 @@ def _inventory_document_proof(
             scope=document_scope,
             document_id=str(document.id),
             document_name=str(getattr(document, "name", "") or ""),
+            verified_document_titles=tuple(
+                str(identity.title)
+                for identity in (getattr(document, "active_title_identities", ()) or ())
+                if str(getattr(identity, "title", "")).strip()
+            ),
             query_text=plan.standalone_query,
             resolved_document_ids=authorized_document_ids,
             require_document=require_document and not document_scope,
@@ -725,6 +755,7 @@ async def plan_lean_retrieval(
             selected_proofs[parent.id] = stored
         trace["ownership_proofs_by_parent_id"] = selected_proofs
         trace["postselection_parent_ids"] = [parent.id for parent in filtered]
+        trace["postselection_metadata"] = [_retrieval_metadata(parent) for parent in filtered]
         rag_result = RerankedResult(
             parent_chunks=filtered,
             surviving_texts=[parent.text for parent in filtered],
@@ -821,6 +852,7 @@ async def plan_lean_retrieval(
             )
     retrieved = len(raw_parents)
     trace["preselection_parent_ids"] = [parent.id for parent in raw_parents]
+    trace["preselection_metadata"] = [_retrieval_metadata(parent) for parent in raw_parents]
     parents = [
         parent for parent in raw_parents
         if not authorized_document_id_set or parent.document_id in authorized_document_id_set

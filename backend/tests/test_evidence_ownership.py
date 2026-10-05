@@ -58,6 +58,28 @@ def test_unauthorized_document_is_rejected_even_with_exact_identity():
     assert not decision.accepted and decision.reason == "document_not_authorized"
 
 
+@pytest.mark.parametrize(
+    ("title", "query"),
+    (
+        ("Aurora Transit Resilience Plan", "Show Aurora Transit Resilience Plan"),
+        ("คู่มือ ระบบ คลังสินค้า", "เปิดคู่มือระบบคลังสินค้า"),
+    ),
+)
+def test_verified_source_title_can_prove_document_ownership(title, query):
+    decision = assess_evidence_ownership(
+        scope={"document": title},
+        document_id="d",
+        document_name="opaque-upload.pdf",
+        verified_document_titles=(title,),
+        query_text=query,
+        resolved_document_ids=("d",),
+        require_document=True,
+    )
+
+    assert decision.accepted
+    assert decision.document_owned
+
+
 @pytest.mark.parametrize("requested,other,spaced", [
     ("โรงพยาบาลนคร", "โรงพยาบาลนครินทร์", "โรง พยาบาล นคร"),
     ("บริษัทแสง", "บริษัทแสงดาว", "บริษัท แสง"),
