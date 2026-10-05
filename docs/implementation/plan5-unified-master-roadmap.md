@@ -314,12 +314,13 @@ private scratch references and unpushed historical notes are not external review
 links. Raw benchmark files are never published.
 
 - [docs/implementation/plan5-historical-source-manifest.json](https://github.com/zyphnyx/Sundae/blob/d139fbbe2a2561b1f6fdb10936c246e3fa706a04/docs/implementation/plan5-historical-source-manifest.json) — exact historical hashes.
-- [docs/implementation/plan5-experiments.md](https://github.com/zyphnyx/Sundae/blob/a37553cf3ef1e21dc41be1234b9eaa44f750e1fc/docs/implementation/plan5-experiments.md) — failure classes and checks.
-- [docs/implementation/plan5-qualification-runbook.md](https://github.com/zyphnyx/Sundae/blob/a37553cf3ef1e21dc41be1234b9eaa44f750e1fc/docs/implementation/plan5-qualification-runbook.md) — operator evidence procedure.
-- [docs/implementation/plan5-title-experiments.md](https://github.com/zyphnyx/Sundae/blob/a37553cf3ef1e21dc41be1234b9eaa44f750e1fc/docs/implementation/plan5-title-experiments.md) — title/backfill evidence.
-- [backend/evaluation/notes/plan5-phase2-lean-verification-20261004.md](https://github.com/zyphnyx/Sundae/blob/a37553cf3ef1e21dc41be1234b9eaa44f750e1fc/backend/evaluation/notes/plan5-phase2-lean-verification-20261004.md) — quote/review evidence.
-- [backend/app/services/lean_verification.py](https://github.com/zyphnyx/Sundae/blob/a37553cf3ef1e21dc41be1234b9eaa44f750e1fc/backend/app/services/lean_verification.py) — exact resolution/reference contracts.
-- [backend/sql/029_source_title_identity.sql](https://github.com/zyphnyx/Sundae/blob/a37553cf3ef1e21dc41be1234b9eaa44f750e1fc/backend/sql/029_source_title_identity.sql) — additive title publication and backfill claims.
-- [backend/evaluation/plan5_qualification.py](https://github.com/zyphnyx/Sundae/blob/a37553cf3ef1e21dc41be1234b9eaa44f750e1fc/backend/evaluation/plan5_qualification.py) — immutable independent evidence gates.
-- [backend/evaluation/capture_runtime_manifest.py](https://github.com/zyphnyx/Sundae/blob/a37553cf3ef1e21dc41be1234b9eaa44f750e1fc/backend/evaluation/capture_runtime_manifest.py) — versioned indexed-corpus custody.
+- [docs/implementation/plan5-experiments.md](https://github.com/zyphnyx/Sundae/blob/5eb6e0332617a4a3e072917424c84a07da9e5b80/docs/implementation/plan5-experiments.md) — failure classes, synthetic tests and served characterizations.
+- [docs/implementation/plan5-qualification-runbook.md](https://github.com/zyphnyx/Sundae/blob/5eb6e0332617a4a3e072917424c84a07da9e5b80/docs/implementation/plan5-qualification-runbook.md) — operator evidence procedure.
+- [docs/implementation/plan5-title-experiments.md](https://github.com/zyphnyx/Sundae/blob/5eb6e0332617a4a3e072917424c84a07da9e5b80/docs/implementation/plan5-title-experiments.md) — corrected active publication and maintenance evidence.
+- [docs/implementation/plan5-phase1-diagnostic-20261005.md](https://github.com/zyphnyx/Sundae/blob/5eb6e0332617a4a3e072917424c84a07da9e5b80/docs/implementation/plan5-phase1-diagnostic-20261005.md) — immutable diagnostic metrics and completed human factual review.
+- [backend/evaluation/notes/plan5-phase2-lean-verification-20261004.md](https://github.com/zyphnyx/Sundae/blob/3c679127a056bf6145c03b765fd4fb1e43ba5e37/backend/evaluation/notes/plan5-phase2-lean-verification-20261004.md) — quote/review evidence.
+- [backend/app/services/lean_verification.py](https://github.com/zyphnyx/Sundae/blob/3c679127a056bf6145c03b765fd4fb1e43ba5e37/backend/app/services/lean_verification.py) — exact resolution/reference contracts.
+- [backend/sql/029_source_title_identity.sql](https://github.com/zyphnyx/Sundae/blob/3c679127a056bf6145c03b765fd4fb1e43ba5e37/backend/sql/029_source_title_identity.sql) — additive title publication and backfill claims.
+- [backend/evaluation/plan5_qualification.py](https://github.com/zyphnyx/Sundae/blob/3c679127a056bf6145c03b765fd4fb1e43ba5e37/backend/evaluation/plan5_qualification.py) — immutable independent evidence gates and approval chronology.
+- [backend/evaluation/capture_runtime_manifest.py](https://github.com/zyphnyx/Sundae/blob/3c679127a056bf6145c03b765fd4fb1e43ba5e37/backend/evaluation/capture_runtime_manifest.py) — full indexed-corpus and observed deployed-schema custody.
 - [Phase 1 outcome contract, pinned d21fbda](https://github.com/zyphnyx/Sundae/blob/d21fbda2bf2281c9d17ed4aab71d00f5e2250f48/backend/app/services/answer_outcome.py).
