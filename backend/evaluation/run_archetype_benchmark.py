@@ -29,7 +29,7 @@ import statistics
 import subprocess
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -69,7 +69,9 @@ from evaluation.benchmark_reliability import (
     answer_paths_from_trace,
     build_run_provenance,
     display_path,
+    factual_safety_flags,
     judge_score_consistency,
+    is_runtime_source_path,
     judged_quality_outcome,
     load_benchmark_cases,
     new_run_id,
@@ -78,6 +80,7 @@ from evaluation.benchmark_reliability import (
     public_provenance_diagnostics,
     provenance_diagnostics,
     quality_rate,
+    retrieval_label_match,
     report_case_details,
     resolve_dataset_path,
     safe_setting,
@@ -162,16 +165,25 @@ def get_environment_metadata(
         BACKEND_DIR / "migrations" / "manifest.json",
     ]
     source_files.extend(sorted((BACKEND_DIR / "migrations").glob("*.sql")))
+    source_files.extend(sorted((BACKEND_DIR / "migrations").glob("*.json")))
+    source_files.extend(sorted((BACKEND_DIR / "sql").glob("*.sql")))
     # Capture all application seams, including unchanged routers/validators,
     # and dependency manifests; no private configuration or corpus text.
     source_files.extend(sorted((BACKEND_DIR / "app").rglob("*.py")))
     source_files.extend(sorted(BACKEND_DIR.glob("requirements*.txt")))
+    source_files.extend(sorted(BACKEND_DIR.glob("requirements*.lock")))
+    source_files.extend(sorted((BACKEND_DIR / "evaluation").glob("requirements*.txt")))
+    source_files.extend(sorted((BACKEND_DIR / "evaluation").glob("plan5*.py")))
+    source_files.append(BACKEND_DIR / "evaluation" / "capture_runtime_manifest.py")
     file_hashes = {}
+    canonical_hashes = {}
     for p in source_files:
+        path_key = p.relative_to(BACKEND_DIR.parent).as_posix()
         if p.exists():
-            file_hashes[p.relative_to(BACKEND_DIR).as_posix()] = hashlib.sha256(p.read_bytes()).hexdigest()
+            file_hashes[path_key] = hashlib.sha256(p.read_bytes()).hexdigest()
+            canonical_hashes[path_key] = hashlib.sha256(p.read_bytes().replace(b"\r\n", b"\n").replace(b"\r", b"\n")).hexdigest()
         else:
-            file_hashes[p.relative_to(BACKEND_DIR).as_posix()] = None
+            file_hashes[path_key] = None
 
     target_dataset = dataset_path or DATASET_PATH
     dataset_hash = None
@@ -227,22 +239,9 @@ def get_environment_metadata(
         for paths_output in (tracked_source_paths_output, untracked_source_paths_output):
             for raw_path in paths_output.splitlines():
                 normalized = raw_path.replace("\\", "/")
-                if normalized.startswith("backend/"):
-                    normalized = normalized[len("backend/"):]
-                captures_deleted_source = (
-                    (normalized.startswith("app/") and normalized.endswith(".py"))
-                    or (normalized.startswith("migrations/") and normalized.endswith(".sql"))
-                    or normalized in {
-                        "evaluation/benchmark_reliability.py",
-                        "evaluation/run_archetype_benchmark.py",
-                        "migrations/manifest.json",
-                        "models.lock.json",
-                    }
-                    or (
-                        normalized.startswith("requirements")
-                        and normalized.endswith(".txt")
-                    )
-                )
+                if not normalized.startswith("backend/"):
+                    normalized = "backend/" + normalized
+                captures_deleted_source = is_runtime_source_path(normalized)
                 if normalized in file_hashes or captures_deleted_source:
                     dirty_source_paths.append(normalized)
     except (OSError, subprocess.SubprocessError):
@@ -252,6 +251,7 @@ def get_environment_metadata(
         "dataset_path": str(target_dataset),
         "dataset_hash": dataset_hash,
         "source_file_hashes": file_hashes,
+        "source_canonical_file_hashes": canonical_hashes,
         "code_fingerprint": stable_fingerprint(file_hashes),
         "settings_fingerprint": stable_fingerprint(safe_settings),
         "settings": safe_settings,
@@ -438,20 +438,13 @@ async def run_bot_query(
     unsupported_numbers_list = numeric_diagnostics["unsupported_numbers"]
 
     source_page = test_case.get("source_page")
-    retrieval_hit = None
-    if source_page is not None and retrieved_source_metadata:
-        retrieval_hit = any(
-            c.get("page") == source_page or c.get("page_number") == source_page
-            or (c.get("page_start") is not None and c.get("page_end") is not None
-                and c["page_start"] <= source_page <= c["page_end"])
-            for c in retrieved_source_metadata
-        )
+    retrieval_hit = retrieval_label_match(test_case, retrieved_source_metadata)
 
     requested_answer_path, actual_answer_path = answer_paths_from_trace(generation_trace, answer_path)
     provenance = dict(run_provenance or {})
     provenance.update(
         {
-            "generated_at": datetime.now().isoformat(),
+            "generated_at": datetime.now(timezone.utc).isoformat(),
             "answer_path_requested": requested_answer_path,
             "answer_path_actual": actual_answer_path,
         }
@@ -527,6 +520,7 @@ def evaluate_with_gemini(
         "judge_score_implied_pass": None,
         "judge_boolean_score_inconsistent": None,
         "judge_adjudication_status": "unavailable",
+        "judge_retry": {"attempts": 0, "recovered": 0, "reasons": {}},
     }
 
     if not GEMINI_API_KEYS:
@@ -600,6 +594,8 @@ def evaluate_with_gemini(
         base_result["judge_explanation"] = "No GEMINI_API_KEY configured"
         return base_result
     keys_in_priority = [GEMINI_API_KEYS[(preferred_key_index + i) % num_keys] for i in range(num_keys)]
+    judge_requests = 0
+    previous_failure = "transport_error"
 
     for key_idx, current_api_key in enumerate(keys_in_priority):
         headers = {
@@ -608,8 +604,14 @@ def evaluate_with_gemini(
         }
         max_retries = 2
         for attempt in range(max_retries):
+            if judge_requests:
+                base_result["judge_retry"]["attempts"] += 1
+                reasons = base_result["judge_retry"]["reasons"]
+                reasons[previous_failure] = reasons.get(previous_failure, 0) + 1
+            judge_requests += 1
             try:
                 res = client.post(OPENAI_COMPAT_URL, headers=headers, json=payload, timeout=30.0)
+                previous_failure = "malformed_response" if res.status_code == 200 else f"http_{res.status_code}"
                 if res.status_code == 200:
                     try:
                         data = res.json()
@@ -634,9 +636,11 @@ def evaluate_with_gemini(
                             answer_relevance = 0.0
                             explanation = f"[Answerable refusal failed]: {explanation}"
 
+                        base_result["judge_retry"]["recovered"] = int(base_result["judge_retry"]["attempts"] > 0)
                         return {
                             "judge_model": JUDGE_MODEL,
                             "judge_status": "completed",
+                            "judge_retry": base_result["judge_retry"],
                             "judge_input_fingerprint": fingerprint,
                             "faithfulness": faithfulness,
                             "answer_relevance": answer_relevance,
@@ -675,6 +679,8 @@ def evaluate_with_gemini(
                     base_result["judge_explanation"] = f"HTTP {res.status_code}: {res.text[:200]}"
                     return base_result
             except Exception as exc:
+                if isinstance(exc, httpx.TransportError):
+                    previous_failure = "transport_error"
                 if attempt < max_retries - 1:
                     time.sleep(3.0)
                     continue
@@ -727,9 +733,13 @@ async def main():
         help="Raw checkpoint path; required and outside the repository for holdout",
     )
     parser.add_argument("--output-report", type=str, default=None, help="Custom output path for benchmark report JSON")
+    parser.add_argument("--runtime-manifest", type=Path, default=None, help="Read-only captured corpus/schema/served-model manifest for the explicitly selected tenant")
+    parser.add_argument("--run-id", default=None, help="Explicit unique identity for before/after runtime captures")
+    parser.add_argument("--runtime-capture", type=Path, help="Source-free before capture bound to --runtime-manifest and --run-id")
     args = parser.parse_args()
     benchmark_start_time = time.perf_counter()
-    benchmark_start_iso = datetime.now().isoformat()
+    benchmark_start_iso = datetime.now(timezone.utc).isoformat()
+    generation_started_at = generation_finished_at = None
 
     configured_holdout_path = (
         Path(os.environ["SUNDAE_HOLDOUT_PATH"])
@@ -747,7 +757,11 @@ async def main():
         parser.error(str(exc))
     is_smoke_run = bool(args.smoke or args.limit or args.cases)
     label_str = args.label or ("smoke" if is_smoke_run else "legacy")
-    run_id = new_run_id(label_str)
+    run_id = args.run_id or new_run_id(label_str)
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,160}", run_id):
+        parser.error("invalid run ID")
+    if args.runtime_capture and (not args.runtime_manifest or not args.run_id):
+        parser.error("runtime capture requires an explicit run ID and private runtime manifest")
 
     reports_dir = BACKEND_DIR / "evaluation" / "reports" / run_id
 
@@ -761,6 +775,9 @@ async def main():
         if args.output_report
         else (reports_dir / "report.json")
     )
+    aggregate_path = report_path.with_name(report_path.stem + "-qualification-aggregate.json")
+    if not args.judge_only and any(path.exists() for path in (raw_results_path, report_path, aggregate_path)):
+        parser.error("fresh generation requires unused artifact paths; existing evidence is immutable")
     # 1. Validate outputs and dataset identity before loading any case text.
     try:
         cases: List[Dict[str, Any]] = load_benchmark_cases(
@@ -792,6 +809,26 @@ async def main():
         org_id=args.org_id,
         answer_path=args.answer_path,
     )
+    if args.runtime_manifest:
+        runtime = json.loads(args.runtime_manifest.read_text(encoding="utf-8"))
+        if runtime.get("organization_id") != args.org_id or runtime.get("bot_id") != args.bot_id:
+            parser.error("runtime manifest tenant does not match this evaluation")
+        env_meta.update({key: runtime.get(key) for key in (
+            "runtime_model_digest", "active_corpus_fingerprint", "deployed_schema_fingerprint",
+            "runtime_fingerprint", "hardware_fingerprint", "declared_schema_manifest_sha256",
+            "declared_schema_versions", "schema_provenance_kind")})
+        env_meta["runtime_manifest_sha256"] = hashlib.sha256(args.runtime_manifest.read_bytes()).hexdigest()
+        env_meta["runtime_captured_at"] = runtime.get("captured_at")
+        env_meta["runtime_capture_failures"] = runtime.get("capture_failures")
+        if args.runtime_capture:
+            from evaluation.capture_runtime_manifest import qualification_capture
+            captured_bytes = args.runtime_capture.read_bytes()
+            captured = json.loads(captured_bytes)
+            expected = qualification_capture(runtime, candidate_sha=env_meta["git_commit"], run_id=run_id, position="before")
+            if captured != expected:
+                parser.error("source-free before capture differs from the candidate/run/private manifest")
+            env_meta["runtime_manifest_sha256"] = hashlib.sha256(captured_bytes).hexdigest()
+        env_meta["provenance_diagnostics"] = provenance_diagnostics(env_meta)
     run_provenance = build_run_provenance(
         run_id=run_id,
         split=args.split,
@@ -802,6 +839,7 @@ async def main():
         selected_case_ids=(str(case["id"]) for case in cases),
     )
     run_provenance["provenance_diagnostics"] = env_meta["provenance_diagnostics"]
+    run_provenance["fresh_generation"] = not args.judge_only
     # Path validation is complete; creating output directories is now safe.
     raw_results_path.parent.mkdir(parents=True, exist_ok=True)
     report_path.parent.mkdir(parents=True, exist_ok=True)
@@ -845,6 +883,7 @@ async def main():
                 parser.error(f"cannot resume judge: {exc}")
     else:
         print("🚀 Step 1: Running Sundae Grounded Retrieval & Generation...")
+        generation_started_at = datetime.now(timezone.utc).isoformat()
         await init_supabase()
         supabase = get_supabase()
 
@@ -869,6 +908,7 @@ async def main():
             with open(raw_results_path, "w", encoding="utf-8") as f:
                 json.dump(raw_results, f, ensure_ascii=False, indent=2)
 
+        generation_finished_at = datetime.now(timezone.utc).isoformat()
         print(
             "\n💾 Saved all raw execution results to: "
             f"{display_path(args.split, raw_results_path, 'raw output')}\n"
@@ -967,6 +1007,7 @@ async def main():
     total_retries = 0
     total_recovered_retries = 0
     retry_reasons: Dict[str, int] = {}
+    judge_retry_totals = {"attempts": 0, "recovered": 0, "reasons": {}, "included_in_serving_latency": False}
     total_unsupported_number_answers = 0
     total_with_source_page = 0
     total_retrieval_hits = 0
@@ -1008,9 +1049,14 @@ async def main():
         total_system_errors += int(is_system_error)
         retry = retry_metadata(res.get("generation_trace") or {})
         total_retries += retry["attempts"]
-        total_recovered_retries += int(retry["recovered"])
+        total_recovered_retries += retry["recovered_attempts"]
         if retry["reason"]:
-            retry_reasons[retry["reason"]] = retry_reasons.get(retry["reason"], 0) + 1
+            retry_reasons[retry["reason"]] = retry_reasons.get(retry["reason"], 0) + retry["attempts"]
+        judge_retry = res.get("judge_retry") or {}
+        judge_retry_totals["attempts"] += judge_retry.get("attempts", 0)
+        judge_retry_totals["recovered"] += judge_retry.get("recovered", 0)
+        for reason, count in (judge_retry.get("reasons") or {}).items():
+            judge_retry_totals["reasons"][reason] = judge_retry_totals["reasons"].get(reason, 0) + count
         res["outcome"] = final_outcome.value
         res["system_error"] = is_system_error
         res["retry_attempts"] = retry["attempts"]
@@ -1158,10 +1204,17 @@ async def main():
     report_generation_provenance = {
         "run_id": run_id,
         "split": args.split,
+        "fresh_generation": bool(generation_provenance.get("fresh_generation")),
+        "generated_at": generation_provenance.get("generated_at"),
+        "generation_started_at": generation_started_at, "generation_finished_at": generation_finished_at,
+        "dataset_fingerprint": env_meta.get("dataset_hash"),
+        "answer_path_actual": args.answer_path if all(r.get("answer_path_actual") == args.answer_path for r in raw_results) else "mixed_or_unknown",
+        "latency_includes_retries": True,
+        "paired_settings_fingerprint": stable_fingerprint({key: value for key, value in env_meta["settings"].items() if key not in {"answer_path", "answer_rollout_percent"}}),
         "report_generated_at": benchmark_start_iso,
         "report_duration_sec": round(time.perf_counter() - benchmark_start_time, 2),
         "judge_model": JUDGE_MODEL if not args.skip_judge else None,
-        "environment": public_provenance(run_provenance) if is_holdout else env_meta,
+        "environment": public_provenance({**env_meta, **run_provenance}) if is_holdout else env_meta,
         "provenance_diagnostics": report_provenance_diagnostics,
         "cli_args": {
             "split": args.split,
@@ -1206,11 +1259,18 @@ async def main():
         "timestamp": benchmark_start_iso,
         "run_id": run_id,
         "split": args.split,
+        "fresh_generation": bool(generation_provenance.get("fresh_generation")),
+        "generated_at": generation_provenance.get("generated_at"),
+        "generation_started_at": generation_started_at, "generation_finished_at": generation_finished_at,
+        "dataset_fingerprint": env_meta.get("dataset_hash"),
+        "answer_path_actual": args.answer_path if all(r.get("answer_path_actual") == args.answer_path for r in raw_results) else "mixed_or_unknown",
+        "latency_includes_retries": True,
+        "paired_settings_fingerprint": stable_fingerprint({key: value for key, value in env_meta["settings"].items() if key not in {"answer_path", "answer_rollout_percent"}}),
         "process_start_time": benchmark_start_iso,
         "benchmark_duration_sec": round(time.perf_counter() - benchmark_start_time, 2),
         "generation_provenance": generation_provenance,
         "report_generation_provenance": report_generation_provenance,
-        "environment": public_provenance(run_provenance) if is_holdout else env_meta,
+        "environment": public_provenance({**env_meta, **run_provenance}) if is_holdout else env_meta,
         "provenance_diagnostics": report_provenance_diagnostics,
         "completed": is_complete,
         "status": "complete" if is_complete else "incomplete",
@@ -1225,7 +1285,9 @@ async def main():
             "recovered": total_recovered_retries,
             "recovery_rate_pct": round(100 * total_recovered_retries / total_retries, 1) if total_retries else None,
             "reasons": retry_reasons,
+            "scope": "per_case" if args.answer_path == "lean" else "legacy_structured_acquisition",
         },
+        "judge_retries": judge_retry_totals,
         "quality_pass_cases": total_passed if total_judged else None,
         "completed_judgments": total_judged,
         "error_judgments": total_errors,
@@ -1280,11 +1342,35 @@ async def main():
     if detailed_results is not None:
         overall_summary["detailed_results"] = detailed_results
 
+    if args.split == "dev":
+        archetype_path = BACKEND_DIR / "evaluation" / "datasets" / "golden_qa_archetypes.json"
+        archetype_ids = {case["id"] for case in json.loads(archetype_path.read_text(encoding="utf-8"))}
+        stratum = [row for row in raw_results if row.get("id") in archetype_ids]
+        overall_summary["archetype_stratum"] = {
+            "cases": len(stratum), "quality_pass": sum(row.get("quality_pass") is True for row in stratum),
+            "fingerprint": hashlib.sha256(archetype_path.read_bytes()).hexdigest(),
+        }
+    flagged_factual, flagged = factual_safety_flags(raw_results)
+    overall_summary["adjudication"] = {
+        "owner": "zyphnyx", "flagged_factual_verdicts": len(flagged_factual), "flagged_safety_signals": len(flagged), "completed": 0,
+        "flagged_safety_signals_fingerprint": stable_fingerprint([{key: row.get(key) for key in ("id", "judge_input_fingerprint", "factual_error", "faithfulness", "passed", "has_unsupported_numbers", "judge_boolean_score_inconsistent", "answerable", "archetype", "answered", "outcome")} for row in flagged]),
+        "unresolved": len(flagged), "accepted_wrong_or_unsupported_facts": None,
+        "original_judgments_fingerprint": stable_fingerprint([{key: row.get(key) for key in (
+            "id", "judge_input_fingerprint", "judge_status", "faithfulness", "passed")} for row in raw_results]),
+        "artifact_fingerprint": None, "source_provenance_complete": False,
+    }
+
     # Persist the final separated operational/quality states after aggregation.
     with open(raw_results_path, "w", encoding="utf-8") as f:
         json.dump(raw_results, f, ensure_ascii=False, indent=2)
     with open(report_path, "w", encoding="utf-8") as f:
         json.dump(overall_summary, f, ensure_ascii=False, indent=2)
+    aggregate_fields = ("run_id", "split", "fresh_generation", "generated_at", "generation_started_at", "generation_finished_at", "dataset_fingerprint", "answer_path_actual", "latency_includes_retries", "paired_settings_fingerprint", "completed", "status", "total_test_cases", "completed_cases", "answered_cases", "refused_cases", "unrecovered_system_errors", "retries", "judge_retries", "judge_model", "quality_pass_cases", "completed_judgments", "error_judgments", "pending_cases", "judge_consistency", "metrics", "answerable_accuracy", "negative_guardrail_accuracy", "archetype_stratum", "adjudication")
+    aggregate = {key: overall_summary[key] for key in aggregate_fields if key in overall_summary}
+    aggregate["judge_consistency"] = {key: value for key, value in aggregate["judge_consistency"].items() if key != "case_ids"}
+    aggregate["environment"] = public_provenance(env_meta)
+    with open(aggregate_path, "w", encoding="utf-8") as f:
+        json.dump(aggregate, f, ensure_ascii=False, indent=2)
 
     def display_metric(value: Optional[float], width: int, decimals: int = 1, suffix: str = "") -> str:
         if value is None:

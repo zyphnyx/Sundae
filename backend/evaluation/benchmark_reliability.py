@@ -43,6 +43,22 @@ def file_fingerprint(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def retrieval_label_match(case: Mapping[str, Any], sources: Sequence[Mapping[str, Any]]) -> bool | None:
+    """A page hit must belong to the declared document; locators alone collide."""
+    page = case.get("source_page")
+    identity = case.get("source_document_id") or case.get("document_id")
+    name = case.get("document_name")
+    if page is None or (not identity and not name):
+        return None
+    normalize = lambda value: " ".join(str(value or "").casefold().split())
+    for source in sources:
+        same_document = source.get("document_id") == identity if identity else normalize(source.get("document_name")) == normalize(name)
+        if same_document and (source.get("page") == page or source.get("page_number") == page or
+            (source.get("page_start") is not None and source.get("page_end") is not None and source["page_start"] <= page <= source["page_end"])):
+            return True
+    return False
+
+
 def safe_setting(settings: Any, attribute: str, default: Any) -> Any:
     """Read a setting added during a rolling transition without breaking older environments."""
     return getattr(settings, attribute, default)
@@ -520,6 +536,37 @@ def validate_resume_compatibility(
         )
 
 
+def factual_safety_flags(records):
+    """Flag every alleged factual error, plus independent safety disagreements."""
+    factual, safety = [], []
+    for row in records:
+        judged = row.get("judge_status") == "completed"
+        score = row.get("faithfulness")
+        alleges_error = judged and (row.get("factual_error") is True or
+            (isinstance(score, (int, float)) and score < 1) or
+            (row.get("answered") is True and row.get("passed") is False))
+        negative_answer = row.get("answered") is True and (row.get("answerable") is False or
+            row.get("archetype") == "negative_guardrail" or row.get("expected_answer_shape") == "refusal")
+        if alleges_error:
+            factual.append(row)
+        if alleges_error or negative_answer or row.get("has_unsupported_numbers") is True or row.get("judge_boolean_score_inconsistent") is True:
+            safety.append(row)
+    return factual, safety
+
+
+def is_runtime_source_path(path: str) -> bool:
+    """Repository-relative files defining the candidate and measurement runtime."""
+    return bool(
+        re.fullmatch(r"backend/app/.+\.py", path)
+        or re.fullmatch(r"backend/migrations/[^/]+\.(?:sql|json)", path)
+        or re.fullmatch(r"backend/sql/[^/]+\.sql", path)
+        or re.fullmatch(r"backend/(?:evaluation/)?requirements[^/]*\.(?:txt|lock)", path)
+        or re.fullmatch(r"backend/evaluation/plan5[^/]*\.py", path)
+        or path in {"backend/models.lock.json", "backend/evaluation/run_archetype_benchmark.py",
+                    "backend/evaluation/benchmark_reliability.py", "backend/evaluation/capture_runtime_manifest.py"}
+    )
+
+
 def public_provenance(provenance: Mapping[str, Any]) -> dict[str, Any]:
     """Return fingerprint-only provenance safe for a public holdout report."""
     allowed = {
@@ -532,8 +579,23 @@ def public_provenance(provenance: Mapping[str, Any]) -> dict[str, Any]:
         "resume_fingerprint",
         "answer_path_requested",
         "answer_path_actual",
+        "fresh_generation", "generated_at", "git_commit", "tracked_worktree_dirty",
+        "source_file_hashes", "runtime_model_digest", "active_corpus_fingerprint",
+        "deployed_schema_fingerprint", "runtime_fingerprint", "hardware_fingerprint",
+        "declared_schema_manifest_sha256", "declared_schema_versions", "schema_provenance_kind",
+        "source_canonical_file_hashes", "runtime_manifest_sha256", "runtime_captured_at", "runtime_capture_failures",
     }
     public = {key: provenance[key] for key in allowed if key in provenance}
+    if "dirty_source_paths" in provenance:
+        public["dirty_source_paths"] = [str(path) for path in provenance["dirty_source_paths"]
+            if is_runtime_source_path(str(path)) or is_runtime_source_path("backend/" + str(path))]
+    for hash_field in ("source_file_hashes", "source_canonical_file_hashes"):
+        source_hashes = public.pop(hash_field, None)
+        if isinstance(source_hashes, Mapping):
+            safe_hashes = {str(path): digest for path, digest in source_hashes.items()
+                           if is_runtime_source_path(str(path)) or is_runtime_source_path("backend/" + str(path))}
+            if safe_hashes:
+                public[hash_field] = safe_hashes
     diagnostics = provenance.get("provenance_diagnostics")
     if isinstance(diagnostics, Mapping):
         public["provenance_diagnostics"] = public_provenance_diagnostics(diagnostics)

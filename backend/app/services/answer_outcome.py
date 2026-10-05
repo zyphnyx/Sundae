@@ -38,6 +38,8 @@ _OPERATIONAL_REASONS = frozenset({
     "lean_unknown_missing_field", "lean_invalid_source_reference",
     "lean_invalid_evidence_reference", "lean_invalid_span_reference",
     "lean_context_budget_empty", "semantic_planner_unavailable",
+    "lean_evidence_limit", "lean_generation_transport_error", "lean_review_transport_error",
+    "lean_review_malformed_response", "lean_invalid_model_response", "lean_invalid_model_content",
 })
 
 
@@ -97,12 +99,20 @@ def outcome_from_record(record: Mapping[str, Any]) -> AnswerOutcome:
 
 def retry_metadata(trace: Mapping[str, Any]) -> dict[str, Any]:
     """Source-free retry counters; never expose prompts or raw attempts."""
-    retry = trace.get("lean_generation_retry") or {}
+    retry = trace.get("lean_retry") or trace.get("lean_generation_retry") or {}
+    legacy_attempts = trace.get("retry_count", 0)
+    if not retry and type(legacy_attempts) is int and legacy_attempts > 0:
+        recovered = sum(item.get("attempt") == "retry" and
+            (item.get("validation") or {}).get("validated_record_count", 0) > 0
+            for item in trace.get("batch_results", ()) if isinstance(item, Mapping))
+        return {"attempts": legacy_attempts, "reason": "legacy_structured_acquisition",
+            "recovered": recovered > 0, "recovered_attempts": recovered, "final_error_code": None}
     attempted = bool(retry)
     return {
         "attempts": int(retry.get("attempts", 1 if attempted else 0)),
         "reason": retry.get("reason") if attempted else None,
         "recovered": bool(retry.get("recovered", attempted and not trace.get("lean_error"))),
+        "recovered_attempts": int(bool(retry.get("recovered", attempted and not trace.get("lean_error")))),
         "final_error_code": trace.get("lean_error_code") if trace.get("lean_error") else None,
     }
 

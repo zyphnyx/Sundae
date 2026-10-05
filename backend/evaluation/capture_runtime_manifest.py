@@ -1,0 +1,173 @@
+"""Read-only capture of an explicitly selected development evaluation runtime.
+
+No benchmark questions or answers are read. Schema capture uses PostgreSQL
+read-only transactions; missing access remains a missing fingerprint.
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+from datetime import datetime, timezone
+import hashlib
+import json
+import platform
+from pathlib import Path
+import re
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import httpx
+from app.core.config import get_settings
+from app.core.database import init_supabase, close_supabase
+from evaluation.benchmark_reliability import stable_fingerprint
+from scripts.migrate import schema_fingerprint
+
+
+def qualification_capture(runtime, *, candidate_sha, run_id, position):
+    """Source-free artifact bound to a candidate, run and capture boundary."""
+    if not re.fullmatch(r"[0-9a-f]{40}", candidate_sha or ""):
+        raise ValueError("candidate must be a full commit SHA")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,160}", run_id or "") or position not in {"before", "after"}:
+        raise ValueError("explicit run identity and before/after boundary required")
+    fields = ("captured_at", "capture_failures", "active_corpus_fingerprint",
+              "deployed_schema_fingerprint", "runtime_model_digest", "runtime_fingerprint", "hardware_fingerprint")
+    return {"schema_version": 1, "artifact_type": "runtime_capture", "candidate_sha": candidate_sha,
+            "run_id": run_id, "capture_position": position, **{key: runtime.get(key) for key in fields}}
+
+
+async def capture(args):
+    settings = get_settings()
+    failures = []
+    output = {"captured_at": datetime.now(timezone.utc).isoformat(),
+              "organization_id": args.org_id, "bot_id": args.bot_id,
+              "active_corpus_fingerprint": None, "deployed_schema_fingerprint": None,
+              "runtime_model_digest": None, "runtime_fingerprint": None,
+              "hardware_fingerprint": None}
+    if args.schema_manifest is not None:
+        manifest_bytes = args.schema_manifest.read_bytes()
+        manifest = json.loads(manifest_bytes)
+        if manifest.get("format_version") != 1 or not isinstance(manifest.get("migrations"), list):
+            raise ValueError("invalid declared schema manifest")
+        output["declared_schema_manifest_sha256"] = hashlib.sha256(manifest_bytes).hexdigest()
+        output["declared_schema_versions"] = [item["version"] for item in manifest["migrations"]]
+        output["schema_provenance_kind"] = "declared_migration_manifest_unverified_deployment"
+    async with httpx.AsyncClient(timeout=30) as transport:
+        base = settings.ollama_base_url.rstrip("/")
+        version = (await transport.get(base + "/api/version")).raise_for_status().json()
+        models = (await transport.get(base + "/api/tags")).raise_for_status().json()
+        selected = [model for model in models.get("models", []) if model.get("name") == settings.llm_model]
+        if len(selected) != 1 or not selected[0].get("digest"):
+            raise ValueError("configured served Ollama model is not uniquely available")
+        output["runtime_model_digest"] = selected[0]["digest"]
+        output["runtime_fingerprint"] = stable_fingerprint({"ollama": version, "python": platform.python_version(),
+            "embedding": [settings.embedding_model, settings.embedding_model_revision],
+            "reranker": [settings.reranker_model, settings.reranker_model_revision]})
+        output["model_configuration"] = {"ollama": settings.llm_model, "num_ctx": settings.ollama_num_ctx,
+            "embedding": settings.embedding_model, "embedding_revision": settings.embedding_model_revision,
+            "reranker": settings.reranker_model, "reranker_revision": settings.reranker_model_revision,
+            "ollama_version": version.get("version")}
+    import torch
+    hardware = {"platform": platform.system(), "machine": platform.machine(), "processor": platform.processor(),
+                "torch": torch.__version__, "cuda": torch.version.cuda,
+                "devices": [torch.cuda.get_device_name(index) for index in range(torch.cuda.device_count())]}
+    output["hardware_fingerprint"] = stable_fingerprint(hardware)
+    try:
+        if args.schema_manifest is not None:
+            raise ValueError("declared schema manifest does not verify deployment")
+        import psycopg
+        with psycopg.connect(settings.supabase_db_url, connect_timeout=10, autocommit=False) as connection:
+            connection.execute("SET TRANSACTION READ ONLY")
+            connection.execute("SET LOCAL statement_timeout = '20s'")
+            schema = schema_fingerprint(connection)
+            definitions = connection.execute("SELECT p.proname, pg_get_functiondef(p.oid) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='public' AND p.prokind='f' ORDER BY p.proname,pg_get_function_identity_arguments(p.oid)").fetchall()
+            security = connection.execute("SELECT relname,relrowsecurity,relforcerowsecurity FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND relkind='r' ORDER BY relname").fetchall()
+            output["deployed_schema_fingerprint"] = stable_fingerprint({"schema": schema["sha256"], "definitions": definitions, "rls": security})
+    except Exception as exc:
+        failures.append("deployed_schema_unverified:declared_manifest_only" if args.schema_manifest is not None
+                        else "deployed_schema_unavailable:" + type(exc).__name__)
+    client = await init_supabase()
+    try:
+        response = await (client.table("documents").select("id,name,file_path,active_ingestion_run_id,status")
+            .eq("organization_id", args.org_id).contains("bot_ids", [args.bot_id]).eq("status", "ready")).execute()
+        documents = list(response.data or [])
+        pinned_files = {hashlib.sha256(path.read_bytes()).hexdigest(): path.name for path in args.corpus.glob("*.pdf")}
+        if not documents or (not args.full_authorized_corpus and (len(pinned_files) != 6 or len(documents) != 6)):
+            raise ValueError("evaluation bot and pinned corpus must each contain exactly six ready PDFs")
+        seen_sources = set()
+        corpus = []
+        for document in sorted(documents, key=lambda item: item["id"]):
+            run = document.get("active_ingestion_run_id")
+            if not run:
+                raise ValueError("active published run is missing")
+            raw = await client.storage.from_("documents").download(document["file_path"])
+            source_digest = hashlib.sha256(bytes(raw)).hexdigest()
+            if not args.full_authorized_corpus and source_digest not in pinned_files:
+                raise ValueError("stored original differs from the pinned six-PDF corpus")
+            seen_sources.add(source_digest)
+            chunks = []
+            for table in ("document_parent_chunks", "document_child_chunks"):
+                offset = 0
+                while True:
+                    query = (client.table(table).select("id,text,chunk_index,page_start,page_end")
+                        .eq("organization_id", args.org_id).eq("document_id", document["id"])
+                        .eq("ingestion_run_id", run).order("chunk_index").range(offset, offset + 499))
+                    rows = list((await query.execute()).data or [])
+                    chunks.extend({"table": table, "id": row["id"], "text_sha256": hashlib.sha256(row["text"].encode()).hexdigest(),
+                        "chunk_index": row["chunk_index"], "page_start": row.get("page_start"), "page_end": row.get("page_end")} for row in rows)
+                    if len(rows) < 500:
+                        break
+                    offset += 500
+            corpus.append({"document_id": document["id"], "ingestion_run_id": run,
+                           "source_sha256": source_digest, "chunks": chunks})
+        if not args.full_authorized_corpus and seen_sources != set(pinned_files):
+            raise ValueError("evaluation documents do not cover the pinned corpus exactly")
+        output["active_corpus_fingerprint"] = stable_fingerprint(corpus)
+        output["corpus_manifest"] = corpus
+        output["corpus_documents"] = len(corpus)
+        output["corpus_contract"] = "full_authorized_development_bot" if args.full_authorized_corpus else "six_pinned_pdfs"
+        final = await (client.table("documents").select("id,active_ingestion_run_id,status")
+            .eq("organization_id", args.org_id).contains("bot_ids", [args.bot_id]).eq("status", "ready")).execute()
+        if {(row["id"], row.get("active_ingestion_run_id")) for row in final.data or []} != {(row["id"], row.get("active_ingestion_run_id")) for row in documents}:
+            raise ValueError("published corpus changed while fingerprints were being captured")
+    finally:
+        await close_supabase()
+    output["captured_at"] = datetime.now(timezone.utc).isoformat()
+    output["capture_failures"] = failures
+    output["qualification"] = "pending"  # Provenance alone is never qualification.
+    return output
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--org-id", required=True)
+    parser.add_argument("--bot-id", required=True)
+    parser.add_argument("--corpus", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--full-authorized-corpus", action="store_true", help="Explicitly freeze all ready documents currently authorized for this development bot")
+    parser.add_argument("--schema-manifest", type=Path, help="Pin an admin-supplied declared schema manifest; this does not assert deployed-schema equivalence")
+    parser.add_argument("--candidate-sha", help="Full source candidate commit for a source-free capture")
+    parser.add_argument("--run-id", help="Explicit run identity, also passed to the benchmark")
+    parser.add_argument("--capture-position", choices=("before", "after"))
+    parser.add_argument("--qualification-output", type=Path, help="Optional separate source-free runtime capture; missing deployed evidence still fails qualification")
+    args = parser.parse_args()
+    if args.output.exists() or (args.qualification_output and args.qualification_output.exists()):
+        parser.error("immutable runtime manifest already exists")
+    if args.qualification_output:
+        try:
+            qualification_capture({}, candidate_sha=args.candidate_sha, run_id=args.run_id, position=args.capture_position)
+        except ValueError as exc:
+            parser.error(str(exc))
+        if args.output.resolve() == args.qualification_output.resolve():
+            parser.error("private and source-free captures require different output paths")
+    result = asyncio.run(capture(args))
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    if args.qualification_output:
+        projected = qualification_capture(result, candidate_sha=args.candidate_sha, run_id=args.run_id, position=args.capture_position)
+        args.qualification_output.parent.mkdir(parents=True, exist_ok=True)
+        args.qualification_output.write_text(json.dumps(projected, indent=2), encoding="utf-8")
+    print(json.dumps({key: value for key, value in result.items() if key not in {"corpus_manifest", "organization_id", "bot_id"}}, indent=2))
+
+
+if __name__ == "__main__":
+    main()

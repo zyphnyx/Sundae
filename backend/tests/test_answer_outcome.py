@@ -38,7 +38,7 @@ def test_recovered_retry_keeps_final_answer_and_final_refusal():
     trace = {"lean_generation_retry": {"reason": "lean_invalid_schema", "recovered": True}}
     for strategy, expected in [("lean_validated", AnswerOutcome.ANSWERED), ("valid_refusal", AnswerOutcome.REFUSED)]:
         assert outcome_from_record({"strategy": strategy, "generated_answer": "Final result", "generation_trace": trace}) is expected
-    assert retry_metadata(trace) == {"attempts": 1, "reason": "lean_invalid_schema", "recovered": True, "final_error_code": None}
+    assert retry_metadata(trace) == {"attempts": 1, "reason": "lean_invalid_schema", "recovered": True, "recovered_attempts": 1, "final_error_code": None}
 
 
 @pytest.mark.parametrize("strategy, expected", [
@@ -64,3 +64,16 @@ def test_public_retry_projection_never_contains_attempt_payloads():
     public = retry_metadata(trace)
     assert public["attempts"] == 1 and not public["recovered"]
     assert "private" not in str(public)
+
+
+@pytest.mark.parametrize("domain", ["Private harbor inspection", "Private laboratory release"])
+def test_legacy_batch_retries_report_recovered_attempts_without_payloads(domain):
+    trace = {"retry_count": 2, "batch_results": [
+        {"attempt": "initial", "validation": {"validated_record_count": 1}},
+        {"attempt": "retry", "raw": domain, "validation": {"validated_record_count": 1}},
+        {"attempt": "retry", "raw": domain, "validation": {"validated_record_count": 0}},
+    ]}
+    public = retry_metadata(trace)
+    assert public["attempts"] == 2 and public["recovered_attempts"] == 1
+    assert public["reason"] == "legacy_structured_acquisition" and public["recovered"]
+    assert domain not in str(public)

@@ -220,6 +220,29 @@ def test_valid_mocked_judge_payload_preserves_reported_verdict(monkeypatch, case
     assert result["judge_boolean_score_inconsistent"] is True
 
 
+@pytest.mark.parametrize("domain,status", [("Harbor policy", 429), ("Laboratory manual", 401)])
+def test_judge_key_failover_retains_recovery_counters(monkeypatch, domain, status):
+    import httpx
+    from evaluation import run_archetype_benchmark as runner
+
+    monkeypatch.setattr(runner, "GEMINI_API_KEYS", ["offline-first", "offline-second"])
+    calls = []
+    def respond(request):
+        calls.append(request.headers["Authorization"])
+        if len(calls) == 1:
+            return httpx.Response(status, json={"error": "synthetic failure"})
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps({
+            "faithfulness": 1.0, "answer_relevance": 1.0, "passed": True})}}]})
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        result = runner.evaluate_with_gemini({"id": "synthetic", "query": "Which rule applies?",
+            "ground_truth_answer": domain, "generated_answer": domain + " [1]",
+            "retrieved_contexts": [domain], "answerable": True, "archetype": "synthetic_policy"}, client)
+    assert result["judge_status"] == "completed"
+    assert result["judge_retry"] == {"attempts": 1, "recovered": 1, "reasons": {f"http_{status}": 1}}
+    assert calls == ["Bearer offline-first", "Bearer offline-second"]
+
+
 def test_provenance_flags_missing_fingerprints_and_dirty_captured_sources():
     diagnostics = provenance_diagnostics(
         {
@@ -384,10 +407,12 @@ def test_environment_metadata_records_tracked_and_untracked_source_paths(monkeyp
     metadata = runner.get_environment_metadata()
 
     assert metadata["dirty_source_paths"] == [
-        "app/services/retired_source.py",
-        "evaluation/benchmark_reliability.py",
-        "evaluation/run_archetype_benchmark.py",
+        "backend/app/services/retired_source.py",
+        "backend/evaluation/benchmark_reliability.py",
+        "backend/evaluation/run_archetype_benchmark.py",
     ]
+    assert "backend/sql/029_source_title_identity.sql" in metadata["source_canonical_file_hashes"]
+    assert "backend/evaluation/requirements-core.txt" in metadata["source_canonical_file_hashes"]
     assert metadata["provenance_diagnostics"]["source_differs_from_head"] is True
     assert "dirty_source_uncommitted" in metadata["provenance_diagnostics"]["status_flags"]
 
@@ -652,3 +677,81 @@ def test_public_provenance_excludes_paths_settings_and_credentials(tmp_path: Pat
     assert "dataset_path" not in public
     assert "settings" not in public
     assert "api_key" not in public
+
+
+@pytest.mark.parametrize("domain", ["Harbor access", "Laboratory release"])
+def test_safety_flags_include_refusal_fact_allegations_and_answered_negatives(domain):
+    from evaluation.benchmark_reliability import factual_safety_flags
+    refusal = {"id": domain, "answered": False, "judge_status": "completed", "faithfulness": .5, "passed": False}
+    negative = {"id": domain + "-negative", "answered": True, "answerable": False,
+        "judge_status": "completed", "faithfulness": 1, "passed": True}
+    faithful_refusal = {"id": domain + "-safe", "answered": False, "judge_status": "completed",
+        "faithfulness": 1, "passed": False}
+    factual, safety = factual_safety_flags([refusal, negative, faithful_refusal])
+    assert factual == [refusal] and safety == [refusal, negative]
+
+
+@pytest.mark.parametrize("artifact", ["raw.json", "report-qualification-aggregate.json"])
+def test_fresh_generation_refuses_existing_evidence_before_loading_cases(monkeypatch, tmp_path, artifact):
+    import asyncio
+    from evaluation import run_archetype_benchmark as runner
+    existing = tmp_path / artifact
+    original = b'{"immutable":true}'
+    existing.write_bytes(original)
+    monkeypatch.setattr(runner.sys, "argv", ["benchmark", "--split", "dev", "--run-id", "synthetic-new",
+        "--output-raw", str(tmp_path / "raw.json"), "--output-report", str(tmp_path / "report.json")])
+    monkeypatch.setattr(runner, "load_benchmark_cases", lambda **kwargs: pytest.fail("must reject before loading cases"))
+    with pytest.raises(SystemExit) as error:
+        asyncio.run(runner.main())
+    assert error.value.code == 2 and existing.read_bytes() == original
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("domain", ["Harbor", "Laboratory"])
+async def test_real_measurement_entrypoint_emits_gate_compatible_source_free_aggregate(monkeypatch, tmp_path, domain):
+    from datetime import datetime, timezone
+    from unittest.mock import AsyncMock
+    from evaluation import run_archetype_benchmark as runner
+    from evaluation.plan5_qualification import _validate_report
+    from evaluation.capture_runtime_manifest import qualification_capture
+
+    private_text = "Private " + domain + " source evidence"
+    cases = [{"id": domain + "-answer", "query": "Which rule applies?", "answerable": True, "archetype": "synthetic"},
+             {"id": domain + "-negative", "query": "Is the absent rule present?", "answerable": False, "archetype": "negative_guardrail"}]
+    dataset = tmp_path / "synthetic.json"
+    dataset.write_text(json.dumps(cases), encoding="utf-8")
+    env = runner.get_environment_metadata(dataset_path=dataset, org_id="synthetic-org", bot_id="synthetic-bot", answer_path="lean")
+    runtime = {key: "d" * 64 for key in ("active_corpus_fingerprint", "deployed_schema_fingerprint",
+        "runtime_model_digest", "runtime_fingerprint", "hardware_fingerprint")}
+    runtime.update(organization_id="synthetic-org", bot_id="synthetic-bot", capture_failures=[],
+                   captured_at=datetime.now(timezone.utc).isoformat())
+    manifest_path, capture_path = tmp_path / "runtime.json", tmp_path / "before.json"
+    manifest_path.write_text(json.dumps(runtime), encoding="utf-8")
+    capture_path.write_text(json.dumps(qualification_capture(runtime, candidate_sha=env["git_commit"], run_id="synthetic-entry", position="before")), encoding="utf-8")
+    monkeypatch.setattr(runner, "get_environment_metadata", lambda **kwargs: dict(env))
+    monkeypatch.setattr(runner.sys, "argv", ["benchmark", "--split", "dev", "--dataset", str(dataset),
+        "--org-id", "synthetic-org", "--bot-id", "synthetic-bot", "--answer-path", "lean", "--run-id", "synthetic-entry",
+        "--runtime-manifest", str(manifest_path), "--runtime-capture", str(capture_path),
+        "--output-raw", str(tmp_path / "raw.json"), "--output-report", str(tmp_path / "report.json")])
+    monkeypatch.setattr(runner, "init_supabase", AsyncMock())
+    monkeypatch.setattr(runner, "get_supabase", lambda: object())
+    monkeypatch.setattr(runner.time, "sleep", lambda seconds: None)
+    async def generate(case, *args, **kwargs):
+        positive = case["answerable"]
+        return {**case, "generated_answer": private_text if positive else "No supporting evidence",
+            "raw_answer": private_text, "strategy": "lean_validated" if positive else "valid_refusal",
+            "latency_sec": 1.0, "anchor_recall": 1.0, "acceptance_status": "pass" if positive else "refusal",
+            "answer_path_actual": "lean", "retrieved_contexts": [private_text],
+            "generation_trace": {"lean_generation_retry": {"reason": "lean_invalid_schema", "recovered": True}} if positive else {},
+            "generation_provenance": {**kwargs["run_provenance"], "generated_at": datetime.now(timezone.utc).isoformat()}}
+    monkeypatch.setattr(runner, "run_bot_query", generate)
+    monkeypatch.setattr(runner, "evaluate_with_gemini", lambda record, client, **kwargs: {
+        "judge_status": "completed", "faithfulness": 1.0, "answer_relevance": 1.0, "passed": True,
+        "judge_retry": {"attempts": 1, "recovered": 1, "reasons": {"http_429": 1}}})
+    await runner.main()
+    aggregate = json.loads((tmp_path / "report-qualification-aggregate.json").read_text(encoding="utf-8"))
+    _validate_report(aggregate, "dev")
+    assert aggregate["retries"]["scope"] == "per_case" and aggregate["retries"]["attempts"] == 1
+    assert aggregate["judge_retries"]["attempts"] == 2 and not aggregate["judge_retries"]["included_in_serving_latency"]
+    assert aggregate["metrics"]["latency_p95_sec"] == 1.0
+    assert private_text not in json.dumps(aggregate) and "detailed_results" not in aggregate
