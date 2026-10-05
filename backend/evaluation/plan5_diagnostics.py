@@ -14,7 +14,7 @@ import sys
 from typing import Any, Mapping, Sequence
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from app.services.answer_outcome import AnswerOutcome, outcome_from_record
+from app.services.answer_outcome import AnswerOutcome, outcome_from_record, retry_metadata
 from evaluation.benchmark_reliability import judged_quality_outcome
 
 
@@ -31,6 +31,8 @@ def classify_development_records(records: Sequence[Mapping[str, Any]], labels: M
     counts: Counter[str] = Counter()
     quality_passes = 0
     retry_attempts = 0
+    retry_recovered_attempts = 0
+    retry_reasons: Counter[str] = Counter()
     for original in records:
         record = dict(original)
         if labels is not None:
@@ -64,11 +66,18 @@ def classify_development_records(records: Sequence[Mapping[str, Any]], labels: M
         else:
             bucket = ("answerable:" if answerable else "negative:") + outcome.value
         counts[bucket] += 1
-        retry_attempts += int(bool((record.get("generation_trace") or {}).get("lean_generation_retry")))
+        retry = retry_metadata(record.get("generation_trace") or {})
+        retry_attempts += retry["attempts"]
+        retry_recovered_attempts += retry["recovered_attempts"]
+        if retry["attempts"]:
+            retry_reasons[retry["reason"] or "unspecified"] += retry["attempts"]
     return {"classification": "diagnostic_only", "generation_rerun": False,
             "total_cases": len(records), "buckets": dict(sorted(counts.items())),
             "quality_passes_after_error_exclusion": quality_passes,
-            "retry_attempts": retry_attempts, "qualification": "pending"}
+            "retry_attempts": retry_attempts,
+            "retry_recovered_attempts": retry_recovered_attempts,
+            "retry_recovery_rate_pct": round(100 * retry_recovered_attempts / retry_attempts, 1) if retry_attempts else None,
+            "retry_reasons": dict(sorted(retry_reasons.items())), "qualification": "pending"}
 
 
 def freeze_development(dataset: Path, archetypes: Path, corpus: Path, *, corpus_count: int = 6, runtime_manifest: Path | None = None) -> dict[str, Any]:

@@ -70,3 +70,10 @@
 - Falsification: identical harbor/laboratory source text with exchanged vector components or reviewer/approver metadata must have different corpus fingerprints. JSON key order alone must not change them.
 - Capture version 2 hashes full indexed parent/child rows, source document identity and active-run title rows while retaining source-free public projections. Missing title storage is an explicit capture failure. This new format requires a new controlled corpus freeze; it is not retrospectively substituted into the existing Phase 1 diagnostic capture.
 - Validation: 62 capture/measurement tests pass with zero real HTTP. No additional live capture or model generation is triggered by this change.
+
+## M1 retry contract parity
+
+- Failure class: the private M1 utility counts a boolean for an obsolete lean-only trace key, hiding current lean retries and legacy batch retries.
+- Reproduction: synthetic harbor two-attempt lean recovery and laboratory three-attempt legacy batch recovery both report zero attempts. A no-retry observatory case checks that no recovery rate is invented.
+- Source trace: outcome classification already uses the shared final contract; the independent retry expression bypasses its counters. Reuse the shared retry projection and report recovered attempts, reasons and rate without changing outcomes or original artifacts.
+- Validation: the three synthetic tests fail before correction; 83 focused diagnostics and shared outcome/benchmark tests pass after correction with zero real HTTP. Live Phase 1 generation remains pinned to its original source.
