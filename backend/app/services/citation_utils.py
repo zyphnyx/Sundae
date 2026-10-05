@@ -36,6 +36,7 @@ from app.services.answer_acceptance import (
     extract_query_focus_phrases,
     failed_answer_acceptance,
 )
+from app.services.legacy_spec_metrics import record_legacy_spec_reconstruction
 from app.services.section_answer import (
     build_paginated_section_lookup_response,
     build_section_lookup_response,
@@ -9060,8 +9061,10 @@ def build_server_validated_canonical_draft(
     resolved_spec = answer_spec
     if resolved_spec is None:
         if contract is AnswerContract.ENTITY_LIST:
+            record_legacy_spec_reconstruction("record_spec")
             resolved_spec = legacy_record_spec()
         elif query_text:
+            record_legacy_spec_reconstruction("answer_spec")
             resolved_spec = build_answer_spec(
                 query_text,
                 classify_query(query_text),
@@ -9701,8 +9704,10 @@ def finalize_grounded_answer_detailed(
     resolved_spec = answer_spec
     if resolved_spec is None:
         if contract is AnswerContract.ENTITY_LIST:
+            record_legacy_spec_reconstruction("record_spec")
             resolved_spec = legacy_record_spec()
         elif canonical_query_text:
+            record_legacy_spec_reconstruction("answer_spec")
             resolved_spec = build_answer_spec(
                 canonical_query_text,
                 classify_query(canonical_query_text),
@@ -9714,6 +9719,7 @@ def finalize_grounded_answer_detailed(
         and resolved_spec is not None
     ):
         slot_classification = classify_query(canonical_query_text)
+        record_legacy_spec_reconstruction("evidence_slot_plan")
         resolved_slot_plan = build_evidence_slot_plan(
             canonical_query_text,
             slot_classification,
