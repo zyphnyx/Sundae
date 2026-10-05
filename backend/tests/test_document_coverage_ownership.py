@@ -468,12 +468,13 @@ async def test_stream_summary_generation_accepts_a_grounded_bounded_selection():
 
 @pytest.mark.asyncio
 async def test_trace_round_trip_preserves_dynamic_slots_and_exact_bindings():
+    from app.services.grounded_answer import private_grounded_trace_metadata
     planned = await _retrieve_coverage(
         "Summarize this document.",
         "# Storage\nKeep lenses dry; never immerse them.\n"
         "# Cleaning\nUse a soft cloth only.",
     )
-    trace = grounded_trace_metadata(
+    trace = private_grounded_trace_metadata(
         planned,
         claim_answer=None,
         repair_trace=RepairTrace(),

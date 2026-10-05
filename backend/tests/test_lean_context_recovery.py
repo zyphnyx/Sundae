@@ -133,13 +133,15 @@ async def test_empty_budget_is_distinct_from_absent_retrieval(monkeypatch):
     raw = await lean.generate_lean_response(bounded, trace=trace)
     result = await grounded.finalize_response_for_path(raw, bounded, generation_trace=trace)
     assert result.rejection_reason == "lean_context_budget_empty"
-    assert result.answer == grounded.LEAN_ANSWER_TOO_LONG_MESSAGE
+    from app.services.answer_presentation import answer_message
+    assert result.answer == answer_message("generation_capacity", oversized.plan.standalone_query)
+    assert result.outcome.value == "SYSTEM_ERROR"
 
     empty = planned()
     trace = {}
     raw = await lean.generate_lean_response(empty, trace=trace)
     result = await grounded.finalize_response_for_path(raw, empty, generation_trace=trace)
-    assert result.answer == grounded.NO_EVIDENCE_MESSAGE
+    assert result.answer == answer_message("refused", empty.plan.standalone_query)
     assert "lean_error_code" not in trace
 
 

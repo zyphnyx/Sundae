@@ -7,6 +7,8 @@ from unittest.mock import AsyncMock
 import pytest
 
 from app.services.citation_utils import GroundedAnswerStrategy
+from app.services.grounded_answer import GroundedTurnResult, GroundedAnswerTimings
+from app.services.rag_pipeline import RerankedResult
 from app.services.query_orchestrator import build_query_plan
 
 
@@ -23,19 +25,21 @@ async def test_line_history_is_resolved_before_persistence_and_shared_execution(
         "แล้วหัวข้อถัดไปล่ะ ขอข้อความครบเหมือนเดิม",
         previous_query=previous,
     )
-    planned = SimpleNamespace(plan=resolved)
+    planned = SimpleNamespace(plan=resolved, rag_result=RerankedResult([], []))
     load_history = AsyncMock(return_value=previous)
     save_message = AsyncMock()
     reply = AsyncMock()
     supabase = object()
     execute = AsyncMock(
-        return_value=SimpleNamespace(
+        return_value=GroundedTurnResult(
             planned=planned,
             answer="คัดข้อความหัวข้อ 2 จากคู่มือความปลอดภัย [1]",
             answer_strategy=GroundedAnswerStrategy.VALIDATED_MODEL,
             answer_rejection_reason=None,
             answer_acceptance=None,
             parent_chunks=(),
+            timings=GroundedAnswerTimings(0, 0, 0, 0),
+            generation_trace={"_lean_private_generation": "Private source reconstruction"},
         )
     )
     semantic_builder = AsyncMock(return_value=resolved)
@@ -79,6 +83,9 @@ async def test_line_history_is_resolved_before_persistence_and_shared_execution(
     assert execution["load_history"] is False
     assert execution["organization_id"] == "org-1"
     assert execution["bot_id"] == "bot-1"
+    public = save_message.await_args_list[-1].args[4]
+    assert public["answer_outcome"] == "ANSWERED"
+    assert "Private source reconstruction" not in str(public)
     reply.assert_awaited_once_with(
         "reply-token",
         "line-user",
@@ -118,6 +125,7 @@ async def test_line_planner_error_uses_safe_delivery_fallback(monkeypatch) -> No
     )
 
     retry_answer = save_message.await_args_list[-1].args[3]
+    assert save_message.await_args_list[-1].args[4]["answer_outcome"] == "SYSTEM_ERROR"
     deliver.assert_awaited_once_with(
         "reply-token",
         "line-user",

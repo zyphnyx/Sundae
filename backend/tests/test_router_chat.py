@@ -669,7 +669,7 @@ class TestChatAsk:
         # Clients may close immediately on this event, so it must remain the
         # final application frame in the stream.
         final_event = json.loads(sse_lines[-1].replace("data: ", ""))
-        assert final_event == {"type": "done"}
+        assert final_event == {"type": "done", "answer_outcome": "INSUFFICIENT_EVIDENCE"}
 
     @patch("app.routers.chat.generate_response_stream")
     @patch("app.routers.chat.retrieve_and_rerank", new_callable=AsyncMock)

@@ -10,7 +10,7 @@ from __future__ import annotations
 import re
 import time
 from dataclasses import dataclass, field, replace
-from typing import Any, Awaitable, Callable, Mapping, Sequence
+from typing import Any, Awaitable, Callable, Mapping
 
 from app.services.answer_acceptance import (
     AnswerAcceptance,
@@ -50,49 +50,14 @@ from app.utils.document_structure import StructuralReasonCode
 from app.utils.query_intent import AnswerContract
 
 
-STRUCTURE_BOUNDARY_INCOMPLETE_MESSAGE = (
-    "พบหัวข้อที่ระบุในเอกสาร แต่ยังยืนยันขอบเขตเนื้อหาได้ไม่ครบ "
-    "จึงยังไม่สามารถตอบอย่างน่าเชื่อถือได้"
+from app.services.answer_presentation import (
+    STRUCTURE_BOUNDARY_INCOMPLETE_MESSAGE, STRUCTURAL_GENERATION_FAILED_MESSAGE,
+    LEAN_ANSWER_TOO_LONG_MESSAGE, INSUFFICIENT_EVIDENCE_MESSAGE,
+    SOURCE_QUALITY_DEGRADED_MESSAGE, PRESENTATION_REPAIR_REQUIRED_MESSAGE,
+    SOURCE_QUALITY_WARNING, _TABLE_PROJECTION_FAILURE_MESSAGES,
+    _format_missing_boundary_note, _is_meaningful_slot_label,
+    answer_message, lean_error_message,
 )
-STRUCTURAL_GENERATION_FAILED_MESSAGE = (
-    "พบเนื้อหาในขอบเขตที่ระบุแล้ว "
-    "แต่ระบบยังสังเคราะห์คำตอบที่ผ่านการตรวจสอบไม่ได้ กรุณาลองอีกครั้ง"
-)
-LEAN_ANSWER_TOO_LONG_MESSAGE = (
-    "คำตอบของคำถามนี้ยาวเกินกว่าที่ระบบจะตรวจสอบได้ครบในครั้งเดียว "
-    "กรุณาถามให้เจาะจงขึ้น"
-)
-INSUFFICIENT_EVIDENCE_MESSAGE = (
-    "พบข้อมูลที่เกี่ยวข้องในเอกสาร แต่หลักฐานที่มีไม่เพียงพอ"
-    "สำหรับตอบคำถามนี้อย่างน่าเชื่อถือ"
-)
-SOURCE_QUALITY_DEGRADED_MESSAGE = (
-    "พบขอบเขตข้อมูลในเอกสารแล้ว แต่คุณภาพข้อความต้นฉบับเสื่อมสภาพ"
-    "จนไม่สามารถสรุปคำตอบที่น่าเชื่อถือได้"
-)
-PRESENTATION_REPAIR_REQUIRED_MESSAGE = (
-    "ยืนยันข้อมูลจากเอกสารได้แล้ว แต่รูปแบบคำตอบไม่สมบูรณ์ "
-    "จึงยังไม่แสดงคำตอบนี้ กรุณาลองอีกครั้ง"
-)
-SOURCE_QUALITY_WARNING = (
-    "สถานะ: ข้อความต้นฉบับมีความคลาดเคลื่อนจากการสกัด/OCR "
-    "จึงแสดงตามหลักฐานโดยไม่รับรองความสมบูรณ์ของถ้อยคำ"
-)
-_TABLE_PROJECTION_FAILURE_MESSAGES = {
-    # A miss in retrieved excerpts does not prove absence from the whole document.
-    "table_row_not_found": (
-        "ยังไม่พบข้อมูลที่ตรงกับคำถามในส่วนของเอกสารที่ค้นได้ครับ"
-    ),
-    "table_row_incomplete": (
-        "พบข้อมูลที่ตรงกับคำถาม แต่ระบบยังอ่านรายละเอียดจากตารางได้ไม่ครบ "
-        "จึงยังสรุปคำตอบไม่ได้ครับ"
-    ),
-    "table_row_ambiguous": (
-        "พบข้อมูลที่ตรงกับคำถามมากกว่าหนึ่งรายการ "
-        "กรุณาระบุชื่อเอกสาร รายวิชา หรือวันที่เพิ่มเติมครับ"
-    ),
-}
-
 
 PlanAndRetrieveFn = Callable[..., Awaitable[PlannedRetrieval]]
 GenerateResponseFn = Callable[..., Awaitable[str]]
@@ -168,7 +133,7 @@ class GroundedTurnResult:
         return bool(self.parent_chunks)
 
 
-def grounded_trace_metadata(
+def private_grounded_trace_metadata(
     planned: PlannedRetrieval,
     *,
     claim_answer: ClaimEvidenceAnswer | None,
@@ -176,7 +141,7 @@ def grounded_trace_metadata(
     canonical_draft: CanonicalAnswerDraft | None = None,
     generation_trace: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Return operational RAG state without model reasoning or source text."""
+    """Private reconstruction details; never persist through public channels."""
 
     rag_result = planned.rag_result
     slot_trace = getattr(rag_result, "slot_acquisition_trace", None)
@@ -192,6 +157,8 @@ def grounded_trace_metadata(
         "lean_budget": (generation_trace or {}).get("lean_budget"),
         "lean_retry": retry_metadata(generation_trace or {}),
         "lean_stage_seconds": (generation_trace or {}).get("lean_stage_seconds"),
+        "lean_stage_timings_ms": (generation_trace or {}).get("lean_stage_timings_ms"),
+        "lean_final_error": (generation_trace or {}).get("lean_final_error"),
         "lean_context_budget_status": rag_result.context_budget_status,
         "lean_context_selected_count": len(rag_result.parent_chunks),
         "lean_context_chars_used": rag_result.context_chars_used,
@@ -224,6 +191,46 @@ def grounded_trace_metadata(
     }
 
 
+def grounded_trace_metadata(
+    planned: PlannedRetrieval, *, claim_answer: ClaimEvidenceAnswer | None,
+    repair_trace: RepairTrace, canonical_draft: CanonicalAnswerDraft | None = None,
+    generation_trace: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Public operational counters and codes, without claims or source spans."""
+    trace = generation_trace or {}
+    rag = planned.rag_result
+    slot_trace = getattr(rag, "slot_acquisition_trace", None)
+    spec = planned.plan.evidence_slot_plan
+    def selected(items, keys):
+        return [{key: item[key] for key in keys if key in item} for item in items or () if isinstance(item, Mapping)]
+    support = trace.get("lean_support")
+    if isinstance(support, Mapping):
+        support = {key: support[key] for key in ("supported", "scope_complete", "query_satisfied") if key in support}
+    return {
+        "answer_path": getattr(planned, "answer_path", "legacy"),
+        "answer_path_requested": trace.get("answer_path_requested", getattr(planned, "answer_path", "legacy")),
+        "lean_support": support, "lean_partial": trace.get("lean_partial"),
+        "lean_ollama": selected(trace.get("lean_ollama"), ("stage", "model", "num_ctx", "estimated_prompt_tokens", "requested_output_tokens", "available_output_tokens", "budget_limited", "output_token_budget", "prompt_eval_count", "eval_count", "finish_reason", "estimated_output_tokens")),
+        "lean_budget": selected(trace.get("lean_budget"), ("stage", "estimated_prompt_tokens", "requested_output_tokens", "available_output_tokens", "status")),
+        "lean_retry": retry_metadata(trace),
+        "lean_stage_seconds": trace.get("lean_stage_seconds"),
+        "lean_stage_timings_ms": trace.get("lean_stage_timings_ms"),
+        "lean_final_error": {key: (trace.get("lean_final_error") or {}).get(key) for key in ("stage", "category", "code")} if trace.get("lean_final_error") else None,
+        "lean_context_budget_status": rag.context_budget_status,
+        "lean_context_selected_count": len(rag.parent_chunks),
+        "lean_context_chars_used": rag.context_chars_used,
+        "lean_context_omitted_count": len(rag.context_omitted_parent_ids),
+        "lean_dropped_reasons": [reason for _, reason in trace.get("lean_dropped_claims", ())],
+        "evidence_slot_plan": {"operation": spec.operation, "required_count": len(spec.required_slots), "completeness_policy": spec.completeness_policy},
+        "slot_acquisition": {"all_required_acquired": slot_trace.all_required_acquired, "unavailable_count": len(slot_trace.unavailable_slot_ids)} if slot_trace is not None else None,
+        "claim_evidence": {"claim_count": len(claim_answer.claims), "completeness": claim_answer.completeness} if claim_answer is not None else None,
+        "canonical_answer_draft": {"claim_count": len(canonical_draft.claims), "disposition": canonical_draft.disposition} if canonical_draft is not None else None,
+        "repair": repair_trace.to_dict(),
+        "structural_navigation": {"status": getattr(rag, "structural_navigation_status", None), "reason_code": getattr(rag, "structural_reason_code", None)},
+        "structural_recovery": {"status": rag.structural_recovery_status, "reason": rag.structural_recovery_reason},
+    }
+
+
 def _proven_structure_failure(
     planned: PlannedRetrieval,
 ) -> tuple[str, str] | None:
@@ -244,98 +251,6 @@ def _proven_structure_failure(
             StructuralReasonCode.GENERATION_VALIDATION_FAILED.value,
         )
     return None
-
-
-_GENERIC_INTERNAL_SLOT_LABELS = frozenset({
-    "answer",
-    "extract",
-    "summary",
-    "comparison",
-    "overview",
-    "detail",
-    "heading",
-    "scalar",
-    "structural",
-    "obligation",
-    "all",
-    "fact",
-    "unknown",
-})
-
-
-def _is_meaningful_slot_label(value: Any) -> bool:
-    if not value or not isinstance(value, str):
-        return False
-    cleaned = value.strip()
-    if not cleaned:
-        return False
-    if cleaned.casefold() in _GENERIC_INTERNAL_SLOT_LABELS:
-        return False
-    if cleaned.isdigit() or len(cleaned) < 2:
-        return False
-    stripped = re.sub(r"^(?:slot[-_]|coverage[-_])", "", cleaned, flags=re.IGNORECASE)
-    if (
-        (len(stripped) >= 6 and re.fullmatch(r"[0-9a-fA-F-]+", stripped) is not None)
-        or stripped.isdigit()
-        or len(stripped) < 2
-    ):
-        return False
-    return True
-
-
-def _format_missing_boundary_note(
-    missing_slot_ids: Sequence[str],
-    evidence_slot_plan: Any = None,
-) -> str:
-    """Format a transparent boundary note for missing query facets."""
-    if not missing_slot_ids:
-        return ""
-    slots_by_id = {
-        slot.slot_id: slot
-        for slot in getattr(evidence_slot_plan, "slots", ())
-        if hasattr(slot, "slot_id")
-    }
-    missing_labels: list[str] = []
-    for slot_id in missing_slot_ids:
-        slot = slots_by_id.get(slot_id)
-        label: str | None = None
-        if slot is not None:
-            render_label = getattr(slot, "render_label", None)
-            subject = getattr(slot, "subject", None)
-            property_name = getattr(slot, "property", None)
-            request_text = getattr(slot, "request_text", None)
-
-            if _is_meaningful_slot_label(render_label):
-                label = str(render_label).strip()
-            elif _is_meaningful_slot_label(subject) and _is_meaningful_slot_label(property_name):
-                label = f"{subject} ({property_name})"
-            elif _is_meaningful_slot_label(subject):
-                label = str(subject).strip()
-            elif _is_meaningful_slot_label(property_name):
-                label = str(property_name).strip()
-            elif _is_meaningful_slot_label(request_text) and len(str(request_text).strip()) <= 80:
-                label = str(request_text).strip()
-
-        if not label:
-            cleaned_id = re.sub(r"^(?:slot[-_]|coverage[-_])", "", str(slot_id))
-            cleaned_id = cleaned_id.replace("_", " ").strip()
-            if _is_meaningful_slot_label(cleaned_id):
-                label = cleaned_id
-
-        if label and label not in missing_labels:
-            missing_labels.append(label)
-
-    if not missing_labels:
-        return "\n\n⚠️ ข้อจำกัดของข้อมูล: ในเอกสารที่ค้นพบไม่ปรากฏข้อมูลเกี่ยวกับประเด็นที่สอบถามเพิ่มเติม"
-    elif len(missing_labels) == 1:
-        missing_text = f'"{missing_labels[0]}"'
-    elif len(missing_labels) == 2:
-        missing_text = f'"{missing_labels[0]}" และ "{missing_labels[1]}"'
-    else:
-        formatted = [f'"{item}"' for item in missing_labels]
-        missing_text = f"{', '.join(formatted[:-1])} และ {formatted[-1]}"
-
-    return f"\n\n⚠️ ข้อจำกัดของข้อมูล: ในเอกสารที่ค้นพบไม่ปรากฏข้อมูลเกี่ยวกับ {missing_text}"
 
 
 def finalize_generated_answer(
@@ -900,42 +815,62 @@ async def finalize_response_for_path(
             return replace(finalized, outcome=AnswerOutcome.SYSTEM_ERROR)
         return finalized
     from app.services.lean_answer import finalize_lean_response
+    from app.services.lean_acceptance import assess_verified_lean_answer
+    if getattr(planned.plan, "direct_answer", None) or planned.plan.answer_contract is AnswerContract.CLARIFY:
+        return finalize_generated_answer(raw_answer, planned)
+    projection = build_structured_table_projection(
+        query_text=planned.plan.standalone_query,
+        source_texts=planned.rag_result.surviving_texts,
+        slot_plan=getattr(planned.plan, "evidence_slot_plan", None),
+        source_metadata=planned.rag_result.parent_chunks,
+    )
+    if projection is not None and projection.failure_reason == "table_row_ambiguous":
+        return FinalizedGeneratedAnswer(
+            answer=answer_message("ambiguous_table", planned.plan.standalone_query),
+            parent_chunks=(), strategy=GroundedAnswerStrategy.DETERMINISTIC_CLARIFICATION,
+            rejection_reason="table_row_ambiguous",
+        )
     result = await finalize_lean_response(raw_answer, planned, trace=generation_trace)
     if result.answer is not None:
+        acceptance = assess_verified_lean_answer(result)
+        if acceptance.status is AnswerAcceptanceStatus.FAIL:
+            return FinalizedGeneratedAnswer(
+                answer=answer_message("unusable" if acceptance.source_quality is SourceQuality.UNUSABLE else "insufficient", planned.plan.standalone_query),
+                parent_chunks=(), strategy=GroundedAnswerStrategy.SOURCE_QUALITY_DEGRADED if acceptance.source_quality is SourceQuality.UNUSABLE else GroundedAnswerStrategy.INSUFFICIENT_EVIDENCE,
+                acceptance=acceptance, rejection_reason=acceptance.failure_reason,
+            )
+        delivered = result.answer
+        if acceptance.source_quality is SourceQuality.DEGRADED:
+            delivered = f"{answer_message('degraded', planned.plan.standalone_query)}\n{delivered}"
         return FinalizedGeneratedAnswer(
-            answer=result.answer, parent_chunks=result.parents,
+            answer=delivered, parent_chunks=result.parents,
             strategy=GroundedAnswerStrategy.LEAN_VALIDATED,
-            acceptance=AnswerAcceptance(
-                grounded=True, citation_valid=True, query_satisfied=True,
-                scope_covered=not result.partial, answer_coherent=True,
-                source_quality=SourceQuality.ACCEPTABLE, status=AnswerAcceptanceStatus.PASS,
-            ),
+            acceptance=acceptance,
         )
     error_code = generation_trace.get("lean_error_code")
-    if error_code in {"lean_output_truncated", "lean_prompt_budget_exceeded", "lean_context_budget_empty"}:
-        # The model service is reachable; the verified answer did not fit.
-        message = LEAN_ANSWER_TOO_LONG_MESSAGE
-    elif result.refused:
-        message = NO_EVIDENCE_MESSAGE
-    elif error_code and error_code.startswith("lean_") and error_code not in {
-        "lean_generation_timeout",
-    }:
-        message = INSUFFICIENT_EVIDENCE_MESSAGE
-    elif generation_trace.get("lean_error"):
-        message = FALLBACK_MESSAGE
-    else:
-        message = INSUFFICIENT_EVIDENCE_MESSAGE
+    outcome = classify_answer_outcome(
+        answer="Final status", strategy=GroundedAnswerStrategy.VALID_REFUSAL if result.refused else GroundedAnswerStrategy.INSUFFICIENT_EVIDENCE,
+        rejection_reason=error_code or result.rejection_reason,
+        operational_error=bool(generation_trace.get("lean_error")),
+    )
+    message = (lean_error_message(error_code or (result.rejection_reason if not generation_trace.get("lean_error") else None), planned.plan.standalone_query)
+               if outcome is AnswerOutcome.SYSTEM_ERROR else
+               answer_message("refused" if result.refused else "insufficient", planned.plan.standalone_query))
+    if not generation_trace.get("lean_error"):
+        structural_failure = _proven_structure_failure(planned)
+        if structural_failure is not None:
+            message, reason = structural_failure
+            message = answer_message("structure_incomplete" if reason == StructuralReasonCode.STRUCTURE_BOUNDARY_INCOMPLETE.value else "structure_generation", planned.plan.standalone_query)
+            return FinalizedGeneratedAnswer(answer=message, parent_chunks=(),
+                strategy=GroundedAnswerStrategy.STRUCTURE_STATUS, rejection_reason=reason)
+        if result.refused:
+            message = getattr(planned.plan, "no_content_answer", None) or message
     return FinalizedGeneratedAnswer(
         answer=message,
         parent_chunks=(),
         strategy=GroundedAnswerStrategy.VALID_REFUSAL if result.refused else GroundedAnswerStrategy.INSUFFICIENT_EVIDENCE,
         rejection_reason=result.rejection_reason,
-        outcome=classify_answer_outcome(
-            answer=message,
-            strategy=GroundedAnswerStrategy.VALID_REFUSAL if result.refused else GroundedAnswerStrategy.INSUFFICIENT_EVIDENCE,
-            rejection_reason=error_code or result.rejection_reason,
-            operational_error=bool(generation_trace.get("lean_error")),
-        ),
+        outcome=outcome,
     )
 
 

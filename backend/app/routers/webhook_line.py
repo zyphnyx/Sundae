@@ -40,7 +40,7 @@ from app.services.line_service import (
 from app.services.ai_models import get_embedding_service
 from app.services.bot_access import get_group_accessible_bot_ids
 from app.services.llm_generator import FALLBACK_MESSAGE, NO_EVIDENCE_MESSAGE, generate_response
-from app.services.grounded_answer import execute_grounded_turn
+from app.services.grounded_answer import execute_grounded_turn, grounded_trace_metadata
 from app.services.answer_outcome import delivery_outcome_metadata
 from app.services.query_orchestrator import (
     build_semantic_query_plan,
@@ -601,7 +601,7 @@ async def _process_line_message(
             organization_id,
             "assistant",
             retry_answer,
-            {"answer_rejection_reason": "semantic_planner_unavailable"},
+            {"answer_rejection_reason": "semantic_planner_unavailable", "answer_outcome": "SYSTEM_ERROR"},
         )
         await _deliver_line_answer(
             reply_token,
@@ -667,6 +667,7 @@ async def _process_line_message(
 
     except Exception as exc:
         logger.error("[LINE] RAG pipeline failed: %s", exc)
+        turn = None
         answer = "ขออภัยค่ะ ระบบไม่สามารถประมวลผลได้ในขณะนี้ กรุณาลองใหม่อีกครั้ง"
 
     metadata = {
@@ -680,6 +681,10 @@ async def _process_line_message(
             "effective_query_intent": planned.plan.effective_intent.value,
             "answer_contract": planned.plan.answer_contract.value,
         })
+    if "turn" in locals() and turn is not None:
+        metadata.update(grounded_trace_metadata(turn.planned, claim_answer=turn.claim_answer,
+            repair_trace=turn.repair_trace, canonical_draft=turn.canonical_draft,
+            generation_trace=turn.generation_trace))
     await _save_message(session_id, organization_id, "assistant", answer, metadata)
     await _deliver_line_answer(reply_token, line_user_id, answer, access_token)
 

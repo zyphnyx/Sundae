@@ -315,7 +315,9 @@ async def test_validation_failure_message_is_distinct_from_engine_connection_fai
         generation_trace={"lean_error": "generation_failed"},
     )
 
-    assert validation.answer == grounded.INSUFFICIENT_EVIDENCE_MESSAGE
-    assert connection.answer == FALLBACK_MESSAGE
+    from app.services.answer_presentation import answer_message
+    assert validation.answer == answer_message("malformed", plan.plan.standalone_query)
+    assert connection.answer == answer_message("system", plan.plan.standalone_query)
+    assert validation.outcome.value == connection.outcome.value == "SYSTEM_ERROR"
     assert validation.answer != connection.answer
     assert validation.rejection_reason == "lean_invalid_reference_protocol"
