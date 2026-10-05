@@ -585,7 +585,7 @@ async def _process_line_message(
         )
     except SemanticPlannerError as exc:
         retry = planner_retry_metadata(getattr(exc, "planner_retry", None))
-        logger.warning("[LINE] Semantic query planning failed: %s; retry=%s", exc, retry,
+        logger.warning("[LINE] Semantic query planning failed: %s; retry=%s", str(exc), retry,
             extra={"planner_retry": retry})
         retry_answer = (
             "ขออภัยค่ะ ระบบวางแผนคำตอบไม่สำเร็จในขณะนี้ "

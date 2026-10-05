@@ -254,4 +254,8 @@
   remain unchanged. Raw source/model fields never enter these operational logs.
 - Validation: 89 failure/recovery, outcome and real channel checks pass with
   zero real or blocked HTTP. No new retry or timing allowance is introduced.
+- Transport privacy: six additional real-handler assertions exposed that the
+  log record retained the exception object even though rendered messages were
+  sanitized. Pass only its error string and sanitized counter; the operational
+  log no longer retains private exception attributes or chained request data.
 

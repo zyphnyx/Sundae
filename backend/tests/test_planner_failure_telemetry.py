@@ -65,6 +65,7 @@ async def test_real_live_error_boundary_records_sanitized_failed_planner_retry(m
             assert domain not in str(metadata)
     records = [record for record in caplog.records if record.name == module.logger.name]
     assert records and getattr(records[-1], "planner_retry", None)
+    assert not any(isinstance(arg, SemanticPlannerError) for arg in records[-1].args)
     retry = records[-1].planner_retry
     assert retry["attempts"] == 1 and retry["recovered_attempts"] == 0
     assert retry["final_error_code"] == "semantic_planner_timeout"

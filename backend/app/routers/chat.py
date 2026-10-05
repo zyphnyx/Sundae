@@ -76,7 +76,7 @@ async def _build_live_query_plan(**kwargs):
         return await build_semantic_query_plan(**kwargs)
     except SemanticPlannerError as exc:
         retry = planner_retry_metadata(getattr(exc, "planner_retry", None))
-        logger.warning("Semantic query planning failed: %s; retry=%s", exc, retry,
+        logger.warning("Semantic query planning failed: %s; retry=%s", str(exc), retry,
             extra={"planner_retry": retry})
         raise HTTPException(
             status_code=503,

@@ -369,7 +369,7 @@ async def widget_chat(
         )
     except SemanticPlannerError as exc:
         retry = planner_retry_metadata(getattr(exc, "planner_retry", None))
-        logger.warning("[Widget] Semantic query planning failed: %s; retry=%s", exc, retry,
+        logger.warning("[Widget] Semantic query planning failed: %s; retry=%s", str(exc), retry,
             extra={"planner_retry": retry})
         raise HTTPException(
             status_code=503,
