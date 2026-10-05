@@ -104,6 +104,8 @@ class SemanticDecision:
     clarification_reason: str | None = None
     allow_partial: bool = False
     confidence: float = 0.0
+    document_reference_kind: str = "unspecified"
+    document_reference_text: str | None = None
 
 SemanticPlanFn = Callable[..., Awaitable[SemanticDecision]]
 
@@ -124,13 +126,19 @@ Required JSON keys:
 intent, operation, answer_shape, cardinality, evidence_domains,
 retrieval_query, standalone_query, subject, requested_fields, scope,
 qualifiers, relations, filters, document_ids, clarification_reason,
-comparison_terms, allow_partial, confidence.
+comparison_terms, allow_partial, confidence, document_reference.
 
 requested_fields items: {"key":"...","description":"...","required":true}
 qualifiers/relations items:
 {"kind":"...","key":"...","value":"...","description":"...","excluded":false}
 scope is an object whose keys and values are strings; use {} when empty.
 filters is an array of short strings; use [] when empty.
+document_reference is {"kind":"named|deictic|topical|none","text":null}.
+For named references, text is the complete literal document title/filename span
+from the current user query. Never shorten a longer name to fit the inventory.
+Use deictic for "this document", topical for a general topical summary, and
+none when no specific document or summary topic is referenced. Names absent
+from the inventory are still named references; never turn them into topics.
 
 Separate the entity, requested property, and conditions. subject names only
 the entity being asked about; never copy the entire question, requested
@@ -358,6 +366,20 @@ def parse_semantic_decision(
     subject_raw = payload.get("subject")
     subject = _bounded_text(subject_raw, field="subject") if subject_raw else None
 
+    raw_reference = payload.get("document_reference")
+    reference_kind, reference_text = "unspecified", None
+    if raw_reference is not None:
+        if not isinstance(raw_reference, Mapping):
+            raise SemanticPlannerError("invalid_document_reference")
+        reference_kind = _enum(raw_reference.get("kind"), field="document_reference_kind",
+            allowed={"named", "deictic", "topical", "none"})
+        if reference_kind == "named":
+            reference_text = _bounded_text(raw_reference.get("text"), field="document_reference_text")
+            if reference_text not in " ".join(user_query.split()):
+                raise SemanticPlannerError("document_reference_not_in_query")
+        elif raw_reference.get("text") not in (None, ""):
+            raise SemanticPlannerError("unexpected_document_reference_text")
+
     fields: list[PlannedField] = []
     raw_fields = payload.get("requested_fields") or []
     if not isinstance(raw_fields, list) or len(raw_fields) > MAX_REQUESTED_FIELDS:
@@ -481,6 +503,8 @@ def parse_semantic_decision(
         clarification_reason=clarification,
         allow_partial=bool(payload.get("allow_partial", False)),
         confidence=confidence,
+        document_reference_kind=reference_kind,
+        document_reference_text=reference_text,
     )
 
 
@@ -526,6 +550,8 @@ async def plan_semantic_query(
                 response.raise_for_status()
                 content = response.json().get("message", {}).get("content", "")
                 parsed = _parse_json_object(content)
+                if "document_reference" not in parsed or parsed["document_reference"] is None:
+                    raise SemanticPlannerError("missing_document_reference")
                 try:
                     return parse_semantic_decision(
                         parsed,
@@ -561,6 +587,8 @@ async def plan_semantic_query(
                 response.raise_for_status()
                 repaired_content = response.json().get("message", {}).get("content", "")
                 repaired = _parse_json_object(repaired_content)
+                if "document_reference" not in repaired or repaired["document_reference"] is None:
+                    raise SemanticPlannerError("missing_document_reference")
                 repair_label = repair_error.removeprefix("incomplete_").removesuffix(
                     "_constraint"
                 )

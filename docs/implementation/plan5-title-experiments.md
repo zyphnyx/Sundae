@@ -205,3 +205,30 @@ original runtime and corpus captures remain unchanged.
   and finalizer ownership checks pass, zero real/blocked HTTP. New development
   evidence must assess the answerability effect; no quality gain is claimed.
 
+## Named references cannot become topical summaries
+
+- Failure class: when the planner omitted `scope.document`, an unmatched
+  document-specific overview discarded the guessed document ID and broadened
+  retrieval to the authorized inventory. No evidence proved the requested
+  identity. Incidental titles elsewhere in the question could also replace it.
+- Harbor emergency and orchard nutrient reproductions each expose the missing
+  scope with a declared named reference and with no reference declaration.
+  Two literal-span reproductions fail separately before validation. Genuine
+  topical controls keep their original bounded-retrieval expectations.
+- The semantic contract now declares named/deictic/topical/none reference kind.
+  Named text must be a complete literal user-query span; exact normalized
+  filename/title equality and bounded occurrence prove selection. Preserve that
+  named scope for ownership. An incidental title cannot override the requested
+  name. Missing proof clarifies; genuine topical summaries remain bounded.
+- Live model responses require the reference object. Missing/malformed output
+  fails the planner contract without increasing its retry count or deadline.
+  Older in-memory decisions retain compatibility but an unspecified overview
+  cannot authorize broad retrieval. Existing topical and single-document
+  deictic fixtures explicitly declare their meanings; output expectations stay
+  unchanged. Clarification offers Thai/English document or topic choices.
+- Validation: 125 reference, title/provenance, planner, ownership and real
+  retrieval/helper checks pass with zero real/blocked HTTP. Named exact-title,
+  incidental-title, current-scope and one-attempt failure controls are retained.
+  Served planner behavior and development answerability remain unmeasured for
+  this subsequent source; the active pair stays on its earlier frozen candidate.
+

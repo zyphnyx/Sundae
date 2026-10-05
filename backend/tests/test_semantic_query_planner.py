@@ -75,6 +75,7 @@ def _planner_payload(**overrides):
         "clarification_reason": None,
         "allow_partial": False,
         "confidence": 0.98,
+        "document_reference": {"kind": "none", "text": None},
     }
     payload.update(overrides)
     return payload
@@ -791,6 +792,7 @@ async def test_mixed_ready_document_uses_evidence_limitation_not_processing_stat
             standalone_query="ข้อมูลเอกสารนี้",
             subject="ประกาศทุนวิจัย",
             document_ids=("doc-1",),
+            document_reference_kind="deictic",
         )
 
     plan = await build_semantic_query_plan(

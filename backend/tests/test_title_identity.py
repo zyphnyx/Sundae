@@ -54,7 +54,7 @@ def _document(
     )
 
 
-def _overview(*, document_ids=(), scope=None) -> SemanticDecision:
+def _overview(*, document_ids=(), scope=None, document_reference_kind="unspecified") -> SemanticDecision:
     return SemanticDecision(
         intent="document_overview",
         operation="summarize",
@@ -67,6 +67,7 @@ def _overview(*, document_ids=(), scope=None) -> SemanticDecision:
         scope=scope or {},
         document_ids=tuple(document_ids),
         confidence=0.98,
+        document_reference_kind=document_reference_kind,
     )
 
 
@@ -200,7 +201,7 @@ async def test_generic_topical_summary_remains_bounded_to_authorized_inventory(q
     second = _document("doc-b", "b.pdf", "Cobalt Warehouse Guide", run_id="run-2")
 
     async def planner(**_kwargs):
-        return _overview(document_ids=(first.id,))
+        return _overview(document_ids=(first.id,), document_reference_kind="topical")
 
     plan = await build_semantic_query_plan(
         query,

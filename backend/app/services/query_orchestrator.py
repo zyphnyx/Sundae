@@ -1472,6 +1472,13 @@ def _clarification_answer(
             else "I could not match that title to an accessible document. Please choose a document."
         )
         return f"{prompt}\n{choices}" if choices else prompt
+    if reason == "document_reference_unproven":
+        choices = "\n".join(f"- {item.name}" for item in documents)
+        prompt = (
+            "กรุณาระบุชื่อเอกสารที่ต้องการ หรือระบุหัวข้อที่ต้องการสรุปครับ"
+            if thai else "Please name the document or specify the topic you want summarized."
+        )
+        return f"{prompt}\n{choices}" if choices else prompt
     if reason == "application_category":
         return (
             "ต้องการทราบคุณสมบัติผู้สมัคร เอกสารที่ต้องเตรียม หรือขั้นตอนการสมัครครับ?"
@@ -1668,8 +1675,13 @@ async def build_semantic_query_plan(
             evidence_domains=("document_content",),
             clarification_reason=None,
         )
-    identity_matches = matching_document_ids(user_query, documents)
-    explicit_document_scope = any(
+    identity_matches = matching_document_ids(user_query, documents,
+        reference_text=(decision.document_reference_text if decision.document_reference_kind == "named" else None))
+    if decision.document_reference_kind == "named" and decision.document_reference_text and not any(
+        str(key).casefold() in {"document", "document_name", "file", "file_name"} for key in decision.scope
+    ):
+        decision = replace(decision, scope={**decision.scope, "document": decision.document_reference_text})
+    explicit_document_scope = decision.document_reference_kind == "named" or any(
         str(value).strip()
         for key, value in decision.scope.items()
         if str(key).casefold() in {"document", "document_name", "file", "file_name"}
@@ -1690,6 +1702,12 @@ async def build_semantic_query_plan(
             document_ids=(),
             clarification_reason="document_not_found",
         )
+    elif decision.intent in {"document_overview", "document_outline"} and decision.document_reference_kind != "topical":
+        if decision.document_reference_kind == "deictic" and len(documents) == 1:
+            decision = replace(decision, document_ids=(documents[0].id,))
+        else:
+            decision = replace(decision, intent="clarify", document_ids=(),
+                clarification_reason="document_reference_unproven")
 
     if decision.intent == "document_overview" and decision.document_ids:
         selected_names = {
@@ -1729,7 +1747,7 @@ async def build_semantic_query_plan(
         and not identity_matches
     ):
         selected_ids.clear()
-    elif decision.intent in {"document_overview", "document_outline"} and selected_ids:
+    elif decision.intent in {"document_overview", "document_outline"} and selected_ids and decision.document_reference_kind != "deictic":
         # The planner proposes document_ids based only on its prompt schema, but
         # has not read document contents. If none of the selected document names
         # or stems appear in the user query, check if any other document is mentioned.

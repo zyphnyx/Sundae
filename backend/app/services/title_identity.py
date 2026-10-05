@@ -187,7 +187,7 @@ def title_phrase_in_query(title: str, query: str) -> bool:
     return re.search(f"{left}{escaped}{right}", available) is not None
 
 
-def matching_document_ids(query: str, documents: Sequence[Any]) -> tuple[str, ...]:
+def matching_document_ids(query: str, documents: Sequence[Any], *, reference_text: str | None = None) -> tuple[str, ...]:
     """Return every document with an exact normalized identity in ``query``."""
 
     matches: list[str] = []
@@ -200,7 +200,9 @@ def matching_document_ids(query: str, documents: Sequence[Any]) -> tuple[str, ..
             and getattr(document, "active_ingestion_run_id", None)
             and getattr(identity, "extractor_version", None) == TITLE_IDENTITY_VERSION
         )
-        if any(title_phrase_in_query(surface, query) for surface in surfaces):
+        if any(title_phrase_in_query(surface, query)
+               and (reference_text is None or normalize_title_identity(surface) == normalize_title_identity(reference_text))
+               for surface in surfaces):
             matches.append(str(document.id))
     return tuple(dict.fromkeys(matches))
 
