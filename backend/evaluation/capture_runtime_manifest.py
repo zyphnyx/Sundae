@@ -14,6 +14,7 @@ import platform
 from pathlib import Path
 import re
 import sys
+from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import httpx
@@ -38,6 +39,48 @@ def qualification_capture(runtime, *, candidate_sha, run_id, position):
 def corpus_row_fingerprint(row):
     """Bind indexed vectors and evidence metadata as well as source text."""
     return stable_fingerprint(row)
+
+
+def validate_observed_schema_manifest(path, *, supabase_url, now=None):
+    """Validate custody of a recent admin-observed catalog, not migrations.
+
+    The authorized admin is responsible for supplying the observation. Hashes
+    prove its byte integrity; they do not appoint a curator or approve release.
+    Preserve PostgreSQL's canonical JSONB text so its SHA can be checked locally.
+    """
+    raw = path.read_bytes()
+    payload = json.loads(raw)
+    if not isinstance(payload, dict) or (
+        payload.get("format_version") != 1
+        or payload.get("artifact_type") != "observed_deployed_schema"
+        or payload.get("provider") != "supabase_admin_sql"
+        or payload.get("algorithm") != "PostgreSQL17_jsonb_sha256_v1"
+    ):
+        raise ValueError("observed admin catalog manifest required")
+    project = payload.get("project_id")
+    if not isinstance(project, str) or not project or urlsplit(supabase_url).hostname != f"{project}.supabase.co":
+        raise ValueError("observed catalog belongs to another project")
+    captured = datetime.fromisoformat(str(payload.get("captured_at") or "").replace("Z", "+00:00"))
+    if captured.tzinfo is None:
+        raise ValueError("observed catalog timestamp requires a timezone")
+    age = ((now or datetime.now(timezone.utc)) - captured).total_seconds()
+    if not -30 <= age <= 300:
+        raise ValueError("observed catalog must be captured within five minutes")
+    canonical = payload.get("canonical_catalog_utf8")
+    components = payload.get("components")
+    required = {"relations", "columns", "functions", "indexes", "constraints", "policies", "triggers", "extensions"}
+    if (not isinstance(canonical, str) or not isinstance(components, dict)
+        or not required.issubset(components) or not all(isinstance(components[key], list) for key in required)
+        or json.loads(canonical) != components):
+        raise ValueError("observed catalog components do not match server bytes")
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    if digest != payload.get("deployed_schema_fingerprint"):
+        raise ValueError("observed catalog fingerprint mismatch")
+    return {"deployed_schema_fingerprint": digest,
+            "deployed_schema_fingerprint_algorithm": payload["algorithm"],
+            "schema_provenance_kind": "observed_admin_catalog_manifest",
+            "observed_schema_captured_at": captured.isoformat(),
+            "observed_schema_manifest_sha256": hashlib.sha256(raw).hexdigest()}
 
 
 async def capture(args):
@@ -77,20 +120,26 @@ async def capture(args):
                 "torch": torch.__version__, "cuda": torch.version.cuda,
                 "devices": [torch.cuda.get_device_name(index) for index in range(torch.cuda.device_count())]}
     output["hardware_fingerprint"] = stable_fingerprint(hardware)
+    observed_schema_manifest = getattr(args, "deployed_schema_manifest", None)
     try:
-        if args.schema_manifest is not None:
+        if observed_schema_manifest is not None:
+            output.update(validate_observed_schema_manifest(observed_schema_manifest,
+                supabase_url=settings.supabase_url))
+        elif args.schema_manifest is not None:
             raise ValueError("declared schema manifest does not verify deployment")
-        import psycopg
-        with psycopg.connect(settings.supabase_db_url, connect_timeout=10, autocommit=False) as connection:
-            connection.execute("SET TRANSACTION READ ONLY")
-            connection.execute("SET LOCAL statement_timeout = '20s'")
-            schema = schema_fingerprint(connection)
-            definitions = connection.execute("SELECT p.proname, pg_get_functiondef(p.oid) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='public' AND p.prokind='f' ORDER BY p.proname,pg_get_function_identity_arguments(p.oid)").fetchall()
-            security = connection.execute("SELECT relname,relrowsecurity,relforcerowsecurity FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND relkind='r' ORDER BY relname").fetchall()
-            output["deployed_schema_fingerprint"] = stable_fingerprint({"schema": schema["sha256"], "definitions": definitions, "rls": security})
+        else:
+            import psycopg
+            with psycopg.connect(settings.supabase_db_url, connect_timeout=10, autocommit=False) as connection:
+                connection.execute("SET TRANSACTION READ ONLY")
+                connection.execute("SET LOCAL statement_timeout = '20s'")
+                schema = schema_fingerprint(connection)
+                definitions = connection.execute("SELECT p.proname, pg_get_functiondef(p.oid) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='public' AND p.prokind='f' ORDER BY p.proname,pg_get_function_identity_arguments(p.oid)").fetchall()
+                security = connection.execute("SELECT relname,relrowsecurity,relforcerowsecurity FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND relkind='r' ORDER BY relname").fetchall()
+                output["deployed_schema_fingerprint"] = stable_fingerprint({"schema": schema["sha256"], "definitions": definitions, "rls": security})
     except Exception as exc:
-        failures.append("deployed_schema_unverified:declared_manifest_only" if args.schema_manifest is not None
-                        else "deployed_schema_unavailable:" + type(exc).__name__)
+        failures.append("deployed_schema_unavailable:observed_catalog_invalid" if observed_schema_manifest is not None else (
+            "deployed_schema_unverified:declared_manifest_only" if args.schema_manifest is not None
+            else "deployed_schema_unavailable:" + type(exc).__name__))
     client = await init_supabase()
     try:
         response = await (client.table("documents").select("id,name,file_path,active_ingestion_run_id,status")
@@ -164,6 +213,7 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--full-authorized-corpus", action="store_true", help="Explicitly freeze all ready documents currently authorized for this development bot")
     parser.add_argument("--schema-manifest", type=Path, help="Pin an admin-supplied declared schema manifest; this does not assert deployed-schema equivalence")
+    parser.add_argument("--deployed-schema-manifest", type=Path, help="Recent admin-observed catalog with exact project, canonical server bytes and SHA-256; declared migrations do not qualify")
     parser.add_argument("--candidate-sha", help="Full source candidate commit for a source-free capture")
     parser.add_argument("--run-id", help="Explicit run identity, also passed to the benchmark")
     parser.add_argument("--capture-position", choices=("before", "after"))

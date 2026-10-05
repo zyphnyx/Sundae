@@ -98,3 +98,22 @@
 - Preserve its original explain/selection scenario and add an explicit summary/synthesis scenario in two unrelated returns/laboratory domains. Both exercise real planning, navigation, generation handoff and finalization with only model transport mocked.
 - Exact source-span bindings seed synthetic retrieval. Selection uses server-rendered source units; synthesis requires the actual producer's canonical draft and supported proof. No proof objects or production exceptions are fabricated.
 - All source boundaries, unrelated-history isolation, facts, citations and document identity assertions remain. Seven focused tests pass with zero real HTTP. The remaining two migration checksum discrepancies are unchanged.
+
+## API-only deployed schema custody
+
+- Failure class: the approved environment exposes Supabase APIs but has no
+  usable direct PostgreSQL connection. A declared repository migration manifest
+  cannot establish the actual deployed definitions, ACLs or RLS.
+- Accept a separately supplied, recent authorized-admin catalog observation,
+  bound to the exact Supabase project. Validate PostgreSQL's canonical catalog
+  bytes, their SHA-256 and the parsed components; reject stale/future timestamps,
+  wrong projects, missing catalog sections, tampering and declared migrations.
+  Preserve the original trusted tool response privately. Integrity checks alone
+  do not authenticate the admin, appoint a curator or grant release approval.
+- Two synthetic harbor/greenhouse catalogs exercise accepted observation
+  custody. Ten invalid variants and declared-only input fail closed. Existing
+  source-free and declared-schema capture contracts remain intact.
+- Validation: 32 focused capture/input tests pass, zero real HTTP and zero
+  blocked attempts. No ingestion worker module changes during the active
+  source-pinned maintenance execution. New catalog evidence never retroactively
+  qualifies the completed Phase 1 diagnostic pair.

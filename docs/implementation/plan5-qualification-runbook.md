@@ -36,6 +36,27 @@ migration provenance and leaves deployed DDL/RLS unverified. It skips the known
 unavailable direct database probe. Such measurements remain diagnostic;
 qualification requires actual verified deployed-schema evidence.
 
+For an API-only Supabase environment, an authorized admin can supply a fresh
+read-only public-catalog observation via `--deployed-schema-manifest`. Preserve
+the original admin-tool response privately. The manifest must identify the
+exact project, provider `supabase_admin_sql`, artifact type
+`observed_deployed_schema`, format version 1 and algorithm
+`PostgreSQL17_jsonb_sha256_v1`. Include the complete relations, columns,
+functions/ACLs, indexes, constraints, policies, triggers and extensions in
+`components`, plus PostgreSQL's original `components::text` in
+`canonical_catalog_utf8`. Its UTF-8 SHA-256 must equal
+`deployed_schema_fingerprint`; the parsed server text must equal `components`.
+The observation requires a timezone and must be no more than five minutes old
+when capture starts. Capture a new observation at each before/after boundary.
+
+This path avoids the unavailable direct database connection. Byte integrity
+checks do not authenticate an administrator or authorize qualification; retain
+trusted origin/custody evidence and required human/independent attestations.
+Keep declared migration provenance separate, and never replace earlier runtime
+captures with later catalog evidence. Invalid or stale observations remain
+explicit capture failures. The public projection contains only fingerprints,
+capture identities and status; detailed DDL stays private.
+
 Capture format 2 binds indexed vectors, complete chunk evidence metadata,
 document identity and active-run titles in addition to original PDF/text hashes.
 Missing title storage remains a capture failure. Freeze a new format-2 manifest
