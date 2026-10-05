@@ -2,8 +2,10 @@
 
 Status: implemented and verified offline; migration 029 and its forward ACL
 correction are deployed to the explicitly approved shared maintenance project.
-The pinned nine-document corpus backfill is running under lease supervision;
-qualification remains pending.
+The pinned nine-document corpus backfill stopped before its first publication.
+The old published run was verified and restored; the worker boundary repair is
+verified offline and ready for a separately recorded resumption. Qualification
+remains pending.
 
 ## Failure classes and synthetic evidence
 
@@ -66,4 +68,28 @@ original runtime and corpus captures remain unchanged.
 - Security advisor's RLS-without-policy informational notice is intentional:
   client roles have no grants and this metadata is backend-only. See the
   [Supabase advisor explanation](https://supabase.com/docs/guides/database/database-linter?lint=0008_rls_enabled_no_policy).
+
+## Worker table/RPC boundary repair
+
+- Failure class: RPC-only title metadata was spread into the document progress
+  PATCH. PostgREST correctly rejected the nonexistent `documents.title_identities`
+  column (`PGRST204`) after successful parsing, before embedding or publication.
+  Changing the schema cache or adding a document column would conceal the wrong
+  ownership boundary.
+- Reproduction: harbor inspection and greenhouse calibration sources both fail
+  through the real asynchronous PostgREST builders and mocked HTTP transport.
+  The mock enforces the deployed document column contract rather than accepting
+  arbitrary caller dictionaries. Both reproduce the observed error in 1.12 s.
+- Repair: project only the six document parser fields into the progress row.
+  Preserve the complete title candidates for `p_title_identities` on the guarded
+  completion RPC, including source block/page and extractor provenance. Verify
+  document/tenant/worker/run filters on every progress update. Empty-title
+  variants in both synthetic domains also complete without inventing candidates.
+- Validation: 105 focused ingestion, parser and title tests pass; zero real HTTP,
+  zero blocked HTTP attempts. Evaluation leakage scan passes unchanged.
+- Maintenance recovery: the first failed replacement never activated. Its old
+  parent/child row hashes, vectors and metadata exactly match the private backup.
+  Restore readiness only with the original tenant and active run still matching,
+  with no active claim. All nine authorized development documents are ready.
+  Preserve the failed attempt's logs and manifest; record resumption separately.
 

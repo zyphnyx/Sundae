@@ -778,7 +778,15 @@ async def process_document_job(
                     "chunks_completed": 0,
                     "chunks_total": total_child_chunks,
                 },
-                **parse_metadata,
+                # Run-scoped title candidates publish only through the completion
+                # RPC; they are not columns on the document progress row.
+                **{
+                    field: parse_metadata[field]
+                    for field in (
+                        "parser_name", "parser_version", "page_count",
+                        "failed_pages", "text_char_count", "extraction_profile",
+                    )
+                },
             },
         )
         parent_rows = [
