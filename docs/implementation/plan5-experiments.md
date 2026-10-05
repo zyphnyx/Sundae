@@ -258,4 +258,7 @@
   log record retained the exception object even though rendered messages were
   sanitized. Pass only its error string and sanitized counter; the operational
   log no longer retains private exception attributes or chained request data.
+- The privacy-focused invocation passed **49** tests, zero real/blocked HTTP.
+  Commit `9f18258` mistakenly says 52; the immutable test log and this record
+  preserve the actual count without changing the commit history.
 
