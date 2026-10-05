@@ -12,57 +12,39 @@ import json
 from copy import deepcopy
 import math
 import re
-import unicodedata
+import time
 from dataclasses import dataclass, replace
-from decimal import Decimal
 from types import SimpleNamespace
-from typing import Annotated, Any, Awaitable, Callable, Literal, Mapping
+from typing import Any, Awaitable, Callable, Mapping
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import ValidationError
 
 from app.core.config import get_settings
 from app.services.evidence_ownership import OwnershipDecision, assess_evidence_ownership
 from app.services.lean_source_spans import catalog_source_spans, quote_owned_by_role
+from app.services.lean_verification import (
+    CountDerivation,
+    LeanClaim,
+    LeanDraft,
+    LeanQuote,
+    SupportReview,
+    _check_claim,
+    _compact_review_draft,
+    _english_word_numbers,
+    _is_quote_in_parent,
+    _numbers,
+    _quote_key,
+    _quote_match_key,
+    _quote_span_resolution,
+    _reference_invariant,
+    _resolve_evidence_spans,
+    _resolve_quote_span,
+    _sanitize_refusal_payload,
+    _thai_word_numbers,
+    review_reference_mapping,
+)
 from app.services.vector_search import RetrievedParentChunk
-from app.utils.text_normalization import extract_normalized_identifiers
-
-
-class LeanQuote(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-    source: int = Field(ge=1)
-    quote: str = Field(min_length=1, max_length=12_000)
-    span_id: str | None = None
-
-
-class CountDerivation(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-    operation: Literal["count"]
-    items: list[str] = Field(min_length=1, max_length=50)
-
-
-class LeanClaim(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-    text: str = Field(min_length=1, max_length=2000)
-    evidence: list[Annotated[int, Field(ge=1, le=24)]] = Field(min_length=1, max_length=24)
-    derivation: CountDerivation | None = None
-
-
-class LeanDraft(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-    # Ollama's grammar follows property order: write the evidence and claims
-    # before deciding whether the request has complete or partial support.
-    evidence: list[LeanQuote] = Field(max_length=24)
-    claims: list[LeanClaim] = Field(max_length=20)
-    status: Literal["answered", "partial", "not_found"]
-    missing_fields: list[str] = Field(max_length=20)
-
-
-class SupportReview(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-    supported: list[bool] = Field(max_length=20)
-    query_satisfied: bool
-    scope_complete: bool
 
 
 @dataclass(frozen=True)
@@ -73,6 +55,11 @@ class LeanAnswerResult:
     refused: bool = False
     partial: bool = False
     dropped: tuple[tuple[str, str], ...] = ()
+    query_satisfied: bool = False
+    scope_complete: bool = False
+    semantic_reviewed: bool = False
+    grounded: bool = False
+    citation_valid: bool = False
 
 
 _GENERATION_PROMPT = (
@@ -141,66 +128,6 @@ _THAI_CHAR = re.compile(r"[฀-๿]")
 _STRICT_OPERATIONS = {"compare", "count", "calculate"}
 _QUOTATION_REQUEST = re.compile(r"\b(?:quote|quotation|verbatim|transcribe)\b|คัด(?:ข้อความ|ลอก)|ข้อความตามต้นฉบับ", re.IGNORECASE)
 _COUNT_REQUEST = re.compile(r"\b(?:how\s+many|count|number\s+of)\b|กี่(?:คน|รายการ|อย่าง|ข้อ|แห่ง|ตัว|ชิ้น|ประเภท)|จำนวน(?:ทั้งหมด|รวม)", re.IGNORECASE)
-
-
-def _english_word_numbers(text: str) -> set[str]:
-    """Parse contiguous English number phrases without exposing their components."""
-    vocabulary = "|".join(_ENGLISH_NUMBER_WORDS)
-    word = rf"(?:{vocabulary})"
-    pattern = rf"\b{word}(?:(?:[ -]+|\s+and\s+){word})*\b"
-    found: set[str] = set()
-    for match in re.finditer(pattern, text or "", flags=re.IGNORECASE):
-        total = current = 0
-        previous = None
-        valid = True
-        for token in re.findall(r"[a-z]+", match.group().casefold()):
-            if token == "and":
-                continue
-            value = _ENGLISH_NUMBER_WORDS[token]
-            if value == 100:
-                if not 1 <= current <= 9:
-                    valid = False
-                    break
-                current *= value
-            elif value >= 1000:
-                if not current:
-                    valid = False
-                    break
-                total += current * value
-                current = 0
-            else:
-                # Consecutive units or tens are ambiguous lists, not a number.
-                if previous is not None and previous < 100 and not (
-                    20 <= previous <= 90 and previous % 10 == 0 and 1 <= value <= 9
-                ):
-                    valid = False
-                    break
-                current += value
-            previous = value
-        if valid:
-            found.add(str(Decimal(total + current).normalize()))
-    return found
-
-
-def _surface(text: str) -> str:
-    return " ".join(unicodedata.normalize("NFC", text).split())
-
-
-def _numbers(text: str) -> set[str]:
-    text = text.translate(_THAI_DIGITS)
-    # Mask recognized identifiers in their raw spacing/separator forms before
-    # scanning measurements. Numbers beside English units are still values,
-    # just as numbers beside Thai units are; identifier digits are not values.
-    for identifier in extract_normalized_identifiers(text):
-        parts = re.fullmatch(r"([A-Z]{2,10}|[\u0e00-\u0e7f]{1,10}\.)(\d{2,8})", identifier)
-        if not parts:
-            continue
-        prefix, digits = parts.groups()
-        pattern = (r"(?<![A-Za-z0-9])" + re.escape(prefix)
-                   + r"[\s.\-_/–—]*" + r"\s*".join(re.escape(digit) for digit in digits)
-                   + r"(?![A-Za-z0-9])")
-        text = re.sub(pattern, " ", text, flags=re.IGNORECASE)
-    return {str(Decimal(match.group().replace(",", "")).normalize()) for match in _NUMBER.finditer(text)}
 
 
 def _partial_allowed(planned: Any) -> bool:
@@ -284,63 +211,6 @@ def _record_private_context(planned: Any, trace: dict[str, Any] | None) -> None:
         "selected_parent_ids": [parent.id for parent in parents],
         "omitted_parent_ids": list(planned.rag_result.context_omitted_parent_ids),
     }
-
-
-def _quote_span_resolution(
-    quote: LeanQuote, spans: list[dict], sources: Mapping[int, str],
-) -> tuple[str | None, str, list[str]]:
-    """Locate literal support; repeated wording is usable within one role.
-
-    Sources never change. Presentation-only edge punctuation may vary, but
-    factual tokens, paragraph/table units and conflicting roles remain intact.
-    """
-    normalized_quote = _quote_match_key(quote.quote)
-    text = sources.get(quote.source)
-    if text is None or not normalized_quote:
-        return None, "source_missing" if text is None else "empty_quote", []
-    matches: list[dict] = []
-    for span in spans:
-        if span["source"] != quote.source:
-            continue
-        block = text[span["start"]:span["end"]]
-        if not _is_quote_in_parent(quote.quote, block):
-            continue
-        matches.append(span)
-    candidates = [span["span_id"] for span in matches]
-    if not matches:
-        return None, "quote_not_in_source_unit", candidates
-    if len({span.get("role") for span in matches}) > 1:
-        return None, "conflicting_roles", candidates
-    return matches[0]["span_id"], "matched" if len(matches) == 1 else "repeated_same_role", candidates
-
-
-def _resolve_quote_span(quote: LeanQuote, spans: list[dict], sources: Mapping[int, str]) -> str | None:
-    return _quote_span_resolution(quote, spans, sources)[0]
-
-
-def _resolve_evidence_spans(
-    draft: LeanDraft,
-    spans: list[dict],
-    sources: Mapping[int, str],
-    *,
-    trace: dict[str, Any] | None = None,
-    stage: str,
-) -> tuple[LeanDraft, set[int]]:
-    evidence: list[LeanQuote] = []
-    resolved_indexes: set[int] = set()
-    for index, quote in enumerate(draft.evidence, 1):
-        span_id, reason, candidates = _quote_span_resolution(quote, spans, sources)
-        evidence.append(quote.model_copy(update={"span_id": span_id}))
-        if span_id is not None:
-            resolved_indexes.add(index)
-        if trace is not None:
-            trace.setdefault("_lean_private_span_resolution", []).append({
-                "stage": stage, "evidence_index": index, "source": quote.source,
-                "supplied_span_id": quote.span_id, "resolved_span_id": span_id,
-                "status": "unique" if span_id is not None else "unresolved",
-                "reason": reason, "candidate_span_ids": candidates, "quote": quote.quote,
-            })
-    return draft.model_copy(update={"evidence": evidence}), resolved_indexes
 
 
 def estimate_tokens(text: str) -> int:
@@ -443,6 +313,56 @@ _PROTOCOL_REPAIR_INSTRUCTION = (
     "quotes, source scope, or requested coverage. Return the full JSON object only."
 )
 
+
+def _lean_timeout_seconds(settings: Any) -> float:
+    """Use explicit runtime configuration with a compatibility fallback."""
+    if _LEAN_GENERATION_TIMEOUT_SECONDS != 120.0:
+        return _LEAN_GENERATION_TIMEOUT_SECONDS
+    return float(getattr(settings, "rag_lean_timeout_seconds", 120.0))
+
+
+def _error_category(code: str, exc: BaseException | None = None) -> str:
+    if code.endswith("_timeout"):
+        return "timeout"
+    if code in {"lean_prompt_budget_exceeded", "lean_output_truncated",
+                "lean_review_budget_exceeded"}:
+        return "capacity"
+    if isinstance(exc, httpx.HTTPError):
+        return "transport"
+    if code in {
+        "lean_invalid_model_response",
+        "lean_invalid_model_content",
+        "lean_invalid_schema",
+        "lean_invalid_reference_protocol",
+        "lean_protocol_repair_changed_facts",
+        "lean_review_malformed_response",
+    }:
+        return "malformed"
+    return "verification"
+
+
+def _record_final_error(
+    trace: dict[str, Any] | None,
+    *,
+    stage: str,
+    code: str,
+    exc: BaseException | None = None,
+) -> None:
+    if trace is None:
+        return
+    trace["lean_final_error"] = {
+        "stage": stage,
+        "category": _error_category(code, exc),
+        "code": code,
+    }
+    trace["lean_error_type"] = type(exc).__name__ if exc is not None else None
+
+
+def _clear_final_error(trace: dict[str, Any] | None) -> None:
+    if trace is not None:
+        trace.pop("lean_final_error", None)
+        trace.pop("lean_error_code", None)
+
 @dataclass(frozen=True)
 class _ChatCompletion:
     content: str
@@ -497,26 +417,6 @@ def _reference_error_location(location: tuple[Any, ...]) -> bool:
         and isinstance(location[1], int)
         and location[2] == "evidence"
     )
-
-
-def _reference_invariant(payload: Mapping[str, Any]) -> dict[str, Any]:
-    """Erase only protocol addresses, leaving all semantic content comparable."""
-    value = deepcopy(dict(payload))
-    evidence = value.get("evidence")
-    claims = value.get("claims")
-    if not isinstance(evidence, list) or not isinstance(claims, list):
-        # Such shapes are never repairable, but keep this helper total.
-        return value
-    for item in evidence:
-        if isinstance(item, dict):
-            # Normalize presence as well as value so a missing optional span_id may
-            # be supplied by repair without appearing to change facts.
-            item["source"] = "<reference>"
-            item["span_id"] = "<reference>"
-    for item in claims:
-        if isinstance(item, dict):
-            item["evidence"] = "<references>"
-    return value
 
 
 def _check_generation_protocol(
@@ -578,7 +478,14 @@ def _check_generation_protocol(
             SimpleNamespace(text=source["text"]) for source in request_payload.get("sources", [])
         ])
     sources = {source["source"]: source["text"] for source in request_payload.get("sources", [])}
-    draft, _ = _resolve_evidence_spans(draft, spans, sources, trace=trace, stage=stage)
+    draft, _ = _resolve_evidence_spans(
+        draft,
+        spans,
+        sources,
+        trace=trace,
+        stage=stage,
+        allow_ellipsis=False,
+    )
     # Unsupported/ambiguous quotes are grounding failures, not JSON address
     # failures. Let finalization retain supported claims and enforce completeness
     # for the requested answer shape, rather than rejecting the entire draft.
@@ -589,15 +496,6 @@ def _check_generation_protocol(
         item["span_id"] = quote.span_id
     return _ProtocolCheck(payload, draft, None)
 
-
-def _sanitize_refusal_payload(payload: dict[str, Any], *, trace=None, stage="finalization") -> dict[str, Any]:
-    if payload.get("status") != "not_found":
-        return payload
-    fields = ("evidence", "claims", "missing_fields")
-    discarded = {key: payload.get(key) for key in fields if payload.get(key)}
-    if discarded and trace is not None:
-        trace.setdefault("_lean_private_refusal_cleanup", []).append({"stage": stage, "discarded": discarded})
-    return {**payload, **{key: [] for key in fields}}
 
 async def _chat_completion(
     messages: list[dict],
@@ -619,7 +517,7 @@ async def _chat_completion(
                 "requested_output_tokens": requested_output_tokens,
                 "available_output_tokens": max(0, available_output_tokens), "status": "exceeded"})
         raise ValueError("lean_prompt_budget_exceeded")
-    async with httpx.AsyncClient(timeout=_LEAN_GENERATION_TIMEOUT_SECONDS) as client:
+    async with httpx.AsyncClient(timeout=_lean_timeout_seconds(settings)) as client:
         response = await client.post(settings.ollama_base_url.rstrip("/") + "/api/chat", json={
             "model": settings.llm_model,
             "messages": messages,
@@ -719,14 +617,26 @@ async def generate_lean_response(
     system_prompt: str | None = None,
     trace: dict[str, Any] | None = None,
 ) -> str:
+    started = time.perf_counter()
     _record_private_context(planned, trace)
+    if trace is not None:
+        trace["lean_retry"] = {
+            "attempts": 0,
+            "reason": None,
+            "recovered": False,
+        }
     if not planned.rag_result.parent_chunks:
         if trace is not None and planned.rag_result.context_omitted_parent_ids:
             trace["lean_error"] = "context_budget"
             trace["lean_error_code"] = "lean_context_budget_empty"
-        return json.dumps({
+        result = json.dumps({
             "status": "not_found", "evidence": [], "claims": [], "missing_fields": [],
         })
+        if trace is not None:
+            trace.setdefault("lean_stage_timings_ms", {})["generation"] = round(
+                (time.perf_counter() - started) * 1000, 3,
+            )
+        return result
 
     settings = get_settings()
     source_count = len(planned.rag_result.parent_chunks)
@@ -746,7 +656,7 @@ async def generate_lean_response(
     try:
         # One wall-clock deadline owns both attempts. Per-request client timeouts
         # cannot accidentally turn this into two independent 120-second waits.
-        async with asyncio.timeout(_LEAN_GENERATION_TIMEOUT_SECONDS):
+        async with asyncio.timeout(_lean_timeout_seconds(settings)):
             first = await _chat_completion(
                 base_messages,
                 schema,
@@ -770,6 +680,7 @@ async def generate_lean_response(
                     trace=trace,
                 )
                 if original_protocol.error_code is None:
+                    _clear_final_error(trace)
                     return json.dumps(original_protocol.payload, ensure_ascii=False)
                 if not original_protocol.repairable or original_protocol.payload is None:
                     raise ValueError(original_protocol.error_code)
@@ -794,6 +705,11 @@ async def generate_lean_response(
                 trace["lean_generation_retry"] = {
                     "attempted": True,
                     "reason": retry_reason,
+                }
+                trace["lean_retry"] = {
+                    "attempts": 1,
+                    "reason": retry_reason,
+                    "recovered": False,
                 }
             second = await _chat_completion(
                 retry_messages,
@@ -825,20 +741,37 @@ async def generate_lean_response(
                     repaired.payload
                 ):
                     raise ValueError("lean_protocol_repair_changed_facts")
+            if trace is not None:
+                trace["lean_retry"]["recovered"] = True
+            _clear_final_error(trace)
             return json.dumps(repaired.payload, ensure_ascii=False)
     except TimeoutError as exc:
         if trace is not None:
             trace["lean_error"] = "generation_failed"
-            trace["lean_error_type"] = type(exc).__name__
             trace["lean_error_code"] = "lean_generation_timeout"
+        _record_final_error(
+            trace, stage="generation", code="lean_generation_timeout", exc=exc,
+        )
         return ""
     except (httpx.HTTPError, ValueError, ValidationError, KeyError, TypeError) as exc:
+        if isinstance(exc, httpx.TimeoutException):
+            code = "lean_generation_timeout"
+        elif isinstance(exc, httpx.HTTPError):
+            code = "lean_generation_transport_error"
+        elif isinstance(exc, ValueError) and str(exc).startswith("lean_"):
+            code = str(exc)
+        else:
+            code = "lean_generation_malformed_response"
         if trace is not None:
             trace["lean_error"] = "generation_failed"
-            trace["lean_error_type"] = type(exc).__name__
-            if isinstance(exc, ValueError) and str(exc).startswith("lean_"):
-                trace["lean_error_code"] = str(exc)
+            trace["lean_error_code"] = code
+        _record_final_error(trace, stage="generation", code=code, exc=exc)
         return ""
+    finally:
+        if trace is not None:
+            trace.setdefault("lean_stage_timings_ms", {})["generation"] = round(
+                (time.perf_counter() - started) * 1000, 3,
+            )
 
 def _review_schema(claim_count: int) -> dict:
     schema = SupportReview.model_json_schema()
@@ -848,6 +781,7 @@ def _review_schema(claim_count: int) -> dict:
 
 
 async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str, Any] | None = None) -> SupportReview:
+    started = time.perf_counter()
     claim_count = len(draft.claims)
     request = json.loads(_user_payload(planned, planned.rag_result.parent_chunks))
     used_sources = {quote.source for quote in draft.evidence}
@@ -855,106 +789,44 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
     content = json.dumps({
         "request": request,
         "draft": draft.model_dump(),
+        "reference_mapping": review_reference_mapping(draft),
     }, ensure_ascii=False)
     prompt = _REVIEW_PROMPT + f"\nThere are exactly {claim_count} claims. You must return exactly {claim_count} booleans in the supported array."
-    raw = await _chat([
+    messages = [
         {"role": "system", "content": prompt},
         {"role": "user", "content": content},
-    ], _review_schema(claim_count), output_tokens=256, trace=trace, stage="review")
-    return SupportReview.model_validate_json(raw)
-
-
-_TABLE_LOCATOR = re.compile(r"\[/?Table\b[^\]]*\]\s*", re.IGNORECASE)
-
-
-def _quote_key(text: str) -> str:
-    """Normalize presentation-only differences before a verbatim containment check.
-
-    Thai OCR spacing may be repaired between Thai letters. Latin word and
-    numeric boundaries remain intact, including list values and decimal points.
-    Synthetic markdown/table locator markers ([Table row ...], [/Table row ...])
-    are stripped to avoid breaking verbatim source checking.
-    """
-
-    value = unicodedata.normalize("NFC", text or "")
-    value = _TABLE_LOCATOR.sub("", value)
-    value = _ZERO_WIDTH.sub(" ", value)
-    value = value.replace("เเ", "แ").replace("ํา", "ำ")
-    value = value.translate(_THAI_DIGITS).translate(_QUOTE_AND_DASH)
-    value = _THOUSANDS_GROUP.sub(lambda match: match.group().replace(",", ""), value)
-    value = " ".join(value.split())
-    value = re.sub(r"(?<=[\u0e01-\u0e4e]) (?=[\u0e01-\u0e4e])", "", value)
-    return value.casefold()
-
-
-def _quote_match_key(text: str) -> str:
-    """Ignore quotation/sentence wrappers, never a factual character."""
-    value = _quote_key(text).strip(" \"'“”‘’")
-    if value.endswith(".") and not value.endswith(".."):
-        value = value[:-1].rstrip()
-    return value
-
-
-def _quote_occurrences(quote: str, block: str):
-    wanted = _quote_match_key(quote)
-    available = _quote_key(block)
-    if not wanted:
-        return
-    for match in re.finditer(re.escape(wanted), available):
-        before = available[match.start() - 1:match.start()] if match.start() else ""
-        after = available[match.end():match.end() + 1]
-        if wanted[0].isascii() and wanted[0].isalpha() and before and before.isascii() and before.isalnum():
-            continue
-        if wanted[-1].isascii() and wanted[-1].isalpha() and after and after.isascii() and after.isalnum():
-            continue
-        starts_number = bool(re.match(r"[-+]?(?:\d|\.\d)", wanted))
-        if starts_number and before and (
-            (before.isascii() and before.isalnum()) or before in ".,+-"
-        ):
-            continue
-        if wanted[-1].isdigit() and after and (after.isdigit() or (
-            after in ".," and available[match.end() + 1:match.end() + 2].isdigit()
-        ) or (after.isascii() and after.isalnum())):
-            continue
-        yield match
-
-
-def _is_quote_in_block(quote: str, block: str) -> bool:
-    """Presentation normalization must not omit intervening source content."""
-    return next(_quote_occurrences(quote, block), None) is not None
-
-
-def _is_quote_in_parent(quote: str, parent: str) -> bool:
-    """Require a contiguous source span, contained within one explicit row."""
-    if re.search(r"\[Table (?:row|column)\b", parent, re.IGNORECASE):
-        pattern = r"\[Table (?:row|column)\b.*?\[/Table (?:row|column)[^\]]*\]"
-        blocks = re.findall(pattern, parent, flags=re.DOTALL | re.IGNORECASE)
-        prose_blocks = re.split(pattern, parent, flags=re.DOTALL | re.IGNORECASE)
-        return any(_is_quote_in_block(quote, block) for block in [*blocks, *prose_blocks])
-    return _is_quote_in_block(quote, parent)
-
-
-def _thai_word_numbers(text: str) -> set[str]:
-    """Values of Thai numbers written as words (หนึ่งร้อยแปดสิบ -> 180)."""
-
-    if not _THAI_NUMBER_WORD.search(text or ""):
-        return set()
-    from pythainlp.tokenize import word_tokenize
-    from pythainlp.util import thaiword_to_num
-
-    found: set[str] = set()
-    run: list[str] = []
-    for token in [*word_tokenize(text, engine="newmm", keep_whitespace=True), ""]:
-        if token and _THAI_NUMBER_WORD.fullmatch(token):
-            run.append(token)
-            continue
-        if run:
-            try:
-                found.add(str(Decimal(thaiword_to_num("".join(run))).normalize()))
-            except (ValueError, KeyError, IndexError):
-                pass
-            run = []
-    return found
+    ]
+    if not _prompt_fits(messages, 256):
+        estimated = _estimated_prompt_tokens(messages)
+        if trace is not None:
+            trace.setdefault("lean_budget", []).append({
+                "stage": "review",
+                "estimated_prompt_tokens": estimated,
+                "requested_output_tokens": 256,
+                "available_output_tokens": max(0, get_settings().ollama_num_ctx - estimated),
+                "status": "exceeded",
+            })
+            trace.setdefault("lean_stage_timings_ms", {})["review"] = round(
+                (time.perf_counter() - started) * 1000, 3,
+            )
+        raise ValueError("lean_review_budget_exceeded")
+    try:
+        raw = await _chat(
+            messages,
+            _review_schema(claim_count),
+            output_tokens=256,
+            trace=trace,
+            stage="review",
+        )
+        try:
+            return SupportReview.model_validate_json(raw)
+        except ValidationError as exc:
+            raise ValueError("lean_review_malformed_response") from exc
+    finally:
+        if trace is not None:
+            trace.setdefault("lean_stage_timings_ms", {})["review"] = round(
+                (time.perf_counter() - started) * 1000, 3,
+            )
 
 
 def _is_thai(text: str) -> bool:
@@ -964,77 +836,6 @@ def _is_thai(text: str) -> bool:
 def _requested_field_keys(planned: Any) -> tuple[str, ...]:
     spec = planned.plan.answer_spec
     return tuple(field.key for field in spec.requested_fields) if spec else ()
-
-
-def _check_claim(
-    claim: LeanClaim,
-    draft: LeanDraft,
-    valid_quotes: set[int],
-    parents: list[RetrievedParentChunk] | tuple[RetrievedParentChunk, ...],
-    question_numbers: set[str],
-    planned_question: str = "",
-) -> tuple[LeanClaim | None, str | None]:
-    """Return a presentation-cleaned claim, or the reason it must be dropped."""
-
-    text = _CITATION_WITH_SPACE.sub("", claim.text).strip()
-    if not text:
-        return None, "invalid_claim_presentation"
-
-    resolved_evidence = list(claim.evidence)
-    if any(index < 1 or index > len(draft.evidence) for index in resolved_evidence):
-        return None, "invalid_evidence_link"
-    links = [index for index in resolved_evidence if index in valid_quotes]
-    if not links:
-        return None, "quote_not_in_source"
-
-    claim_nums = _numbers(text) | _thai_word_numbers(text) | _english_word_numbers(text)
-    quotes = [draft.evidence[index - 1].quote for index in links]
-    source_text = "\n".join(quotes)
-    allowed_numbers = _numbers(source_text) | _thai_word_numbers(source_text) | _english_word_numbers(source_text)
-
-    if _QUOTATION_REQUEST.search(planned_question) and _quote_key(text) not in _quote_key(source_text):
-        return None, "nonverbatim_quotation"
-
-    cited_text = "\n".join(parents[draft.evidence[index - 1].source - 1].text for index in links)
-    allowed_numbers |= question_numbers & (
-        _numbers(cited_text) | _thai_word_numbers(cited_text) | _english_word_numbers(cited_text)
-    )
-
-    count_derivation = claim.derivation
-    if count_derivation is not None:
-        # A list length cannot supply a physical measurement, price or date.
-        # Review still proves that these members belong to the requested set.
-        if not (_COUNT_REQUEST.search(planned_question) or re.search(
-            r"\b(?:there\s+(?:are|is)|number\s+of|count\s+of|total\s+of)\b|จำนวน|ทั้งหมด",
-            text, re.IGNORECASE,
-        )):
-            return None, "invalid_count_derivation"
-        items = [_quote_key(item) for item in count_derivation.items]
-        if any(not item for item in items) or len(set(items)) != len(items) or any(
-            not any(item in _quote_key(quote) for quote in quotes) for item in items
-        ):
-            return None, "invalid_count_derivation"
-        if any(left in right for left in items for right in items if left != right):
-            return None, "invalid_count_derivation"
-        allowed_numbers.add(str(Decimal(len(items)).normalize()))
-    allowed_identifiers = extract_normalized_identifiers(source_text) | (
-        extract_normalized_identifiers(planned_question) & extract_normalized_identifiers(cited_text)
-    )
-    if not set(extract_normalized_identifiers(text)).issubset(allowed_identifiers):
-        return None, "unsupported_identifier"
-    if not claim_nums.issubset(allowed_numbers):
-        return None, "unsupported_number"
-    return claim.model_copy(update={"text": text, "evidence": sorted(set(links)), "derivation": count_derivation}), None
-
-
-def _compact_review_draft(draft: LeanDraft, claims: list[LeanClaim]) -> LeanDraft:
-    used = sorted({index for claim in claims for index in claim.evidence})
-    remap = {index: position for position, index in enumerate(used, 1)}
-    return draft.model_copy(update={
-        "evidence": [draft.evidence[index - 1] for index in used],
-        "claims": [claim.model_copy(update={"evidence": [remap[index] for index in claim.evidence]})
-                   for claim in claims],
-    })
 
 
 async def finalize_lean_response(
@@ -1068,10 +869,23 @@ async def finalize_lean_response(
 
     parents = planned.rag_result.parent_chunks
     spans = catalog_source_spans(parents)
-    draft, resolved_quotes = _resolve_evidence_spans(
-        draft, spans, {index: parent.text for index, parent in enumerate(parents, 1)},
-        trace=trace, stage="finalization",
-    )
+    resolution_trace = trace if trace is not None else {}
+    try:
+        draft, resolved_quotes = _resolve_evidence_spans(
+            draft, spans, {index: parent.text for index, parent in enumerate(parents, 1)},
+            trace=resolution_trace, stage="finalization",
+        )
+    except ValueError as exc:
+        if str(exc) != "lean_evidence_limit":
+            raise
+        _record_final_error(trace, stage="verification", code="lean_evidence_limit", exc=exc)
+        return LeanAnswerResult(None, rejection_reason="lean_evidence_limit")
+    if not get_settings().rag_lean_semantic_review and any(
+        any(fragment["status"] == "unresolved" for fragment in resolution["fragments"])
+        for resolution in resolution_trace.get("_lean_private_ellipsis_resolution", [])
+        if resolution.get("stage") == "finalization"
+    ):
+        return LeanAnswerResult(None, rejection_reason="lean_ellipsis_review_required")
     ownership = {index: _parent_ownership(planned, parent)
                  for index, parent in enumerate(parents, 1)}
     requested_role = (planned.plan.answer_spec.scope.get("role")
@@ -1111,10 +925,25 @@ async def finalize_lean_response(
 
     # The reviewer sees only the claims that passed the deterministic checks.
     # Remove unreferenced/invalid quotes and renumber links before review.
-    reviewed = _compact_review_draft(draft, kept)
+    try:
+        reviewed = _compact_review_draft(draft, kept)
+    except ValueError as exc:
+        if str(exc) != "lean_evidence_limit":
+            raise
+        _record_final_error(
+            trace, stage="verification", code="lean_evidence_limit", exc=exc,
+        )
+        return LeanAnswerResult(
+            None,
+            rejection_reason="lean_evidence_limit",
+            dropped=tuple(dropped),
+        )
     draft = reviewed
     kept = list(reviewed.claims)
     strict_scope = not _partial_allowed(planned) or any(claim.derivation is not None for claim in draft.claims)
+    semantic_reviewed = False
+    verified_query_satisfied = False
+    verified_scope_complete = False
     if get_settings().rag_lean_semantic_review:
         try:
             if review_fn is not None:
@@ -1122,16 +951,38 @@ async def finalize_lean_response(
             else:
                 review = await review_lean_claims(planned, reviewed, trace=trace)
         except (httpx.HTTPError, ValidationError, ValueError, KeyError, TypeError) as exc:
+            code = (
+                str(exc)
+                if isinstance(exc, ValueError) and str(exc).startswith("lean_")
+                else (
+                    "lean_review_timeout"
+                    if isinstance(exc, httpx.TimeoutException)
+                    else (
+                        "lean_review_transport_error"
+                        if isinstance(exc, httpx.HTTPError)
+                        else "lean_review_malformed_response"
+                    )
+                )
+            )
             if trace is not None:
                 trace["lean_error"] = "review_failed"
-                trace["lean_error_type"] = type(exc).__name__
-            if trace is not None and isinstance(exc, ValueError) and str(exc).startswith("lean_"):
-                trace["lean_error_code"] = str(exc)
-            return LeanAnswerResult(None, rejection_reason="lean_support_review_failed")
+                trace["lean_error_code"] = code
+            _record_final_error(trace, stage="review", code=code, exc=exc)
+            rejection = (
+                "lean_review_budget_exceeded"
+                if code == "lean_review_budget_exceeded"
+                else "lean_support_review_failed"
+            )
+            return LeanAnswerResult(None, rejection_reason=rejection)
+        semantic_reviewed = True
         if trace is not None:
             trace["lean_support"] = review.model_dump()
         if len(review.supported) != len(kept):
-            return LeanAnswerResult(None, rejection_reason="lean_claim_unsupported")
+            if trace is not None:
+                trace["lean_error"] = "review_failed"
+                trace["lean_error_code"] = "lean_review_malformed_response"
+            _record_final_error(trace, stage="review", code="lean_review_malformed_response")
+            return LeanAnswerResult(None, rejection_reason="lean_review_malformed_response")
         dropped.extend((claim.text, "claim_unsupported") for claim, ok in zip(kept, review.supported) if not ok)
         kept = [claim for claim, ok in zip(kept, review.supported) if ok]
         if not kept:
@@ -1140,7 +991,9 @@ async def finalize_lean_response(
             return LeanAnswerResult(None, rejection_reason="lean_claim_unsupported", dropped=tuple(dropped))
         if not review.query_satisfied:
             return LeanAnswerResult(None, rejection_reason="lean_query_unsatisfied")
+        verified_query_satisfied = True
         scope_complete = review.scope_complete
+        verified_scope_complete = review.scope_complete
     else:
         if trace is not None:
             trace["lean_support"] = "skipped"
@@ -1180,8 +1033,14 @@ async def finalize_lean_response(
         trace["lean_claim_count"] = len(kept)
         trace["lean_partial"] = partial
         trace["lean_dropped_claims"] = dropped
+    _clear_final_error(trace)
     return LeanAnswerResult(
         "\n".join(lines), tuple(parents[source - 1] for source in used),
         partial=partial, dropped=tuple(dropped),
+        query_satisfied=verified_query_satisfied,
+        scope_complete=verified_scope_complete,
+        semantic_reviewed=semantic_reviewed,
+        grounded=True,
+        citation_valid=True,
     )
 

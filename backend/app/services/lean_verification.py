@@ -1,0 +1,597 @@
+"""Deterministic quote and claim verification for the lean answer path.
+
+The model proposes text and references. This module resolves those references
+against unchanged server-owned source text, enforces numeric and identifier
+boundaries, and prepares the smallest auditable draft for semantic review.
+"""
+
+from __future__ import annotations
+
+import re
+import unicodedata
+from copy import deepcopy
+from decimal import Decimal
+from typing import Annotated, Any, Literal, Mapping, Sequence
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from app.services.lean_source_spans import catalog_source_spans
+from app.services.vector_search import RetrievedParentChunk
+from app.utils.text_normalization import extract_normalized_identifiers
+
+
+class LeanQuote(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    source: int = Field(ge=1)
+    quote: str = Field(min_length=1, max_length=12_000)
+    span_id: str | None = None
+
+
+class CountDerivation(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    operation: Literal["count"]
+    items: list[str] = Field(min_length=1, max_length=50)
+
+
+class LeanClaim(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    text: str = Field(min_length=1, max_length=2000)
+    evidence: list[Annotated[int, Field(ge=1, le=24)]] = Field(min_length=1, max_length=24)
+    derivation: CountDerivation | None = None
+
+
+class LeanDraft(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    evidence: list[LeanQuote] = Field(max_length=24)
+    claims: list[LeanClaim] = Field(max_length=20)
+    status: Literal["answered", "partial", "not_found"]
+    missing_fields: list[str] = Field(max_length=20)
+
+
+class SupportReview(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    supported: list[bool] = Field(max_length=20)
+    query_satisfied: bool
+    scope_complete: bool
+
+
+_THAI_DIGITS = str.maketrans("๐๑๒๓๔๕๖๗๘๙", "0123456789")
+_NUMBER = re.compile(r"(?<![0-9])[-+]?\d+(?:,\d{3})*(?:\.\d+)?(?![0-9])")
+_CITATION_WITH_SPACE = re.compile(r"\s*\[\d+\]")
+_ZERO_WIDTH = re.compile(r"[​-‍⁠﻿]")
+_QUOTE_AND_DASH = str.maketrans({
+    "“": '"', "”": '"', "„": '"', "‟": '"', "«": '"', "»": '"',
+    "‘": "'", "’": "'", "‚": "'", "‛": "'",
+    "–": "-", "—": "-", "−": "-", "‐": "-",
+})
+_THOUSANDS_GROUP = re.compile(r"(?<![\d,.])\d{1,3}(?:,\d{3})+(?![\d,])")
+_THAI_NUMBER_WORD = re.compile(
+    r"(?:ศูนย์|หนึ่ง|เอ็ด|สอง|ยี่|สาม|สี่|ห้า|หก|เจ็ด|แปด|เก้า|สิบ|ร้อย|พัน|หมื่น|แสน|ล้าน)+"
+)
+_ENGLISH_NUMBER_WORDS = {
+    "zero": 0, "one": 1, "two": 2, "three": 3, "four": 4,
+    "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9,
+    "ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13,
+    "fourteen": 14, "fifteen": 15, "sixteen": 16, "seventeen": 17,
+    "eighteen": 18, "nineteen": 19, "twenty": 20, "thirty": 30,
+    "forty": 40, "fifty": 50, "sixty": 60, "seventy": 70,
+    "eighty": 80, "ninety": 90, "hundred": 100, "thousand": 1000,
+    "million": 1000000, "billion": 1000000000,
+}
+_TABLE_LOCATOR = re.compile(r"\[/?Table\b[^\]]*\]\s*", re.IGNORECASE)
+_ELLIPSIS = re.compile(r"\s*(?:…|\.{3,})\s*")
+_QUOTATION_REQUEST = re.compile(
+    r"\b(?:quote|quotation|verbatim|transcribe)\b|คัด(?:ข้อความ|ลอก)|ข้อความตามต้นฉบับ",
+    re.IGNORECASE,
+)
+_COUNT_REQUEST = re.compile(
+    r"\b(?:how\s+many|count|number\s+of)\b|กี่(?:คน|รายการ|อย่าง|ข้อ|แห่ง|ตัว|ชิ้น|ประเภท)|จำนวน(?:ทั้งหมด|รวม)",
+    re.IGNORECASE,
+)
+
+
+def english_word_numbers(text: str) -> set[str]:
+    """Parse contiguous English number phrases without exposing components."""
+    vocabulary = "|".join(_ENGLISH_NUMBER_WORDS)
+    word = rf"(?:{vocabulary})"
+    pattern = rf"\b{word}(?:(?:[ -]+|\s+and\s+){word})*\b"
+    found: set[str] = set()
+    for match in re.finditer(pattern, text or "", flags=re.IGNORECASE):
+        total = current = 0
+        previous = None
+        valid = True
+        for token in re.findall(r"[a-z]+", match.group().casefold()):
+            if token == "and":
+                continue
+            value = _ENGLISH_NUMBER_WORDS[token]
+            if value == 100:
+                if not 1 <= current <= 9:
+                    valid = False
+                    break
+                current *= value
+            elif value >= 1000:
+                if not current:
+                    valid = False
+                    break
+                total += current * value
+                current = 0
+            else:
+                if previous is not None and previous < 100 and not (
+                    20 <= previous <= 90 and previous % 10 == 0 and 1 <= value <= 9
+                ):
+                    valid = False
+                    break
+                current += value
+            previous = value
+        if valid:
+            found.add(str(Decimal(total + current).normalize()))
+    return found
+
+
+def numbers(text: str) -> set[str]:
+    text = text.translate(_THAI_DIGITS)
+    for identifier in extract_normalized_identifiers(text):
+        parts = re.fullmatch(r"([A-Z]{2,10}|[\u0e00-\u0e7f]{1,10}\.)(\d{2,8})", identifier)
+        if not parts:
+            continue
+        prefix, digits = parts.groups()
+        pattern = (
+            r"(?<![A-Za-z0-9])" + re.escape(prefix)
+            + r"[\s.\-_/–—]*" + r"\s*".join(re.escape(digit) for digit in digits)
+            + r"(?![A-Za-z0-9])"
+        )
+        text = re.sub(pattern, " ", text, flags=re.IGNORECASE)
+    return {
+        str(Decimal(match.group().replace(",", "")).normalize())
+        for match in _NUMBER.finditer(text)
+    }
+
+
+def quote_key(text: str) -> str:
+    """Normalize presentation differences without removing factual content."""
+    value = unicodedata.normalize("NFC", text or "")
+    value = _TABLE_LOCATOR.sub("", value)
+    value = _ZERO_WIDTH.sub(" ", value)
+    value = value.replace("เเ", "แ").replace("ํา", "ำ")
+    value = value.translate(_THAI_DIGITS).translate(_QUOTE_AND_DASH)
+    value = _THOUSANDS_GROUP.sub(lambda match: match.group().replace(",", ""), value)
+    value = " ".join(value.split())
+    value = re.sub(r"(?<=[\u0e01-\u0e4e]) (?=[\u0e01-\u0e4e])", "", value)
+    return value.casefold()
+
+
+def quote_match_key(text: str) -> str:
+    """Ignore quotation/sentence wrappers, never a factual character."""
+    value = quote_key(text).strip(" \"'“”‘’")
+    if value.endswith(".") and not value.endswith(".."):
+        value = value[:-1].rstrip()
+    return value
+
+
+def quote_occurrences(quote: str, block: str):
+    wanted = quote_match_key(quote)
+    available = quote_key(block)
+    if not wanted:
+        return
+    for match in re.finditer(re.escape(wanted), available):
+        before = available[match.start() - 1:match.start()] if match.start() else ""
+        after = available[match.end():match.end() + 1]
+        if wanted[0].isascii() and wanted[0].isalpha() and before and before.isascii() and before.isalnum():
+            continue
+        if wanted[-1].isascii() and wanted[-1].isalpha() and after and after.isascii() and after.isalnum():
+            continue
+        starts_number = bool(re.match(r"[-+]?(?:\d|\.\d)", wanted))
+        if starts_number and before and (
+            (before.isascii() and before.isalnum()) or before in ".,+-"
+        ):
+            continue
+        if wanted[-1].isdigit() and after and (
+            after.isdigit()
+            or (after in ".,"
+                and available[match.end() + 1:match.end() + 2].isdigit())
+            or (after.isascii() and after.isalnum())
+        ):
+            continue
+        yield match
+
+
+def is_quote_in_block(quote: str, block: str) -> bool:
+    return next(quote_occurrences(quote, block), None) is not None
+
+
+def is_quote_in_parent(quote: str, parent: str) -> bool:
+    """Require a contiguous source span contained within one explicit row."""
+    if re.search(r"\[Table (?:row|column)\b", parent, re.IGNORECASE):
+        pattern = r"\[Table (?:row|column)\b.*?\[/Table (?:row|column)[^\]]*\]"
+        blocks = re.findall(pattern, parent, flags=re.DOTALL | re.IGNORECASE)
+        prose_blocks = re.split(pattern, parent, flags=re.DOTALL | re.IGNORECASE)
+        return any(is_quote_in_block(quote, block) for block in [*blocks, *prose_blocks])
+    return is_quote_in_block(quote, parent)
+
+
+def quote_span_resolution(
+    quote: LeanQuote,
+    spans: list[dict],
+    sources: Mapping[int, str],
+) -> tuple[str | None, str, list[str]]:
+    normalized_quote = quote_match_key(quote.quote)
+    text = sources.get(quote.source)
+    if text is None or not normalized_quote:
+        return None, "source_missing" if text is None else "empty_quote", []
+    matches: list[dict] = []
+    for span in spans:
+        if span["source"] != quote.source:
+            continue
+        block = text[span["start"]:span["end"]]
+        if is_quote_in_parent(quote.quote, block):
+            matches.append(span)
+    candidates = [span["span_id"] for span in matches]
+    if not matches:
+        return None, "quote_not_in_source_unit", candidates
+    if len({span.get("role") for span in matches}) > 1:
+        return None, "conflicting_roles", candidates
+    return (
+        matches[0]["span_id"],
+        "matched" if len(matches) == 1 else "repeated_same_role",
+        candidates,
+    )
+
+
+def resolve_quote_span(
+    quote: LeanQuote, spans: list[dict], sources: Mapping[int, str],
+) -> str | None:
+    return quote_span_resolution(quote, spans, sources)[0]
+
+
+def _fragment_candidates(
+    fragment: str,
+    source: int,
+    spans: list[dict],
+    sources: Mapping[int, str],
+) -> list[tuple[int, int, dict]]:
+    text = sources.get(source)
+    if text is None:
+        return []
+    candidates: list[tuple[int, int, dict]] = []
+    for span_order, span in enumerate(spans):
+        if span["source"] != source:
+            continue
+        block = text[span["start"]:span["end"]]
+        for occurrence in quote_occurrences(fragment, block):
+            candidates.append((span_order, occurrence.start(), span))
+    return candidates
+
+
+def _ordered_fragment_selection(
+    fragments: Sequence[str],
+    source: int,
+    spans: list[dict],
+    sources: Mapping[int, str],
+) -> tuple[list[tuple[int, int, dict] | None], str]:
+    candidate_sets = [
+        _fragment_candidates(fragment, source, spans, sources)
+        for fragment in fragments
+    ]
+    if any(len({candidate[2].get("role") for candidate in candidates}) > 1
+           for candidates in candidate_sets):
+        return [None for _ in fragments], "ellipsis_conflicting_roles"
+    for fragment, candidates in zip(fragments, candidate_sets):
+        if candidates:
+            continue
+        if any(
+            _fragment_candidates(fragment, other_source, spans, sources)
+            for other_source in sources
+            if other_source != source
+        ):
+            return [None for _ in fragments], "ellipsis_cross_source"
+    selected: list[tuple[int, int, dict] | None] = []
+    previous = (-1, -1)
+    for candidates in candidate_sets:
+        choice = next((candidate for candidate in candidates if candidate[:2] > previous), None)
+        selected.append(choice)
+        if choice is not None:
+            previous = choice[:2]
+    if all(candidate_sets) and any(choice is None for choice in selected):
+        return [None for _ in fragments], "ellipsis_out_of_order"
+    roles = {choice[2].get("role") for choice in selected if choice is not None}
+    if len(roles) > 1:
+        return [None for _ in fragments], "ellipsis_conflicting_roles"
+    return selected, "ellipsis_fragments"
+
+
+def resolve_evidence_spans(
+    draft: LeanDraft,
+    spans: list[dict],
+    sources: Mapping[int, str],
+    *,
+    trace: dict[str, Any] | None = None,
+    stage: str,
+    allow_ellipsis: bool = True,
+) -> tuple[LeanDraft, set[int]]:
+    """Resolve exact quotes and remap ellipsis omissions to independent spans."""
+    evidence: list[LeanQuote] = []
+    resolved_indexes: set[int] = set()
+    reference_map: dict[int, list[int]] = {}
+
+    for original_index, quote in enumerate(draft.evidence, 1):
+        span_id, reason, candidates = quote_span_resolution(quote, spans, sources)
+        fragments = [part.strip() for part in _ELLIPSIS.split(quote.quote) if part.strip()]
+        use_fragments = allow_ellipsis and span_id is None and len(fragments) >= 2
+        if not use_fragments:
+            new_index = len(evidence) + 1
+            evidence.append(quote.model_copy(update={"span_id": span_id}))
+            reference_map[original_index] = [new_index]
+            if span_id is not None:
+                resolved_indexes.add(new_index)
+            if trace is not None:
+                trace.setdefault("_lean_private_span_resolution", []).append({
+                    "stage": stage,
+                    "evidence_index": original_index,
+                    "source": quote.source,
+                    "supplied_span_id": quote.span_id,
+                    "resolved_span_id": span_id,
+                    "status": "unique" if span_id is not None else "unresolved",
+                    "reason": reason,
+                    "candidate_span_ids": candidates,
+                    "quote": quote.quote,
+                })
+            continue
+
+        selected, ellipsis_reason = _ordered_fragment_selection(
+            fragments, quote.source, spans, sources,
+        )
+        mapped: list[int] = []
+        diagnostics: list[dict[str, Any]] = []
+        for fragment, choice in zip(fragments, selected):
+            new_index = len(evidence) + 1
+            mapped.append(new_index)
+            fragment_span = choice[2]["span_id"] if choice is not None else None
+            evidence.append(LeanQuote(
+                source=quote.source, quote=fragment, span_id=fragment_span,
+            ))
+            if fragment_span is not None:
+                resolved_indexes.add(new_index)
+            diagnostics.append({
+                "fragment": fragment,
+                "resolved_span_id": fragment_span,
+                "status": "resolved" if fragment_span is not None else "unresolved",
+            })
+        reference_map[original_index] = mapped
+        if trace is not None:
+            trace.setdefault("_lean_private_ellipsis_resolution", []).append({
+                "stage": stage,
+                "evidence_index": original_index,
+                "source": quote.source,
+                "original_quote": quote.quote,
+                "reason": ellipsis_reason,
+                "fragments": diagnostics,
+            })
+
+    claims = [
+        claim.model_copy(update={
+            "evidence": [
+                mapped
+                for original in claim.evidence
+                for mapped in reference_map.get(original, [])
+            ],
+        })
+        for claim in draft.claims
+    ]
+    expanded = draft.model_copy(update={"evidence": evidence, "claims": claims})
+    if len(evidence) > 24:
+        raise ValueError("lean_evidence_limit")
+    if trace is not None and any(len(mapped) != 1 for mapped in reference_map.values()):
+        trace.setdefault("_lean_private_reference_mappings", []).append({
+            "stage": stage,
+            "original_to_resolved_evidence": {
+                str(index): mapped for index, mapped in reference_map.items()
+            },
+        })
+    return expanded, resolved_indexes
+
+
+def thai_word_numbers(text: str) -> set[str]:
+    if not _THAI_NUMBER_WORD.search(text or ""):
+        return set()
+    from pythainlp.tokenize import word_tokenize
+    from pythainlp.util import thaiword_to_num
+
+    found: set[str] = set()
+    run: list[str] = []
+    for token in [*word_tokenize(text, engine="newmm", keep_whitespace=True), ""]:
+        if token and _THAI_NUMBER_WORD.fullmatch(token):
+            run.append(token)
+            continue
+        if run:
+            try:
+                found.add(str(Decimal(thaiword_to_num("".join(run))).normalize()))
+            except (ValueError, KeyError, IndexError):
+                pass
+            run = []
+    return found
+
+
+def check_claim(
+    claim: LeanClaim,
+    draft: LeanDraft,
+    valid_quotes: set[int],
+    parents: list[RetrievedParentChunk] | tuple[RetrievedParentChunk, ...],
+    question_numbers: set[str],
+    planned_question: str = "",
+) -> tuple[LeanClaim | None, str | None]:
+    """Return a presentation-cleaned claim or its deterministic drop reason."""
+    text = _CITATION_WITH_SPACE.sub("", claim.text).strip()
+    if not text:
+        return None, "invalid_claim_presentation"
+    if any(index < 1 or index > len(draft.evidence) for index in claim.evidence):
+        return None, "invalid_evidence_link"
+    links = [index for index in claim.evidence if index in valid_quotes]
+    if not links:
+        return None, "quote_not_in_source"
+
+    claim_nums = numbers(text) | thai_word_numbers(text) | english_word_numbers(text)
+    quotes = [draft.evidence[index - 1].quote for index in links]
+    source_text = "\n".join(quotes)
+    allowed_numbers = (
+        numbers(source_text)
+        | thai_word_numbers(source_text)
+        | english_word_numbers(source_text)
+    )
+    if _QUOTATION_REQUEST.search(planned_question) and quote_key(text) not in quote_key(source_text):
+        return None, "nonverbatim_quotation"
+
+    cited_text = "\n".join(
+        parents[draft.evidence[index - 1].source - 1].text for index in links
+    )
+    allowed_numbers |= question_numbers & (
+        numbers(cited_text)
+        | thai_word_numbers(cited_text)
+        | english_word_numbers(cited_text)
+    )
+
+    if claim.derivation is not None:
+        if not (
+            _COUNT_REQUEST.search(planned_question)
+            or re.search(
+                r"\b(?:there\s+(?:are|is)|number\s+of|count\s+of|total\s+of)\b|จำนวน|ทั้งหมด",
+                text,
+                re.IGNORECASE,
+            )
+        ):
+            return None, "invalid_count_derivation"
+        items = [quote_key(item) for item in claim.derivation.items]
+        if (
+            any(not item for item in items)
+            or len(set(items)) != len(items)
+            or any(not any(item in quote_key(quote) for quote in quotes) for item in items)
+            or any(left in right for left in items for right in items if left != right)
+        ):
+            return None, "invalid_count_derivation"
+        allowed_numbers.add(str(Decimal(len(items)).normalize()))
+
+    allowed_identifiers = extract_normalized_identifiers(source_text) | (
+        extract_normalized_identifiers(planned_question)
+        & extract_normalized_identifiers(cited_text)
+    )
+    if not set(extract_normalized_identifiers(text)).issubset(allowed_identifiers):
+        return None, "unsupported_identifier"
+    if not claim_nums.issubset(allowed_numbers):
+        return None, "unsupported_number"
+    return claim.model_copy(
+        update={
+            "text": text,
+            "evidence": list(dict.fromkeys(links)),
+            "derivation": claim.derivation,
+        }
+    ), None
+
+
+def compact_review_draft(
+    draft: LeanDraft, claims: list[LeanClaim],
+) -> LeanDraft:
+    """Keep referenced evidence, deduplicate identical spans, and remap links."""
+    used = list(dict.fromkeys(
+        index for claim in claims for index in claim.evidence
+    ))
+    evidence: list[LeanQuote] = []
+    original_to_compact: dict[int, int] = {}
+    identity_to_compact: dict[tuple[int, str | None, str], int] = {}
+    for original in used:
+        quote = draft.evidence[original - 1]
+        identity = (quote.source, quote.span_id, quote.quote)
+        compact = identity_to_compact.get(identity)
+        if compact is None:
+            evidence.append(quote)
+            compact = len(evidence)
+            identity_to_compact[identity] = compact
+        original_to_compact[original] = compact
+    if len(evidence) > 24:
+        raise ValueError("lean_evidence_limit")
+    return draft.model_copy(update={
+        "evidence": evidence,
+        "claims": [
+            claim.model_copy(update={
+                "evidence": list(dict.fromkeys(
+                    original_to_compact[index] for index in claim.evidence
+                )),
+            })
+            for claim in claims
+        ],
+    })
+
+
+def review_reference_mapping(draft: LeanDraft) -> dict[str, Any]:
+    """Explicitly state the compact reviewer address space."""
+    return {
+        "evidence": [
+            {
+                "evidence": index,
+                "source": quote.source,
+                "span_id": quote.span_id,
+            }
+            for index, quote in enumerate(draft.evidence, 1)
+        ],
+        "claims": [
+            {"claim": index, "evidence": list(claim.evidence)}
+            for index, claim in enumerate(draft.claims, 1)
+        ],
+    }
+
+
+def sanitize_refusal_payload(
+    payload: dict[str, Any], *, trace=None, stage: str = "finalization",
+) -> dict[str, Any]:
+    if payload.get("status") != "not_found":
+        return payload
+    fields = ("evidence", "claims", "missing_fields")
+    discarded = {key: payload.get(key) for key in fields if payload.get(key)}
+    if discarded and trace is not None:
+        trace.setdefault("_lean_private_refusal_cleanup", []).append({
+            "stage": stage, "discarded": discarded,
+        })
+    return {**payload, **{key: [] for key in fields}}
+
+
+def generation_reference_invariant(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Erase only protocol addresses, leaving semantic content comparable."""
+    value = deepcopy(dict(payload))
+    evidence = value.get("evidence")
+    claims = value.get("claims")
+    if not isinstance(evidence, list) or not isinstance(claims, list):
+        return value
+    for item in evidence:
+        if isinstance(item, dict):
+            item["source"] = "<reference>"
+            item["span_id"] = "<reference>"
+    for item in claims:
+        if isinstance(item, dict):
+            item["evidence"] = "<references>"
+    return value
+
+
+def source_spans_for_payload(request_payload: Mapping[str, Any]) -> list[dict]:
+    spans = request_payload.get("source_spans")
+    if spans is not None:
+        return spans
+    return catalog_source_spans([
+        type("_Source", (), {"text": source["text"]})()
+        for source in request_payload.get("sources", [])
+    ])
+
+
+# Compatibility aliases retained for callers and focused characterization tests.
+_english_word_numbers = english_word_numbers
+_numbers = numbers
+_quote_key = quote_key
+_quote_match_key = quote_match_key
+_quote_occurrences = quote_occurrences
+_is_quote_in_block = is_quote_in_block
+_is_quote_in_parent = is_quote_in_parent
+_quote_span_resolution = quote_span_resolution
+_resolve_quote_span = resolve_quote_span
+_resolve_evidence_spans = resolve_evidence_spans
+_thai_word_numbers = thai_word_numbers
+_check_claim = check_claim
+_compact_review_draft = compact_review_draft
+_sanitize_refusal_payload = sanitize_refusal_payload
+_reference_invariant = generation_reference_invariant
