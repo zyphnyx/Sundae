@@ -176,7 +176,10 @@ def check_qualification(bundle: Mapping[str, Any]) -> dict[str, Any]:
             valid_retry = (type(attempts) is int and type(recovered) is int and 0 <= recovered <= attempts and
                 isinstance(reasons, Mapping) and all(type(v) is int and v >= 0 for v in reasons.values()) and
                 sum(reasons.values()) == attempts and retry.get("scope") in {"per_case", "legacy_structured_acquisition"})
-            if name == "lean" and valid_retry and attempts > size: valid_retry = False
+            if valid_retry:
+                planner_attempts = reasons.get("semantic_planner_constraint_repair", 0)
+                if planner_attempts > size: valid_retry = False
+                if name == "lean" and attempts - planner_attempts > size: valid_retry = False
             if not valid_retry: failures.append(prefix + ": invalid serving retry counters")
             jr = run.get("judge_retries") or {}
             jreasons = jr.get("reasons")

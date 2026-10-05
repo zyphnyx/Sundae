@@ -46,7 +46,7 @@ sys.path.insert(0, str(BACKEND_DIR))
 from app.core.config import get_settings
 from app.core.database import get_supabase, init_supabase
 from app.services.ai_models import get_embedding_service
-from app.services.answer_outcome import AnswerOutcome, outcome_from_record, retry_metadata
+from app.services.answer_outcome import AnswerOutcome, outcome_from_record, planner_retry_metadata, retry_metadata
 from app.services.citation_utils import finalize_grounded_answer_detailed
 from app.services.grounded_answer import (
     INSUFFICIENT_EVIDENCE_MESSAGE,
@@ -410,6 +410,9 @@ async def run_bot_query(
 
     except Exception as exc:
         error_msg = f"{type(exc).__name__}: {str(exc)}"
+        planner_retry = planner_retry_metadata(getattr(exc, "planner_retry", None))
+        if planner_retry is not None:
+            generation_trace["planner_retry"] = planner_retry
         generated_answer = f"SYSTEM ERROR: {error_msg}"
         acceptance_status = "error"
 
@@ -1051,8 +1054,9 @@ async def main():
         retry = retry_metadata(res.get("generation_trace") or {})
         total_retries += retry["attempts"]
         total_recovered_retries += retry["recovered_attempts"]
-        if retry["reason"]:
-            retry_reasons[retry["reason"]] = retry_reasons.get(retry["reason"], 0) + retry["attempts"]
+        reasons = retry.get("reasons") or ({retry["reason"] or "unspecified": retry["attempts"]} if retry["attempts"] else {})
+        for reason, count in reasons.items():
+            retry_reasons[reason] = retry_reasons.get(reason, 0) + count
         judge_retry = res.get("judge_retry") or {}
         judge_retry_totals["attempts"] += judge_retry.get("attempts", 0)
         judge_retry_totals["recovered"] += judge_retry.get("recovered", 0)
@@ -1286,7 +1290,7 @@ async def main():
             "recovered": total_recovered_retries,
             "recovery_rate_pct": round(100 * total_recovered_retries / total_retries, 1) if total_retries else None,
             "reasons": retry_reasons,
-            "scope": "per_case" if args.answer_path == "lean" else "legacy_structured_acquisition",
+            "scope": "per_case",
         },
         "judge_retries": judge_retry_totals,
         "quality_pass_cases": total_passed if total_judged else None,

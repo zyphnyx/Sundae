@@ -120,6 +120,20 @@ def verified(bundle=None, source_hashes=SOURCE_HASHES):
 
 
 @pytest.mark.parametrize("domain", ["harbor", "laboratory"])
+@pytest.mark.parametrize("planner,generation,qualifies", [(33, 33, True), (34, 0, False), (0, 34, False)])
+def test_retry_totals_respect_existing_one_attempt_per_stage(domain, planner, generation, qualifies):
+    bundle = qualified_bundle(domain)
+    bundle["dev_pairs"][0]["lean"]["aggregate"]["retries"] = {
+        "attempts": planner + generation, "recovered": planner + generation,
+        "recovery_rate_pct": 100.0, "reasons": {
+            "semantic_planner_constraint_repair": planner, "protocol": generation}, "scope": "per_case"}
+    result = check_qualification(verified(bundle))
+    assert (result["qualification"] == "qualified") is qualifies
+    if not qualifies:
+        assert any("invalid serving retry counters" in failure for failure in result["failures"])
+
+
+@pytest.mark.parametrize("domain", ["harbor", "laboratory"])
 def test_verified_independent_evidence_qualifies_but_cannot_release_without_approval(domain):
     result = check_qualification(verified(qualified_bundle(domain)))
     assert result["qualification"] == "qualified", result["failures"]

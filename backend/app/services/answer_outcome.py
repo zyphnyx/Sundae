@@ -97,7 +97,38 @@ def outcome_from_record(record: Mapping[str, Any]) -> AnswerOutcome:
     )
 
 
+def planner_retry_metadata(value: Any) -> dict[str, Any] | None:
+    """Project one real planner repair; reject unknown counters and raw fields."""
+    if not isinstance(value, Mapping) or type(value.get("attempts")) is not int or value["attempts"] != 1:
+        return None
+    recovered = value.get("recovered") is True
+    code = value.get("final_error_code")
+    codes = {"semantic_planner_timeout", "semantic_planner_transport_error",
+        "semantic_planner_malformed_response", "semantic_planner_constraint_repair_failed"}
+    return {"attempts": 1, "reason": "semantic_planner_constraint_repair",
+        "recovered": recovered, "recovered_attempts": int(recovered),
+        "final_error_code": None if recovered else (code if isinstance(code, str) and code in codes else "semantic_planner_constraint_repair_failed")}
+
+
 def retry_metadata(trace: Mapping[str, Any]) -> dict[str, Any]:
+    """Combine source-free planning and generation retry counters."""
+    generation = _generation_retry_metadata(trace)
+    planner = planner_retry_metadata(trace.get("planner_retry"))
+    if planner is None:
+        return generation
+    reasons = {planner["reason"]: planner["attempts"]}
+    if generation["attempts"]:
+        reason = generation["reason"] or "unspecified"
+        reasons[reason] = reasons.get(reason, 0) + generation["attempts"]
+    recovered = planner["recovered_attempts"] + generation["recovered_attempts"]
+    return {"attempts": planner["attempts"] + generation["attempts"],
+        "reason": planner["reason"] if not generation["attempts"] else "multiple_stages",
+        "recovered": recovered > 0, "recovered_attempts": recovered,
+        "final_error_code": generation["final_error_code"] or planner["final_error_code"],
+        "reasons": reasons}
+
+
+def _generation_retry_metadata(trace: Mapping[str, Any]) -> dict[str, Any]:
     """Source-free retry counters; never expose prompts or raw attempts."""
     retry = trace.get("lean_retry") or trace.get("lean_generation_retry") or {}
     legacy_attempts = trace.get("retry_count", 0)

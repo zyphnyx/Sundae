@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Awaitable, Callable, Mapping, Sequence
 
 import httpx
@@ -30,6 +30,10 @@ _REPAIRABLE_CONSTRAINT_ERRORS = {
 
 class SemanticPlannerError(RuntimeError):
     """The semantic planner could not produce a safe, usable decision."""
+
+    def __init__(self, message: str, *, planner_retry: Mapping[str, Any] | None = None):
+        super().__init__(message)
+        self.planner_retry = planner_retry
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,6 +110,7 @@ class SemanticDecision:
     confidence: float = 0.0
     document_reference_kind: str = "unspecified"
     document_reference_text: str | None = None
+    planner_retry: Mapping[str, Any] | None = None
 
 SemanticPlanFn = Callable[..., Awaitable[SemanticDecision]]
 
@@ -548,6 +553,7 @@ async def plan_semantic_query(
         "keep_alive": "4h",
     }
     timeout_seconds = float(settings.query_transform_timeout_seconds)
+    planner_retry = None
     try:
         async with asyncio.timeout(timeout_seconds):
             async with httpx.AsyncClient(timeout=timeout_seconds) as client:
@@ -585,6 +591,8 @@ async def plan_semantic_query(
                         },
                     ],
                 }
+                planner_retry = {"attempts": 1, "reason": "semantic_planner_constraint_repair",
+                    "recovered": False, "recovered_attempts": 0, "final_error_code": None}
                 response = await client.post(
                     f"{settings.ollama_base_url}/api/chat",
                     json=repair_payload,
@@ -598,12 +606,22 @@ async def plan_semantic_query(
                     "_constraint"
                 )
                 _validate_constraint_repair(parsed, repaired, label=repair_label)
-                return parse_semantic_decision(
+                decision = parse_semantic_decision(
                     repaired,
                     user_query=user_query,
                     authorized_documents=authorized_documents,
                 )
-    except SemanticPlannerError:
+                return replace(decision, planner_retry={**planner_retry,
+                    "recovered": True, "recovered_attempts": 1})
+    except SemanticPlannerError as exc:
+        if planner_retry is not None:
+            exc.planner_retry = {**planner_retry,
+                "final_error_code": "semantic_planner_constraint_repair_failed"}
         raise
     except Exception as exc:
-        raise SemanticPlannerError("planner_unavailable") from exc
+        if planner_retry is not None:
+            code = ("semantic_planner_timeout" if isinstance(exc, (TimeoutError, httpx.TimeoutException))
+                else "semantic_planner_transport_error" if isinstance(exc, httpx.HTTPError)
+                else "semantic_planner_malformed_response")
+            planner_retry = {**planner_retry, "final_error_code": code}
+        raise SemanticPlannerError("planner_unavailable", planner_retry=planner_retry) from exc

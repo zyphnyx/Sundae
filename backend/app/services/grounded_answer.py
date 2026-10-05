@@ -19,7 +19,7 @@ from app.services.answer_acceptance import (
     SourceQuality,
 )
 from app.services.answer_rollout import choose_answer_path
-from app.services.answer_outcome import AnswerOutcome, classify_answer_outcome, retry_metadata
+from app.services.answer_outcome import AnswerOutcome, classify_answer_outcome, planner_retry_metadata, retry_metadata
 from app.services.citation_utils import (
     GroundedAnswerStrategy,
     build_extractive_fallback_answer,
@@ -646,6 +646,7 @@ def planned_generation_kwargs(
     Used by Web streaming and the shared Web/LINE executor. Preserve source
     objects and trace identity so generation diagnostics reach finalization.
     """
+    _record_planner_retry(planned, generation_trace)
     kwargs: dict[str, Any] = {
         "user_query": planned.plan.standalone_query,
         "retrieved_contexts": planned.rag_result.surviving_texts,
@@ -665,6 +666,12 @@ def planned_generation_kwargs(
     if evidence_slot_plan is not None:
         kwargs["evidence_slot_plan"] = evidence_slot_plan
     return kwargs
+
+
+def _record_planner_retry(planned: PlannedRetrieval, trace: dict[str, Any]) -> None:
+    retry = planner_retry_metadata(getattr(planned.plan, "planner_retry", None))
+    if retry is not None:
+        trace["planner_retry"] = retry
 
 
 async def execute_grounded_turn(
@@ -787,6 +794,7 @@ async def generate_response_stream_for_path(
     actual_path = getattr(planned, "answer_path", "legacy")
     generation_trace["answer_path"] = actual_path
     generation_trace.setdefault("answer_path_requested", actual_path)
+    _record_planner_retry(planned, generation_trace)
     if actual_path == "lean":
         from app.services.lean_answer import generate_lean_response
         yield await generate_lean_response(planned, system_prompt=system_prompt, trace=generation_trace)
@@ -805,6 +813,7 @@ async def finalize_response_for_path(
 ) -> FinalizedGeneratedAnswer:
     actual_path = getattr(planned, "answer_path", "legacy")
     generation_trace["answer_path"] = actual_path
+    _record_planner_retry(planned, generation_trace)
     if actual_path != "lean":
         finalized = finalize_generated_answer(
             raw_answer, planned,

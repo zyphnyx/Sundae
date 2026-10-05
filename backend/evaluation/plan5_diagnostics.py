@@ -69,8 +69,8 @@ def classify_development_records(records: Sequence[Mapping[str, Any]], labels: M
         retry = retry_metadata(record.get("generation_trace") or {})
         retry_attempts += retry["attempts"]
         retry_recovered_attempts += retry["recovered_attempts"]
-        if retry["attempts"]:
-            retry_reasons[retry["reason"] or "unspecified"] += retry["attempts"]
+        reasons = retry.get("reasons") or ({retry["reason"] or "unspecified": retry["attempts"]} if retry["attempts"] else {})
+        retry_reasons.update(reasons)
     return {"classification": "diagnostic_only", "generation_rerun": False,
             "total_cases": len(records), "buckets": dict(sorted(counts.items())),
             "quality_passes_after_error_exclusion": quality_passes,

@@ -219,3 +219,26 @@
   justified by this characterization. It injects completed drafts and does not
   prove the generator chooses the correct status, full retrieval behavior,
   development accuracy, judge stability or independent qualification.
+# Planner repair attempts are observable serving work
+
+- Failure class: one automatic semantic constraint repair consumed real serving
+  latency but disappeared when the decision became a query plan. Existing retry
+  totals covered generation only; historical missing attempts cannot be inferred.
+- Six failing synthetic harbor/orchard checks reproduce recovered planning,
+  final failed planning, and combined planning/generation count loss. Preserve
+  those reproductions separately from benchmark outputs.
+- Carry a sanitized counter on the decision, persisted plan, generation trace
+  and planner exception. Both streaming paths use it; benchmark planning errors
+  retain it before generation begins. Report individual reason counts when
+  planning and generation both retry. Raw model attempts stay private.
+- Preserve one existing planner repair under its original deadline and one
+  existing lean generation retry. Qualification checks each stage's bound;
+  counting both stages does not extend either stage's permitted attempts.
+- Source-free projection rejects injected raw fields and unrecognized error
+  values. Timeout and final constraint-repair failure remain operational errors;
+  successful planner recovery leaves the final answer/refusal outcome intact.
+- Validation: 216 focused planner, delivery-outcome, benchmark and independent
+  qualification checks pass with zero real or blocked HTTP. Channel/grounded
+  compatibility checks also pass; a subsequent full offline milestone remains
+  required before fresh candidate measurement.
+

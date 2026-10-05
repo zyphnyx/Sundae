@@ -22,6 +22,7 @@ from supabase import AsyncClient
 from app.core.config import get_settings
 from app.core.database import get_supabase
 from app.services.ai_models import get_embedding_service
+from app.services.answer_outcome import planner_retry_metadata
 from app.services.answer_spec import (
     AnswerSpecification,
     AnswerShape,
@@ -133,6 +134,7 @@ class QueryPlan:
     clarification_reason: str | None = None
     direct_answer: str | None = None
     no_content_answer: str | None = None
+    planner_retry: dict[str, Any] | None = None
 
     @property
     def intent(self) -> QueryIntent:
@@ -192,6 +194,9 @@ class QueryPlan:
         }
         if self.answer_spec is not None:
             metadata["answer_spec"] = self.answer_spec.to_dict()
+        retry = planner_retry_metadata(self.planner_retry)
+        if retry is not None:
+            metadata["planner_retry"] = retry
         if self.evidence_slot_plan.slots or self.plan_version == SEMANTIC_PLAN_VERSION:
             metadata["evidence_slot_plan"] = self.evidence_slot_plan.to_dict()
         return metadata
@@ -1814,6 +1819,7 @@ async def build_semantic_query_plan(
         clarification_reason=decision.clarification_reason,
         direct_answer=direct_answer,
         no_content_answer=no_content_answer,
+        planner_retry=planner_retry_metadata(decision.planner_retry),
     )
 
 
@@ -1925,6 +1931,7 @@ def query_plan_from_metadata(
                 if metadata.get("no_content_answer") is not None
                 else None
             ),
+            planner_retry=planner_retry_metadata(metadata.get("planner_retry")),
         )
     except (KeyError, TypeError, ValueError) as exc:
         raise SemanticPlannerError("invalid_persisted_semantic_plan") from exc
