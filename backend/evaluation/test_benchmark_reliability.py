@@ -706,9 +706,16 @@ def test_fresh_generation_refuses_existing_evidence_before_loading_cases(monkeyp
     assert error.value.code == 2 and existing.read_bytes() == original
 
 
+@pytest.mark.parametrize("path", ["backend/evaluation/capture_runtime_manifest.py", "backend/scripts/migrate.py"])
+def test_schema_capture_implementation_is_in_candidate_source_manifest(path):
+    from evaluation.benchmark_reliability import is_runtime_source_path
+    assert is_runtime_source_path(path)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("domain", ["Harbor", "Laboratory"])
-async def test_real_measurement_entrypoint_emits_gate_compatible_source_free_aggregate(monkeypatch, tmp_path, domain):
+@pytest.mark.parametrize("serving_error", [False, True])
+async def test_real_measurement_entrypoint_emits_gate_compatible_source_free_aggregate(monkeypatch, tmp_path, capsys, domain, serving_error):
     from datetime import datetime, timezone
     from unittest.mock import AsyncMock
     from evaluation import run_archetype_benchmark as runner
@@ -738,12 +745,18 @@ async def test_real_measurement_entrypoint_emits_gate_compatible_source_free_agg
     monkeypatch.setattr(runner.time, "sleep", lambda seconds: None)
     async def generate(case, *args, **kwargs):
         positive = case["answerable"]
-        return {**case, "generated_answer": private_text if positive else "No supporting evidence",
+        result = {**case, "generated_answer": private_text if positive else "No supporting evidence",
             "raw_answer": private_text, "strategy": "lean_validated" if positive else "valid_refusal",
             "latency_sec": 1.0, "anchor_recall": 1.0, "acceptance_status": "pass" if positive else "refusal",
             "answer_path_actual": "lean", "retrieved_contexts": [private_text],
             "generation_trace": {"lean_generation_retry": {"reason": "lean_invalid_schema", "recovered": True}} if positive else {},
             "generation_provenance": {**kwargs["run_provenance"], "generated_at": datetime.now(timezone.utc).isoformat()}}
+        if positive and serving_error:
+            result.update(strategy="insufficient_evidence", rejection_reason="lean_invalid_schema",
+                generated_answer="The generation failed.", generation_trace={
+                    "lean_error": True, "lean_error_code": "lean_invalid_schema",
+                    "lean_generation_retry": {"reason": "lean_invalid_schema", "recovered": False}})
+        return result
     monkeypatch.setattr(runner, "run_bot_query", generate)
     monkeypatch.setattr(runner, "evaluate_with_gemini", lambda record, client, **kwargs: {
         "judge_status": "completed", "faithfulness": 1.0, "answer_relevance": 1.0, "passed": True,
@@ -755,3 +768,11 @@ async def test_real_measurement_entrypoint_emits_gate_compatible_source_free_agg
     assert aggregate["judge_retries"]["attempts"] == 2 and not aggregate["judge_retries"]["included_in_serving_latency"]
     assert aggregate["metrics"]["latency_p95_sec"] == 1.0
     assert private_text not in json.dumps(aggregate) and "detailed_results" not in aggregate
+    assert aggregate["completed_judgments"] == 2
+    assert aggregate["unrecovered_system_errors"] == int(serving_error)
+    console = capsys.readouterr().out
+    if serving_error:
+        assert "completed serving outcomes=1/2" in console
+        assert "unrecovered serving errors=1" in console
+        assert "completed judgments=2/2" in console
+        assert "not all cases received completed judgments" not in console

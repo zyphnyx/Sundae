@@ -563,7 +563,8 @@ def is_runtime_source_path(path: str) -> bool:
         or re.fullmatch(r"backend/(?:evaluation/)?requirements[^/]*\.(?:txt|lock)", path)
         or re.fullmatch(r"backend/evaluation/plan5[^/]*\.py", path)
         or path in {"backend/models.lock.json", "backend/evaluation/run_archetype_benchmark.py",
-                    "backend/evaluation/benchmark_reliability.py", "backend/evaluation/capture_runtime_manifest.py"}
+                    "backend/evaluation/benchmark_reliability.py", "backend/evaluation/capture_runtime_manifest.py",
+                    "backend/scripts/migrate.py"}
     )
 
 

@@ -1429,7 +1429,12 @@ async def main():
     if any(judge_error_counts.values()):
         print(f"\n⚠️ Judge Errors: {judge_error_counts}")
     if not is_complete:
-        print("⚠️ Report status: INCOMPLETE (not all cases received completed judgments)")
+        print(
+            "⚠️ Report status: INCOMPLETE "
+            f"(completed serving outcomes={total_completed}/{total_cases}; "
+            f"unrecovered serving errors={total_system_errors}; "
+            f"completed judgments={total_judged}/{total_cases})"
+        )
     print(
         "\n📄 Full Report saved to: "
         f"{display_path(args.split, report_path, 'report output')}"
