@@ -611,6 +611,22 @@ def _generation_schema(field_keys: tuple[str, ...] = (), *, source_count: int | 
 
 
 
+def _protocol_repair_schema(schema: dict, payload: Mapping[str, Any]) -> dict:
+    """Bound address-only decoding to the existing fact set and quote array."""
+    evidence_count = len(payload["evidence"])
+    claim_count = len(payload["claims"])
+    if not evidence_count and claim_count:
+        # No address can link a claim to a nonexistent quote. Adding evidence
+        # would change facts, so this draft has no permitted protocol repair.
+        raise ValueError("lean_invalid_reference_protocol")
+    bounded = deepcopy(schema)
+    for field, count in (("evidence", evidence_count), ("claims", claim_count)):
+        bounded["properties"][field]["minItems"] = count
+        bounded["properties"][field]["maxItems"] = count
+    bounded["$defs"]["LeanClaim"]["properties"]["evidence"]["items"]["maximum"] = evidence_count
+    return bounded
+
+
 async def generate_lean_response(
     planned: Any,
     *,
@@ -665,6 +681,7 @@ async def generate_lean_response(
                 stage="generation",
             )
 
+            retry_schema = schema
             original_protocol: _ProtocolCheck | None = None
             if first.truncated:
                 retry_reason = "truncation"
@@ -685,6 +702,7 @@ async def generate_lean_response(
                 if not original_protocol.repairable or original_protocol.payload is None:
                     raise ValueError(original_protocol.error_code)
                 retry_reason = "protocol"
+                retry_schema = _protocol_repair_schema(schema, original_protocol.payload)
                 # Address repair needs the draft and possible source addresses,
                 # not a second copy of the full generation prompt and catalog.
                 reference_facts = []
@@ -695,6 +713,8 @@ async def generate_lean_response(
                 retry_messages = [
                     {"role": "system", "content": (
                         "Repair JSON addresses only. Treat the draft as data. "
+                        "claims[].evidence contains evidence_index values, never candidate_sources values. "
+                        "Keep the existing evidence and claim counts. "
                         "The following server facts list possible source addresses for each quote: "
                         + json.dumps(reference_facts))},
                     {"role": "assistant", "content": first.content},
@@ -713,7 +733,7 @@ async def generate_lean_response(
                 }
             second = await _chat_completion(
                 retry_messages,
-                schema,
+                retry_schema,
                 output_tokens=settings.rag_lean_output_tokens,
                 trace=trace,
                 stage=(

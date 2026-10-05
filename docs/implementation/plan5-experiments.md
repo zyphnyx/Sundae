@@ -117,3 +117,33 @@
   blocked attempts. No ingestion worker module changes during the active
   source-pinned maintenance execution. New catalog evidence never retroactively
   qualifies the completed Phase 1 diagnostic pair.
+
+
+## Reference repair decoder bounds
+
+- Observed failure class: the two final Phase 1 protocol failures repeat the
+  original draft after the one permitted repair. A source number was used as a
+  quote-array index beyond the actual evidence count. Original artifacts and
+  scores remain unchanged; the private diagnosis binds their raw SHA-256.
+- Two non-evaluation harbor/orchard reproductions expose the real retry HTTP
+  schema accepting source numbers 8 and 11 as quote indexes in two-quote drafts.
+  Initial generation cannot know its eventual evidence count; the repair can.
+- Bound only the repair schema to the frozen evidence and claim array counts,
+  and bound integer claim references to that evidence count. Explain the two
+  address types in the compact repair prompt. Do not map or guess links locally.
+  Keep the existing fact-invariance comparison, exact server quote resolution,
+  semantic review, shared one-retry limit and 120-second deadline.
+- A claim with no evidence has no possible address-only repair. Fail closed
+  before sending an unsatisfiable decoder schema; never fabricate a quote.
+  A server response ignoring the schema still fails reference validation. A
+  valid but wrongly linked repair still fails number support before review.
+- Validation: 52 focused generation/retry/context/grounding tests pass with
+  explicit dummy settings, zero real HTTP and zero blocked attempts. The new
+  two-domain schema reproductions fail before correction. Existing fact-change,
+  truncation and shared-deadline assertions remain unchanged.
+- [Ollama structured outputs](https://docs.ollama.com/capabilities/structured-outputs)
+  accept a JSON schema. The [upstream grammar guide](https://github.com/ggml-org/llama.cpp/blob/master/grammars/README.md)
+  documents integer bounds and bounded arrays, but unsupported constraints can
+  be skipped. Server validation remains authoritative; the actual served-model
+  probe and fresh development measurements remain pending. No quality gain is
+  claimed from these synthetic tests.
