@@ -184,3 +184,22 @@
   variability, qualification and release tests pass, with zero real or blocked
   HTTP. The previously completed backend comparison passed 2,504 tests with
   only the two unchanged historical migration checksum failures.
+
+## Every requested field declared missing
+
+- Failure class: a draft could declare every requested field missing while an
+  inconsistent reviewer returned `query_satisfied=true`. Finalization then
+  delivered an unrelated supported claim as a factual partial answer.
+- Harbor speed and orchard acidity reproductions exercise the real path
+  finalizer, acceptance and outcome contract with both answered and partial
+  drafts. All four fail before the guard. Two controls retain a supported
+  requested field while a second field is missing and must remain partial.
+- Reject this explicit coverage contradiction before quote resolution and
+  review with `lean_query_unsatisfied`. Require all requested keys to be
+  missing; do not reject ordinary partial coverage, guess absence from wording,
+  or infer entity/property support from numeric membership.
+- Validation: 71 focused finalization, verification, acceptance, retry and
+  outcome tests pass; zero real or blocked HTTP. The unchanged leakage scan
+  passes with 100 banned phrases, nine denylist and 24 explained allowlist
+  entries. Served semantic characterization and quality measurement remain
+  separate evidence.

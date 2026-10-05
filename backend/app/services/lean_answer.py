@@ -886,6 +886,8 @@ async def finalize_lean_response(
     )}
     if any(key not in field_labels for key in draft.missing_fields):
         return LeanAnswerResult(None, rejection_reason="lean_unknown_missing_field")
+    if field_labels and set(field_labels).issubset(draft.missing_fields):
+        return LeanAnswerResult(None, rejection_reason="lean_query_unsatisfied")
 
     parents = planned.rag_result.parent_chunks
     spans = catalog_source_spans(parents)
