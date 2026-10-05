@@ -4,3 +4,4 @@
 *.yml text eol=lf
 *.yaml text eol=lf
 Dockerfile text eol=lf
+backend/evaluation/e1/frozen/*.json text eol=lf
