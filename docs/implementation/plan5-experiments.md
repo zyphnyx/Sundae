@@ -21,3 +21,45 @@
 - Failure class: absent provenance/adjudication or repeated holdout use can authorize a release without independent evidence.
 - Experiment: aggregate-only synthetic paired runs with missing, mismatched, failed, and complete evidence. Never read private holdout case text.
 - Missing external prerequisites leave qualification pending; deterministic tests cannot qualify lean.
+
+## Review and presentation integrity
+
+- Failure classes: expanded ellipsis evidence exceeds the existing evidence cap; incomplete fragments bypass semantic review; reviewer cardinality or source quality is reported as successful acceptance.
+- Synthetic reproductions: harbor and laboratory quotes with omitted qualifiers, ambiguous roles, too many fragments, malformed review arrays, and skipped review. Expanded evidence retains separate spans and original source context; incomplete omission recovery requires semantic review.
+- Rendering wording intentionally follows Thai/English request language. Generation capacity, review capacity, malformed response, timeout, transport, and generic system failure have distinct operational messages. SSE completion adds the shared outcome field.
+- Full comparison on the first candidate: 2,548 passed, 12 failed, zero real HTTP. Three new assertions retain the superseded wording/SSE contract; E1's historical manifest needs separate custody after additive migrations.
+
+## Characterization oracle correction
+
+- Hypothesis: the three scalar boundary failures omit safety qualifications.
+- Falsification: real source binding retains the entire paragraph; the final answer retains both sentences with citations and bullet formatting between them. The raw substring oracle wrongly reports missing content.
+- Change: normalize citation placement, list markers, and whitespace for lexical assertions, preserving words and order. Two new harbor/laboratory examples also reject actual qualifier omission. No expected factual values or production gates change.
+- Existing readiness fixture passes a lockfile-prefixed digest where Ollama's API supplies bare hexadecimal; fix the fake transport representation. The production-route fixture must supply the semantic plan at the added planner boundary instead of accidentally attempting real HTTP.
+- Preserve E1's original manifest bytes and expected hash unchanged in a frozen fixture; forward migration registration can then evolve independently.
+
+## Source-free delivery telemetry
+
+- Failure class: the channel metadata helper labels reconstruction details as operational telemetry but serializes claim/source spans and canonical drafts.
+- Synthetic reproductions: private harbor permit and laboratory release evidence with raw model data inserted into token/budget records.
+- Public projection retains codes, verdict flags, counts, and timings. Private reconstruction has a separate explicit helper; Web/SSE/widget/LINE persist the public projection. Private evaluation traces remain detailed.
+
+## Database validation and declared schema provenance
+
+- Disposable PostgreSQL 17.5 validation applied migration 029 unchanged against minimal synthetic tables and the exact SQL022 claim function. Service-only privileges, actual RLS hiding, tenant/run rejection, failed-page rollback, atomic claim rollback, durable source pin, active publication, and superseded-row cleanup passed. Private synthetic SQL/logs are under the implementation scratch folder.
+- This test does not replay the full historical migration lineage. Existing historical checksum anomalies remain unresolved and must not be rewritten.
+- The user supplied `backend/migrations/manifest.json` as schema provenance and approved diagnostic measurement. Record its declared fingerprint separately; a repository manifest is not an observation of deployed DDL/RLS. Formal qualification remains pending.
+
+## Phase 0 private tracing
+
+- Immutable historical raw/report artifacts remain unchanged. All 33 cases have private stage records; all 13 answerable quote refusals are traced separately. Parent membership diagnostics are observations, not proof of source-unit or semantic support.
+- Retry/protocol failures, unsupported numbers, empty context, and answered negatives remain separate. Human adjudication is pending; no historical replay is promoted to a live score.
+
+## Measurement and artifact custody
+
+- The first source-pinned Phase 1 legacy process stopped after 28/33 generations. Its raw checkpoint is preserved without reclassification as a complete run. Missing process identity and a stale console timestamp establish interruption; no score is claimed from it.
+- Failure classes: successful judge failover loses retry counters; legacy batch retries are omitted; source hashes use incompatible path roots or omit SQL; unknown preliminary outcomes become permanent qualification vetoes.
+- Synthetic checks exercise harbor/laboratory key failover, mixed recovered legacy retries, immutable artifact tampering and strict source-free projections. Generation latency excludes independent judge calls but includes all serving retries. Candidate source hashes use repository-relative names and normalized line endings, retaining raw hashes separately.
+- Qualification requires original-judgment and human-attestation bindings. Preliminary assessment is advisory; independent relative improvement is enforced on final holdout. Neither source hashes nor synthetic passing bundles constitute human approval.
+- Forward migration checksum uses the runner's source-path-prefixed canonical payload, separately from the raw SQL byte hash used during disposable PostgreSQL testing. Historical checksums remain unchanged.
+- Full integration comparison: 2,587 passed, three failed, zero real HTTP. Remaining original failures are LINE explicit-section grounding and two historical migration-lineage checks. New artifact CLI checks are verified separately after this comparison.
+- Actual collector/Git-tree comparison found `models/` excluded two existing application schema files. Restore only `backend/app/models/*.py` to version control, preserving their bytes and keeping model weights ignored. Do not hide uncaptured executable source by weakening the manifest predicate.
