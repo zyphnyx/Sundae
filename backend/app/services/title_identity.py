@@ -39,6 +39,7 @@ class SourceTitleIdentity:
     source_block_ids: tuple[str, ...] = ()
     candidate_order: int = 0
     ingestion_run_id: str | None = None
+    extractor_version: str = TITLE_IDENTITY_VERSION
 
     def to_storage_dict(self) -> dict[str, Any]:
         return {
@@ -48,7 +49,7 @@ class SourceTitleIdentity:
             "page_number": self.page_number,
             "source_block_ids": list(self.source_block_ids),
             "candidate_order": self.candidate_order,
-            "extractor_version": TITLE_IDENTITY_VERSION,
+            "extractor_version": self.extractor_version,
         }
 
     def to_dict(self) -> dict[str, Any]:
@@ -187,6 +188,7 @@ def matching_document_ids(query: str, documents: Sequence[Any]) -> tuple[str, ..
             for identity in (getattr(document, "title_identities", ()) or ())
             if getattr(identity, "ingestion_run_id", None) == getattr(document, "active_ingestion_run_id", None)
             and getattr(document, "active_ingestion_run_id", None)
+            and getattr(identity, "extractor_version", None) == TITLE_IDENTITY_VERSION
         )
         if any(title_phrase_in_query(surface, query) for surface in surfaces):
             matches.append(str(document.id))

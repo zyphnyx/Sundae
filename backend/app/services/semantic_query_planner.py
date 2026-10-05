@@ -15,7 +15,7 @@ from typing import Any, Awaitable, Callable, Mapping, Sequence
 import httpx
 
 from app.core.config import get_settings
-from app.services.title_identity import SourceTitleIdentity
+from app.services.title_identity import TITLE_IDENTITY_VERSION, SourceTitleIdentity
 
 
 SEMANTIC_PLAN_VERSION = "semantic-v1"
@@ -47,7 +47,8 @@ class AuthorizedDocument:
     @property
     def active_title_identities(self) -> tuple[SourceTitleIdentity, ...]:
         return tuple(item for item in self.title_identities
-                     if self.active_ingestion_run_id and item.ingestion_run_id == self.active_ingestion_run_id)
+                     if self.active_ingestion_run_id and item.ingestion_run_id == self.active_ingestion_run_id
+                     and item.extractor_version == TITLE_IDENTITY_VERSION)
 
     def prompt_dict(self) -> dict[str, Any]:
         return {

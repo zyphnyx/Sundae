@@ -270,6 +270,7 @@ class _InventoryClient:
                     "document_id": "doc-a",
                     "ingestion_run_id": "run-new",
                     "title": "Aurora Active Handbook",
+                    "extractor_version": TITLE_IDENTITY_VERSION,
                     "identity_kind": "source_title",
                     "page_number": 1,
                     "source_block_ids": ["p1:b0"],

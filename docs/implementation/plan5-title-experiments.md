@@ -166,3 +166,21 @@ original runtime and corpus captures remain unchanged.
   ingestion source; new extraction behavior is not retroactively attributed to
   that run or the active diagnostic pair.
 
+## Inventory retains title extractor custody
+
+- Failure class: inventory loading omitted `extractor_version`, and identity
+  serialization replaced observed provenance with the current version constant.
+  Known-bad, missing or unknown metadata could appear to be current identity.
+- Six real PostgREST-transport reproductions in harbor/orchard domains expose
+  v1, missing and unknown-future candidates before the fix. Two current-version
+  controls still match; two actual persisted-plan round trips preserve version
+  and reject subsequently stale metadata.
+- Select and preserve the actual extractor version. Expose only supported
+  current identities from exact active runs, including inventory prompt,
+  matching, overview normalization and stored-plan reconstruction. Unverified
+  additive metadata remains excluded while authorized filename inventory works.
+- Validation: 98 title, planner, persistence, real retrieval/helper and ownership
+  checks pass, zero real/blocked HTTP. The existing active-run transport fixture
+  now explicitly supplies current extractor provenance; its authorization,
+  stale-run and cross-pair expectations are unchanged.
+

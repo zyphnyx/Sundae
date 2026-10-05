@@ -100,7 +100,7 @@ from app.services.semantic_query_planner import (
     SemanticPlannerError,
     plan_semantic_query,
 )
-from app.services.title_identity import SourceTitleIdentity, matching_document_ids, normalize_title_identity
+from app.services.title_identity import TITLE_IDENTITY_VERSION, SourceTitleIdentity, matching_document_ids, normalize_title_identity
 from app.utils.overview_evidence import extract_overview_topics, overview_topic_key
 
 logger = logging.getLogger(__name__)
@@ -1255,7 +1255,7 @@ async def load_authorized_documents(
                 while True:
                     identity_response = await (
                         client.table("document_title_identities")
-                        .select("document_id, ingestion_run_id, title, identity_kind, page_number, source_block_ids, candidate_order")
+                        .select("document_id, ingestion_run_id, title, identity_kind, page_number, source_block_ids, candidate_order, extractor_version")
                         .eq("organization_id", organization_id)
                         .in_("document_id", sorted({item[0] for item in batch_pairs}))
                         .in_("ingestion_run_id", sorted({item[1] for item in batch_pairs}))
@@ -1276,7 +1276,7 @@ async def load_authorized_documents(
                 )
                 # The two IN filters form a superset when several documents
                 # are loaded; require the exact active document/run pair here.
-                if pair not in active_pairs:
+                if pair not in active_pairs or row.get("extractor_version") != TITLE_IDENTITY_VERSION:
                     continue
                 identities_by_pair.setdefault(pair, []).append(
                     SourceTitleIdentity(
@@ -1288,6 +1288,7 @@ async def load_authorized_documents(
                         ),
                         candidate_order=int(row.get("candidate_order") or 0),
                         ingestion_run_id=pair[1],
+                        extractor_version=row["extractor_version"],
                     )
                 )
         except Exception as exc:
@@ -1698,9 +1699,7 @@ async def build_semantic_query_plan(
             for name in (
                 document.name.strip(),
                 re.sub(r"\.[^./\\]+$", "", document.name.strip()),
-                *(identity.title for identity in document.title_identities
-                  if document.active_ingestion_run_id
-                  and identity.ingestion_run_id == document.active_ingestion_run_id),
+                *(identity.title for identity in document.active_title_identities),
             )
             if name
         }
@@ -1864,9 +1863,11 @@ def query_plan_from_metadata(
                             if identity.get("ingestion_run_id")
                             else None
                         ),
+                        extractor_version=identity["extractor_version"],
                     )
                     for identity in (item.get("title_identities") or ())
                     if isinstance(identity, dict) and identity.get("title")
+                    and identity.get("extractor_version") == TITLE_IDENTITY_VERSION
                 ),
             )
             for item in metadata.get("resolved_documents", ())
