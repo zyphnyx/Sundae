@@ -77,6 +77,8 @@ desktop.ini
 *.safetensors
 *.onnx
 models/
+!backend/app/models/
+!backend/app/models/*.py
 
 # ── Docker ───────────────────────────────────────────────────────
 ollama_data/
