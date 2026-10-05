@@ -228,6 +228,13 @@ gemini-3.5-flash-lite. Dataset/rubric hashes and tenant IDs stay in private run
 manifests. `backend/migrations/manifest.json` is user-supplied declared schema
 provenance; it does not assert verified deployed DDL/RLS.
 
+Corpus capture version 2 also fingerprints indexed vectors, complete evidence
+metadata, document identity and active-run title rows. Its 62 focused capture and
+measurement tests pass with real HTTP blocked. Missing title storage remains an
+explicit capture failure. Create a new controlled freeze after migration and
+backfill; the running Phase 1 pair retains its original format-1 diagnostic
+captures and cannot be retroactively qualified with the new format.
+
 Phase 0 tracing and freeze preparation are recorded privately. Initial full
 offline baseline: 2,453 passed, eight failed, zero real HTTP. Focused contracts:
 156 passed, zero real HTTP. Full integration comparison: 2,587 passed, three
@@ -262,17 +269,19 @@ blocked.
 
 ## Repository references
 
-Implementation source reference: `49bd71f4c935ae26f81edb0eb737026539bce639`.
-Documentation evidence reference: `d139fbbe2a2561b1f6fdb10936c246e3fa706a04`. Earlier
+Implementation and current evidence reference:
+`a37553cf3ef1e21dc41be1234b9eaa44f750e1fc`. Historical source-manifest reference:
+`d139fbbe2a2561b1f6fdb10936c246e3fa706a04`. Earlier
 private scratch references and unpushed historical notes are not external review
 links. Raw benchmark files are never published.
 
 - [docs/implementation/plan5-historical-source-manifest.json](https://github.com/zyphnyx/Sundae/blob/d139fbbe2a2561b1f6fdb10936c246e3fa706a04/docs/implementation/plan5-historical-source-manifest.json) — exact historical hashes.
-- [docs/implementation/plan5-experiments.md](https://github.com/zyphnyx/Sundae/blob/d139fbbe2a2561b1f6fdb10936c246e3fa706a04/docs/implementation/plan5-experiments.md) — failure classes and checks.
-- [docs/implementation/plan5-qualification-runbook.md](https://github.com/zyphnyx/Sundae/blob/d139fbbe2a2561b1f6fdb10936c246e3fa706a04/docs/implementation/plan5-qualification-runbook.md) — operator evidence procedure.
-- [docs/implementation/plan5-title-experiments.md](https://github.com/zyphnyx/Sundae/blob/49bd71f4c935ae26f81edb0eb737026539bce639/docs/implementation/plan5-title-experiments.md) — title/backfill evidence.
-- [backend/evaluation/notes/plan5-phase2-lean-verification-20261004.md](https://github.com/zyphnyx/Sundae/blob/49bd71f4c935ae26f81edb0eb737026539bce639/backend/evaluation/notes/plan5-phase2-lean-verification-20261004.md) — quote/review evidence.
-- [backend/app/services/lean_verification.py](https://github.com/zyphnyx/Sundae/blob/49bd71f4c935ae26f81edb0eb737026539bce639/backend/app/services/lean_verification.py) — exact resolution/reference contracts.
-- [backend/sql/029_source_title_identity.sql](https://github.com/zyphnyx/Sundae/blob/49bd71f4c935ae26f81edb0eb737026539bce639/backend/sql/029_source_title_identity.sql) — additive title publication and backfill claims.
-- [backend/evaluation/plan5_qualification.py](https://github.com/zyphnyx/Sundae/blob/49bd71f4c935ae26f81edb0eb737026539bce639/backend/evaluation/plan5_qualification.py) — immutable independent evidence gates.
+- [docs/implementation/plan5-experiments.md](https://github.com/zyphnyx/Sundae/blob/a37553cf3ef1e21dc41be1234b9eaa44f750e1fc/docs/implementation/plan5-experiments.md) — failure classes and checks.
+- [docs/implementation/plan5-qualification-runbook.md](https://github.com/zyphnyx/Sundae/blob/a37553cf3ef1e21dc41be1234b9eaa44f750e1fc/docs/implementation/plan5-qualification-runbook.md) — operator evidence procedure.
+- [docs/implementation/plan5-title-experiments.md](https://github.com/zyphnyx/Sundae/blob/a37553cf3ef1e21dc41be1234b9eaa44f750e1fc/docs/implementation/plan5-title-experiments.md) — title/backfill evidence.
+- [backend/evaluation/notes/plan5-phase2-lean-verification-20261004.md](https://github.com/zyphnyx/Sundae/blob/a37553cf3ef1e21dc41be1234b9eaa44f750e1fc/backend/evaluation/notes/plan5-phase2-lean-verification-20261004.md) — quote/review evidence.
+- [backend/app/services/lean_verification.py](https://github.com/zyphnyx/Sundae/blob/a37553cf3ef1e21dc41be1234b9eaa44f750e1fc/backend/app/services/lean_verification.py) — exact resolution/reference contracts.
+- [backend/sql/029_source_title_identity.sql](https://github.com/zyphnyx/Sundae/blob/a37553cf3ef1e21dc41be1234b9eaa44f750e1fc/backend/sql/029_source_title_identity.sql) — additive title publication and backfill claims.
+- [backend/evaluation/plan5_qualification.py](https://github.com/zyphnyx/Sundae/blob/a37553cf3ef1e21dc41be1234b9eaa44f750e1fc/backend/evaluation/plan5_qualification.py) — immutable independent evidence gates.
+- [backend/evaluation/capture_runtime_manifest.py](https://github.com/zyphnyx/Sundae/blob/a37553cf3ef1e21dc41be1234b9eaa44f750e1fc/backend/evaluation/capture_runtime_manifest.py) — versioned indexed-corpus custody.
 - [Phase 1 outcome contract, pinned d21fbda](https://github.com/zyphnyx/Sundae/blob/d21fbda2bf2281c9d17ed4aab71d00f5e2250f48/backend/app/services/answer_outcome.py).
