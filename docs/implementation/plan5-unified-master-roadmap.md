@@ -241,18 +241,42 @@ offline baseline: 2,453 passed, eight failed, zero real HTTP. Focused contracts:
 original failures (LINE explicit-section grounding and two migration-lineage
 checks), zero real HTTP. Disposable PostgreSQL verified migration 029 with
 synthetic tenant/run/lease/rollback/publication cases. Full historical migration
-lineage and deployed migration/backfill remain pending. Fresh Phase 1 diagnostic
+lineage remains unresolved. Fresh Phase 1 diagnostic
 measurements use an isolated worktree pinned to `d21fbda`; later Phase 2 edits
 cannot contaminate that source state. Formal qualification, ≥80% development
 achievement, external holdouts and production rollout remain pending.
 
-All 134 runtime source files match the actual committed candidate's canonical
+The completed Phase 1 diagnostic reports legacy 7/33 and lean 13/33, with lean
+8/23 on the archetype stratum, two final serving errors, two answered negatives
+versus legacy's one, and serving p95 68.55 s versus 38.57 s. All 33 judgments
+completed on each side. Raw quality-pass counts agree with the reports. The lean
+report is incomplete because of serving failures, and all release gates remain
+unmet or pending. Eleven private run/case safety-review entries await zyphnyx.
+The thirteen answerable quote refusals were individually traced without
+regenerating or re-scoring answers. Reliability, negative safety and latency
+precede further answerability work; quote failures remain its largest class.
+
+zyphnyx explicitly approved the shared Supabase maintenance target. Migration
+029 is deployed. Actual privilege checks found a default service-role write
+grant; preserve 029 and correct it with forward `20261005_0004`. Live synthetic
+insertion attempts are denied, and only SELECT plus guarded RPC execution remain
+available. The source-pinned nine-document backfill is running sequentially,
+with original PDFs and old chunk/vector metadata backed up privately. Capture a
+new full corpus freeze when every replacement run is published. Later observed
+schema evidence cannot retrospectively qualify the Phase 1 diagnostic.
+
+All 136 runtime source files match the actual committed candidate's canonical
 Git blobs. Two existing Python schema files accidentally ignored by `models/`
 are now versioned without changing their contents. E1 frozen JSON uses LF to
 retain the original byte fingerprint across Windows checkouts. Final artifact
 checks passed (129 tests); the final qualification refinement passed 45 tests,
 and the real measurement entry-point suite passed 57 tests, all with real HTTP
-blocked.
+blocked. Subsequent serving/source/gate checks passed 109 tests. The corrected
+LINE fixture passes seven tests through real generation handoff in two domains
+and both explain/summary modes. Focused forward-migration checks pass 12 tests
+with the two historical checksum discrepancies preserved; the source enumeration
+and benchmark reliability suite passes 61 tests. A full comparison after these
+follow-ups remains pending until maintenance finishes.
 
 | PLAN5 checklist item | Implementation status |
 |---|---|
@@ -260,17 +284,17 @@ blocked.
 | 2. Absolute fresh development target plus independent gates | Implemented in the qualification utility; achievement pending |
 | 3. M1 first with explicit buckets | Historical table and immutable private traces preserved |
 | 4. Independent contiguous ellipsis fragments | Implemented and verified with non-evaluation examples |
-| 5. Source-title identity before ambiguity | Implemented offline; controlled migration/backfill pending |
+| 5. Source-title identity before ambiguity | Migration and forward ACL correction deployed; pinned backfill running |
 | 6. Human adjudication for alleged factual errors | Owners, queue signals and immutable bindings implemented; human decisions pending |
 | 7. Named owners and first holdout size | zyphnyx assigned; external curator unassigned; preliminary30/final60 retained |
-| 8. Measure after Phase 1, schedule by refreshed failures | Fresh source-pinned diagnostic pair running; later priorities pending completed results |
+| 8. Measure after Phase 1, schedule by refreshed failures | Paired diagnostic audited; reliability/negative safety/latency first, then largest quote-failure class |
 | 9. System errors after permitted retry | Shared final outcomes and separate serving/judge retry counters implemented |
 | 10. Repository-relative, commit-pinned references | Published references below; private raw files excluded |
 
 ## Repository references
 
 Implementation and current evidence reference:
-`a37553cf3ef1e21dc41be1234b9eaa44f750e1fc`. Historical source-manifest reference:
+`254afae8e282c26d78433682b4e8b0b2bcab72ed`. Historical source-manifest reference:
 `d139fbbe2a2561b1f6fdb10936c246e3fa706a04`. Earlier
 private scratch references and unpushed historical notes are not external review
 links. Raw benchmark files are never published.

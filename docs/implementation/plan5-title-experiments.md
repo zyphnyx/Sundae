@@ -2,7 +2,8 @@
 
 Status: implemented and verified offline; migration 029 and its forward ACL
 correction are deployed to the explicitly approved shared maintenance project.
-Corpus backfill and qualification remain pending.
+The pinned nine-document corpus backfill is running under lease supervision;
+qualification remains pending.
 
 ## Failure classes and synthetic evidence
 
