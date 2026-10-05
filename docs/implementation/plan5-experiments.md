@@ -90,3 +90,10 @@
 - Synthetic harbor/laboratory runs exercise the real measurement CLI with all judgments complete and a final serving failure. The gate-compatible aggregate still rejects reliability; the warning identifies the actual missing serving result. Focused reporting/diagnostic checks: 62 passed, zero real HTTP.
 - The schema capture imports `backend/scripts/migrate.py`; include that actual fingerprint implementation in the shared collector/Git-source predicate instead of leaving an executable provenance dependency unpinned.
 - The connected Supabase project matches the approved runtime URL. A read-only repeatable-read catalog capture observed deployed relations, columns, function definitions/ACLs, RLS flags/policies, indexes, constraints and triggers after Phase 1. Retain complete evidence privately. This later observation cannot retroactively qualify earlier captures. Source-title storage is absent; no deployed DDL or corpus backfill was performed.
+
+## LINE generation handoff characterization
+
+- The inherited section-followup fixture passed bare model prose directly to finalization and omitted the real generator contract. It did not prove a production grounding defect.
+- Preserve its original explain/selection scenario and add an explicit summary/synthesis scenario in two unrelated returns/laboratory domains. Both exercise real planning, navigation, generation handoff and finalization with only model transport mocked.
+- Exact source-span bindings seed synthetic retrieval. Selection uses server-rendered source units; synthesis requires the actual producer's canonical draft and supported proof. No proof objects or production exceptions are fabricated.
+- All source boundaries, unrelated-history isolation, facts, citations and document identity assertions remain. Seven focused tests pass with zero real HTTP. The remaining two migration checksum discrepancies are unchanged.
