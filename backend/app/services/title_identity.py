@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import PurePath
 from typing import Any, Iterable, Sequence
 
+from app.utils.overview_evidence import _DOCUMENT_ARTIFACT_RE
 from app.utils.text_normalization import normalize_known_ocr_artifacts
 
 
@@ -24,6 +25,10 @@ _LATIN_OR_DIGIT_RE = re.compile(r"[a-z0-9]")
 _LAYOUT_MARKER_RE = re.compile(r"^\s*\[/?(?:table|row|column)(?:\s[^\]]*)?\]\s*$", re.IGNORECASE)
 _TABLE_UNIT_RE = re.compile(r"^\s*\[(?:table|row)(?:\s[^\]]*)?\]", re.IGNORECASE)
 _HEADING_LINE_RE = re.compile(r"^\s*#{1,6}\s+\S")
+_PAGE_FURNITURE_CUE_RE = re.compile(
+    r"^\s*(?:#{1,6}\s*)?(?:page(?=\s)|หน้า(?=\s))",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,6 +88,17 @@ def _candidate_line(value: str) -> str | None:
     return text
 
 
+def _is_page_furniture(value: str) -> bool:
+    """Recognize page counters through the shared document-artifact rule."""
+
+    text = " ".join(str(value or "").split())
+    undecorated = re.sub(r"^#{1,6}\s*", "", text)
+    return bool(
+        _PAGE_FURNITURE_CUE_RE.match(text)
+        and _DOCUMENT_ARTIFACT_RE.search(undecorated)
+    )
+
+
 def extract_source_title_identities(
     segments: Iterable[Any],
 ) -> tuple[SourceTitleIdentity, ...]:
@@ -109,6 +125,7 @@ def extract_source_title_identities(
             line for line in text.splitlines()
             if line.strip() and not _LAYOUT_MARKER_RE.fullmatch(line)
             and not line.lstrip().startswith("|")
+            and not _is_page_furniture(line)
         ]
         if not lines:
             continue

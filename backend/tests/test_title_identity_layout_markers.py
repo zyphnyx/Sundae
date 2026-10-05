@@ -39,3 +39,36 @@ def test_opening_prose_does_not_promote_a_later_body_line_to_title():
         StructuredTextSegment("This paragraph records the inspection findings.\nEquipment requirements", 1, 1,
             source_block_ids=("pymupdf:p1:b0",))])
     assert identities == ()
+
+
+@pytest.mark.parametrize(("furniture", "title", "furniture_first"), [
+    ("Page 1 of 12", "Harbor Logistics Annual Review", True),
+    ("# หน้า ๒ ของ ๑๒", "คู่มือการดูแลสวนผลไม้", False),
+])
+def test_page_furniture_is_not_a_title_and_does_not_hide_the_printed_title(
+    furniture,
+    title,
+    furniture_first,
+):
+    title_segment = StructuredTextSegment(
+        title,
+        1,
+        1,
+        source_block_ids=("synthetic:p1:title",),
+    )
+    furniture_segment = StructuredTextSegment(
+        furniture,
+        1,
+        1,
+        source_block_ids=("synthetic:p1:furniture",),
+    )
+    segments = (
+        [furniture_segment, title_segment]
+        if furniture_first
+        else [title_segment, furniture_segment]
+    )
+
+    identities = extract_source_title_identities(segments)
+
+    assert [identity.title for identity in identities] == [title]
+    assert identities[0].source_block_ids == ("synthetic:p1:title",)

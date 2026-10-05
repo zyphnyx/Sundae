@@ -150,3 +150,19 @@ original runtime and corpus captures remain unchanged.
   blocked HTTP. The already running paired diagnostic stays pinned to its
   earlier isolated candidate and does not measure this subsequent change.
 
+## Page furniture is not document identity
+
+- Failure class: a page counter at the start of page one could be treated as
+  its title and consume the opening position, hiding the real printed title.
+- Harbor annual-review and Thai orchard-guide sources exercise a leading
+  English page counter and a decorated trailing Thai page counter. Both
+  preserve the actual title and its source block.
+- Reuse the existing overview document-artifact rule with a page-counter cue;
+  filter furniture before deciding which printed opening line is eligible.
+  Keep ordinary printed titles and layout-marker handling intact. This is a
+  generic rejection, not an alias or document-specific repair.
+- Validation: 49 focused title, parser-transport and layout checks pass with
+  zero real/blocked HTTP. Existing publication remains pinned to its actual
+  ingestion source; new extraction behavior is not retroactively attributed to
+  that run or the active diagnostic pair.
+
