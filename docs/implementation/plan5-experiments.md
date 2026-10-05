@@ -147,3 +147,21 @@
   be skipped. Server validation remains authoritative; the actual served-model
   probe and fresh development measurements remain pending. No quality gain is
   claimed from these synthetic tests.
+
+## Release approval chronology
+
+- Failure class: an exact-candidate approval could authorize rollout before
+  final generation completed or before human factual/variability adjudication.
+  Candidate binding and valid timestamp syntax did not prove that approval
+  followed the completed qualification evidence.
+- Harbor and laboratory synthetic bundles each reproduce both premature
+  approvals. All four previously returned `release_ready=true`. Two controls
+  approve after the evidence is complete and must still release.
+- Compare the approval timestamp against all dev/final generation completion,
+  after-capture and human adjudication times, including variability resolution.
+  Advisory evidence may concern an older candidate and does not authorize the
+  final release. Report an invalid chronology separately from qualification;
+  no deployment or cohort mutation is performed.
+- Validation: 51 chronology and qualification checks pass, zero real HTTP and
+  zero blocked HTTP attempts. The four red reproductions and positive controls
+  retain their intended expectations; no historical artifact is changed.

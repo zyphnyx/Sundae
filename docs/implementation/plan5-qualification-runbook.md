@@ -113,6 +113,10 @@ passing deterministic fixture is only a test. Missing appointment, custody,
 source/runtime proof, fresh generations, judgments or human resolutions leaves
 qualification pending. The utility never deploys or changes cohorts. A separate
 exact-candidate zyphnyx release approval is required before release readiness.
+Its timestamp must follow completion of both dev/final generation captures,
+all associated human adjudications and the judge-variability resolution. An
+earlier approval leaves `release_ready=false` with a source-free
+`release_approval_failure`; completed qualification retains its own status.
 
 Rollout checks require stable organization/bot cohorts, semantic review,
 0 → 10 → 50 → 100%, at least 24 hours and 100 completed requests per stage,

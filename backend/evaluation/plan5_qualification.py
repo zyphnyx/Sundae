@@ -290,9 +290,31 @@ def check_qualification(bundle: Mapping[str, Any]) -> dict[str, Any]:
     approval = bundle.get("release_approval") or {}
     approved = (approval.get("owner") == "zyphnyx" and approval.get("candidate_sha") == candidate and
                 bool(approval.get("approved_at")) and approval.get("source_provenance_complete") is True)
+    approval_failure = None
+    if approved and not failures:
+        try:
+            # The advisory assessment may concern an older candidate. Release
+            # authorizes this candidate's completed dev/final evidence and the
+            # separate human resolutions, never a pre-approved future result.
+            evidence_times = [_timestamp(variability_resolution.get("attested_at"))]
+            for phase in ("dev", "final"):
+                for pair in bundle[phase + "_pairs"]:
+                    for evidence in pair.values():
+                        evidence_times.extend([
+                            _timestamp(evidence["aggregate"].get("generation_finished_at")),
+                            _timestamp(evidence["runtime_after"].get("captured_at")),
+                            _timestamp(evidence["adjudication"].get("attested_at")),
+                        ])
+            if _timestamp(approval.get("approved_at")) < max(evidence_times):
+                approved = False
+                approval_failure = "release approval predates completed qualification evidence or human adjudication"
+        except (ValueError, TypeError, KeyError):
+            approved = False
+            approval_failure = "release approval chronology is missing or invalid"
     return {"qualification": "pending" if failures else "qualified", "release_ready": bool(not failures and approved),
         "candidate_sha": candidate, "preliminary_authorizes_traffic": False,
-        "release_approval_present": approved, "failures": failures, "deployment_executed": False}
+        "release_approval_present": approved, "release_approval_failure": approval_failure,
+        "failures": failures, "deployment_executed": False}
 
 
 def check_rollout_stage(stage: Mapping[str, Any], qualification: Mapping[str, Any]) -> dict[str, Any]:
