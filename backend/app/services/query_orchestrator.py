@@ -101,7 +101,7 @@ from app.services.semantic_query_planner import (
     SemanticPlannerError,
     plan_semantic_query,
 )
-from app.services.title_identity import TITLE_IDENTITY_VERSION, SourceTitleIdentity, matching_document_ids, normalize_title_identity, title_phrase_in_query
+from app.services.title_identity import TITLE_IDENTITY_VERSION, SourceTitleIdentity, is_page_furniture_title, matching_document_ids, normalize_title_identity, title_phrase_in_query
 from app.utils.overview_evidence import extract_overview_topics, overview_topic_key
 
 logger = logging.getLogger(__name__)
@@ -1282,6 +1282,8 @@ async def load_authorized_documents(
                 # The two IN filters form a superset when several documents
                 # are loaded; require the exact active document/run pair here.
                 if pair not in active_pairs or row.get("extractor_version") != TITLE_IDENTITY_VERSION:
+                    continue
+                if is_page_furniture_title(str(row.get("title") or "")):
                     continue
                 identities_by_pair.setdefault(pair, []).append(
                     SourceTitleIdentity(

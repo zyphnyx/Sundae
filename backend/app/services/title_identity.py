@@ -91,7 +91,7 @@ def _candidate_line(value: str) -> str | None:
     return text
 
 
-def _is_page_furniture(value: str) -> bool:
+def is_page_furniture_title(value: str) -> bool:
     """Recognize page counters through the shared document-artifact rule."""
 
     text = " ".join(str(value or "").split())
@@ -128,7 +128,7 @@ def extract_source_title_identities(
             line for line in text.splitlines()
             if line.strip() and not _LAYOUT_MARKER_RE.fullmatch(line)
             and not line.lstrip().startswith("|")
-            and not _is_page_furniture(line)
+            and not is_page_furniture_title(line)
         ]
         if not lines:
             continue
@@ -199,6 +199,7 @@ def matching_document_ids(query: str, documents: Sequence[Any], *, reference_tex
             if getattr(identity, "ingestion_run_id", None) == getattr(document, "active_ingestion_run_id", None)
             and getattr(document, "active_ingestion_run_id", None)
             and getattr(identity, "extractor_version", None) == TITLE_IDENTITY_VERSION
+            and not is_page_furniture_title(str(getattr(identity, "title", "") or ""))
         )
         if any(title_phrase_in_query(surface, query)
                and (reference_text is None or normalize_title_identity(surface) == normalize_title_identity(reference_text))

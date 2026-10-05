@@ -263,9 +263,11 @@ original runtime and corpus captures remain unchanged.
   the content question and bounded authorized retrieval stay intact.
 - This removes an unsupported scope proposal, without weakening exact name,
   source ownership or independent semantic review. No alias, name exception or
-  retry is added. Validation: 119 focused checks pass with zero real/blocked
-  HTTP; additional unknown-written-name controls are retained. Served evidence
-  for this new correction is required before fresh benchmark execution.
+  retry is added. Validation: 121 focused checks pass with zero real/blocked
+  HTTP, including unknown-written-name controls. A fresh served characterization
+  of the two changed topical cases produces both intended bounded plans.
+  Earlier named/deictic observations remain unchanged; this does not establish
+  development accuracy.
 
 ## Served quote fragment path
 
@@ -278,4 +280,18 @@ original runtime and corpus captures remain unchanged.
 - This measures finalization of injected drafts, not generation, retrieval or
   development accuracy. The original failed probes and diagnostic outputs stay
   immutable; production evidence boundaries and semantic review remain enabled.
+
+## Persisted page counters cannot identify documents
+
+- Failure class: ingestion excluded page counters, but persisted current-version
+  identities could still reach inventory prompts, restored plans and direct
+  identity matching. Loading metadata must enforce the same generic rule.
+- English harbor and Thai orchard synthetic cases exercise both counter
+  rejection and valid printed-title controls through real PostgREST transport,
+  persisted-plan restoration and direct matching. Reuse the existing document
+  artifact predicate; retain active-run, extractor-version and authorization
+  requirements. No identity version, alias or corpus content is changed.
+- Validation: 78 focused title, planner, reference, real retrieval/helper and
+  ownership checks pass, with zero real or blocked HTTP requests. The published
+  corpus already excludes counters; this closes a generic persisted-input path.
 
