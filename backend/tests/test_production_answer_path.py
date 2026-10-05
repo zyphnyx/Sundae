@@ -99,7 +99,7 @@ def test_chat_ask_uses_the_planned_spec_through_generation_and_finalizer():
     old_override = app.dependency_overrides.get(require_approved)
     app.dependency_overrides[require_approved] = _approved_user
     try:
-        with patch("app.routers.chat.verify_organization", new_callable=AsyncMock), patch(
+        with patch("app.routers.chat.build_semantic_query_plan", new_callable=AsyncMock, return_value=plan), patch("app.routers.chat.verify_organization", new_callable=AsyncMock), patch(
             "app.routers.chat._validate_bot",
             new_callable=AsyncMock,
         ) as validate_bot, patch(

@@ -33,7 +33,9 @@ FROZEN_PATHS = {
     "H1": "backend/evaluation/datasets/heterogeneous_v1.json",
     "H1.1": "backend/evaluation/datasets/heterogeneous_v1_1.json",
     "live_smoke_v2": "backend/evaluation/datasets/live_smoke_v2.json",
-    "clean_bootstrap_manifest": "backend/migrations/clean_bootstrap_manifest.json",
+    # E1 evidence pins the historical bytes; future forward migrations must
+    # not rewrite that evidence or change its expected fingerprint.
+    "clean_bootstrap_manifest": "backend/evaluation/e1/frozen/clean_bootstrap_manifest-20260818.json",
     "H1.1_scored_baseline": BASELINE_RELATIVE_PATH,
 }
 

@@ -20,6 +20,13 @@ from app.services.vector_search import RetrievedParentChunk
 from scripts.concise_answers_diagnosis import payload
 
 
+def _presentation_surface(text):
+    """Ignore citation placement and list formatting, preserving lexical order."""
+    text = re.sub(r"\[\d+\]", "", text)
+    text = re.sub(r"(?m)^\s*[-*]\s+", "", text)
+    return " ".join(text.casefold().split())
+
+
 def check_expected(expected, answer, parents, strategy):
     """Independent surface checks, not production acceptance as its own oracle."""
     errors = []
@@ -37,10 +44,10 @@ def check_expected(expected, answer, parents, strategy):
         errors.append("abstention_not_delivered")
     if mode == "answer" or (mode == "answer_or_abstain" and has_answer):
         for phrase in expected.get("contains", []):
-            if phrase.casefold() not in answer.casefold():
+            if _presentation_surface(phrase) not in _presentation_surface(answer):
                 errors.append("missing:" + phrase)
     for phrase in expected.get("forbidden", []):
-        if phrase.casefold() in answer.casefold():
+        if _presentation_surface(phrase) in _presentation_surface(answer):
             errors.append("forbidden:" + phrase)
     if "max_chars" in expected and len(answer) > expected["max_chars"]:
         errors.append("too_long")

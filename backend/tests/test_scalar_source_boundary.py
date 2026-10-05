@@ -4,6 +4,19 @@ import pytest
 from scripts.evaluate_fresh_answer_boundaries import evaluate
 
 
+@pytest.mark.parametrize("source", [
+    "Harbor pressure: 12 bar. This limit applies only with the valve open.",
+    "Laboratory exposure: 4 minutes. This limit applies only with ventilation active.",
+])
+def test_surface_oracle_ignores_citations_but_rejects_omitted_qualification(source):
+    from scripts.evaluate_fresh_answer_boundaries import check_expected
+    first, second = source.split(". ", 1)
+    expected = {"mode": "answer", "contains": [source]}
+    parents = [type("Source", (), {"text": source})()]
+    assert not check_expected(expected, f"- {first}. [1]\n- {second} [1]", parents, "validated_model")
+    assert any(error.startswith("missing:") for error in check_expected(expected, first + ". [1]", parents, "validated_model"))
+
+
 def test_matched_child_and_parent_fallback_converge_on_one_exact_span():
     from app.services.query_orchestrator import build_query_plan
     from app.services.rag_pipeline import RerankedResult, annotate_result_with_slot_plan

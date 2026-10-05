@@ -37,7 +37,8 @@ class _OllamaResponse:
 
     def __init__(self, model, digest):
         self.model = model
-        self.digest = digest
+        # Ollama returns bare hexadecimal; the lockfile stores sha256:<hex>.
+        self.digest = digest.removeprefix("sha256:")
 
     def json(self):
         return {"models": [{"name": self.model, "digest": self.digest}]}

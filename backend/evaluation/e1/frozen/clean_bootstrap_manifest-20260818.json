@@ -1,0 +1,219 @@
+{
+  "format_version": 1,
+  "lineage": "clean_bootstrap_v2",
+  "lineage_contract": {
+    "purpose": "Repository-authoritative schema-only baseline for new Sundae installations.",
+    "legacy_lineage_role": "AUDIT_AND_HISTORY_ONLY",
+    "legacy_0002_historical_integrity": "UNRESOLVED",
+    "future_migrations": "New forward migrations continue from this baseline; this baseline is not asserted to have been historically applied."
+  },
+  "migrations": [
+    {
+      "version": "20260818_0001",
+      "name": "clean_bootstrap_v2",
+      "checksum_sha256": "577508c5394c563ebaaa8de271963790993009d5538e7f90bb50fc034b9cdf30",
+      "sources": [
+        "../sql/001_schema.sql",
+        "../sql/002_add_missing_columns.sql",
+        "20260810_0001_p3_baseline.sql",
+        "../sql/004_auth_trigger.sql",
+        "../sql/006_match_chunks_bot_filter.sql",
+        "../sql/007_admin_role.sql",
+        "../sql/008_fix_organizations_rls.sql",
+        "../sql/009_fix_user_profiles_rls_update.sql",
+        "../sql/010_add_helped_status.sql",
+        "../sql/012_simplify_auth_trigger.sql",
+        "../sql/013_add_page_columns.sql",
+        "../sql/014_split_fullname.sql",
+        "../sql/015_add_profile_pictures.sql",
+        "../sql/015_doc_storage_sizes.sql",
+        "../sql/016_org_single_owner.sql",
+        "../sql/017_multi_admin_and_access_control.sql",
+        "../sql/018_match_child_chunks_with_metadata.sql",
+        "../sql/019_documents_bot_ids_array.sql",
+        "../sql/020_comment_feedback_migrations.sql",
+        "../sql/020_hybrid_retrieval.sql",
+        "../sql/021_async_document_ingestion.sql",
+        "../sql/022_ocr_ingestion_hardening.sql",
+        "../sql/023_native_evidence_quality.sql",
+        "../sql/024_org_access_groups.sql",
+        "../sql/025_processing_observability.sql",
+        "../sql/026_external_ingestion_workers.sql",
+        "../sql/027_ingestion_backpressure.sql",
+        "../sql/028_ingestion_observability.sql",
+        "20260811_0002_parent_aware_retrieval.sql"
+      ]
+    }
+  ],
+  "fingerprint": {
+    "extensions": ["vector", "uuid-ossp", "pg_trgm"],
+    "relations": [
+      "public.organizations",
+      "public.users",
+      "public.user_profiles",
+      "public.org_members",
+      "public.org_invitations",
+      "public.bots",
+      "public.documents",
+      "public.document_parent_chunks",
+      "public.document_child_chunks",
+      "public.chat_sessions",
+      "public.chat_messages",
+      "public.org_access_groups",
+      "public.org_access_group_members",
+      "public.bot_access_groups",
+      "public.ingestion_workers",
+      "public.document_ingestion_attempts"
+    ],
+    "columns": {
+      "public.documents": [
+        "id",
+        "organization_id",
+        "bot_ids",
+        "file_path",
+        "status",
+        "queued_at",
+        "processing_ingestion_run_id",
+        "active_ingestion_run_id",
+        "ingestion_claim_owner",
+        "ingestion_lease_expires_at",
+        "ingestion_attempt_count",
+        "processing_stage",
+        "progress_percent",
+        "extraction_profile",
+        "parser_name",
+        "parser_version",
+        "page_count",
+        "failed_pages",
+        "text_char_count"
+      ],
+      "public.document_parent_chunks": [
+        "document_id",
+        "organization_id",
+        "ingestion_run_id",
+        "chunk_index",
+        "page_start",
+        "page_end"
+      ],
+      "public.document_child_chunks": [
+        "parent_id",
+        "document_id",
+        "organization_id",
+        "ingestion_run_id",
+        "chunk_index",
+        "embedding",
+        "page_start",
+        "page_end"
+      ],
+      "public.document_ingestion_attempts": [
+        "ingestion_run_id",
+        "document_id",
+        "organization_id",
+        "worker_id",
+        "attempt_number",
+        "queued_at",
+        "started_at",
+        "finished_at",
+        "outcome",
+        "stage_durations"
+      ],
+      "public.ingestion_workers": [
+        "worker_id",
+        "status",
+        "started_at",
+        "last_seen_at",
+        "concurrency_limit",
+        "active_jobs",
+        "device"
+      ]
+    },
+    "functions": [
+      "public.get_my_role",
+      "public.handle_new_auth_user",
+      "public.get_org_overview",
+      "public.get_doc_storage_sizes",
+      "public.replace_access_group_members",
+      "public.replace_bot_access_groups",
+      "public.document_counts_toward_ingestion_capacity",
+      "public.acquire_document_ingestion_admission_lock",
+      "public.evaluate_document_ingestion_admission",
+      "public.admit_document_ingestion",
+      "public.retry_document_ingestion_with_admission",
+      "public.enforce_current_document_ingestion_run",
+      "public.claim_document_ingestion",
+      "public.claim_next_document_ingestion",
+      "public.heartbeat_document_ingestion",
+      "public.complete_document_ingestion",
+      "public.fail_document_ingestion",
+      "public.record_document_ingestion_attempt_transition",
+      "public.document_ingestion_kind",
+      "public.document_ingestion_size_bucket",
+      "public.document_ingestion_device_family",
+      "public.get_document_ingestion_estimates",
+      "public.get_document_ingestion_overview",
+      "public.match_child_chunks",
+      "public.match_child_chunks_hybrid",
+      "public.match_child_chunks_parent_aware_v2",
+      "public.match_child_chunks_hybrid_parent_aware_v2"
+    ],
+    "indexes": [
+      "public.idx_documents_ingestion_claim_fifo",
+      "public.idx_documents_unfinished_ingestion",
+      "public.idx_parent_chunks_document_active_run",
+      "public.idx_child_chunks_document_active_run",
+      "public.idx_child_chunks_text_fts",
+      "public.idx_child_chunks_text_trgm",
+      "public.idx_document_ingestion_attempts_document",
+      "public.idx_document_ingestion_attempts_recent_outcome",
+      "public.idx_document_ingestion_attempts_org_outcome_recent",
+      "public.uq_documents_id_organization",
+      "public.uq_parent_chunks_document_run_index",
+      "public.uq_parent_chunks_identity_run",
+      "public.uq_child_chunks_parent_run_index"
+    ],
+    "constraints": [
+      { "table": "public.documents", "name": "documents_ingestion_attempt_count_check" },
+      { "table": "public.documents", "name": "documents_page_count_check" },
+      { "table": "public.documents", "name": "documents_text_char_count_check" },
+      { "table": "public.document_parent_chunks", "name": "parent_chunks_document_organization_fk" },
+      { "table": "public.document_child_chunks", "name": "child_chunks_parent_document_run_fk" },
+      { "table": "public.document_ingestion_attempts", "name": "fk_document_ingestion_attempt_document" }
+    ],
+    "policies": [
+      { "table": "public.organizations", "name": "org_read_own" },
+      { "table": "public.organizations", "name": "org_service_role" },
+      { "table": "public.users", "name": "org_isolation" },
+      { "table": "public.bots", "name": "org_isolation" },
+      { "table": "public.documents", "name": "org_isolation" },
+      { "table": "public.document_parent_chunks", "name": "org_isolation" },
+      { "table": "public.document_child_chunks", "name": "org_isolation" },
+      { "table": "public.chat_sessions", "name": "org_isolation" },
+      { "table": "public.chat_messages", "name": "org_isolation" },
+      { "table": "public.user_profiles", "name": "Users can read own profile, support/admin read all" },
+      { "table": "public.user_profiles", "name": "Only support/admin can update profiles" },
+      { "table": "public.user_profiles", "name": "Users can insert own profile on signup" },
+      { "table": "public.org_members", "name": "Users read own memberships" },
+      { "table": "public.org_invitations", "name": "service_role_invitations" }
+    ],
+    "grants": [
+      {
+        "table": "public.ingestion_workers",
+        "grantee": "service_role",
+        "privileges": ["SELECT", "INSERT", "UPDATE", "DELETE"]
+      },
+      {
+        "table": "public.document_ingestion_attempts",
+        "grantee": "service_role",
+        "privileges": ["SELECT", "INSERT", "UPDATE"]
+      }
+    ],
+    "storage_buckets": {
+      "documents": false,
+      "org_logos": true
+    }
+  },
+  "schema_only": true,
+  "contains_fixture_rows": false,
+  "contains_gold_or_evaluation_rows": false,
+  "contains_secrets_or_production_ids": false
+}
