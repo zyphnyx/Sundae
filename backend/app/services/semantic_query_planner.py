@@ -133,12 +133,17 @@ qualifiers/relations items:
 {"kind":"...","key":"...","value":"...","description":"...","excluded":false}
 scope is an object whose keys and values are strings; use {} when empty.
 filters is an array of short strings; use [] when empty.
+confidence is a JSON number between 0 and 1 (for example 0.95), never null
+or a word such as "high". document_ids is an array; use [] when none match.
 document_reference is {"kind":"named|deictic|topical|none","text":null}.
 For named references, text is the complete literal document title/filename span
 from the current user query. Never shorten a longer name to fit the inventory.
 Use deictic for "this document", topical for a general topical summary, and
 none when no specific document or summary topic is referenced. Names absent
 from the inventory are still named references; never turn them into topics.
+For topical requests, text must be null and scope.document must be absent.
+An inventory title is not a named reference unless the user actually wrote
+that complete name. Do not invent a title from a topical request or an id.
 
 Separate the entity, requested property, and conditions. subject names only
 the entity being asked about; never copy the entire question, requested

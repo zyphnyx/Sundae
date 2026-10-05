@@ -232,3 +232,19 @@ original runtime and corpus captures remain unchanged.
   Served planner behavior and development answerability remain unmeasured for
   this subsequent source; the active pair stays on its earlier frozen candidate.
 
+## Served planner contract characterization
+
+- One fresh eight-case local qwen3.5:9b probe on `6439c61` exercises known
+  and unknown printed titles, topical summaries and single-document deictic
+  references in two synthetic domains. Only three cases complete as intended.
+  Four fail at confidence parsing (`high` or null); one fails literal reference
+  validation because the model invents an inventory title for a topical query.
+- The returned reference objects are present in all eight cases. Title guards
+  reject the invented reference; no authorization or confidence parser is
+  relaxed. The first divergence is model-contract compliance, before retrieval.
+- Clarify the existing numeric confidence and array requirements in the prompt,
+  and explicitly keep topical requests free of invented document names. No
+  aliases, extra retries, new deadline or evaluated-document strings are added.
+  Preserve the original served probe; a subsequent characterization measures
+  this changed instruction rather than replacing its failed observations.
+
