@@ -77,3 +77,9 @@
 - Reproduction: synthetic harbor two-attempt lean recovery and laboratory three-attempt legacy batch recovery both report zero attempts. A no-retry observatory case checks that no recovery rate is invented.
 - Source trace: outcome classification already uses the shared final contract; the independent retry expression bypasses its counters. Reuse the shared retry projection and report recovered attempts, reasons and rate without changing outcomes or original artifacts.
 - Validation: the three synthetic tests fail before correction; 83 focused diagnostics and shared outcome/benchmark tests pass after correction with zero real HTTP. Live Phase 1 generation remains pinned to its original source.
+
+## Forward migration characterization
+
+- The full comparison's three failing test node IDs also failed in the original baseline. However, the legacy-lineage test first failed on a newly stale version inventory after the intentional additive `20261005_0003` registration, before reaching its inherited checksum assertion.
+- Update both lineage inventories to include that intended forward migration. Keep every historical checksum and its expected test value unchanged. Independently verify the new migration's registered source and canonical checksum in both manifests.
+- Focused migration results: seven passed, two failed, zero real HTTP. Both remaining failures now reproduce the original legacy `7abd…` versus `21a5…` and clean-bootstrap `5775…` versus `c222…` checksum discrepancies. Historical migration lineage remains unresolved.

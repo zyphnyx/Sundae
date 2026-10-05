@@ -14,6 +14,7 @@ def test_legacy_manifest_audit_preserves_checksum_anomaly() -> None:
     assert [item.version for item in manifest.migrations] == [
         "20260810_0001",
         "20260811_0002",
+        "20261005_0003",
     ]
     assert manifest.migrations[0].name == "p3_baseline"
     assert manifest.migrations[0].integrity_status == "VERIFIED"
@@ -48,13 +49,23 @@ def test_clean_bootstrap_manifest_verifies_as_a_separate_lineage() -> None:
 
     assert manifest.lineage == migrate.CLEAN_BOOTSTRAP_LINEAGE
     assert manifest.integrity_status == "VERIFIED"
-    assert [item.version for item in manifest.migrations] == ["20260818_0001"]
+    assert [item.version for item in manifest.migrations] == ["20260818_0001", "20261005_0003"]
     assert manifest.migrations[0].name == "clean_bootstrap_v2"
     assert manifest.migrations[0].actual_checksum_sha256 == (
         "577508c5394c563ebaaa8de271963790993009d5538e7f90bb50fc034b9cdf30"
     )
     assert "public.document_ingestion_attempts" in manifest.fingerprint["relations"]
     assert "public.ingestion_runs" not in manifest.fingerprint["relations"]
+
+
+@pytest.mark.parametrize("manifest_path", [migrate.DEFAULT_MANIFEST, migrate.DEFAULT_CLEAN_MANIFEST])
+def test_title_migration_is_registered_with_verified_forward_checksum(manifest_path: Path) -> None:
+    raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+    title = next(item for item in raw["migrations"] if item["version"] == "20261005_0003")
+    sources = tuple((manifest_path.parent / source).resolve() for source in title["sources"])
+    migration = migrate.Migration(title["version"], title["name"], title["checksum_sha256"], sources)
+    assert migrate.migration_checksum(migration, manifest_path.parent) == title["checksum_sha256"]
+    assert sources == ((manifest_path.parent / "../sql/029_source_title_identity.sql").resolve(),)
 
 
 def test_manifest_detects_source_tampering(tmp_path: Path) -> None:
