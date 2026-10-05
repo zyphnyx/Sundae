@@ -21,7 +21,7 @@ from app.utils.text_normalization import normalize_known_ocr_artifacts
 TITLE_IDENTITY_VERSION = "source-title-v2"
 MAX_TITLE_CANDIDATES = 12
 _THAI_SPACE_RE = re.compile(r"(?<=[\u0e00-\u0e7f])\s+(?=[\u0e00-\u0e7f])")
-_LATIN_OR_DIGIT_RE = re.compile(r"[a-z0-9]")
+_IDENTITY_CHARACTER_RE = re.compile(r"[a-z0-9\u0e00-\u0e7f]")
 _LAYOUT_MARKER_RE = re.compile(r"^\s*\[/?(?:table|row|column)(?:\s[^\]]*)?\]\s*$", re.IGNORECASE)
 _TABLE_UNIT_RE = re.compile(r"^\s*\[(?:table|row)(?:\s[^\]]*)?\]", re.IGNORECASE)
 _HEADING_LINE_RE = re.compile(r"^\s*#{1,6}\s+\S")
@@ -58,15 +58,17 @@ class SourceTitleIdentity:
         return payload
 
 
-def normalize_title_identity(value: str) -> str:
-    """Normalize presentation differences without changing lexical identity."""
-
+def _presentation_phrase(value: str) -> str:
     normalized = unicodedata.normalize(
         "NFKC", normalize_known_ocr_artifacts(str(value or ""))
     ).casefold()
     normalized = re.sub(r"[^0-9a-z\u0e00-\u0e7f]+", " ", normalized)
-    normalized = " ".join(normalized.split())
-    return _THAI_SPACE_RE.sub("", normalized)
+    return " ".join(normalized.split())
+
+
+def normalize_title_identity(value: str) -> str:
+    """Normalize presentation differences without changing lexical identity."""
+    return _THAI_SPACE_RE.sub("", _presentation_phrase(value))
 
 
 def filename_identity_surfaces(filename: str) -> tuple[str, ...]:
@@ -168,12 +170,20 @@ def _distinctive(value: str) -> bool:
 
 def title_phrase_in_query(title: str, query: str) -> bool:
     wanted = normalize_title_identity(title)
-    available = normalize_title_identity(query)
+    # Keep query separators as boundary evidence. Joining all Thai query words
+    # makes a shorter identity indistinguishable from a prefix/suffix of a
+    # different name. Within the title, OCR presentation spacing is permitted.
+    available = _presentation_phrase(query)
     if not wanted or not available or not _distinctive(title):
         return False
-    escaped = re.escape(wanted).replace(r"\ ", r"\s+")
-    left = r"(?<![a-z0-9])" if _LATIN_OR_DIGIT_RE.search(wanted[:1]) else ""
-    right = r"(?![a-z0-9])" if _LATIN_OR_DIGIT_RE.search(wanted[-1:]) else ""
+    escaped = "".join(
+        (r"\s+" if char == " " else re.escape(char))
+        + (r"\s*" if "\u0e00" <= char <= "\u0e7f" and index + 1 < len(wanted)
+           and "\u0e00" <= wanted[index + 1] <= "\u0e7f" else "")
+        for index, char in enumerate(wanted)
+    )
+    left = r"(?<![a-z0-9\u0e00-\u0e7f])" if _IDENTITY_CHARACTER_RE.search(wanted[:1]) else ""
+    right = r"(?![a-z0-9\u0e00-\u0e7f])" if _IDENTITY_CHARACTER_RE.search(wanted[-1:]) else ""
     return re.search(f"{left}{escaped}{right}", available) is not None
 
 

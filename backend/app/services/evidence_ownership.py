@@ -18,6 +18,7 @@ from pathlib import PurePath
 from typing import Any, Mapping, Sequence
 
 from app.utils.text_normalization import normalize_known_ocr_artifacts
+from app.services.title_identity import title_phrase_in_query
 
 
 _DOCUMENT_SCOPE_KEYS = frozenset({"document", "document_name", "file", "file_name"})
@@ -163,7 +164,7 @@ def assess_evidence_ownership(
     elif require_document:
         document_owned = any(
             _distinctive_document_phrase(metadata)
-            and _full_phrase_in(_document_stem(metadata), query_text)
+            and title_phrase_in_query(_document_stem(metadata), query_text)
             for metadata in metadata_names
         )
         if document_owned:

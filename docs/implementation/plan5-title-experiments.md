@@ -184,3 +184,24 @@ original runtime and corpus captures remain unchanged.
   now explicitly supplies current extractor provenance; its authorization,
   stale-run and cross-pair expectations are unchanged.
 
+## Thai title boundaries are identity evidence
+
+- Failure class: Thai title matching had no word-boundary checks and joined
+  every Thai query word. A shorter printed identity could be a prefix or suffix
+  of another requested name and still grant document ownership.
+- Harbor-company and orchard-center synthetic names each reproduce both
+  collisions; all four selection assertions fail before correction. Exact
+  delimited names with inter-character presentation spacing still select and
+  prove ownership in both domains.
+- Preserve query separators and require Thai/Latin/digit boundaries around the
+  full identity. Allow presentation whitespace within the Thai title itself;
+  use the same rule for query-based document ownership. No fuzzy segmentation,
+  name aliases or score margins are added.
+- Intentional safety change: an unsegmented Thai query alone no longer proves
+  where a document name starts or ends. Its original scenario is retained as a
+  rejection regression; the printed-title positive fixture uses a separator.
+  Unproven references require clarification rather than substring selection.
+- Validation: 98 focused identity, provenance, planner, real retrieval/helper
+  and finalizer ownership checks pass, zero real/blocked HTTP. New development
+  evidence must assess the answerability effect; no quality gain is claimed.
+

@@ -74,7 +74,7 @@ def _overview(*, document_ids=(), scope=None) -> SemanticDecision:
     ("title", "query"),
     (
         ("Aurora Transit Resilience Plan", "Summarize Aurora Transit Resilience Plan"),
-        ("คู่มือ ระบบ คลังสินค้า", "ช่วยสรุปคู่มือระบบคลังสินค้า"),
+        ("คู่มือ ระบบ คลังสินค้า", "ช่วยสรุป คู่มือระบบคลังสินค้า"),
     ),
 )
 def test_exact_source_title_matches_despite_unrelated_filename(title: str, query: str):
