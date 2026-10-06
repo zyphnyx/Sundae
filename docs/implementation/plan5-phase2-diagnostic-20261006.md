@@ -19,7 +19,7 @@ the full authorized development corpus. It does not qualify production.
 
 Lean p95 is 106.84% of matched legacy. Development overall/archetype accuracy,
 answered-negative safety and reliability fail. Latency passes this diagnostic
-comparison. Independent relative improvement, factual adjudication and judge
+comparison. Independent relative improvement and judge
 variability remain pending. The number signals check source-text membership,
 not numeric relation correctness or a completed human factual verdict.
 
@@ -28,6 +28,12 @@ because serving failed; all 33 cases remain in the denominator. Neither errors
 nor partial/degraded labels evade safety accounting. A private 28-item packet
 contains the new factual allegations and safety flags for zyphnyx. The earlier
 11 and 14 human decisions concern different outputs and cannot cover this pair.
+zyphnyx subsequently adjudicated all 28 new items: zero accepted wrong or
+unsupported facts, with factual/negative passes, refusals, a faithful incomplete
+answer, clarifications and operational failures distinguished in the private
+packet. These decisions are separate attestations and do not change the scores,
+answered-negative counts or system errors. No explicit PDF/page citations were
+supplied in this attestation; formal source-evidence provenance remains pending.
 
 ## Refreshed lean M1
 
@@ -80,6 +86,9 @@ completed scored candidate was repeatedly sampled to obtain a better result.
 
 Raw outputs, source PDFs, detailed traces and the human review packet remain
 private. Reports, judgments and captures are unchanged by audit or diagnosis.
+The original pre-adjudication packet is retained; separate immutable human and
+per-run records bind the decisions to original artifact fingerprints. The
+source-free audit retains its original pending-review state.
 
 ```text
 OBSERVED_LIVE_RESULT=Frozen ca4a318 pair: legacy 6/33, lean 10/33
