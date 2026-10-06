@@ -312,13 +312,20 @@ async def run_bot_query(
     outcome = None
     claims_count = 0
     citations = []
+    semantic_planning_seconds = None
+    grounded_timings = None
+    query_timings = None
 
     try:
-        plan = await build_semantic_query_plan(
-            user_query=query,
-            organization_id=org_id,
-            bot_id=bot_id,
-        )
+        semantic_started = time.perf_counter()
+        try:
+            plan = await build_semantic_query_plan(
+                user_query=query,
+                organization_id=org_id,
+                bot_id=bot_id,
+            )
+        finally:
+            semantic_planning_seconds = time.perf_counter() - semantic_started
 
         turn = await execute_grounded_turn(
             user_query=query,
@@ -334,6 +341,18 @@ async def run_bot_query(
             retrieve_fn=retrieve_and_rerank,
             answer_path=answer_path,
         )
+
+        # Persist existing timing seams without recomputing or summing nested
+        # query stages. Older direct-caller mocks may not provide these fields.
+        if getattr(turn, "timings", None) is not None:
+            grounded_timings = {
+                key: getattr(turn.timings, key) for key in (
+                    "planning_seconds", "generation_seconds",
+                    "finalization_seconds", "total_seconds",
+                )
+            }
+        if getattr(turn.planned, "timings", None) is not None:
+            query_timings = turn.planned.timings.as_dict()
 
         generated_answer = turn.answer
         raw_answer = turn.raw_answer
@@ -416,7 +435,13 @@ async def run_bot_query(
         generated_answer = f"SYSTEM ERROR: {error_msg}"
         acceptance_status = "error"
 
-    elapsed_sec = round(time.perf_counter() - start_time, 2)
+    total_seconds = time.perf_counter() - start_time
+    elapsed_sec = round(total_seconds, 2)
+    outer_overhead_seconds = (
+        total_seconds - semantic_planning_seconds - grounded_timings["total_seconds"]
+        if grounded_timings is not None and semantic_planning_seconds is not None
+        else None
+    )
 
     # Compute Anchor Recall
     anchors_found = []
@@ -501,6 +526,13 @@ async def run_bot_query(
         "finalization_decisions": finalization_decisions,
         "generation_provenance": provenance,
         "latency_sec": elapsed_sec,
+        "stage_timings_seconds": {
+            "semantic_planning_seconds": semantic_planning_seconds,
+            "grounded_turn": grounded_timings,
+            "query_pipeline": query_timings,
+            "outer_overhead_seconds": outer_overhead_seconds,
+            "total_seconds": total_seconds,
+        },
         "error": error_msg,
     }
 
