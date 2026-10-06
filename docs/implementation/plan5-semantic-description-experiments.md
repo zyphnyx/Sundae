@@ -44,11 +44,18 @@ the intentionally requested inferred-content behavior; their behavior change is
 explicit. Offline HTTP requests: zero. The final full backend/evaluation comparison
 passes 2,782 tests with zero failures and zero real HTTP requests; 25 intentional
 attempts are blocked. This includes the forward-only migration-history repair.
-Qualification and accuracy improvement for this new source remain unmeasured.
+This offline comparison does not establish qualified accuracy improvement.
 
 Four subsequent served synthetic checks on `bdbd8db` reach the intended factual
 or descriptive summary path with one initial request each, no operational
 failures and no clarification. Both summaries retain all authorized documents.
 These model-backed planner observations do not establish delivered answer quality.
-A new paired diagnostic measures this changed candidate on the frozen 33-case
-development set; the earlier ca4a318 outputs and scores are unchanged.
+A completed paired diagnostic measures this changed candidate on the frozen
+33-case set: legacy 9/33 and lean 12/33, with zero occurrences of the old fatal
+title assertion in either arm. Lean has one clarification and one generation
+timeout; legacy has three clarifications and one failed qualifier repair.
+Development accuracy, negative safety, reliability and latency gates fail.
+All 66 judgments are complete, but fifteen new factual/safety flags await human
+review. Delayed after-capture and incomplete timing attribution remain explicit.
+These observations do not prove causal or independently qualified improvement;
+the earlier ca4a318 outputs and scores are unchanged.

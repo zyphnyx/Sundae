@@ -29,3 +29,8 @@ This tooling correction does not change application parser behavior.
 No new development generation follows this instrumentation. The completed
 diagnostic cannot retrospectively acquire missing timing fields or qualify the
 subsequent candidate. Retained runtime and generation/retry deadlines are unchanged.
+
+The final combined comparison on committed `902c0a6` passes 2,797 tests with
+zero failures and zero real HTTP. All 2,782 previous cases remain; fifteen new
+quotation/timing cases are added. The source manifest matches all 137 canonical
+files and fourteen original diagnostic artifacts are verified unchanged.

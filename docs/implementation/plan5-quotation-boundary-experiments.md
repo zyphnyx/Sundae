@@ -22,3 +22,8 @@ The focused grounding, ownership, span, retry and quotation comparison passes
 with 100 banned phrases, nine explicit denylist and 24 existing allowlist entries.
 This correction follows the measured `bdbd8db` candidate and is not represented
 by its live outputs. No fresh accuracy or independent qualification claim is made.
+
+Final integration comparison on `902c0a6`: 2,797 backend/evaluation tests pass,
+zero failures, zero real HTTP requests, and all prior cases retained. Original
+live diagnostic artifacts remain unchanged. This verifies integration, not
+production answer quality.

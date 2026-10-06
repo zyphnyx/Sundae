@@ -246,7 +246,7 @@ and two historical migration checksum failures, with zero real HTTP requests.
 The historical source edit is now corrected by restoring its creation bytes and
 carrying the existing scoring function forward in `20261006_0005`; expected
 historical hashes are preserved. Twenty-one focused migration/SQL checks pass.
-The new full offline comparison passes 2,782 tests with zero failures and zero
+The earlier full offline comparison passes 2,782 tests with zero failures and zero
 real HTTP requests (25 intentional attempts blocked). The earlier LINE fixture failure is resolved
 through real planning/generation/finalization characterization in two domains,
 without weakening source assertions. Applied migration hashes and historical
@@ -341,7 +341,34 @@ references and bare deictic ambiguity retain scope checks. Singular metadata
 without a proven selection clarifies when multiple documents are present.
 No retries or deadlines were added. Four served synthetic planner checks reach
 the intended content/summary path; both summaries retain the authorized scope.
-Its accuracy remains unmeasured while a fresh paired diagnostic runs.
+Its completed diagnostic reports legacy 9/33 and lean 12/33, archetypes 7/23 and
+9/23, answered negatives one and two, final serving errors one in each arm,
+and p95 40.61 s and 162.78 s. All 66 judgments and four matching captures are
+complete. The old fatal title assertion occurs in neither arm. Legacy instead
+has an unrecovered qualifier repair; lean has a generation timeout. After-capture
+delays are 356.64 s and 7,418.74 s, so snapshot equality does not prove continuous
+runtime stability. Fifteen new flags await separate human adjudication.
+Development, negative-safety, reliability and latency gates fail.
+
+Subsequent quotation-boundary correction `65d95383d4a6d50d62f3f151fa65006a431aa0e9`
+requires each directly quoted claim within one resolved evidence quote. English
+and Thai examples reproduce four unsafe joins; 103 focused checks then pass.
+Separate quotation claims and semantically reviewed paraphrases remain valid.
+Candidate `902c0a66a34bde4e6883463cb3bd20a39d8238ec` additionally preserves semantic
+planner, canonical turn and nested query timings in future benchmark raw records.
+Seven actual-caller regressions reproduce missing timing custody; the affected
+benchmark/retry/pipeline suite passes 104 checks. All 137 runtime source files
+match that committed candidate. Neither correction is represented by the prior
+live score, and no new generation follows the instrumentation. Generation/retry
+deadlines and production defaults remain unchanged.
+
+The final combined offline backend/evaluation comparison on `902c0a6` passes
+2,797 tests with zero failures and zero real HTTP requests; 39 intentional HTTP
+attempts are blocked. All 2,782 prior cases remain, with fifteen new quotation
+and timing cases. Fourteen original diagnostic artifacts are reverified unchanged.
+The earlier interrupted backend-only attempt is retained and not counted as a
+pass. The repaired private wrapper passes parser-isolation controls without any
+application parser change.
 
 Formal qualification, two ≥80% development runs, judge variability,
 independent holdouts and production rollout remain pending. The curator is
@@ -351,19 +378,20 @@ unassigned. Future generated outputs require their own human adjudications.
 |---|---|
 | 1. Integrate/commit/merge/push and recover historical source | Logical commits and merge preserved; review candidate published |
 | 2. Absolute fresh development target plus independent gates | Implemented in the qualification utility; achievement pending |
-| 3. M1 first with explicit buckets | Historical and both refreshed Phase 2 buckets regenerated; all six current quote refusals and eleven arm-level planner failures traced privately |
+| 3. M1 first with explicit buckets | Historical and refreshed buckets retained; latest eight quote refusals, generation timeout and separate planner repair failure traced privately; older duplicate evidence observations clarified |
 | 4. Independent contiguous ellipsis fragments | Implemented and verified with non-evaluation examples |
 | 5. Source-title identity before ambiguity | Migration/forward ACL deployed; v2 publication and full corpus freeze verified |
-| 6. Human adjudication for alleged factual errors | Eleven Phase 1, fourteen earlier Phase 2 and twenty-eight current decisions recorded separately; zero accepted wrong facts in those flagged outputs; complete formal provenance and future-run decisions required |
+| 6. Human adjudication for alleged factual errors | Eleven Phase 1, fourteen earlier Phase 2 and twenty-eight prior title-pair decisions recorded separately; zero accepted wrong facts in those flagged outputs; fifteen new flags and complete formal provenance pending |
 | 7. Named owners and first holdout size | zyphnyx assigned; external curator unassigned; preliminary30/final60 retained |
-| 8. Measure after Phase 1, schedule by refreshed failures | New pair audited; planner failure and descriptive summary mechanisms corrected first, then remaining quote/number and negative-safety failures |
+| 8. Measure after Phase 1, schedule by refreshed failures | Latest pair audited; title assertion absent; quote adjacency corrected and timing custody added before further answerability/performance selection |
 | 9. System errors after permitted retry | Shared final outcomes and generation/planner/judge retry counters; recovered/error conflicts fail closed; live failure metadata preserved |
 | 10. Repository-relative, commit-pinned references | Published references below; private raw files excluded |
 
 ## Repository references
 
 Latest implementation reference:
-`bdbd8db91db8a902bf3743dfb7598cd0883ec4e2`. Latest measured source:
+`902c0a66a34bde4e6883463cb3bd20a39d8238ec`. Latest measured source:
+`bdbd8db91db8a902bf3743dfb7598cd0883ec4e2`. Prior title diagnostic source:
 `ca4a3187bf3c00bcbb78a6032df142b5661942d5`. Earlier Phase 2 diagnostic source:
 `3c679127a056bf6145c03b765fd4fb1e43ba5e37`. Historical source-manifest reference:
 `d139fbbe2a2561b1f6fdb10936c246e3fa706a04`. Earlier
@@ -376,7 +404,10 @@ links. Raw benchmark files are never published.
 - [docs/implementation/plan5-title-experiments.md](https://github.com/zyphnyx/Sundae/blob/ca4a3187bf3c00bcbb78a6032df142b5661942d5/docs/implementation/plan5-title-experiments.md) — publication, persisted-input guards and served title/quote characterization.
 - [docs/implementation/plan5-phase1-diagnostic-20261005.md](https://github.com/zyphnyx/Sundae/blob/5eb6e0332617a4a3e072917424c84a07da9e5b80/docs/implementation/plan5-phase1-diagnostic-20261005.md) — immutable diagnostic metrics and completed human factual review.
 - [docs/implementation/plan5-phase2-diagnostic-20261005.md](https://github.com/zyphnyx/Sundae/blob/cbb716f2f939c7f8cf29d938890522a683dc25ba/docs/implementation/plan5-phase2-diagnostic-20261005.md) — earlier frozen pair, refreshed M1 and fourteen separate human factual decisions.
-- [docs/implementation/plan5-phase2-diagnostic-20261006.md](https://github.com/zyphnyx/Sundae/blob/d59d00955eacdb7c027d22ed3718281922b5fcb9/docs/implementation/plan5-phase2-diagnostic-20261006.md) — latest measured pair, preserved failures and twenty-eight separate human decisions.
+- [docs/implementation/plan5-phase2-diagnostic-20261006.md](https://github.com/zyphnyx/Sundae/blob/e0fddf8a3f579b3f4215329caf6d1728799d1860/docs/implementation/plan5-phase2-diagnostic-20261006.md) — prior title pair, twenty-eight human decisions and clarified quote-observation provenance.
+- [docs/implementation/plan5-semantic-diagnostic-20261006.md](https://github.com/zyphnyx/Sundae/blob/e0fddf8a3f579b3f4215329caf6d1728799d1860/docs/implementation/plan5-semantic-diagnostic-20261006.md) — latest measured pair, failed gates, pending new decisions and timing/capture limitations.
+- [docs/implementation/plan5-quotation-boundary-experiments.md](https://github.com/zyphnyx/Sundae/blob/65d95383d4a6d50d62f3f151fa65006a431aa0e9/docs/implementation/plan5-quotation-boundary-experiments.md) — generic strict-quotation safety correction and red/green synthetic evidence.
+- [docs/implementation/plan5-benchmark-timing-experiments.md](https://github.com/zyphnyx/Sundae/blob/902c0a66a34bde4e6883463cb3bd20a39d8238ec/docs/implementation/plan5-benchmark-timing-experiments.md) — future stage-timing custody and actual-caller checks; no historical timing reconstruction.
 - [docs/implementation/plan5-semantic-description-experiments.md](https://github.com/zyphnyx/Sundae/blob/bdbd8db91db8a902bf3743dfb7598cd0883ec4e2/docs/implementation/plan5-semantic-description-experiments.md) — user-requested planner correction, synthetic reproductions and scope controls.
 - [docs/implementation/plan5-migration-history-repair.md](https://github.com/zyphnyx/Sundae/blob/896575fde0b6f06d05082e632c598db2b28b2fc9/docs/implementation/plan5-migration-history-repair.md) — restored historical bytes and forward-only scoring registration; deployment pending.
 - [backend/evaluation/notes/plan5-phase2-lean-verification-20261004.md](https://github.com/zyphnyx/Sundae/blob/3c679127a056bf6145c03b765fd4fb1e43ba5e37/backend/evaluation/notes/plan5-phase2-lean-verification-20261004.md) — quote/review evidence.
