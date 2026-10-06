@@ -10,6 +10,14 @@ The runner stores immutable SHA-256 checksums in
 `public.sundae_schema_migrations`. Applied SQL must never be edited; add a new
 version instead.
 
+The historical `20260811_0002` declared checksum remains unresolved. Its source
+has been restored to the original repository bytes; this does not establish
+which bytes an older database applied. The clean bootstrap lineage retains its
+verified baseline checksum. The existing hybrid scoring fallback is carried
+by `20261006_0005`, after the title migrations, instead of changing either
+baseline. The runner continues to reject execution of an unresolved lineage;
+existing deployments require a separately reviewed maintenance procedure.
+
 ```powershell
 $env:SUPABASE_DB_URL = "postgresql://..."
 python backend/scripts/migrate.py verify

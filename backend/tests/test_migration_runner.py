@@ -16,6 +16,7 @@ def test_legacy_manifest_audit_preserves_checksum_anomaly() -> None:
         "20260811_0002",
         "20261005_0003",
         "20261005_0004",
+        "20261006_0005",
     ]
     assert manifest.migrations[0].name == "p3_baseline"
     assert manifest.migrations[0].integrity_status == "VERIFIED"
@@ -27,6 +28,10 @@ def test_legacy_manifest_audit_preserves_checksum_anomaly() -> None:
         "7abd9ce888e6001287754589f7d778028694de54877d3246814cbadd45fbccb2"
     )
     assert manifest.integrity_status == "HISTORICAL_INTEGRITY_UNRESOLVED"
+    assert manifest.migrations[-1].integrity_status == "VERIFIED"
+    assert manifest.migrations[-1].sources == (
+        migrate.DEFAULT_MANIFEST.parent / "20261006_0005_parent_aware_hybrid_scoring.sql",
+    )
     assert manifest.fingerprint["storage_buckets"] == {
         "documents": False,
         "org_logos": True,
@@ -50,7 +55,9 @@ def test_clean_bootstrap_manifest_verifies_as_a_separate_lineage() -> None:
 
     assert manifest.lineage == migrate.CLEAN_BOOTSTRAP_LINEAGE
     assert manifest.integrity_status == "VERIFIED"
-    assert [item.version for item in manifest.migrations] == ["20260818_0001", "20261005_0003", "20261005_0004"]
+    assert [item.version for item in manifest.migrations] == [
+        "20260818_0001", "20261005_0003", "20261005_0004", "20261006_0005"
+    ]
     assert manifest.migrations[0].name == "clean_bootstrap_v2"
     assert manifest.migrations[0].actual_checksum_sha256 == (
         "577508c5394c563ebaaa8de271963790993009d5538e7f90bb50fc034b9cdf30"

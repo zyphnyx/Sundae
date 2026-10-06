@@ -59,6 +59,14 @@
       "sources": [
         "20261005102737_plan5_title_identity_readonly_service_acl.sql"
       ]
+    },
+    {
+      "version": "20261006_0005",
+      "name": "parent_aware_hybrid_scoring",
+      "checksum_sha256": "d97eddcfd9f46de4964961e0d5632bc1c285f7c87d60cab2f308dd22a76a8fab",
+      "sources": [
+        "20261006_0005_parent_aware_hybrid_scoring.sql"
+      ]
     }
   ],
   "fingerprint": {
