@@ -101,7 +101,7 @@ from app.services.semantic_query_planner import (
     SemanticPlannerError,
     plan_semantic_query,
 )
-from app.services.title_identity import TITLE_IDENTITY_VERSION, SourceTitleIdentity, is_page_furniture_title, matching_document_ids, normalize_title_identity, title_phrase_in_query
+from app.services.title_identity import TITLE_IDENTITY_VERSION, SourceTitleIdentity, is_page_furniture_title, literal_reference_in_query, matching_document_ids, normalize_title_identity, title_phrase_in_query
 from app.utils.overview_evidence import extract_overview_topics, overview_topic_key
 
 logger = logging.getLogger(__name__)
@@ -402,6 +402,17 @@ def _has_explicit_topic_constraint(plan: EvidenceSlotPlan) -> bool:
         )
         if value and value not in generic_document_scopes:
             return True
+    return False
+
+
+def _has_explicit_identity_syntax(reference: str, query: str) -> bool:
+    """Quoted names and filenames carry explicit identity, rather than topic."""
+    if re.search(r"\.(?:pdf|docx?|xlsx?|pptx?|txt|md)\b", reference, re.IGNORECASE):
+        return True
+    for opening, closing in (("\"", "\""), ("'", "'"), ("“", "”"), ("‘", "’"), ("«", "»")):
+        for match in re.finditer(re.escape(opening) + r"([^\n]+?)" + re.escape(closing), query):
+            if literal_reference_in_query(reference, match.group(1)):
+                return True
     return False
 
 
@@ -1682,6 +1693,34 @@ async def build_semantic_query_plan(
             evidence_domains=("document_content",),
             clarification_reason=None,
         )
+    # Summaries described by content do not require an exact inventory name.
+    # Explicit quoted identities/filenames and bare deictic ambiguity retain
+    # their identity checks. No inferred title grants ownership.
+    if (decision.intent == "document_overview"
+            and decision.document_reference_kind in {"named", "none", "deictic", "topical"}
+            and not _is_unresolved_deictic_reference(user_query)):
+        identity_values = [decision.document_reference_text, *(str(value)
+            for key, value in decision.scope.items()
+            if str(key).casefold() in {"document", "document_name", "file", "file_name"})]
+        explicit_identity = any(_has_explicit_identity_syntax(value, user_query)
+                                for value in identity_values if value)
+        proven_identity = matching_document_ids(user_query, documents,
+            reference_text=(decision.document_reference_text
+                            if decision.document_reference_kind == "named" else None))
+        if not explicit_identity and not proven_identity:
+            proposed_names = {normalize_title_identity(name)
+                for document in documents
+                for name in (document.name, re.sub(r"\.[^./\\]+$", "", document.name),
+                             *(identity.title for identity in document.active_title_identities)) if name}
+            decision = replace(decision, document_reference_kind="topical", document_reference_text=None,
+                document_ids=(), scope={key: value for key, value in decision.scope.items()
+                    if str(key).casefold() not in {"document", "document_name", "file", "file_name"}},
+                subject=(None if decision.subject and normalize_title_identity(decision.subject) in proposed_names
+                         else decision.subject),
+                standalone_query=(user_query if normalize_title_identity(decision.standalone_query) in proposed_names
+                                  else decision.standalone_query),
+                retrieval_query=(user_query if normalize_title_identity(decision.retrieval_query) in proposed_names
+                                 else decision.retrieval_query))
     identity_matches = matching_document_ids(user_query, documents,
         reference_text=(decision.document_reference_text if decision.document_reference_kind == "named" else None))
     if decision.document_reference_kind == "topical" and not identity_matches:
@@ -1690,7 +1729,7 @@ async def build_semantic_query_plan(
         # unproven explicit reference still clarifies instead of broadening.
         decision = replace(decision, scope={key: value for key, value in decision.scope.items()
             if str(key).casefold() not in {"document", "document_name", "file", "file_name"}
-            or title_phrase_in_query(str(value), user_query)})
+            or literal_reference_in_query(str(value), user_query)})
     if decision.document_reference_kind == "named" and decision.document_reference_text and not any(
         str(key).casefold() in {"document", "document_name", "file", "file_name"} for key in decision.scope
     ):
@@ -1716,6 +1755,9 @@ async def build_semantic_query_plan(
             document_ids=(),
             clarification_reason="document_not_found",
         )
+    elif (decision.intent == "document_metadata" and decision.cardinality == "one"
+          and not decision.document_ids and len(documents) > 1):
+        decision = replace(decision, intent="clarify", clarification_reason="multiple_documents")
     elif decision.intent in {"document_overview", "document_outline"} and decision.document_reference_kind != "topical":
         if decision.document_reference_kind == "deictic" and len(documents) == 1:
             decision = replace(decision, document_ids=(documents[0].id,))

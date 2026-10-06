@@ -169,12 +169,21 @@ def _distinctive(value: str) -> bool:
 
 
 def title_phrase_in_query(title: str, query: str) -> bool:
+    return _phrase_in_query(title, query, require_distinctive=True)
+
+
+def literal_reference_in_query(reference: str, query: str) -> bool:
+    """Preserve written references without granting inventory ownership."""
+    return _phrase_in_query(reference, query, require_distinctive=False)
+
+
+def _phrase_in_query(title: str, query: str, *, require_distinctive: bool) -> bool:
     wanted = normalize_title_identity(title)
     # Keep query separators as boundary evidence. Joining all Thai query words
     # makes a shorter identity indistinguishable from a prefix/suffix of a
     # different name. Within the title, OCR presentation spacing is permitted.
     available = _presentation_phrase(query)
-    if not wanted or not available or not _distinctive(title):
+    if not wanted or not available or (require_distinctive and not _distinctive(title)):
         return False
     escaped = "".join(
         (r"\s+" if char == " " else re.escape(char))

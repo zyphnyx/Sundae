@@ -19,6 +19,8 @@ from app.services.title_identity import (
     TITLE_IDENTITY_VERSION,
     SourceTitleIdentity,
     is_page_furniture_title,
+    literal_reference_in_query,
+    normalize_title_identity,
 )
 
 
@@ -154,6 +156,9 @@ from the inventory are still named references; never turn them into topics.
 For topical requests, text must be null and scope.document must be absent.
 An inventory title is not a named reference unless the user actually wrote
 that complete name. Do not invent a title from a topical request or an id.
+Selecting a relevant document_id does not make its title a user-written name.
+Ordinary factual questions without a written document name use none. A summary
+describing document subject matter uses topical; keep that content description.
 
 Separate the entity, requested property, and conditions. subject names only
 the entity being asked about; never copy the entire question, requested
@@ -383,6 +388,7 @@ def parse_semantic_decision(
 
     raw_reference = payload.get("document_reference")
     reference_kind, reference_text = "unspecified", None
+    inferred_reference = None
     if raw_reference is not None:
         if not isinstance(raw_reference, Mapping):
             raise SemanticPlannerError("invalid_document_reference")
@@ -390,8 +396,14 @@ def parse_semantic_decision(
             allowed={"named", "deictic", "topical", "none"})
         if reference_kind == "named":
             reference_text = _bounded_text(raw_reference.get("text"), field="document_reference_text")
-            if reference_text not in " ".join(user_query.split()):
-                raise SemanticPlannerError("document_reference_not_in_query")
+            if not literal_reference_in_query(reference_text, user_query):
+                # A model-proposed name is not proof that the user identified
+                # a document. Preserve the content question and let authorized
+                # retrieval resolve it instead of failing before retrieval.
+                inferred_reference = reference_text
+                reference_kind = ("topical" if intent in {"document_overview", "document_outline"}
+                                  or operation == "summarize" else "none")
+                reference_text = None
         elif raw_reference.get("text") not in (None, ""):
             raise SemanticPlannerError("unexpected_document_reference_text")
 
@@ -420,6 +432,17 @@ def parse_semantic_decision(
         for key, value in raw_scope.items()
         if value is not None and str(value).strip()
     }
+    if inferred_reference is not None:
+        scope = {key: value for key, value in scope.items()
+                 if key.casefold() not in {"document", "document_name", "file", "file_name"}
+                 or literal_reference_in_query(value, user_query)}
+        inferred_key = normalize_title_identity(inferred_reference)
+        if subject and normalize_title_identity(subject) == inferred_key:
+            subject = None
+        if normalize_title_identity(standalone) == inferred_key:
+            standalone = user_query
+        if normalize_title_identity(retrieval) == inferred_key:
+            retrieval = user_query
 
     def parse_constraints(raw: Any, label: str) -> tuple[PlannedConstraint, ...]:
         if raw is None:
@@ -477,6 +500,10 @@ def parse_semantic_decision(
     document_ids = tuple(dict.fromkeys(_bounded_text(value, field="document_id") for value in raw_ids))
     if any(document_id not in allowed_ids for document_id in document_ids):
         raise SemanticPlannerError("unauthorized_document_id")
+    if inferred_reference is not None:
+        # Validate proposals before discarding them; an inferred name must
+        # never conceal an attempted access outside the authorized inventory.
+        document_ids = ()
 
     raw_comparison_terms = payload.get("comparison_terms") or []
     if not isinstance(raw_comparison_terms, list) or len(raw_comparison_terms) > 3:

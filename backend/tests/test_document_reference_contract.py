@@ -51,10 +51,12 @@ async def test_declared_topical_summary_keeps_bounded_authorized_retrieval(topic
 
 
 @pytest.mark.parametrize("title", DOMAINS)
-def test_named_reference_must_be_a_literal_span_of_the_user_request(title):
+def test_unwritten_model_name_is_an_inferred_content_request(title):
     payload = _planner_payload(document_ids=[], document_reference={"kind": "named", "text": title})
-    with pytest.raises(SemanticPlannerError, match="document_reference_not_in_query"):
-        parse_semantic_decision(payload, user_query="Summarize continuity practices", authorized_documents=())
+    decision = parse_semantic_decision(payload, user_query="Summarize continuity practices", authorized_documents=())
+    assert decision.document_reference_kind == "none"
+    assert decision.document_reference_text is None
+    assert decision.document_ids == ()
 
 
 @pytest.mark.asyncio
