@@ -56,12 +56,18 @@ in the benchmark traces; the production failure mechanism cannot yet be split
 between invented references and presentation drift from these records alone.
 The parser's literal query-span boundary remains enforced.
 
-All six quote refusals were traced from captured private evidence: eighteen
-unresolved quote observations lack the text in the declared or other retrieved
-sources, and two are source-unit/role boundary failures. These are evidence
-counts within six cases, not separate case buckets. No ellipsis recovery was
-observed. Pure resolver diagnosis does not regenerate an answer or project a
-quality score. Exact source/role/row/condition boundaries remain enforced.
+All six quote refusals were traced from captured private evidence. Twenty stage
+observations describe ten unique unresolved evidence entries, each observed at
+generation and finalization. Nine whole quote strings are not present verbatim
+in a retrieved source; one crosses adjacent source units. Individual constituent
+material is present in the declared parents: eight quotes compose/reformat it,
+one corrects or paraphrases OCR, and one is an exact parent passage crossing units.
+These are evidence counts within six cases, not retrieval-absence proof or
+separate case buckets. No ellipsis recovery was observed. Model evidence has no
+span-ID field by contract; successful IDs are assigned by the server, so missing
+IDs do not prove a model address-selection failure. Pure resolver diagnosis does
+not regenerate an answer or project quality. Source/role/row/condition boundaries
+remain enforced.
 
 ## Custody and limits
 
