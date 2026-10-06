@@ -437,7 +437,11 @@ def check_claim(
         | thai_word_numbers(source_text)
         | english_word_numbers(source_text)
     )
-    if _QUOTATION_REQUEST.search(planned_question) and quote_key(text) not in quote_key(source_text):
+    # Linked evidence may jointly support a paraphrase, but its artificial join
+    # cannot establish a contiguous quotation across source-unit boundaries.
+    if _QUOTATION_REQUEST.search(planned_question) and not any(
+        quote_key(text) in quote_key(quote) for quote in quotes
+    ):
         return None, "nonverbatim_quotation"
 
     cited_text = "\n".join(
