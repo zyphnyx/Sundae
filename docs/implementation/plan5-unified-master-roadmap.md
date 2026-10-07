@@ -7,6 +7,15 @@ to run commands, inspect holdouts, or change production.
 
 ## Ownership and retained defaults
 
+Current approval checkpoint (2026-10-07): the user's three-track request freezes
+legacy and prohibits another live 33-case run. The [first diagnosis report](plan5-three-track-diagnosis-20261007.md)
+classifies all seventeen answerable refusals without changing serving code.
+Literal source text crossing catalog units is reproduced in two independent
+English/Thai examples; a narrow lean recovery proposal awaits explicit grounding
+approval. Timeout attribution and the failed shared-planner repair remain
+unresolved, so neither receives a speculative patch. Fifteen adjudications stay
+pending; the production defaults and all release gates below remain in force.
+
 | Responsibility | Owner |
 |---|---|
 | Implementation and integration | Astra/Codex |
