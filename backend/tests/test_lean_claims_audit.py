@@ -140,7 +140,7 @@ async def test_disabled_review_remains_strict_when_context_was_omitted(monkeypat
     payload["claims"][0]["derivation"]={"operation":"count","items":["Beacon","Cedar","Maple"]}
     review = reviewer(True)
     result = await lean.finalize_lean_response(json.dumps(payload),p,review_fn=review)
-    assert result.answer is None and result.rejection_reason == "lean_required_scope_incomplete"
+    assert result.answer is None and result.rejection_reason == "lean_count_review_required"
     review.assert_not_awaited()
 
 

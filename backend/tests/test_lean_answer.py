@@ -33,9 +33,9 @@ def draft(text: str, quote: str, *, source: int = 1, **extra) -> str:
                        "claims": [{"text": text, "evidence": [1]}], "missing_fields": [], **extra})
 
 
-def reviewer(*supported: bool, complete: bool = True):
+def reviewer(*supported: bool, complete: bool = True, items_supported=None):
     return AsyncMock(return_value=SupportReview(supported=list(supported), query_satisfied=True,
-                                               scope_complete=complete))
+                                               scope_complete=complete, items_supported=items_supported))
 
 
 @pytest.mark.asyncio
@@ -115,8 +115,8 @@ async def test_count_requires_distinct_source_items_and_complete_scope():
     payload["claims"][0]["derivation"] = {"operation": "count", "items": ["Beacon", "Cedar", "Maple"]}
     p = planned(source)
     p = replace(p, plan=replace(p.plan, answer_spec=AnswerSpecification(AnswerShape.SCALAR, operation="count")))
-    assert (await finalize_lean_response(json.dumps(payload), p, review_fn=reviewer(True))).answer
-    assert (await finalize_lean_response(json.dumps(payload), p, review_fn=reviewer(True, complete=False))).answer is None
+    assert (await finalize_lean_response(json.dumps(payload), p, review_fn=reviewer(True, items_supported=[[True]*3]))).answer
+    assert (await finalize_lean_response(json.dumps(payload), p, review_fn=reviewer(True, complete=False, items_supported=[[True]*3]))).answer is None
     payload["claims"][0]["derivation"]["items"] = ["Beacon", "Beacon", "Maple"]
     result = await finalize_lean_response(json.dumps(payload), p, review_fn=reviewer(True))
     assert result.rejection_reason == "lean_invalid_count_derivation"

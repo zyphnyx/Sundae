@@ -110,10 +110,10 @@ async def test_truncation_gets_one_concise_retry_with_private_partial_and_strict
     assert "_lean_private_generation" not in public
     assert partial not in json.dumps(public)
 
-    accepted = await lean.finalize_lean_response(raw, plan, review_fn=reviewer(True))
+    accepted = await lean.finalize_lean_response(raw, plan, review_fn=reviewer(True, items_supported=[[True]*3]))
     assert accepted.answer is not None and "3 approved warehouse bins" in accepted.answer
     incomplete = await lean.finalize_lean_response(
-        raw, plan, review_fn=reviewer(True, complete=False),
+        raw, plan, review_fn=reviewer(True, complete=False, items_supported=[[True]*3]),
     )
     assert incomplete.rejection_reason == "lean_required_scope_incomplete"
 
@@ -149,7 +149,7 @@ async def test_zero_reference_gets_one_fact_preserving_protocol_repair_for_lab_c
     assert [call["options"]["num_predict"] for call in calls] == [2048, 2048]
     assert calls[1]["messages"][-1]["content"] == lean._PROTOCOL_REPAIR_INSTRUCTION
     assert trace["lean_generation_retry"] == {"attempted": True, "reason": "protocol"}
-    result = await lean.finalize_lean_response(raw, plan, review_fn=reviewer(True))
+    result = await lean.finalize_lean_response(raw, plan, review_fn=reviewer(True, items_supported=[[True]*2]))
     assert result.answer is not None and "2 validated assay markers" in result.answer
 
 

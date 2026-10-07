@@ -27,7 +27,7 @@ gates below remain in force. That checkpoint prohibited live benchmarking.
 
 The subsequent user approval authorizes replacing the lean transcription gate
 with [unit-ID citation grounding](plan5-unit-citation-experiments.md), then
-replacing derived-count acceptance with equality to individually grounded items
+replacing [derived-count acceptance](plan5-grounded-count-experiments.md) with equality to individually grounded items
 actually listed in the response. Each gate receives its own commit and generic
 English/Thai tests. Mandatory semantic review remains the final meaning gate;
 Step 0 eligibility is not acceptance or a quality projection. After both gates
@@ -35,6 +35,11 @@ pass leakage and offline regression checks, exactly one fresh paired 33-case
 development diagnostic is authorized. Report both complete arms, all errors,
 retries and judgments; no candidate resampling or holdout access is authorized.
 Production remains legacy/0%, with all release gates retained.
+
+Both gates now pass the combined offline suite: 2,878 passed, all 2,833 prior
+cases retained, 45 new cases, zero real HTTP. Leakage is clean. This validation
+authorizes the single diagnostic under the user's instruction; it does not
+qualify lean or complete the outstanding human factual adjudications.
 
 | Responsibility | Owner |
 |---|---|

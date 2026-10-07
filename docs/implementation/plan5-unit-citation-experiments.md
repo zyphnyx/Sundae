@@ -51,8 +51,9 @@ assertions required the intended wire-protocol update. The changed assertions
 now test unit-ID generation and bounded repair, preserving address/count and
 oversized historical-quote protections. All 62 tests in the affected final
 subset pass. HTTP transports are blocked throughout; no real HTTP is sent.
-The integration-wide offline comparison follows Gate 2 before the single
-authorized paired diagnostic. Leakage must pass before this commit.
+Integration-wide comparison after Gate 2: 2,878 passed, retaining all 2,833
+prior cases and adding 45 unit/count cases, zero real HTTP. Leakage is clean:
+100 banned anchors, nine denylist entries and 24 unchanged allowlist entries.
 
 ## Limits and follow-up
 

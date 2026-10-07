@@ -63,7 +63,7 @@ async def test_explicit_distinct_count_remains_supported(members, label):
     payload["claims"][0]["derivation"] = {"operation": "count", "items": members}
     p = planned(source, query=f"How many approved {label} are there?")
     p = replace(p, plan=replace(p.plan, answer_spec=AnswerSpecification(AnswerShape.SCALAR, operation="count")))
-    assert (await finalize_lean_response(json.dumps(payload), p, review_fn=reviewer(True))).answer
+    assert (await finalize_lean_response(json.dumps(payload), p, review_fn=reviewer(True, items_supported=[[True]*len(members)]))).answer
 
 
 @pytest.mark.asyncio

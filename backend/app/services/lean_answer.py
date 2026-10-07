@@ -76,7 +76,9 @@ _GENERATION_PROMPT = (
     "Use partial and missing_fields (requested field keys only) when coverage is incomplete. Do not claim an "
     "exhaustive list from a sample. Arithmetic is unsupported except counting distinct items explicitly "
     "enumerated in your cited evidence; for any count claim where the count number is not written as a digit in a cited unit, "
-    "you MUST include derivation: {\"operation\":\"count\",\"items\":[\"verbatim item 1\", ...]} with those verbatim items. "
+    "you MUST include derivation: {\"operation\":\"count\",\"items\":[\"verbatim item 1\", ...]} with those distinct items. "
+    "Write an atomic count claim containing only its total; the server renders the items as the response list. "
+    "Every item must be one individually supported item of the requested kind. Never count samples as a complete total. "
     'Return only JSON of this shape: {"evidence":[{"source":1,"span_id":"s1.b1"}],'
     '"claims":[{"text":"supported factual answer","evidence":[1],"entities":[]}],'
     '"status":"answered","missing_fields":[]}. '
@@ -823,7 +825,8 @@ async def generate_lean_response(
                 (time.perf_counter() - started) * 1000, 3,
             )
 
-def _review_schema(claim_count: int, *, unit_citations: bool = False) -> dict:
+def _review_schema(claim_count: int, *, unit_citations: bool = False,
+                   derived_counts: bool = False) -> dict:
     schema = SupportReview.model_json_schema()
     schema["properties"]["supported"]["minItems"] = claim_count
     schema["properties"]["supported"]["maxItems"] = claim_count
@@ -833,6 +836,12 @@ def _review_schema(claim_count: int, *, unit_citations: bool = False) -> dict:
         schema['required'].append('entities_complete')
     else:
         schema['properties'].pop('entities_complete', None)
+    if derived_counts:
+        schema['properties']['items_supported'] = {'type':'array','minItems':claim_count,'maxItems':claim_count,
+            'items':{'type':'array','items':{'type':'boolean'},'maxItems':50}}
+        schema['required'].append('items_supported')
+    else:
+        schema['properties'].pop('items_supported', None)
     return schema
 
 
@@ -840,6 +849,7 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
     started = time.perf_counter()
     claim_count = len(draft.claims)
     unit_citations = any(quote._unit_citation for quote in draft.evidence)
+    derived_counts = any(claim.derivation is not None for claim in draft.claims)
     request = json.loads(_user_payload(planned, planned.rag_result.parent_chunks))
     used_sources = {quote.source for quote in draft.evidence}
     request["sources"] = [source for source in request["sources"] if source["source"] in used_sources]
@@ -855,6 +865,14 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
                    'Omitted or altered names must fail; token presence alone never establishes full meaning. '
                    'Server-resolved quotes are individual units, not model transcriptions. Verify every condition, '
                    'exception, negation, row/role relationship and scope using surrounding source context.')
+    if derived_counts:
+        prompt += ('\nReturn items_supported: one array per claim, in claim order. For a count claim, '
+                   'return one boolean for EACH derivation.items entry in order; for other claims return []. '
+                   'An item must independently denote exactly one distinct requested item, with correct entity, '
+                   'property, source, row, role, negation and every condition/exception. Groups, samples, '
+                   'ineligible items or duplicates cannot establish a total. The items are rendered as an '
+                   'explicit response list. supported is true only when the count equals these grounded items '
+                   'and scope_complete proves the requested counting boundary.')
     messages = [
         {"role": "system", "content": prompt},
         {"role": "user", "content": content},
@@ -876,7 +894,7 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
     try:
         raw = await _chat(
             messages,
-            _review_schema(claim_count, unit_citations=unit_citations),
+            _review_schema(claim_count, unit_citations=unit_citations, derived_counts=derived_counts),
             output_tokens=256,
             trace=trace,
             stage="review",
@@ -923,10 +941,13 @@ async def finalize_lean_response(
             return LeanAnswerResult(None, rejection_reason="lean_context_budget_empty")
         return LeanAnswerResult(None, refused=True)
     unit_citations = any(quote.quote is None for quote in draft.evidence)
+    required_count = any(claim.derivation is not None for claim in draft.claims)
     if unit_citations and any(quote.quote is not None for quote in draft.evidence):
         return LeanAnswerResult(None, rejection_reason='lean_invalid_schema')
     if unit_citations and not get_settings().rag_lean_semantic_review:
         return LeanAnswerResult(None, rejection_reason='lean_unit_review_required')
+    if required_count and not get_settings().rag_lean_semantic_review:
+        return LeanAnswerResult(None, rejection_reason='lean_count_review_required')
     if not draft.claims or len(draft.claims) > get_settings().rag_lean_max_claims:
         return LeanAnswerResult(None, rejection_reason="lean_claim_limit")
     field_labels = {field.key: field.description or field.key for field in (
@@ -1013,7 +1034,7 @@ async def finalize_lean_response(
         )
     draft = reviewed
     kept = list(reviewed.claims)
-    strict_scope = not _partial_allowed(planned) or any(claim.derivation is not None for claim in draft.claims)
+    strict_scope = not _partial_allowed(planned) or required_count
     semantic_reviewed = False
     verified_query_satisfied = False
     verified_scope_complete = False
@@ -1051,14 +1072,20 @@ async def finalize_lean_response(
         if trace is not None:
             trace["lean_support"] = review.model_dump()
         entity_coverage = getattr(review, 'entities_complete', None)
+        item_verdicts = getattr(review, 'items_supported', None)
+        derived_counts = any(claim.derivation is not None for claim in kept)
         if len(review.supported) != len(kept) or (unit_citations and (
-            entity_coverage is None or len(entity_coverage) != len(kept))):
+            entity_coverage is None or len(entity_coverage) != len(kept))) or (derived_counts and (
+            item_verdicts is None or len(item_verdicts) != len(kept) or any(
+                len(flags) != (len(claim.derivation.items) if claim.derivation else 0)
+                for claim,flags in zip(kept,item_verdicts)))):
             if trace is not None:
                 trace["lean_error"] = "review_failed"
                 trace["lean_error_code"] = "lean_review_malformed_response"
             _record_final_error(trace, stage="review", code="lean_review_malformed_response")
             return LeanAnswerResult(None, rejection_reason="lean_review_malformed_response")
         verdicts = [ok and (entity_coverage[index] if unit_citations else True)
+                    and (all(item_verdicts[index]) if derived_counts else True)
                     for index, ok in enumerate(review.supported)]
         dropped.extend((claim.text, "claim_unsupported") for claim, ok in zip(kept, verdicts) if not ok)
         kept = [claim for claim, ok in zip(kept, verdicts) if ok]
@@ -1088,6 +1115,12 @@ async def finalize_lean_response(
     for claim in kept:
         citations = sorted({source_map[draft.evidence[index - 1].source] for index in claim.evidence})
         lines.append("- " + claim.text.strip() + " " + " ".join(f"[{index}]" for index in citations))
+        if claim.derivation is not None:
+            for item in claim.derivation.items:
+                item_sources = {source_map[draft.evidence[index-1].source] for index in claim.evidence
+                    if _is_quote_in_parent(item, draft.evidence[index-1].quote)}
+                lines.append('  - ' + ' '.join(item.split()) + ' ' + ' '.join(
+                    f'[{index}]' for index in sorted(item_sources)))
     thai = _is_thai(planned.plan.standalone_query)
     if partial:
         labels = [field_labels[key] for key in dict.fromkeys(draft.missing_fields)]

@@ -31,7 +31,7 @@ class LeanQuote(BaseModel):
 class CountDerivation(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     operation: Literal["count"]
-    items: list[str] = Field(min_length=1, max_length=50)
+    items: list[Annotated[str, Field(min_length=1, max_length=2000)]] = Field(min_length=1, max_length=50)
 
 
 class LeanClaim(BaseModel):
@@ -56,6 +56,7 @@ class SupportReview(BaseModel):
     query_satisfied: bool
     scope_complete: bool
     entities_complete: list[bool] | None = Field(default=None, max_length=20)
+    items_supported: list[list[bool]] | None = Field(default=None, max_length=20)
 
 
 _THAI_DIGITS = str.maketrans("๐๑๒๓๔๕๖๗๘๙", "0123456789")
@@ -556,10 +557,24 @@ def check_claim(
         if (
             any(not item for item in items)
             or len(set(items)) != len(items)
-            or any(not any(item in quote_key(quote) for quote in quotes) for item in items)
             or any(left in right for left in items for right in items if left != right)
         ):
             return None, "invalid_count_derivation"
+        if any(not any(is_quote_in_block(item, quote) for quote in quotes)
+               for item in claim.derivation.items):
+            return None, 'unsupported_number'
+        # Only the count number may remain after removing exact listed item
+        # labels (which can themselves contain numbers). This is an atomic
+        # count claim, not permission for additional arithmetic or estimates.
+        count_text = quote_key(text)
+        for item in sorted(claim.derivation.items, key=len, reverse=True):
+            count_text = quote_key(count_text)
+            for occurrence in reversed(list(quote_occurrences(item, count_text))):
+                start, end = occurrence.span()
+                count_text = count_text[:start] + ' ' + count_text[end:]
+        count_values = numbers(count_text) | thai_word_numbers(count_text) | english_word_numbers(count_text)
+        if count_values != {str(Decimal(len(items)).normalize())}:
+            return None, 'unsupported_number'
         allowed_numbers.add(str(Decimal(len(items)).normalize()))
 
     allowed_identifiers = extract_normalized_identifiers(source_text) | (
