@@ -30,6 +30,7 @@ import subprocess
 import sys
 import time
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -65,6 +66,7 @@ from app.services.query_orchestrator import (
 )
 from app.services.query_transformer import transform_query
 from app.services.rag_pipeline import retrieve_and_rerank
+from app.services.semantic_query_planner import plan_semantic_query
 from evaluation.benchmark_reliability import (
     answer_paths_from_trace,
     build_run_provenance,
@@ -323,6 +325,7 @@ async def run_bot_query(
                 user_query=query,
                 organization_id=org_id,
                 bot_id=bot_id,
+                semantic_plan_fn=partial(plan_semantic_query, private_trace=generation_trace),
             )
         finally:
             semantic_planning_seconds = time.perf_counter() - semantic_started
@@ -402,7 +405,7 @@ async def run_bot_query(
         elif generated_answer:
             citations.extend(int(m) for m in re.findall(r"\[(\d+)\]", generated_answer))
 
-        generation_trace = turn.generation_trace or {}
+        generation_trace = {**generation_trace, **(turn.generation_trace or {})}
         outcome = turn.outcome.value if getattr(turn, "outcome", None) else None
         if hasattr(turn.planned.plan, "to_dict"):
             plan_dict = turn.planned.plan.to_dict()

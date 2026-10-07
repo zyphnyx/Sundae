@@ -15,6 +15,12 @@ English/Thai examples. The user subsequently approved the narrow
 [lean literal recovery](plan5-literal-unit-recovery-experiments.md), preserving
 strict requests and every safety gate. Timeout attribution and the failed
 shared-planner repair remain unresolved, so neither receives a speculative fix.
+The [read-only follow-up](plan5-followup-diagnosis-20261007.md) records six
+nonliteral/wrong-source refusals and three missing-target selections. The user's
+explicit C authorization adds only opt-in private rejected-payload capture in
+both benchmark arms, leaving default live-channel capture and planner decisions
+unchanged. Final combined offline validation passes 2,833 tests, retaining all
+2,797 previous cases, with zero real HTTP. No development accuracy is projected.
 Further grounding/planner-behavior/retrieval-selection work requires separate
 go-ahead. Fifteen adjudications stay pending; production defaults and all release
 gates below remain in force. Live benchmarking is prohibited.

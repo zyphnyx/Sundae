@@ -555,7 +555,16 @@ async def plan_semantic_query(
     user_query: str,
     previous_query: str | None,
     authorized_documents: Sequence[AuthorizedDocument],
+    private_trace: dict[str, Any] | None = None,
 ) -> SemanticDecision:
+    # Explicit private benchmark sink only. No exception attributes, logs,
+    # public metadata or ordinary-channel capture of model output.
+    def rejected(stage: str, raw_json: str | None, error_code: str) -> None:
+        if private_trace is not None and raw_json is not None:
+            private_trace.setdefault("_planner_private_rejected_payloads", []).append({
+                "stage": stage, "raw_json": raw_json, "error_code": error_code,
+            })
+
     settings = get_settings()
     request_payload = {
         "current_user_query": _bounded_text(user_query, field="user_query"),
@@ -586,6 +595,8 @@ async def plan_semantic_query(
     }
     timeout_seconds = float(settings.query_transform_timeout_seconds)
     planner_retry = None
+    content = repaired_content = None
+    original_error_code = None
     try:
         async with asyncio.timeout(timeout_seconds):
             async with httpx.AsyncClient(timeout=timeout_seconds) as client:
@@ -602,6 +613,8 @@ async def plan_semantic_query(
                         authorized_documents=authorized_documents,
                     )
                 except SemanticPlannerError as exc:
+                    original_error_code = str(exc)
+                    rejected("original", content, original_error_code)
                     if str(exc) not in _REPAIRABLE_CONSTRAINT_ERRORS:
                         raise
                     repair_error = str(exc)
@@ -646,11 +659,17 @@ async def plan_semantic_query(
                 return replace(decision, planner_retry={**planner_retry,
                     "recovered": True, "recovered_attempts": 1})
     except SemanticPlannerError as exc:
+        if original_error_code is None:
+            rejected("original", content, str(exc))
+        rejected("repair", repaired_content, str(exc))
         if planner_retry is not None:
             exc.planner_retry = {**planner_retry,
                 "final_error_code": "semantic_planner_constraint_repair_failed"}
         raise
     except Exception as exc:
+        if original_error_code is None:
+            rejected("original", content, "planner_unavailable")
+        rejected("repair", repaired_content, "planner_unavailable")
         if planner_retry is not None:
             code = ("semantic_planner_timeout" if isinstance(exc, (TimeoutError, httpx.TimeoutException))
                 else "semantic_planner_transport_error" if isinstance(exc, httpx.HTTPError)
