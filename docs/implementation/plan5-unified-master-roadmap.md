@@ -41,6 +41,24 @@ cases retained, 45 new cases, zero real HTTP. Leakage is clean. This validation
 authorizes the single diagnostic under the user's instruction; it does not
 qualify lean or complete the outstanding human factual adjudications.
 
+That single [completed diagnostic](plan5-two-gates-diagnostic-20261007.md) now
+measures `23495eaf1855eb9d17198c0c15422cc5c9b7ac54`: legacy 7/33 and lean 8/33;
+archetypes 5/23 and 6/23; answered negatives one per arm; unrecovered serving
+errors zero and three; p95 102.00 s and 191.28 s. All 66 attempted outputs are
+saved, with 65 completed judgments and one lean judge parse error on a system
+error. Four lean protocol retries recover. Lean's report is incomplete, and
+development, reliability and latency gates fail. Actual before/after corpus,
+deployed schema, model/runtime/hardware and 137 committed source hashes are
+verified; no further generation or judging follows this pair.
+
+zyphnyx's new attestation records zero accepted wrong or unsupported facts in
+all twelve current flags, separately from the original outputs, judgments and
+classifications. Missing per-item PDF/page references leave formal provenance
+incomplete. The fifteen preceding bdbd8db flags remain independent and pending.
+Live unit-ID review is observed, but the sole derived-count draft fails before
+item review; no live count-acceptance claim is made. The authorized diagnostic
+is consumed, further reruns are prohibited, and production stays legacy/0%.
+
 | Responsibility | Owner |
 |---|---|
 | Implementation and integration | Astra/Codex |
@@ -412,25 +430,30 @@ unassigned. Future generated outputs require their own human adjudications.
 |---|---|
 | 1. Integrate/commit/merge/push and recover historical source | Logical commits and merge preserved; review candidate published |
 | 2. Absolute fresh development target plus independent gates | Implemented in the qualification utility; achievement pending |
-| 3. M1 first with explicit buckets | Historical and refreshed buckets retained; latest eight quote refusals, generation timeout and separate planner repair failure traced privately; older duplicate evidence observations clarified |
+| 3. M1 first with explicit buckets | Historical buckets retained; current full pair adds explicit 33-case buckets per arm, entity/address diagnosis and observed timeout stage attribution; full root cause unresolved |
 | 4. Independent contiguous ellipsis fragments | Implemented and verified with non-evaluation examples |
 | 5. Source-title identity before ambiguity | Migration/forward ACL deployed; v2 publication and full corpus freeze verified |
-| 6. Human adjudication for alleged factual errors | Eleven Phase 1, fourteen earlier Phase 2 and twenty-eight prior title-pair decisions recorded separately; zero accepted wrong facts in those flagged outputs; fifteen new flags and complete formal provenance pending |
+| 6. Human adjudication for alleged factual errors | Eleven Phase 1, fourteen earlier Phase 2, twenty-eight prior title-pair and twelve current two-gate decisions recorded separately; zero accepted wrong facts attested in these flags; fifteen earlier bdbd8db flags and complete formal provenance pending |
 | 7. Named owners and first holdout size | zyphnyx assigned; external curator unassigned; preliminary30/final60 retained |
-| 8. Measure after Phase 1, schedule by refreshed failures | Latest pair audited; title assertion absent; quote adjacency corrected and timing custody added before further answerability/performance selection |
+| 8. Measure after Phase 1, schedule by refreshed failures | Single authorized two-gate pair audited; 8/33, three timeouts and p95 191.28 s fail gates; no further rerun or serving behavior change authorized |
 | 9. System errors after permitted retry | Shared final outcomes and generation/planner/judge retry counters; recovered/error conflicts fail closed; live failure metadata preserved |
 | 10. Repository-relative, commit-pinned references | Published references below; private raw files excluded |
 
 ## Repository references
 
 Latest implementation reference:
-`902c0a66a34bde4e6883463cb3bd20a39d8238ec`. Latest measured source:
+`23495eaf1855eb9d17198c0c15422cc5c9b7ac54`. Latest measured source:
+`23495eaf1855eb9d17198c0c15422cc5c9b7ac54`. Prior semantic diagnostic source:
 `bdbd8db91db8a902bf3743dfb7598cd0883ec4e2`. Prior title diagnostic source:
 `ca4a3187bf3c00bcbb78a6032df142b5661942d5`. Earlier Phase 2 diagnostic source:
 `3c679127a056bf6145c03b765fd4fb1e43ba5e37`. Historical source-manifest reference:
 `d139fbbe2a2561b1f6fdb10936c246e3fa706a04`. Earlier
 private scratch references and unpushed historical notes are not external review
 links. Raw benchmark files are never published.
+
+- [docs/implementation/plan5-unit-citation-experiments.md](https://github.com/zyphnyx/Sundae/blob/a1b32dd55bb97fa76500f1aab570e1bb1f92ecff/docs/implementation/plan5-unit-citation-experiments.md) — lean unit citations, mandatory review and synthetic controls.
+- [docs/implementation/plan5-grounded-count-experiments.md](https://github.com/zyphnyx/Sundae/blob/23495eaf1855eb9d17198c0c15422cc5c9b7ac54/docs/implementation/plan5-grounded-count-experiments.md) — grounded visible lists and exact derived totals.
+- [docs/implementation/plan5-two-gates-diagnostic-20261007.md](plan5-two-gates-diagnostic-20261007.md) — latest completed diagnostic, all outcomes, failed gates and separate human attestation; published docs commit is pinned in draft PR #1.
 
 - [docs/implementation/plan5-historical-source-manifest.json](https://github.com/zyphnyx/Sundae/blob/d139fbbe2a2561b1f6fdb10936c246e3fa706a04/docs/implementation/plan5-historical-source-manifest.json) — exact historical hashes.
 - [docs/implementation/plan5-experiments.md](https://github.com/zyphnyx/Sundae/blob/dae3661337a220b640e739296554462459686b98/docs/implementation/plan5-experiments.md) — failure classes, synthetic tests and retry telemetry, including the corrected privacy test count.
@@ -439,7 +462,7 @@ links. Raw benchmark files are never published.
 - [docs/implementation/plan5-phase1-diagnostic-20261005.md](https://github.com/zyphnyx/Sundae/blob/5eb6e0332617a4a3e072917424c84a07da9e5b80/docs/implementation/plan5-phase1-diagnostic-20261005.md) — immutable diagnostic metrics and completed human factual review.
 - [docs/implementation/plan5-phase2-diagnostic-20261005.md](https://github.com/zyphnyx/Sundae/blob/cbb716f2f939c7f8cf29d938890522a683dc25ba/docs/implementation/plan5-phase2-diagnostic-20261005.md) — earlier frozen pair, refreshed M1 and fourteen separate human factual decisions.
 - [docs/implementation/plan5-phase2-diagnostic-20261006.md](https://github.com/zyphnyx/Sundae/blob/e0fddf8a3f579b3f4215329caf6d1728799d1860/docs/implementation/plan5-phase2-diagnostic-20261006.md) — prior title pair, twenty-eight human decisions and clarified quote-observation provenance.
-- [docs/implementation/plan5-semantic-diagnostic-20261006.md](https://github.com/zyphnyx/Sundae/blob/e0fddf8a3f579b3f4215329caf6d1728799d1860/docs/implementation/plan5-semantic-diagnostic-20261006.md) — latest measured pair, failed gates, pending new decisions and timing/capture limitations.
+- [docs/implementation/plan5-semantic-diagnostic-20261006.md](https://github.com/zyphnyx/Sundae/blob/e0fddf8a3f579b3f4215329caf6d1728799d1860/docs/implementation/plan5-semantic-diagnostic-20261006.md) — prior measured pair, failed gates, pending independent decisions and timing/capture limitations.
 - [docs/implementation/plan5-quotation-boundary-experiments.md](https://github.com/zyphnyx/Sundae/blob/65d95383d4a6d50d62f3f151fa65006a431aa0e9/docs/implementation/plan5-quotation-boundary-experiments.md) — generic strict-quotation safety correction and red/green synthetic evidence.
 - [docs/implementation/plan5-benchmark-timing-experiments.md](https://github.com/zyphnyx/Sundae/blob/902c0a66a34bde4e6883463cb3bd20a39d8238ec/docs/implementation/plan5-benchmark-timing-experiments.md) — future stage-timing custody and actual-caller checks; no historical timing reconstruction.
 - [docs/implementation/plan5-semantic-description-experiments.md](https://github.com/zyphnyx/Sundae/blob/bdbd8db91db8a902bf3743dfb7598cd0883ec4e2/docs/implementation/plan5-semantic-description-experiments.md) — user-requested planner correction, synthetic reproductions and scope controls.
