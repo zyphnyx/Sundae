@@ -11,10 +11,13 @@ Current approval checkpoint (2026-10-07): the user's three-track request freezes
 legacy and prohibits another live 33-case run. The [first diagnosis report](plan5-three-track-diagnosis-20261007.md)
 classifies all seventeen answerable refusals without changing serving code.
 Literal source text crossing catalog units is reproduced in two independent
-English/Thai examples; a narrow lean recovery proposal awaits explicit grounding
-approval. Timeout attribution and the failed shared-planner repair remain
-unresolved, so neither receives a speculative patch. Fifteen adjudications stay
-pending; the production defaults and all release gates below remain in force.
+English/Thai examples. The user subsequently approved the narrow
+[lean literal recovery](plan5-literal-unit-recovery-experiments.md), preserving
+strict requests and every safety gate. Timeout attribution and the failed
+shared-planner repair remain unresolved, so neither receives a speculative fix.
+Further grounding/planner-behavior/retrieval-selection work requires separate
+go-ahead. Fifteen adjudications stay pending; production defaults and all release
+gates below remain in force. Live benchmarking is prohibited.
 
 | Responsibility | Owner |
 |---|---|

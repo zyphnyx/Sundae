@@ -299,6 +299,44 @@ def _ordered_fragment_selection(
     return selected, "ellipsis_fragments"
 
 
+def _literal_catalog_fragments(
+    quote: LeanQuote, spans: list[dict], sources: Mapping[int, str],
+) -> list[tuple[str, dict, int, int]]:
+    """Partition one unique character-exact parent match; never invent gaps."""
+    text = sources.get(quote.source)
+    if text is None:
+        return []
+    occurrences = list(re.finditer(re.escape(quote.quote), text))
+    if len(occurrences) != 1 or not is_quote_in_block(quote.quote, text):
+        return []
+    start, end = occurrences[0].span()
+    fragments: list[tuple[str, dict, int, int]] = []
+    cursor = start
+    for span in spans:
+        if span["source"] != quote.source:
+            continue
+        left, right = max(start, span["start"]), min(end, span["end"])
+        if left >= right:
+            continue
+        # Only catalog trimming whitespace may lie between fragments. A lost
+        # heading, exception, table marker or other non-whitespace is fatal.
+        if left < cursor or text[cursor:left].strip():
+            return []
+        fragment = text[left:right]
+        _, _, candidates = quote_span_resolution(
+            LeanQuote(source=quote.source, quote=fragment), spans, sources,
+        )
+        # An ambiguous fragment cannot acquire a different role or location.
+        if candidates != [span["span_id"]]:
+            return []
+        fragments.append((fragment, span, left, right))
+        cursor = right
+    if (len(fragments) < 2 or text[cursor:end].strip()
+            or len({span.get("role") for _, span, _, _ in fragments}) != 1):
+        return []
+    return fragments
+
+
 def resolve_evidence_spans(
     draft: LeanDraft,
     spans: list[dict],
@@ -307,6 +345,7 @@ def resolve_evidence_spans(
     trace: dict[str, Any] | None = None,
     stage: str,
     allow_ellipsis: bool = True,
+    allow_literal_fragments: bool = False,
 ) -> tuple[LeanDraft, set[int]]:
     """Resolve exact quotes and remap ellipsis omissions to independent spans."""
     evidence: list[LeanQuote] = []
@@ -315,6 +354,30 @@ def resolve_evidence_spans(
 
     for original_index, quote in enumerate(draft.evidence, 1):
         span_id, reason, candidates = quote_span_resolution(quote, spans, sources)
+        literal_fragments = (
+            _literal_catalog_fragments(quote, spans, sources)
+            if allow_literal_fragments and reason == "quote_not_in_source_unit"
+            else []
+        )
+        if literal_fragments:
+            mapped = []
+            for fragment, span, _, _ in literal_fragments:
+                new_index = len(evidence) + 1
+                mapped.append(new_index)
+                resolved_indexes.add(new_index)
+                evidence.append(LeanQuote(
+                    source=quote.source, quote=fragment, span_id=span["span_id"],
+                ))
+            reference_map[original_index] = mapped
+            if trace is not None:
+                trace.setdefault("_lean_private_literal_resolution", []).append({
+                    "stage": stage, "evidence_index": original_index,
+                    "source": quote.source, "original_quote": quote.quote,
+                    "fragments": [{"resolved_span_id": span["span_id"],
+                        "start": left, "end": right, "role": span.get("role")}
+                        for _, span, left, right in literal_fragments],
+                })
+            continue
         fragments = [part.strip() for part in _ELLIPSIS.split(quote.quote) if part.strip()]
         use_fragments = allow_ellipsis and span_id is None and len(fragments) >= 2
         if not use_fragments:
