@@ -7,7 +7,7 @@ to run commands, inspect holdouts, or change production.
 
 ## Ownership and retained defaults
 
-Current approval checkpoint (2026-10-07): the user's three-track request freezes
+Historical approval checkpoint (2026-10-07): the user's three-track request froze
 legacy and prohibits another live 33-case run. The [first diagnosis report](plan5-three-track-diagnosis-20261007.md)
 classifies all seventeen answerable refusals without changing serving code.
 Literal source text crossing catalog units is reproduced in two independent
@@ -23,7 +23,18 @@ unchanged. Final combined offline validation passes 2,833 tests, retaining all
 2,797 previous cases, with zero real HTTP. No development accuracy is projected.
 Further grounding/planner-behavior/retrieval-selection work requires separate
 go-ahead. Fifteen adjudications stay pending; production defaults and all release
-gates below remain in force. Live benchmarking is prohibited.
+gates below remain in force. That checkpoint prohibited live benchmarking.
+
+The subsequent user approval authorizes replacing the lean transcription gate
+with [unit-ID citation grounding](plan5-unit-citation-experiments.md), then
+replacing derived-count acceptance with equality to individually grounded items
+actually listed in the response. Each gate receives its own commit and generic
+English/Thai tests. Mandatory semantic review remains the final meaning gate;
+Step 0 eligibility is not acceptance or a quality projection. After both gates
+pass leakage and offline regression checks, exactly one fresh paired 33-case
+development diagnostic is authorized. Report both complete arms, all errors,
+retries and judgments; no candidate resampling or holdout access is authorized.
+Production remains legacy/0%, with all release gates retained.
 
 | Responsibility | Owner |
 |---|---|

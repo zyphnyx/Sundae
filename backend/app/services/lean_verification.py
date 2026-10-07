@@ -13,7 +13,7 @@ from copy import deepcopy
 from decimal import Decimal
 from typing import Annotated, Any, Literal, Mapping, Sequence
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
 from app.services.lean_source_spans import catalog_source_spans
 from app.services.vector_search import RetrievedParentChunk
@@ -23,8 +23,9 @@ from app.utils.text_normalization import extract_normalized_identifiers
 class LeanQuote(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     source: int = Field(ge=1)
-    quote: str = Field(min_length=1, max_length=12_000)
+    quote: str | None = Field(default=None, min_length=1, max_length=12_000)
     span_id: str | None = None
+    _unit_citation: bool = PrivateAttr(default=False)
 
 
 class CountDerivation(BaseModel):
@@ -38,6 +39,7 @@ class LeanClaim(BaseModel):
     text: str = Field(min_length=1, max_length=2000)
     evidence: list[Annotated[int, Field(ge=1, le=24)]] = Field(min_length=1, max_length=24)
     derivation: CountDerivation | None = None
+    entities: list[Annotated[str, Field(min_length=1, max_length=160)]] = Field(default_factory=list, max_length=32)
 
 
 class LeanDraft(BaseModel):
@@ -53,6 +55,7 @@ class SupportReview(BaseModel):
     supported: list[bool] = Field(max_length=20)
     query_satisfied: bool
     scope_complete: bool
+    entities_complete: list[bool] | None = Field(default=None, max_length=20)
 
 
 _THAI_DIGITS = str.maketrans("๐๑๒๓๔๕๖๗๘๙", "0123456789")
@@ -353,6 +356,26 @@ def resolve_evidence_spans(
     reference_map: dict[int, list[int]] = {}
 
     for original_index, quote in enumerate(draft.evidence, 1):
+        if quote.quote is None:
+            unit = next((span for span in spans if span['span_id'] == quote.span_id
+                         and span['source'] == quote.source), None)
+            text = sources.get(quote.source, '')
+            valid = (unit is not None and 0 <= unit['start'] < unit['end'] <= len(text)
+                     and unit['end'] - unit['start'] <= 12_000)
+            new_index = len(evidence) + 1
+            resolved = quote.model_copy(update={'quote': text[unit['start']:unit['end']] if valid else ''})
+            resolved._unit_citation = True
+            evidence.append(resolved)
+            reference_map[original_index] = [new_index]
+            if valid:
+                resolved_indexes.add(new_index)
+            if trace is not None:
+                trace.setdefault('_lean_private_unit_resolution', []).append({
+                    'stage': stage, 'source': quote.source, 'span_id': quote.span_id,
+                    'status': 'resolved' if valid else 'unresolved',
+                    'role': unit.get('role') if valid else None,
+                })
+            continue
         span_id, reason, candidates = quote_span_resolution(quote, spans, sources)
         literal_fragments = (
             _literal_catalog_fragments(quote, spans, sources)
@@ -489,6 +512,9 @@ def check_claim(
     if any(index < 1 or index > len(draft.evidence) for index in claim.evidence):
         return None, "invalid_evidence_link"
     links = [index for index in claim.evidence if index in valid_quotes]
+    unit_citation = any(draft.evidence[index - 1]._unit_citation for index in claim.evidence)
+    if unit_citation and len(links) != len(claim.evidence):
+        return None, 'quote_not_in_source'
     if not links:
         return None, "quote_not_in_source"
 
@@ -510,7 +536,7 @@ def check_claim(
     cited_text = "\n".join(
         parents[draft.evidence[index - 1].source - 1].text for index in links
     )
-    allowed_numbers |= question_numbers & (
+    allowed_numbers |= (set() if unit_citation else question_numbers) & (
         numbers(cited_text)
         | thai_word_numbers(cited_text)
         | english_word_numbers(cited_text)
@@ -537,13 +563,19 @@ def check_claim(
         allowed_numbers.add(str(Decimal(len(items)).normalize()))
 
     allowed_identifiers = extract_normalized_identifiers(source_text) | (
-        extract_normalized_identifiers(planned_question)
+        (set() if unit_citation else extract_normalized_identifiers(planned_question))
         & extract_normalized_identifiers(cited_text)
     )
     if not set(extract_normalized_identifiers(text)).issubset(allowed_identifiers):
         return None, "unsupported_identifier"
     if not claim_nums.issubset(allowed_numbers):
         return None, "unsupported_number"
+    if unit_citation and any(
+        not is_quote_in_block(entity, text)
+        or not any(is_quote_in_block(entity, quote) for quote in quotes)
+        for entity in claim.entities
+    ):
+        return None, 'unsupported_entity'
     return claim.model_copy(
         update={
             "text": text,
