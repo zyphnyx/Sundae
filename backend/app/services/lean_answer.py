@@ -14,6 +14,7 @@ import math
 import re
 import time
 from dataclasses import dataclass, replace
+from decimal import Decimal
 from types import SimpleNamespace
 from typing import Any, Awaitable, Callable, Mapping
 
@@ -97,6 +98,11 @@ _GENERATION_PROMPT = (
     '"status":"answered","missing_fields":[]}. '
     'For not_found return evidence:[], claims:[], missing_fields:[]. '
     'A count claim must add "derivation":{"operation":"count","items":["verbatim item"]}.'
+    ' When the question asks for a count and a list, include that derivation on the COUNT claim, '
+    'even if a companion claim already lists the items or names. For enumerated-item questions '
+    '(how many, กี่คน, กี่รายการ), count distinct eligible items, preserve each item verbatim, '
+    'and link the count claim to every unit proving those items. Affiliation labels and list '
+    'ordinals do not state the number of items.'
 )
 _TABLE_GENERATION_PROMPT = _GENERATION_PROMPT.replace(
     "In evidence[], list at most ONE unit per cited source, ordered by source number (item 1 for source 1, "
@@ -925,7 +931,8 @@ async def generate_lean_response(
             )
 
 def _review_schema(claim_count: int, *, unit_citations: bool = False,
-                   derived_counts: bool = False, required_fields: tuple[str, ...] = ()) -> dict:
+                   derived_counts: bool = False, required_fields: tuple[str, ...] = (),
+                   item_counts: tuple[int, ...] = ()) -> dict:
     schema = SupportReview.model_json_schema()
     schema["required"].append("status")
     schema["properties"]["supported"]["minItems"] = claim_count
@@ -939,6 +946,14 @@ def _review_schema(claim_count: int, *, unit_citations: bool = False,
     if derived_counts:
         schema['properties']['items_supported'] = {'type':'array','minItems':claim_count,'maxItems':claim_count,
             'items':{'type':'array','items':{'type':'boolean'},'maxItems':50}}
+        if item_counts:
+            schema['properties']['items_supported'].update({
+                'prefixItems': [{'type': 'array', 'items': {'type': 'boolean'},
+                                 'minItems': count, 'maxItems': count} for count in item_counts],
+            })
+            # The fixed outer length already forbids extra positions; Ollama
+            # rejects the equivalent boolean-schema form `items: false`.
+            schema['properties']['items_supported'].pop('items')
         schema['required'].append('items_supported')
     else:
         schema['properties'].pop('items_supported', None)
@@ -961,6 +976,7 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
     claim_count = len(draft.claims)
     unit_citations = any(quote._unit_citation for quote in draft.evidence)
     derived_counts = any(claim.derivation is not None for claim in draft.claims)
+    item_counts = tuple(len(claim.derivation.items) if claim.derivation else 0 for claim in draft.claims)
     spec = planned.plan.answer_spec
     required_fields = tuple(field.key for field in spec.requested_fields if field.required) if spec else ()
     request = json.loads(_user_payload(planned, planned.rag_result.parent_chunks))
@@ -997,12 +1013,22 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
                    'ineligible items or duplicates cannot establish a total. The items are rendered as an '
                    'explicit response list. supported is true only when the count equals these grounded items '
                    'and scope_complete proves the requested counting boundary.')
+        prompt += f'\nRequired items_supported lengths in claim order: {json.dumps(item_counts)}. '
+        prompt += ('Provide a separate verdict for every listed item; an empty array is required for '
+                   'each non-count claim. Do not collapse item verdicts into one claim verdict.')
+        prompt += (' Distinguish item names from adjacent footnote or list annotations. An annotation '
+                   'can label a note or shared affiliation; it is not another item and need not be '
+                   'part of the requested name. Preserve the source text and verify from its context '
+                   'that the annotation has that function. Neither a name match nor an annotation '
+                   'proves the requested role, eligibility or completeness; verify those independently.')
     messages = [
         {"role": "system", "content": prompt},
         {"role": "user", "content": content},
     ]
     output_tokens = 256 + (estimate_tokens(json.dumps({key: list(range(1, claim_count + 1))
                           for key in required_fields})) if required_fields else 0)
+    if derived_counts:
+        output_tokens += estimate_tokens(json.dumps([[False] * count for count in item_counts]))
     if not _prompt_fits(messages, output_tokens):
         estimated = _estimated_prompt_tokens(messages)
         if trace is not None:
@@ -1022,7 +1048,7 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
         raw = await _chat(
             messages,
             _review_schema(claim_count, unit_citations=unit_citations, derived_counts=derived_counts,
-                           required_fields=required_fields),
+                           required_fields=required_fields, item_counts=item_counts),
             output_tokens=output_tokens,
             trace=trace,
             stage="review",
@@ -1046,6 +1072,53 @@ def _is_thai(text: str) -> bool:
 def _requested_field_keys(planned: Any) -> tuple[str, ...]:
     spec = planned.plan.answer_spec
     return tuple(field.key for field in spec.requested_fields) if spec else ()
+
+
+def _recover_count_derivations(
+    draft: LeanDraft, valid_quotes: set[int], question: str, *, trace: dict[str, Any] | None = None,
+) -> LeanDraft:
+    """Restore omitted count metadata from an exact, already cited inventory.
+
+    This supplies candidates to the existing verifier and individual-item
+    reviewer; it neither infers new names nor proves a total's completeness.
+    """
+    if _QUOTATION_REQUEST.search(question):
+        return draft
+    claims = []
+    for index, claim in enumerate(draft.claims, 1):
+        values = _numbers(claim.text) | _thai_word_numbers(claim.text) | _english_word_numbers(claim.text)
+        links = set(claim.evidence)
+        if (claim.derivation is not None or len(values) != 1 or not links.issubset(valid_quotes)
+                or not re.search(r"\b(?:there\s+(?:are|is)|number\s+of|count\s+of|total\s+of)\b|จำนวน|ทั้งหมด",
+                                 claim.text, re.IGNORECASE)):
+            claims.append(claim)
+            continue
+        value = Decimal(next(iter(values)))
+        if value != value.to_integral_value() or not 1 <= value <= 50:
+            claims.append(claim)
+            continue
+        items = dict.fromkeys(claim.entities)
+        for companion in draft.claims:
+            if companion is claim or not set(companion.evidence).issubset(links):
+                continue
+            for item in companion.entities:
+                if _is_quote_in_parent(item, companion.text):
+                    items.setdefault(item, None)
+        distinct = {_quote_key(item): item for item in items}
+        candidates = list(distinct.values())
+        if len(candidates) == int(value) and all(
+            any(_is_quote_in_parent(item, draft.evidence[link - 1].quote) for link in links)
+            for item in candidates
+        ):
+            claim = claim.model_copy(update={
+                "derivation": CountDerivation(operation="count", items=candidates),
+            })
+            if trace is not None:
+                trace.setdefault("_lean_private_count_derivation_recoveries", []).append({
+                    "claim": index, "items": candidates, "evidence": sorted(links),
+                })
+        claims.append(claim)
+    return draft.model_copy(update={"claims": claims})
 
 
 async def finalize_lean_response(
@@ -1142,6 +1215,10 @@ async def finalize_lean_response(
             else _is_quote_in_parent(quote.quote, parents[quote.source - 1].text)
         )
     }
+    draft = _recover_count_derivations(draft, valid_quotes, planned.plan.standalone_query, trace=trace)
+    required_count = any(claim.derivation is not None for claim in draft.claims)
+    if required_count and not get_settings().rag_lean_semantic_review:
+        return LeanAnswerResult(None, rejection_reason="lean_count_review_required")
     question_numbers = (
         _numbers(planned.plan.standalone_query)
         | _thai_word_numbers(planned.plan.standalone_query)

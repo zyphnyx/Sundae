@@ -21,11 +21,15 @@ async def test_request_can_plan_with_configured_budget(
 ):
     documents = tuple(replace(READY_DOCUMENT, id=f"synthetic-{i}", name=f"guide-{i}.txt")
                       for i in range(9))
+    # Keep this timeout fixture's selected-file assertion explicit, independent
+    # of topical retrieval's policy for unanchored model document selections.
+    scoped_question = f"{question} Use {documents[0].name}."
     partial = {"kind": "exclusion", "key": "visit", "value": "",
                "description": "exclude volunteer visits", "excluded": True}
-    payload = _planner_payload(subject=subject, retrieval_query=question, standalone_query=question,
+    payload = _planner_payload(subject=subject, retrieval_query=question, standalone_query=scoped_question,
         requested_fields=[{"key": field, "description": field, "required": True}],
-        document_ids=[documents[0].id], qualifiers=[partial] if repair else [])
+        document_ids=[documents[0].id], scope={"document": documents[0].name},
+        qualifiers=[partial] if repair else [])
     responses = [payload]
     if repair:
         responses.append({**payload, "qualifiers": [{**partial, "value": "volunteer visits"}]})
@@ -53,7 +57,7 @@ async def test_request_can_plan_with_configured_budget(
 
     monkeypatch.setattr(planner, "get_settings", lambda: _planner_settings(timeout=timeout))
     monkeypatch.setattr(planner.httpx, "AsyncClient", transport)
-    decision = await planner.plan_semantic_query(user_query=question, previous_query=None,
+    decision = await planner.plan_semantic_query(user_query=scoped_question, previous_query=None,
                                                 authorized_documents=documents)
     assert captured_timeouts == [timeout]
     assert elapsed == (repair_call * 2 if repair else single_call)

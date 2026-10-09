@@ -500,9 +500,20 @@ def parse_semantic_decision(
     document_ids = tuple(dict.fromkeys(_bounded_text(value, field="document_id") for value in raw_ids))
     if any(document_id not in allowed_ids for document_id in document_ids):
         raise SemanticPlannerError("unauthorized_document_id")
-    if inferred_reference is not None:
+    named_scope = any(
+        key.casefold() in {"document", "document_name", "file", "file_name"}
+        and literal_reference_in_query(value, user_query) for key, value in scope.items()
+    )
+    unanchored_content_selection = (
+        intent == "fact_qa" and "document_content" in domains
+        and reference_kind in {"none", "topical", "unspecified"}
+        and not named_scope and len(authorized_documents) > 1
+    )
+    if inferred_reference is not None or unanchored_content_selection:
         # Validate proposals before discarding them; an inferred name must
         # never conceal an attempted access outside the authorized inventory.
+        # A topical content question does not justify a model-selected file
+        # restriction. Authorized retrieval still checks subject ownership.
         document_ids = ()
 
     raw_comparison_terms = payload.get("comparison_terms") or []
