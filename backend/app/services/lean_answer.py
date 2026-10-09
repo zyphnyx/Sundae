@@ -98,8 +98,38 @@ _GENERATION_PROMPT = (
     'For not_found return evidence:[], claims:[], missing_fields:[]. '
     'A count claim must add "derivation":{"operation":"count","items":["verbatim item"]}.'
 )
+_TABLE_GENERATION_PROMPT = _GENERATION_PROMPT.replace(
+    "In evidence[], list at most ONE unit per cited source, ordered by source number (item 1 for source 1, "
+    "item 2 for source 2, item 3 for source 3, etc.). ",
+    "In evidence[], list distinct supporting units ordered by source number. Multiple units may belong "
+    "to the same source. Evidence-array positions are independent of source numbers. ",
+).replace(
+    "In evidence[], you MUST select the exact span_id whose unit 'text' "
+    "actually contains and proves the asserted claim, numbers, and facts; do NOT cite a header or title unit "
+    "(such as b1) when the fact is inside another body unit (such as b3 or b8). ",
+    "Select exact span_id values by their text. A table row proves its values; separate headings may "
+    "prove its measurement unit, scale, period or column labels. Link every necessary unit. ",
+).replace(
+    "For example, if item 1 is from source 1 "
+    "and item 2 is from source 2, cite [1] for facts from source 1, [2] for facts from source 2, and [1, 2] if a claim combines both. ",
+    "For example, if evidence[0] is a unit heading and evidence[1] is a row from the same source, "
+    "a value with that unit needs [1, 2]. Never substitute source numbers for evidence-array indexes. ",
+).replace(
+    'Return only JSON of this shape: {"evidence":[{"source":1,"span_id":"s1.b1"}],'
+    '"claims":[{"text":"supported factual answer","evidence":[1],"entities":[]}],',
+    'Return only JSON of this shape: {"evidence":[{"source":1,"span_id":"s1.b1"},'
+    '{"source":1,"span_id":"s1.b2"}],'
+    '"claims":[{"text":"value supported by the row and its unit heading","evidence":[1,2],"entities":[]}],',
+) + (
+    "\nWhen answering from a table, cite the row containing the requested value and any separate "
+    "heading establishing its measurement unit or scaling factor. Do not infer a unit from a bare "
+    "number. Keep the question's subject, property and period aligned with the chosen cell. Answer "
+    "the requested fields concisely; avoid duplicated claims and unsolicited comparisons. In entities, "
+    "list exact proper names and named technical terms only, without descriptive labels or role prefixes. "
+    "Dates, measurement values and unit expressions are facts, not named entities."
+)
 # Summaries need independent facts from several units of the same document.
-# Keep the existing prompt byte-for-byte for other answer shapes.
+# Keep the summary variant independent of table-specific instructions.
 _SUMMARY_GENERATION_PROMPT = (
     "Summarize the document's substantive content. Explain its subject and main points. "
     "An author, publication date or title alone is not a content summary; such metadata may "
@@ -333,6 +363,7 @@ def prepare_lean_context(planned: Any, system_prompt: str | None = None) -> Any:
     decisions: list[dict[str, Any]] = []
     spec = planned.plan.answer_spec
     prefix = (_SUMMARY_GENERATION_PROMPT if spec and spec.answer_shape.value == "summary"
+              else _TABLE_GENERATION_PROMPT if any("[Table row " in p.text for p in planned.rag_result.parent_chunks)
               else _GENERATION_PROMPT)
     prefix += "\nStyle preferences: " + system_prompt if system_prompt else ""
     for parent in planned.rag_result.parent_chunks:
@@ -744,6 +775,7 @@ async def generate_lean_response(
     source_count = len(planned.rag_result.parent_chunks)
     spec = planned.plan.answer_spec
     prompt = (_SUMMARY_GENERATION_PROMPT if spec and spec.answer_shape.value == "summary"
+              else _TABLE_GENERATION_PROMPT if any("[Table row " in p.text for p in planned.rag_result.parent_chunks)
               else _GENERATION_PROMPT) + (
         "\nStyle preferences: " + system_prompt if system_prompt else ""
     )

@@ -102,6 +102,16 @@ _COUNT_REQUEST = re.compile(
     r"\b(?:how\s+many|count|number\s+of)\b|กี่(?:คน|รายการ|อย่าง|ข้อ|แห่ง|ตัว|ชิ้น|ประเภท)|จำนวน(?:ทั้งหมด|รวม)",
     re.IGNORECASE,
 )
+_QUESTION_YEAR = re.compile(
+    r"(?:ปี|พ\.?\s*ศ\.?|\byear\b|\bb\.\s*e\.|\bq[1-4]\s*/|"
+    r"\bquarter\s*[1-4]\s*/|ไตรมาส\s*[1-4]\s*/)\s*(\d{4})(?!\d|\.\d)",
+    re.IGNORECASE,
+)
+_ABBREVIATED_YEAR = re.compile(
+    r"(?:\bq[1-4]\s*/|\bquarter\s*[1-4]\s*/|ไตรมาส\s*[1-4]\s*/|"
+    r"ปี|พ\.?\s*ศ\.?|\byear\b|\bb\.\s*e\.)"
+    r"\s*(\d{2})(?!\d)", re.IGNORECASE,
+)
 
 
 def english_word_numbers(text: str) -> set[str]:
@@ -652,11 +662,34 @@ def check_claim(
     cited_text = "\n".join(
         parents[draft.evidence[index - 1].source - 1].text for index in links
     )
-    allowed_numbers |= (set() if unit_citation else question_numbers) & (
+    cited_numbers = (
         numbers(cited_text)
         | thai_word_numbers(cited_text)
         | english_word_numbers(cited_text)
     )
+    if not unit_citation:
+        allowed_numbers |= question_numbers & cited_numbers
+    # A requested calendar year is a context qualifier, not permission to
+    # borrow amounts/counts from other units. Normalize abbreviated BE years
+    # only in calendar-labelled evidence; semantic review still checks the
+    # year/subject/value relation against the exact units and parent context.
+    short_years = {
+        str(Decimal(match[1]).normalize())
+        for match in _ABBREVIATED_YEAR.finditer(source_text.translate(_THAI_DIGITS))
+    }
+    claim_years = {
+        str(Decimal(match[1]).normalize())
+        for match in _QUESTION_YEAR.finditer(text.translate(_THAI_DIGITS))
+    }
+    for match in _QUESTION_YEAR.finditer(planned_question.translate(_THAI_DIGITS)):
+        year = int(match[1])
+        requested_year = str(Decimal(year).normalize())
+        if (requested_year not in question_numbers or requested_year not in claim_years
+                or not 2400 <= year <= 2600):
+            continue
+        short_year = str(Decimal(year % 100).normalize())
+        if requested_year in cited_numbers or short_year in (allowed_numbers & short_years):
+            allowed_numbers.add(requested_year)
 
     if claim.derivation is not None:
         if not (
