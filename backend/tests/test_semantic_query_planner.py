@@ -1118,7 +1118,7 @@ async def test_semantic_slots_take_exclusions_from_spec_not_raw_wording() -> Non
 
 
 @pytest.mark.asyncio
-async def test_plan_semantic_query_num_predict_and_timeout_bounds(monkeypatch) -> None:
+async def test_plan_semantic_query_num_predict_and_configured_timeout(monkeypatch) -> None:
     from app.services import semantic_query_planner as module
 
     partial = {
@@ -1148,5 +1148,6 @@ async def test_plan_semantic_query_num_predict_and_timeout_bounds(monkeypatch) -
     assert len(client.calls) == 2
     assert client.calls[0][1]["options"]["num_predict"] == 768
     assert client.calls[1][1]["options"]["num_predict"] == 768
-    assert captured_timeouts == [30.0]
+    # Planning and its bounded repair honor the configured budget, without a 30s cap.
+    assert captured_timeouts == [45.0]
 

@@ -593,7 +593,7 @@ async def plan_semantic_query(
         },
         "keep_alive": "4h",
     }
-    timeout_seconds = min(30.0, float(settings.query_transform_timeout_seconds))
+    timeout_seconds = float(settings.query_transform_timeout_seconds)
     planner_retry = None
     content = repaired_content = None
     original_error_code = None
