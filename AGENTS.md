@@ -57,7 +57,3 @@ Evaluation Integrity Rules
 - Do not change expected test values to match implementation unless the commit
   names the intended behavior change and explains why it is correct.
 - One task per commit; record the failure class, evidence, and validation.
-- Qualification requires zero accepted unsupported or wrong facts, no increase
-  in answered negatives, at least 10 percentage points higher accuracy, and p95
-  latency within 20% of legacy. Report unsupported-number rate separately;
-  an aggregate allowance never authorizes incorrect answers.

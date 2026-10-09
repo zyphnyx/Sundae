@@ -774,3 +774,54 @@ async def test_history_loader_includes_latest_persisted_clarification():
             "ต้องการทราบคุณสมบัติ เอกสาร หรือขั้นตอนการสมัครครับ?"
         ),
     }
+
+
+@pytest.mark.asyncio
+async def test_semantic_plan_in_lean_path_bypasses_redundant_llm_query_transform(monkeypatch):
+    from unittest.mock import AsyncMock, MagicMock
+    from app.services import query_orchestrator as module
+    from app.services.semantic_query_planner import SEMANTIC_PLAN_VERSION, SemanticDecision
+
+    decision = SemanticDecision(
+        intent="fact_qa",
+        operation="extract",
+        answer_shape="scalar",
+        cardinality="one",
+        evidence_domains=("document_content",),
+        retrieval_query="harbor inspection schedule",
+        standalone_query="When is harbor inspection?",
+    )
+    from tests.test_semantic_query_planner import READY_DOCUMENT
+
+    plan = await module.build_semantic_query_plan(
+        "When is harbor inspection?",
+        organization_id="org-1",
+        bot_id="bot-1",
+        authorized_documents=(READY_DOCUMENT,),
+        semantic_plan_fn=AsyncMock(return_value=decision),
+    )
+    assert plan.plan_version == SEMANTIC_PLAN_VERSION
+    assert plan.direct_answer is None
+
+    captured_transform_fn = "sentinel"
+    async def mock_plan_lean_retrieval(**kwargs):
+        nonlocal captured_transform_fn
+        captured_transform_fn = kwargs.get("transform_fn")
+        return MagicMock()
+
+    monkeypatch.setattr("app.services.lean_retrieval.plan_lean_retrieval", mock_plan_lean_retrieval)
+
+    embedder = MagicMock()
+    embedder.embed_query = AsyncMock(return_value=[0.1] * 1024)
+
+    await module.plan_and_retrieve(
+        user_query="When is harbor inspection?",
+        organization_id="org-1",
+        bot_id="bot-1",
+        query_plan=plan,
+        answer_path="lean",
+        embedding_service_factory=lambda: embedder,
+    )
+    # Must be None so plan_lean_retrieval uses fallback_transformed_query directly without LLM
+    assert captured_transform_fn is None
+

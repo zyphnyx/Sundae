@@ -2356,7 +2356,11 @@ async def plan_and_retrieve(
             supabase=supabase,
             retrieval_top_k=retrieval_top_k,
             rerank_top_k=rerank_top_k,
-            transform_fn=transform_impl,
+            transform_fn=(
+                None
+                if plan.plan_version == SEMANTIC_PLAN_VERSION and (transform_fn is None or transform_impl is transform_query)
+                else transform_impl
+            ),
             embedding_factory=embedding_factory,
             retrieve_fn=retrieve_impl,
             locator_resolver_fn=locator_resolver_fn or resolve_locator_plan,

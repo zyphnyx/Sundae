@@ -66,7 +66,7 @@ class AuthorizedDocument:
             "id": self.id,
             "name": self.name,
             "status": self.status,
-            "verified_titles": [item.title for item in self.active_title_identities],
+            "verified_titles": [item.title for item in self.active_title_identities][:8],
         }
 
     def to_dict(self) -> dict[str, Any]:
@@ -588,12 +588,12 @@ async def plan_semantic_query(
         "format": "json",
         "options": {
             "temperature": 0,
-            "num_predict": 1024,
+            "num_predict": 768,
             "num_ctx": int(getattr(settings, "ollama_num_ctx", 8192)),
         },
         "keep_alive": "4h",
     }
-    timeout_seconds = float(settings.query_transform_timeout_seconds)
+    timeout_seconds = min(30.0, float(settings.query_transform_timeout_seconds))
     planner_retry = None
     content = repaired_content = None
     original_error_code = None
@@ -621,6 +621,10 @@ async def plan_semantic_query(
 
                 repair_payload = {
                     **payload,
+                    "options": {
+                        **payload.get("options", {}),
+                        "num_predict": 768,
+                    },
                     "messages": [
                         *payload["messages"],
                         {"role": "assistant", "content": content},

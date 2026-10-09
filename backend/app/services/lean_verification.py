@@ -17,7 +17,10 @@ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
 from app.services.lean_source_spans import catalog_source_spans
 from app.services.vector_search import RetrievedParentChunk
-from app.utils.text_normalization import extract_normalized_identifiers
+from app.utils.text_normalization import (
+    extract_normalized_identifiers,
+    normalize_known_ocr_artifacts,
+)
 
 
 class LeanQuote(BaseModel):
@@ -55,14 +58,21 @@ class SupportReview(BaseModel):
     supported: list[bool] = Field(max_length=20)
     query_satisfied: bool
     scope_complete: bool
+    # Disposition describes the requested information, not the polarity of a
+    # supported fact. The default keeps existing in-process reviewers compatible.
+    status: Literal["answered", "partial", "not_found"] = "answered"
     entities_complete: list[bool] | None = Field(default=None, max_length=20)
     items_supported: list[list[bool]] | None = Field(default=None, max_length=20)
+    # One-based claim references let the server recompute required-field
+    # coverage after pruning without asking the reviewer a second time.
+    field_support: dict[str, list[Annotated[int, Field(ge=1, le=20)]]] | None = None
 
 
 _THAI_DIGITS = str.maketrans("๐๑๒๓๔๕๖๗๘๙", "0123456789")
 _NUMBER = re.compile(r"(?<![0-9])[-+]?\d+(?:,\d{3})*(?:\.\d+)?(?![0-9])")
 _CITATION_WITH_SPACE = re.compile(r"\s*\[\d+\]")
 _ZERO_WIDTH = re.compile(r"[​-‍⁠﻿]")
+
 _QUOTE_AND_DASH = str.maketrans({
     "“": '"', "”": '"', "„": '"', "‟": '"', "«": '"', "»": '"',
     "‘": "'", "’": "'", "‚": "'", "‛": "'",
@@ -211,6 +221,111 @@ def is_quote_in_parent(quote: str, parent: str) -> bool:
         prose_blocks = re.split(pattern, parent, flags=re.DOTALL | re.IGNORECASE)
         return any(is_quote_in_block(quote, block) for block in [*blocks, *prose_blocks])
     return is_quote_in_block(quote, parent)
+
+
+_THAI_SPACE_RE = re.compile(
+    r"(?<=[\u0e00-\u0e7f])\s+(?=[\u0e00-\u0e7fa-zA-Z0-9])|(?<=[a-zA-Z0-9])\s+(?=[\u0e00-\u0e7f])"
+)
+_ENTITY_PREFIX_RE = re.compile(
+    r"^(?:คุณ|นาย|นาง|นางสาว|ดร\.|ดร|อาจารย์|ศ\.|ผศ\.|รศ\.|บริษัท|บมจ\.|หจก\.|ฝ่าย|แผนก|โครงการ|ทุน|กองทุน|mr\.?|mrs\.?|ms\.?|dr\.?|prof\.?|the|project)\s*",
+    re.IGNORECASE,
+)
+_ENTITY_SUFFIX_RE = re.compile(
+    r"\s*(?:co\.,?\s*ltd\.?|ltd\.?|inc\.?|corp\.?|llc|จำกัด(?:\s*\(มหาชน\))?)$",
+    re.IGNORECASE,
+)
+_PUNCT_OR_SPACE_RE = re.compile(r"[_\-/–—\.,:;]+")
+
+
+def _normalize_entity_phrase(value: str) -> str:
+    val = unicodedata.normalize("NFKC", normalize_known_ocr_artifacts(str(value or "")))
+    val = _ZERO_WIDTH.sub(" ", val)
+    val = val.replace("เเ", "แ").replace("ํา", "ำ")
+    val = val.translate(_THAI_DIGITS).translate(_QUOTE_AND_DASH)
+    val = _THAI_SPACE_RE.sub("", val)
+    return " ".join(val.split()).casefold()
+
+
+def _has_word_boundaries(match_start: int, match_end: int, wanted: str, text: str) -> bool:
+    """Ensure ASCII alphanumeric tokens do not match inside larger words."""
+    if wanted and wanted[0].isascii() and (wanted[0].isalnum() or wanted[0] == "_"):
+        before = text[match_start - 1 : match_start] if match_start > 0 else ""
+        if before and before.isascii() and (before.isalnum() or before == "_"):
+            return False
+    if wanted and wanted[-1].isascii() and (wanted[-1].isalnum() or wanted[-1] == "_"):
+        after = text[match_end : match_end + 1] if match_end < len(text) else ""
+        if after and after.isascii() and (after.isalnum() or after == "_"):
+            return False
+    return True
+
+
+def _phrase_in_source(phrase: str, source: str) -> bool:
+    if not phrase or not source:
+        return False
+    for match in re.finditer(re.escape(phrase), source):
+        if _has_word_boundaries(match.start(), match.end(), phrase, source):
+            return True
+    return False
+
+
+def _is_thai_token_bounded(token: str, source: str) -> bool:
+    """Enforce Thai boundary check for short tokens so they do not collide inside larger words."""
+    if not token or not source:
+        return False
+    from pythainlp.tokenize import word_tokenize
+    raw = word_tokenize(source, engine="newmm", keep_whitespace=False)
+    tokens = set(raw)
+    for i in range(len(raw) - 1):
+        tokens.add(raw[i] + raw[i + 1])
+    norm_token = _normalize_entity_phrase(token)
+    if token in tokens or norm_token in tokens:
+        return True
+    norm_tokens = {_normalize_entity_phrase(t) for t in tokens}
+    return norm_token in norm_tokens
+
+
+def _is_entity_in_text(entity: str, source: str) -> bool:
+    if not entity or not source:
+        return False
+    norm_e = _normalize_entity_phrase(entity)
+    norm_s = _normalize_entity_phrase(source)
+    if not norm_e:
+        return False
+    core_e = _ENTITY_PREFIX_RE.sub("", norm_e)
+    core_e = _ENTITY_SUFFIX_RE.sub("", core_e).strip()
+    is_thai_core = bool(re.search(r"[\u0e00-\u0e7f]", core_e or norm_e))
+    is_short_thai = is_thai_core and len(core_e) < 3
+    if is_short_thai:
+        return (
+            _is_thai_token_bounded(norm_e, source)
+            or (bool(core_e) and _is_thai_token_bounded(core_e, source))
+        )
+    if is_quote_in_block(entity, source):
+        return True
+    if _phrase_in_source(norm_e, norm_s):
+        return True
+    p_clean = " ".join(_PUNCT_OR_SPACE_RE.sub(" ", norm_e).split())
+    s_clean = " ".join(_PUNCT_OR_SPACE_RE.sub(" ", norm_s).split())
+    if p_clean and _phrase_in_source(p_clean, s_clean):
+        return True
+    p_nodots = norm_e.replace(".", "")
+    s_nodots = norm_s.replace(".", "")
+    if p_nodots and _phrase_in_source(p_nodots, s_nodots):
+        return True
+    p_nohyphen = norm_e.replace("-", "")
+    s_nohyphen = norm_s.replace("-", "")
+    if len(p_nohyphen) >= 3 and _phrase_in_source(p_nohyphen, s_nohyphen):
+        return True
+    if len(core_e) >= 3 and core_e != norm_e:
+        if _phrase_in_source(core_e, norm_s):
+            return True
+        core_clean = " ".join(_PUNCT_OR_SPACE_RE.sub(" ", core_e).split())
+        if core_clean and _phrase_in_source(core_clean, s_clean):
+            return True
+        core_nodots = core_e.replace(".", "")
+        if core_nodots and _phrase_in_source(core_nodots, s_nodots):
+            return True
+    return False
 
 
 def quote_span_resolution(
@@ -585,12 +700,16 @@ def check_claim(
         return None, "unsupported_identifier"
     if not claim_nums.issubset(allowed_numbers):
         return None, "unsupported_number"
-    if unit_citation and any(
-        not is_quote_in_block(entity, text)
-        or not any(is_quote_in_block(entity, quote) for quote in quotes)
-        for entity in claim.entities
-    ):
-        return None, 'unsupported_entity'
+    if unit_citation:
+        for entity in claim.entities:
+            if not _is_entity_in_text(entity, text):
+                continue
+            supported = (
+                any(_is_entity_in_text(entity, quote) for quote in quotes)
+                or _is_entity_in_text(entity, cited_text)
+            )
+            if not supported:
+                return None, 'unsupported_entity'
     return claim.model_copy(
         update={
             "text": text,

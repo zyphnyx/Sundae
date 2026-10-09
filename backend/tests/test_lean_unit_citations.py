@@ -145,3 +145,169 @@ async def test_unit_number_in_uncited_parent_cannot_be_borrowed_from_question():
         planned(source,query='Does Nora have 9 permits?'),review_fn=review)
     assert result.answer is None and result.rejection_reason=='lean_unsupported_number'
     review.assert_not_awaited()
+
+@pytest.mark.asyncio
+async def test_entity_in_parent_text_or_prefix_variation_accepted():
+    source = 'Workshop supervisor Nora permits 7 visitors except during maintenance.'
+    review = unit_review(True)
+    # Prefix variation: "Supervisor Nora" or "Dr. Nora"
+    result = await lean.finalize_lean_response(
+        unit_draft('Supervisor Nora permits 7 visitors except during maintenance.', ['Supervisor Nora']),
+        planned(source), review_fn=review,
+    )
+    assert result.answer is not None
+
+@pytest.mark.asyncio
+async def test_thai_entity_prefix_variation_accepted():
+    source = 'ผู้ดูแลแปลงสมุนไพรชื่อมาลี อนุญาตให้เข้าชม ๗ คน ยกเว้นขณะซ่อมบำรุง'
+    review = unit_review(True)
+    # Thai prefix variation: "คุณมาลี"
+    result = await lean.finalize_lean_response(
+        unit_draft('คุณมาลีอนุญาตให้เข้าชม 7 คน ยกเว้นขณะซ่อมบำรุง', ['คุณมาลี']),
+        planned(source), review_fn=review,
+    )
+    assert result.answer is not None
+
+@pytest.mark.asyncio
+async def test_entity_in_uncited_parent_chunk_accepted():
+    # Source has parent with Nora, but unit cited is block 2
+    source = 'Research facility supervisor Nora.\n\nThe team permits 7 visitors except during maintenance.'
+    review = unit_review(True)
+    result = await lean.finalize_lean_response(
+        unit_draft('Nora permits 7 visitors except during maintenance.', ['Nora'], address='s1.b2'),
+        planned(source), review_fn=review,
+    )
+    assert result.answer is not None
+
+@pytest.mark.asyncio
+async def test_extraneous_inventory_entity_not_in_claim_does_not_reject():
+    source = 'Workshop supervisor Nora permits 7 visitors except during maintenance.'
+    review = unit_review(True)
+    # Model added "Facility" to entities, but claim text only mentions Nora
+    result = await lean.finalize_lean_response(
+        unit_draft('Nora permits 7 visitors except during maintenance.', ['Nora', 'Facility']),
+        planned(source), review_fn=review,
+    )
+    assert result.answer is not None
+
+
+@pytest.mark.asyncio
+async def test_hallucinated_compound_entity_from_disparate_spans_refuses_before_review():
+    source = 'Workshop supervisor Nora permits 7 visitors except during maintenance.\n\nAuditor Charlie Brown inspected the room.'
+    review = unit_review(True)
+    # Nora and Brown appear in separate blocks; Nora Brown is a hallucinated compound entity
+    result = await lean.finalize_lean_response(
+        unit_draft('Nora Brown permits 7 visitors except during maintenance.', ['Nora Brown']),
+        planned(source), review_fn=review,
+    )
+    assert result.answer is None and result.rejection_reason == 'lean_unsupported_entity'
+    review.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_substring_entity_inside_word_refuses_before_review():
+    source = 'Workshop supervisor Nora permits 7 visitors except during maintenance.'
+    review = unit_review(True)
+    # "No" is a substring of "Nora", but not an independent entity mention
+    result = await lean.finalize_lean_response(
+        unit_draft('No permits 7 visitors except during maintenance.', ['No']),
+        planned(source), review_fn=review,
+    )
+    assert result.answer is None and result.rejection_reason == 'lean_unsupported_entity'
+    review.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_entity_punctuation_and_acronym_variation_accepted():
+    source = 'The facility provides Wi-Fi and 5 grants under NT-Scholarship.'
+    review = unit_review(True)
+    result = await lean.finalize_lean_response(
+        unit_draft('The facility provides WiFi and 5 grants under NT Scholarship.', ['WiFi', 'NT Scholarship']),
+        planned(source), review_fn=review,
+    )
+    assert result.answer is not None
+
+
+@pytest.mark.asyncio
+async def test_trick_question_with_false_entity_in_planned_question_refused():
+    source = 'Workshop supervisor Nora permits 7 visitors except during maintenance.'
+    review = unit_review(True)
+    p = planned(source, query='Did Charlie supervise the workshop?')
+    result = await lean.finalize_lean_response(
+        unit_draft('Charlie permits 7 visitors except during maintenance.', ['Charlie']),
+        p, review_fn=review,
+    )
+    assert result.answer is None and result.rejection_reason == 'lean_unsupported_entity'
+    review.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_entity_from_uncited_parent_chunk_refused():
+    parent1 = 'Facility director Charlie issued guidelines.'
+    parent2 = 'Workshop supervisor Nora permits 7 visitors except during maintenance.'
+    review = unit_review(True)
+    p = planned(parent1, parent2)
+    result = await lean.finalize_lean_response(
+        unit_draft('Charlie permits 7 visitors except during maintenance.', ['Charlie'], source=2, address='s2.b1'),
+        p, review_fn=review,
+    )
+    assert result.answer is None and result.rejection_reason == 'lean_unsupported_entity'
+    review.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_mixed_script_entity_spacing_normalization_accepted():
+    source = 'โรงพยาบาลเปิดให้บริการฉีดวัคซีนPfizer สำหรับบุคคลทั่วไป ๗ โดส'
+    review = unit_review(True)
+    result = await lean.finalize_lean_response(
+        unit_draft('โรงพยาบาลให้บริการวัคซีน Pfizer จำนวน 7 โดส', ['วัคซีน Pfizer']),
+        planned(source), review_fn=review,
+    )
+    assert result.answer is not None
+
+
+@pytest.mark.asyncio
+async def test_short_thai_substring_collision_refused():
+    source = 'กระบวนการดำเนินงานมีความเหมาะสมและผ่านเกณฑ์ ๑ โครงการ'
+    review = unit_review(True)
+    for bad_entity in ['สม', 'คุณสม']:
+        result = await lean.finalize_lean_response(
+            unit_draft(f'{bad_entity}ผ่านเกณฑ์ 1 โครงการ', [bad_entity]),
+            planned(source), review_fn=review,
+        )
+        assert result.answer is None and result.rejection_reason == 'lean_unsupported_entity'
+        review.assert_not_awaited()
+
+    # Pre-fixed short entities inside compound words
+    source_qual = 'คุณสมบัติของผู้สมัครประกอบด้วย ๑ ข้อ'
+    res_qual = await lean.finalize_lean_response(
+        unit_draft('คุณสมประกอบด้วย 1 ข้อ', ['คุณสม']),
+        planned(source_qual), review_fn=review,
+    )
+    assert res_qual.answer is None and res_qual.rejection_reason == 'lean_unsupported_entity'
+    review.assert_not_awaited()
+
+    source_pm = 'นายกรัฐมนตรีแถลงผลการดำเนินงาน ๑ โครงการ'
+    res_pm = await lean.finalize_lean_response(
+        unit_draft('นายกรแถลงผลการดำเนินงาน 1 โครงการ', ['นายกร']),
+        planned(source_pm), review_fn=review,
+    )
+    assert res_pm.answer is None and res_pm.rejection_reason == 'lean_unsupported_entity'
+    review.assert_not_awaited()
+
+
+def test_is_entity_in_text_mixed_script_and_short_thai_guards():
+    from app.services.lean_verification import _is_entity_in_text
+    assert _is_entity_in_text('วัคซีน Pfizer', 'ฉีดวัคซีนPfizer') is True
+    assert _is_entity_in_text('แอป Shopee', 'เปิดแอปShopee') is True
+    assert _is_entity_in_text('สม', 'กระบวนการทำงานมีความเหมาะสม') is False
+    assert _is_entity_in_text('คุณสม', 'กระบวนการทำงานมีความเหมาะสม') is False
+    assert _is_entity_in_text('นายกร', 'กรุงเทพมหานคร') is False
+    assert _is_entity_in_text('สม', 'ผู้ดูแลชื่อ สม ได้รับการแต่งตั้ง') is True
+    assert _is_entity_in_text('คุณสม', 'คุณสมบัติของผู้สมัคร') is False
+    assert _is_entity_in_text('นายกร', 'นายกรัฐมนตรีแถลงข่าว') is False
+    assert _is_entity_in_text('คุณสม', 'คุณสม ได้รับเลือก') is True
+    assert _is_entity_in_text('นายกร', 'นายกร ได้รับเลือก') is True
+
+
+

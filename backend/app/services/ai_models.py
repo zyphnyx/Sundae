@@ -71,7 +71,10 @@ class EmbeddingService:
                 model_kwargs = {"device": self._device}
                 if self.revision:
                     model_kwargs["revision"] = self.revision
-                self._model = SentenceTransformer(self.model_name, **model_kwargs)
+                try:
+                    self._model = SentenceTransformer(self.model_name, local_files_only=True, **model_kwargs)
+                except Exception:
+                    self._model = SentenceTransformer(self.model_name, **model_kwargs)
             except Exception as exc:
                 logger.error("Failed to load embedding model '%s': %s", self.model_name, exc)
                 raise RuntimeError(f"Embedding model failed to load: {exc}") from exc

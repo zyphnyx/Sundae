@@ -22,10 +22,10 @@ _GROUNDED_REFUSAL_CITATION_RE = re.compile(r"\[(?P<values>\d+(?:\s*,\s*\d+)*)\]"
 _GROUNDED_REFUSAL_RE = re.compile(
     r"^\s*"
     r"(?:(?:ขออภัย|ทางเรา|ระบบ)[\s,:，-]*(?:ครับ|ค่ะ|คะ|นะคะ|นะครับ)?[\s,:，-]*)?"
-    r"(?:ไม่พบข้อมูล|ยังไม่พบข้อมูล|ไม่ปรากฏข้อมูล|ไม่มีข้อมูล|ไม่มีการระบุข้อมูล|เอกสารไม่ได้ระบุข้อมูล)"
+    r"(?:ยังไม่พบ|ไม่พบ|ไม่ปรากฏ|ไม่มีการระบุ|ไม่มี|เอกสารไม่ได้ระบุ)\s*(?:ข้อมูล)?\s*"
     r"(?:ที่เกี่ยวข้อง)?"
     r"(?:ในส่วนของ)?"
-    r"(?:ในเอกสาร|ในไฟล์|ในเนื้อหา)?"
+    r"(?:ในเอกสาร|ในไฟล์|ในเนื้อหา|ตามข้อบังคับ|ตามประกาศ|ที่ตรวจสอบ)?"
     r"(?:ที่(?:ให้มา|เชื่อมโยง|อัปโหลด|ค้นได้|แนบมา))?"
     r"(?:ครับ|ค่ะ|คะ|นะคะ|นะครับ)?"
     r"(?:\s*(?:,|และ)?\s*\[\s*\d+(?:\s*,\s*\d+)*\s*\])*"
@@ -33,21 +33,28 @@ _GROUNDED_REFUSAL_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Pattern matching a scoped refusal (e.g. "ไม่พบข้อมูลในเอกสารเกี่ยวกับ...")
+# The named subject can occur on either side of the absence verb. Document
+# context or explicit information wording distinguishes absence from a negative
+# fact; an otherwise ambiguous subject must belong to the question.
 _SCOPED_REFUSAL_RE = re.compile(
     r"^\s*"
     r"(?:(?:ขออภัย|ทางเรา|ระบบ)[\s,:，-]*(?:ครับ|ค่ะ|คะ|นะคะ|นะครับ)?[\s,:，-]*)?"
-    r"(?:ไม่พบข้อมูล|ยังไม่พบข้อมูล|ไม่ปรากฏข้อมูล|ไม่มีข้อมูล|ไม่มีการระบุข้อมูล|เอกสารไม่ได้ระบุข้อมูล)"
-    r"(?:ที่เกี่ยวข้อง)?"
-    r"(?:ในส่วนของ)?"
-    r"(?:ในเอกสาร|ในไฟล์|ในเนื้อหา)?"
-    r"(?:ที่(?:ให้มา|เชื่อมโยง|อัปโหลด|ค้นได้|แนบมา))?"
-    r"(?:เกี่ยวกับ|สำหรับ|เรื่อง|ตามคำถาม|ที่ถามถึง|ในเรื่อง|ของ)\s*"
-    r"(?P<scope>[^.!?。！？\n]{1,240}?)"
+    r"(?:(?P<absence>ยังไม่พบ|ไม่พบ|ไม่ปรากฏ|ไม่มีการระบุ|ไม่มี|เอกสารไม่ได้ระบุ)"
+    r"\s*(?P<information>ข้อมูล)?\s*(?P<scope>[^.!?。！？\n\[\]]{1,240}?)"
+    r"|(?P<post_scope>[^.!?。！？\n\[\]]{1,240}?)\s*"
+    r"(?:ไม่ปรากฏ|ไม่มีระบุ|ไม่พบ)\s*"
+    r"(?P<post_document>ในเอกสาร|ในไฟล์|ในเนื้อหา|ตามข้อบังคับ|ตามประกาศ|ที่ตรวจสอบ)?)"
     r"(?:ครับ|ค่ะ|คะ|นะคะ|นะครับ)?"
     r"(?:\s*(?:,|และ)?\s*\[\s*\d+(?:\s*,\s*\d+)*\s*\])*"
     r"\s*[.!。]?\s*$",
     re.IGNORECASE,
+)
+_REFUSAL_DOCUMENT_RE = re.compile(
+    r"ในเอกสาร|ในไฟล์|ในเนื้อหา|ตามข้อบังคับ|ตามประกาศ|ที่ตรวจสอบ"
+    r"(?:ที่(?:ให้มา|เชื่อมโยง|อัปโหลด|ค้นได้|แนบมา))?"
+)
+_REFUSAL_SCOPE_CONNECTOR_RE = re.compile(
+    r"^(?:ที่เกี่ยวข้อง|ในส่วนของ|เกี่ยวกับ|สำหรับ|เรื่อง|ตามคำถาม|ที่ถามถึง|ในเรื่อง|ของ)\s*"
 )
 
 # Terms indicating substantive factual assertion following a refusal prefix
@@ -119,6 +126,11 @@ def scope_tail_is_query_owned(scope_tail: str, query_text: str | None) -> bool:
         overlap = len(tail_grams.intersection(query_grams)) / max(len(tail_grams), 1)
         if overlap >= 0.50:
             return True
+        tail_2grams = {tail_key[i:i+2] for i in range(len(tail_key) - 1)}
+        query_2grams = {query_key[i:i+2] for i in range(len(query_key) - 1)}
+        overlap_2 = len(tail_2grams.intersection(query_2grams)) / max(len(tail_2grams), 1)
+        if overlap_2 >= 0.60:
+            return True
 
     return bool(tail_identifiers or tail_numbers)
 
@@ -132,19 +144,39 @@ def is_pure_refusal(
     """Return True if the entire normalized response is a recognized pure refusal."""
     if not response or not response.strip():
         return False
+    # Check each displayed clause before whitespace normalization can erase its
+    # boundary. A factual line after an absence line is not a pure refusal.
+    clauses = [part.strip() for part in re.split(r"\r?\n|\s+/\s+", response) if part.strip()]
+    if len(clauses) > 1:
+        return all(is_pure_refusal(part, citation_count=citation_count, query_text=query_text)
+                   for part in clauses)
     normalized = normalize_refusal_presentation(response)
     if normalized == NO_EVIDENCE_MESSAGE:
         return True
+
+    if _SCOPED_REFUSAL_SUBSTANTIVE_RE.search(normalized):
+        return False
 
     is_refusal = bool(_GROUNDED_REFUSAL_RE.fullmatch(normalized))
     if not is_refusal:
         scoped_match = _SCOPED_REFUSAL_RE.fullmatch(normalized)
         if scoped_match is not None:
-            scope_tail = str(scoped_match.group("scope") or "").strip()
+            scope_tail = str(scoped_match.group("scope") or scoped_match.group("post_scope") or "").strip()
+            document_scoped = bool(_REFUSAL_DOCUMENT_RE.search(scope_tail)
+                                   or scoped_match.group("post_document")
+                                   or scoped_match.group("absence") == "เอกสารไม่ได้ระบุ")
+            scope_tail = _REFUSAL_DOCUMENT_RE.sub("", scope_tail).strip()
+            scope_tail = _REFUSAL_SCOPE_CONNECTOR_RE.sub("", scope_tail).strip()
             is_refusal = bool(
-                not _SCOPED_REFUSAL_SUBSTANTIVE_RE.search(scope_tail)
+                (document_scoped or scoped_match.group("information") or query_text)
                 and (query_text is None or scope_tail_is_query_owned(scope_tail, query_text))
             )
+
+    if not is_refusal:
+        boolean_match = re.match(r"^[^\n:：]+[:：]\s*(?:ไม่(?:มี)?|เท็จ|no|false)\s*$", normalized, re.IGNORECASE)
+        if boolean_match is not None:
+            key = normalized.split(":", 1)[0].split("：", 1)[0].strip()
+            is_refusal = bool(query_text is not None and scope_tail_is_query_owned(key, query_text))
 
     if not is_refusal:
         return False

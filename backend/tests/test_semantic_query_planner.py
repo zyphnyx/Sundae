@@ -1115,3 +1115,38 @@ async def test_semantic_slots_take_exclusions_from_spec_not_raw_wording() -> Non
     exclusions = [item.value for item in invariants if item.kind == "exclusion"]
     assert exclusions == ["exclude:optional forms"]
     assert all("phrase the plan did not retain" not in item.value for item in invariants)
+
+
+@pytest.mark.asyncio
+async def test_plan_semantic_query_num_predict_and_timeout_bounds(monkeypatch) -> None:
+    from app.services import semantic_query_planner as module
+
+    partial = {
+        "kind": "period",
+        "key": "quarter",
+        "value": "",
+        "description": "requested quarter",
+    }
+    malformed = _planner_payload(qualifiers=[partial])
+    repaired = _planner_payload(qualifiers=[{**partial, "value": "Q4"}])
+    client = _PlannerClient([malformed, repaired])
+    captured_timeouts = []
+
+    def mock_async_client(*args, timeout=None, **kwargs):
+        captured_timeouts.append(timeout)
+        return client
+
+    monkeypatch.setattr(module, "get_settings", lambda: _planner_settings(timeout=45.0))
+    monkeypatch.setattr(module.httpx, "AsyncClient", mock_async_client)
+
+    await plan_semantic_query(
+        user_query="What is the synthetic maintenance window?",
+        previous_query=None,
+        authorized_documents=(READY_DOCUMENT,),
+    )
+
+    assert len(client.calls) == 2
+    assert client.calls[0][1]["options"]["num_predict"] == 768
+    assert client.calls[1][1]["options"]["num_predict"] == 768
+    assert captured_timeouts == [30.0]
+
