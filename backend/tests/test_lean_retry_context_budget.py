@@ -52,6 +52,7 @@ async def test_retained_near_limit_parent_and_protocol_retry_each_fit_context(
     settings = SimpleNamespace(
         ollama_num_ctx=8192,
         rag_lean_output_tokens=2048,
+        rag_lean_max_claims=base_settings.rag_lean_max_claims,
         ollama_base_url=base_settings.ollama_base_url,
         llm_model=base_settings.llm_model,
     )
