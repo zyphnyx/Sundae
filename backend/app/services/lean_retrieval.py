@@ -20,8 +20,10 @@ from app.services.evidence_ownership import assess_evidence_ownership
 from app.services.locator_navigation import StructuralNavigationStatus
 from app.services.query_transformer import fallback_transformed_query
 from app.services.rag_pipeline import RerankedResult, retrieve_and_rerank
+from app.services.title_identity import title_phrase_in_query
 from app.services.vector_search import (
     RetrievedParentChunk,
+    fetch_active_parent_page,
     fetch_document_overview_chunks,
     search_parent_chunks,
     search_parent_chunks_hybrid,
@@ -244,7 +246,36 @@ def _merge_parent_chunks(
     return merged
 
 
-def _narrow_locator_by_ownership(
+def _locator_document_context(query: str) -> str:
+    """A complete written context after a document preposition, not a topic score.
+
+    English names end at a comma; a Thai unspaced name ends at whitespace.
+    These grammatical cues never supply aliases or shorten source words.
+    """
+    match = re.match(
+        r"^\s*(?:(?:according to|under|in|from)\s+(?:the\s+)?(?P<latin>[^,\n]+),"
+        r"|(?:ตาม|ใน|จาก)\s*(?P<thai>[^\s,\n]+))", query, re.IGNORECASE,
+    )
+    return (match.group("latin") or match.group("thai")).strip() if match else ""
+
+
+def _opening_document_titles(parent: RetrievedParentChunk) -> tuple[str, ...]:
+    """Only opening/marked headings or an explicit quoted self-designation."""
+    if parent.chunk_index != 0 or parent.page_start != 1:
+        return ()
+    lines = [line.strip() for line in parent.text.splitlines() if line.strip()]
+    titles = ([lines[0]] if lines and not lines[0].endswith((".", "?", "!", "。"))
+              and not re.search('["“”]', lines[0]) else [])
+    titles.extend(re.sub(r"^#{1,6}\s+", "", line)
+                  for line in lines if re.match(r"^#{1,6}\s+", line))
+    titles.extend(match.group(1) for match in re.finditer(
+        r'(?:เรียกว่า|\b(?:called|named|titled))\s*["“]([^"”\n]{8,240})["”]',
+        parent.text, re.IGNORECASE,
+    ))
+    return tuple(title for title in titles if 8 <= len(title) <= 240)
+
+
+async def _narrow_locator_by_ownership(
     *,
     locator: Any,
     parents: Sequence[RetrievedParentChunk],
@@ -252,15 +283,22 @@ def _narrow_locator_by_ownership(
     authorized_document_ids: Sequence[str],
     trace: dict[str, Any],
     proof_context: dict[str, dict[str, Any]],
+    organization_id: str,
+    bot_id: str,
+    supabase: Any,
 ) -> Any | None:
     narrowed = []
     pending_proofs: dict[str, dict[str, Any]] = {}
     scope = _scope(plan)
+    context = _locator_document_context(plan.standalone_query)
+    documents = {str(document.id): document for document in getattr(plan, "resolved_documents", ())}
+    opening_pages: dict[tuple[str, str], Any] = {}
     for resolution in locator.resolutions:
         all_candidates = tuple(resolution.candidates or resolution.selected)
         require_document = len({anchor.document_id for anchor in all_candidates}) > 1
         eligible: list[Any] = []
         eligible_proofs: dict[str, dict[str, dict[str, Any]]] = {}
+        owned_documents: set[str] = set()
         for anchor in all_candidates:
             matching_parents = [
                 parent for parent in parents
@@ -268,6 +306,80 @@ def _narrow_locator_by_ownership(
                 and parent.ingestion_run_id == anchor.ingestion_run_id
                 and parent.id in {anchor.parent_id, *anchor.continuation_parent_ids}
             ]
+            document = documents.get(anchor.document_id)
+            if document is not None and anchor.ingestion_run_id != document.active_ingestion_run_id:
+                continue
+            titles = tuple(str(identity.title)
+                           for identity in (getattr(document, "active_title_identities", ()) or ()))
+            decision = assess_evidence_ownership(
+                scope=scope, document_id=anchor.document_id, document_name=anchor.document_name,
+                verified_document_titles=titles,
+                text_surfaces=(str(anchor.raw_heading or ""), str(anchor.title or ""),
+                               *(parent.text for parent in matching_parents)),
+                query_text=plan.standalone_query, resolved_document_ids=authorized_document_ids,
+                require_document=require_document,
+            )
+            context_title = None
+            opening_parent_id = None
+            if (require_document and not decision.document_owned and context
+                    and not _scope(plan, keys=_DOCUMENT_SCOPE_KEYS)
+                    and document is not None
+                    and anchor.document_id in authorized_document_ids):
+                context_title = next((title for title in titles
+                                      if title_phrase_in_query(context, title)), None)
+                if not titles:
+                    pair = (anchor.document_id, anchor.ingestion_run_id)
+                    if pair not in opening_pages:
+                        try:
+                            opening_pages[pair] = await fetch_active_parent_page(
+                                document_id=anchor.document_id, ingestion_run_id=anchor.ingestion_run_id,
+                                organization_id=organization_id, bot_id=bot_id,
+                                start_chunk_index=0, limit=1, supabase=supabase,
+                            )
+                        except Exception:
+                            return None
+                    page = opening_pages[pair]
+                    if page.status != "ok":
+                        return None
+                    for parent in page.parents:
+                        if (parent.document_id != anchor.document_id
+                                or parent.ingestion_run_id != anchor.ingestion_run_id):
+                            return None
+                        context_title = next((title for title in _opening_document_titles(parent)
+                                              if title_phrase_in_query(context, title)), None)
+                        if context_title:
+                            opening_parent_id = parent.id
+                            break
+                if context_title:
+                    # Replace only the implicit full-filename requirement.
+                    # Explicit document/entity constraints still use the same ownership check.
+                    subject_decision = assess_evidence_ownership(
+                        scope=scope, document_id=anchor.document_id, document_name=anchor.document_name,
+                        verified_document_titles=(*titles, context_title),
+                        text_surfaces=(str(anchor.raw_heading or ""), str(anchor.title or ""),
+                                       *(parent.text for parent in matching_parents)),
+                        query_text=plan.standalone_query, resolved_document_ids=authorized_document_ids,
+                    )
+                    decision = replace(subject_decision, document_owned=True,
+                                       matched_requirements=(*subject_decision.matched_requirements,
+                                                             "document:query_source_context"))
+            if decision.document_owned:
+                owned_documents.add(anchor.document_id)
+            if not matching_parents and (decision.document_owned or decision.subject_owned):
+                try:
+                    page = await fetch_active_parent_page(
+                        document_id=anchor.document_id, ingestion_run_id=anchor.ingestion_run_id,
+                        organization_id=organization_id, bot_id=bot_id,
+                        start_chunk_index=anchor.chunk_index, limit=1, supabase=supabase,
+                    )
+                except Exception:
+                    page = None
+                if page is not None and page.status == "ok":
+                    matching_parents = [parent for parent in page.parents
+                                        if parent.id == anchor.parent_id
+                                        and parent.document_id == anchor.document_id
+                                        and parent.ingestion_run_id == anchor.ingestion_run_id
+                                        and parent.chunk_index == anchor.chunk_index]
             if not matching_parents:
                 trace["candidate_decisions"].append({
                     "stage": "locator_ownership",
@@ -282,17 +394,11 @@ def _narrow_locator_by_ownership(
                     "property_relation_assessed": False,
                 })
                 continue
-            decision = assess_evidence_ownership(
+            boundary_decision = assess_evidence_ownership(
                 scope=scope,
                 document_id=anchor.document_id,
                 document_name=anchor.document_name or matching_parents[0].document_name,
-                verified_document_titles=tuple(
-                    str(identity.title)
-                    for document in getattr(plan, "resolved_documents", ())
-                    if str(document.id) == str(anchor.document_id)
-                    for identity in (getattr(document, "active_title_identities", ()) or ())
-                    if str(getattr(identity, "title", "")).strip()
-                ),
+                verified_document_titles=(*titles, *((context_title,) if context_title else ())),
                 text_surfaces=(
                     str(anchor.raw_heading or ""),
                     str(anchor.title or ""),
@@ -300,7 +406,12 @@ def _narrow_locator_by_ownership(
                 ),
                 query_text=plan.standalone_query,
                 resolved_document_ids=authorized_document_ids,
-                require_document=require_document,
+                require_document=require_document and not bool(context_title),
+            )
+            decision = replace(
+                boundary_decision, document_owned=decision.document_owned or boundary_decision.document_owned,
+                matched_requirements=tuple(dict.fromkeys((*decision.matched_requirements,
+                                                          *boundary_decision.matched_requirements))),
             )
             trace["candidate_decisions"].append(_candidate_trace(
                 stage="locator_ownership",
@@ -321,11 +432,14 @@ def _narrow_locator_by_ownership(
                             anchor.parent_id if parent.id != anchor.parent_id else None
                         ),
                         "locator_anchor_id": anchor.anchor_id,
+                        "document_context": context if context_title else None,
+                        "document_context_title": context_title,
+                        "document_context_parent_id": opening_parent_id,
                         **decision.to_dict(),
                     }
                     for parent in matching_parents
                 }
-        if len(eligible) != 1:
+        if len(eligible) != 1 or len(owned_documents) > 1:
             return None
         anchor = eligible[0]
         pending_proofs.update(eligible_proofs[anchor.anchor_id])
@@ -806,13 +920,14 @@ async def plan_lean_retrieval(
         if navigation.status is StructuralNavigationStatus.SUFFICIENT:
             structural_parents = list(navigation.parent_chunks)
             trace["preselection_parent_ids"] = [parent.id for parent in structural_parents]
-            narrowed = _narrow_locator_by_ownership(
+            narrowed = await _narrow_locator_by_ownership(
                 locator=locator,
                 parents=structural_parents,
                 plan=plan,
                 authorized_document_ids=authorized_document_ids,
                 trace=trace,
                 proof_context=proof_context,
+                organization_id=organization_id, bot_id=bot_id, supabase=supabase,
             )
             if narrowed is None:
                 return result([], "lean_locator_ownership_unproven", retrieved=len(structural_parents))
@@ -859,13 +974,14 @@ async def plan_lean_retrieval(
     ]
 
     if locator.mentions:
-        narrowed = _narrow_locator_by_ownership(
+        narrowed = await _narrow_locator_by_ownership(
             locator=locator,
             parents=parents,
             plan=plan,
             authorized_document_ids=authorized_document_ids,
             trace=trace,
             proof_context=proof_context,
+            organization_id=organization_id, bot_id=bot_id, supabase=supabase,
         )
         if narrowed is None:
             return result([], "lean_locator_ownership_unproven", retrieved=retrieved, embedding=embedding)

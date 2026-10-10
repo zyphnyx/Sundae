@@ -47,6 +47,7 @@ from app.services.lean_verification import (
 )
 from app.services.vector_search import RetrievedParentChunk
 from app.services.refusal_utils import is_pure_refusal
+from app.utils.document_structure import build_locator_plan
 
 
 @dataclass(frozen=True)
@@ -134,6 +135,24 @@ _TABLE_GENERATION_PROMPT = _GENERATION_PROMPT.replace(
     "list exact proper names and named technical terms only, without descriptive labels or role prefixes. "
     "Dates, measurement values and unit expressions are facts, not named entities."
 )
+_LOCATOR_GENERATION_PROMPT = _GENERATION_PROMPT.replace(
+    "In evidence[], list at most ONE unit per cited source, ordered by source number (item 1 for source 1, "
+    "item 2 for source 2, item 3 for source 3, etc.). ",
+    "In evidence[], list distinct supporting units ordered by source number. Multiple units may belong "
+    "to the same source. Evidence-array positions are independent of source numbers. ",
+).replace(
+    "In evidence[], you MUST select the exact span_id whose unit 'text' "
+    "actually contains and proves the asserted claim, numbers, and facts; do NOT cite a header or title unit "
+    "(such as b1) when the fact is inside another body unit (such as b3 or b8). ",
+    "Select exact span_id values by their text. When a claim names an article, section or chapter, "
+    "cite its heading unit AND the body units proving the requested facts. A heading alone does not "
+    "prove body facts, and a body unit alone does not prove a locator number written only in its heading. ",
+).replace(
+    "For example, if item 1 is from source 1 "
+    "and item 2 is from source 2, cite [1] for facts from source 1, [2] for facts from source 2, and [1, 2] if a claim combines both. ",
+    "For example, if evidence[0] cites a heading and evidence[1] cites its body in the same source, "
+    "link a claim requiring both to [1, 2]. Never substitute source numbers for evidence-array indexes. ",
+) + "\nAnswer the requested content concisely. A structural heading is context, not a substantive list item."
 # Summaries need independent facts from several units of the same document.
 # Keep the summary variant independent of table-specific instructions.
 _SUMMARY_GENERATION_PROMPT = (
@@ -370,6 +389,7 @@ def prepare_lean_context(planned: Any, system_prompt: str | None = None) -> Any:
     spec = planned.plan.answer_spec
     prefix = (_SUMMARY_GENERATION_PROMPT if spec and spec.answer_shape.value == "summary"
               else _TABLE_GENERATION_PROMPT if any("[Table row " in p.text for p in planned.rag_result.parent_chunks)
+              else _LOCATOR_GENERATION_PROMPT if planned.locator_plan.mentions
               else _GENERATION_PROMPT)
     prefix += "\nStyle preferences: " + system_prompt if system_prompt else ""
     for parent in planned.rag_result.parent_chunks:
@@ -782,6 +802,7 @@ async def generate_lean_response(
     spec = planned.plan.answer_spec
     prompt = (_SUMMARY_GENERATION_PROMPT if spec and spec.answer_shape.value == "summary"
               else _TABLE_GENERATION_PROMPT if any("[Table row " in p.text for p in planned.rag_result.parent_chunks)
+              else _LOCATOR_GENERATION_PROMPT if planned.locator_plan.mentions
               else _GENERATION_PROMPT) + (
         "\nStyle preferences: " + system_prompt if system_prompt else ""
     )
@@ -1074,6 +1095,71 @@ def _requested_field_keys(planned: Any) -> tuple[str, ...]:
     return tuple(field.key for field in spec.requested_fields) if spec else ()
 
 
+def _link_locator_heading_units(draft: LeanDraft, planned: Any, spans: list[dict],
+                               valid_quotes: set[int], *, trace: dict[str, Any] | None = None) -> LeanDraft:
+    """Recover an omitted heading citation within one proven structural scope.
+
+    Only the exact marker-only heading unit may be added. This supplies an
+    explicit quote to the unchanged number and semantic relation verifiers;
+    it never borrows facts from other parent blocks or rewrites a claim.
+    """
+    if _QUOTATION_REQUEST.search(planned.plan.standalone_query) or _COUNT_REQUEST.search(planned.plan.standalone_query):
+        return draft
+    parents = planned.rag_result.parent_chunks
+    authorized_runs = {document.id: document.active_ingestion_run_id for document in planned.plan.resolved_documents}
+    evidence = list(draft.evidence)
+    claims = []
+    for index, claim in enumerate(draft.claims, 1):
+        links = list(claim.evidence)
+        mentions = build_locator_plan(claim.text).mentions
+        if claim.derivation is not None or not set(links).issubset(valid_quotes):
+            claims.append(claim)
+            continue
+        cited = [parents[evidence[link - 1].source - 1] for link in links]
+        for resolution in planned.locator_plan.resolutions:
+            if (resolution.status.value != "resolved" or len(resolution.selected) != 1
+                    or len(resolution.selected_scopes) != 1):
+                continue
+            anchor, scope = resolution.selected[0], resolution.selected_scopes[0]
+            if (not scope.boundary_complete or not anchor.scope_id
+                    or scope.anchor.anchor_id != anchor.anchor_id
+                    or (authorized_runs and authorized_runs.get(anchor.document_id) != anchor.ingestion_run_id)
+                    or not any(m.kind == anchor.kind and m.ordinal == anchor.ordinal for m in mentions)
+                    or not all(p.structural_scope_id == anchor.scope_id and p.structurally_required
+                               and p.document_id == anchor.document_id
+                               and p.ingestion_run_id == anchor.ingestion_run_id for p in cited)):
+                continue
+            for span in spans:
+                parent = parents[span["source"] - 1]
+                heading = parent.text[span["start"]:span["end"]]
+                if (parent.id != anchor.parent_id or parent.structural_scope_id != anchor.scope_id
+                        or parent.document_id != anchor.document_id
+                        or parent.ingestion_run_id != anchor.ingestion_run_id
+                        or not _parent_ownership(planned, parent).accepted
+                        or _quote_match_key(heading) != _quote_match_key(anchor.raw_heading)):
+                    continue
+                reference = next((i for i, quote in enumerate(evidence, 1)
+                                  if quote.source == span["source"] and quote.span_id == span["span_id"]
+                                  and quote._unit_citation and i in valid_quotes), None)
+                if reference is None:
+                    if len(evidence) >= 24 or len(links) >= 24:
+                        continue
+                    quote = LeanQuote(source=span["source"], span_id=span["span_id"], quote=heading)
+                    quote._unit_citation = True
+                    evidence.append(quote)
+                    reference = len(evidence)
+                    valid_quotes.add(reference)
+                if reference not in links and len(links) < 24:
+                    links.append(reference)
+                    if trace is not None:
+                        trace.setdefault("lean_locator_heading_links", []).append({
+                            "claim": index, "anchor_id": anchor.anchor_id,
+                            "source": span["source"], "span_id": span["span_id"],
+                        })
+        claims.append(claim.model_copy(update={"evidence": links}))
+    return draft.model_copy(update={"evidence": evidence, "claims": claims})
+
+
 def _recover_count_derivations(
     draft: LeanDraft, valid_quotes: set[int], question: str, *, trace: dict[str, Any] | None = None,
 ) -> LeanDraft:
@@ -1215,6 +1301,7 @@ async def finalize_lean_response(
             else _is_quote_in_parent(quote.quote, parents[quote.source - 1].text)
         )
     }
+    draft = _link_locator_heading_units(draft, planned, spans, valid_quotes, trace=trace)
     draft = _recover_count_derivations(draft, valid_quotes, planned.plan.standalone_query, trace=trace)
     required_count = any(claim.derivation is not None for claim in draft.claims)
     if required_count and not get_settings().rag_lean_semantic_review:
@@ -1234,6 +1321,8 @@ async def finalize_lean_response(
             dropped.append((claim.text, reason or "unverified"))
         else:
             kept.append(checked)
+    if trace is not None and dropped:
+        trace["lean_dropped_claims"] = list(dropped)
     if not kept:
         if trace is not None:
             trace["lean_dropped_claims"] = dropped
