@@ -247,13 +247,14 @@ _ENTITY_SUFFIX_RE = re.compile(
 _PUNCT_OR_SPACE_RE = re.compile(r"[_\-/–—\.,:;]+")
 
 
-def _normalize_entity_phrase(value: str) -> str:
+def _normalize_entity_phrase(value: str, *, casefold: bool = True) -> str:
     val = unicodedata.normalize("NFKC", normalize_known_ocr_artifacts(str(value or "")))
     val = _ZERO_WIDTH.sub(" ", val)
     val = val.replace("เเ", "แ").replace("ํา", "ำ")
     val = val.translate(_THAI_DIGITS).translate(_QUOTE_AND_DASH)
     val = _THAI_SPACE_RE.sub("", val)
-    return " ".join(val.split()).casefold()
+    val = " ".join(val.split())
+    return val.casefold() if casefold else val
 
 
 def _has_word_boundaries(match_start: int, match_end: int, wanted: str, text: str) -> bool:
@@ -275,6 +276,35 @@ def _phrase_in_source(phrase: str, source: str) -> bool:
     for match in re.finditer(re.escape(phrase), source):
         if _has_word_boundaries(match.start(), match.end(), phrase, source):
             return True
+    return False
+
+
+def _ocr_glyph_entity_in_source(entity: str, source: str) -> bool:
+    """Match one OCR glyph error, preserving token boundaries and original case.
+
+    Limit recovery to acronym-style Latin tokens (three characters, at least
+    two capitals). Ordinary lowercase i/l spellings, versions, and general
+    edit distance are not equivalent. Semantic relation review remains required.
+    """
+    phrase = _normalize_entity_phrase(entity, casefold=False)
+    text = _normalize_entity_phrase(source, casefold=False)
+    glyphs = {'I': 'l1', 'l': 'I1', '1': 'IlL', 'L': '1'}
+    for token in re.finditer(r'(?<![A-Za-z0-9_])[A-Za-z][A-Za-z1]*(?![A-Za-z0-9_])', phrase):
+        word = token.group()
+        if len(word) < 3 or sum(char.isupper() for char in word) < 2:
+            continue
+        for offset, char in enumerate(word):
+            alternatives = glyphs.get(char)
+            if not alternatives:
+                continue
+            index = token.start() + offset
+            # Only this position gets a case-sensitive glyph substitution.
+            # The rest keeps the existing case-insensitive exact spelling.
+            pattern = (re.escape(phrase[:index]) + '(?-i:[' + alternatives + '])'
+                       + re.escape(phrase[index + 1:]))
+            for match in re.finditer(pattern, text, flags=re.IGNORECASE | re.ASCII):
+                if _has_word_boundaries(match.start(), match.end(), phrase, text):
+                    return True
     return False
 
 
@@ -335,7 +365,7 @@ def _is_entity_in_text(entity: str, source: str) -> bool:
         core_nodots = core_e.replace(".", "")
         if core_nodots and _phrase_in_source(core_nodots, s_nodots):
             return True
-    return False
+    return _ocr_glyph_entity_in_source(entity, source)
 
 
 def quote_span_resolution(
