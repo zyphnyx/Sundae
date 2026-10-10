@@ -244,7 +244,7 @@ _ENTITY_SUFFIX_RE = re.compile(
     r"\s*(?:co\.,?\s*ltd\.?|ltd\.?|inc\.?|corp\.?|llc|จำกัด(?:\s*\(มหาชน\))?)$",
     re.IGNORECASE,
 )
-_PUNCT_OR_SPACE_RE = re.compile(r"[_\-/–—\.,:;]+")
+_PUNCT_OR_SPACE_RE = re.compile(r"[_\-/–—\.,:;|]+")
 
 
 def _normalize_entity_phrase(value: str, *, casefold: bool = True) -> str:
@@ -252,6 +252,7 @@ def _normalize_entity_phrase(value: str, *, casefold: bool = True) -> str:
     val = _ZERO_WIDTH.sub(" ", val)
     val = val.replace("เเ", "แ").replace("ํา", "ำ")
     val = val.translate(_THAI_DIGITS).translate(_QUOTE_AND_DASH)
+    val = val.replace("|", " ")
     val = _THAI_SPACE_RE.sub("", val)
     val = " ".join(val.split())
     return val.casefold() if casefold else val
