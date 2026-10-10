@@ -773,6 +773,18 @@ def check_claim(
                 or _is_entity_in_text(entity, cited_text)
             )
             if not supported:
+                ent_nums = numbers(entity) | thai_word_numbers(entity) | english_word_numbers(entity)
+                if ent_nums and ent_nums.issubset(allowed_numbers):
+                    # Table scalars and their units need not be contiguous.
+                    # Numbers still require exact linked evidence; semantic
+                    # review checks the value/unit/subject relation.
+                    words = re.sub(r"[\d,.\-+%]+", " ", entity).split()
+                    supported = all(
+                        any(_is_entity_in_text(word, quote) for quote in quotes)
+                        or _is_entity_in_text(word, cited_text)
+                        for word in words
+                    )
+            if not supported:
                 return None, 'unsupported_entity'
     return claim.model_copy(
         update={
