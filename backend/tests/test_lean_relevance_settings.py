@@ -52,7 +52,7 @@ async def retrieve(
                for i in range(3)]
     rerank = AsyncMock(side_effect=RuntimeError("unavailable") if error else None,
                        return_value=rankings if rankings is not None else [])
-    monkeypatch.setattr(lean, "get_settings", lambda: SimpleNamespace(rag_lean_top_k=top_k, rag_lean_min_rerank_score=floor), raising=False)
+    monkeypatch.setattr(lean, "get_settings", lambda: SimpleNamespace(vector_search_top_k=20, rag_lean_top_k=top_k, rag_lean_min_rerank_score=floor), raising=False)
     monkeypatch.setattr(lean, "get_reranker_service", lambda: SimpleNamespace(rerank=rerank))
     monkeypatch.setattr(lean, "search_parent_chunks_hybrid", AsyncMock(return_value=parents))
     monkeypatch.setattr(lean, "fetch_document_overview_chunks", AsyncMock(return_value=[]))
@@ -165,6 +165,7 @@ async def test_overview_coverage_obeys_enabled_relevance_floor(
     ]
     rerank = AsyncMock(return_value=rankings)
     monkeypatch.setattr(lean, "get_settings", lambda: SimpleNamespace(
+        vector_search_top_k=20,
         rag_lean_top_k=5,
         rag_lean_min_rerank_score=0.4,
     ))
@@ -213,6 +214,7 @@ async def test_descriptive_overview_without_document_identity_keeps_ranked_conte
     parents = [RetrievedParentChunk(id="p", document_id="d", text=text)]
     fetch = AsyncMock(return_value=[])
     monkeypatch.setattr(lean, "get_settings", lambda: SimpleNamespace(
+        vector_search_top_k=20,
         rag_lean_top_k=5,
         rag_lean_min_rerank_score=0,
     ))
@@ -246,6 +248,7 @@ async def test_full_overview_without_document_identity_still_refuses_coverage(mo
     plan = build_query_plan(query)
     parents = [RetrievedParentChunk(id="p", document_id="d", text="One isolated excerpt.")]
     monkeypatch.setattr(lean, "get_settings", lambda: SimpleNamespace(
+        vector_search_top_k=20,
         rag_lean_top_k=5,
         rag_lean_min_rerank_score=0,
     ))

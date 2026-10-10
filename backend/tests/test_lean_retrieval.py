@@ -37,6 +37,74 @@ def _ready_document(document_id: str, name: str) -> AuthorizedDocument:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('route', ['hybrid', 'dense_fallback'])
+@pytest.mark.parametrize('configured_depth,caller_depth,final_depth', [(20, 10, 5), (20, 28, 3)])
+@pytest.mark.parametrize('query,target_text,target_rank', [
+    ('How long are kiln inspection records retained?', 'Kiln inspection records remain for 11 years.', 12),
+    ('Which orchard valves need replacement?', 'The eastern orchard valves require replacement.', 16),
+])
+async def test_candidate_pool_reaches_configured_depth_before_final_reranking(
+    monkeypatch, route, configured_depth, caller_depth, final_depth, query, target_text, target_rank,
+):
+    pool = [RetrievedParentChunk(
+        id=f'candidate-{index}', document_id='operations', ingestion_run_id='active',
+        text=target_text if index == target_rank - 1 else f'General maintenance note {index}.',
+    ) for index in range(32)]
+
+    async def fetch_candidates(**kwargs):
+        return pool[:kwargs['top_k']]
+
+    hybrid = AsyncMock(side_effect=RuntimeError('synthetic hybrid outage')
+                       if route == 'dense_fallback' else fetch_candidates)
+    dense = AsyncMock(side_effect=fetch_candidates)
+
+    async def rank_candidates(*, passages, top_k, **kwargs):
+        indices = sorted(range(len(passages)), key=lambda index: passages[index] != target_text)
+        return [SimpleNamespace(original_index=index,
+                                score=0.95 if passages[index] == target_text else 0.25)
+                for index in indices[:top_k]]
+
+    rerank = AsyncMock(side_effect=rank_candidates)
+    monkeypatch.setattr('app.services.lean_retrieval.search_parent_chunks_hybrid', hybrid)
+    monkeypatch.setattr('app.services.lean_retrieval.search_parent_chunks', dense)
+    monkeypatch.setattr('app.services.lean_retrieval.get_reranker_service',
+                        lambda: SimpleNamespace(rerank=rerank))
+    monkeypatch.setattr('app.services.lean_retrieval.get_settings', lambda: SimpleNamespace(
+        vector_search_top_k=configured_depth, rag_lean_top_k=final_depth, rag_lean_min_rerank_score=0.4,
+    ))
+    plan = replace(build_query_plan(query), evidence_slot_plan=EvidenceSlotPlan())
+    transformed = TransformedQuery(
+        original_query=query, canonical_query=query, lexical_query=query,
+        keywords=[], used_llm=False, transform_reason='synthetic_candidate_depth',
+    )
+    result = await plan_and_retrieve(
+        user_query=query, query_plan=plan, organization_id='org', bot_id='bot',
+        answer_path='lean', embedding_service_factory=_embedding,
+        retrieval_top_k=caller_depth, rerank_top_k=99,
+        transform_fn=AsyncMock(return_value=transformed),
+    )
+    expected_depth = max(configured_depth, caller_depth)
+    assert hybrid.await_args.kwargs['top_k'] == expected_depth
+    assert hybrid.await_args.kwargs['organization_id'] == 'org'
+    assert hybrid.await_args.kwargs['bot_id'] == 'bot'
+    if route == 'dense_fallback':
+        dense.assert_awaited_once()
+        assert dense.await_args.kwargs['top_k'] == expected_depth
+        assert dense.await_args.kwargs['organization_id'] == 'org'
+        assert dense.await_args.kwargs['bot_id'] == 'bot'
+    else:
+        dense.assert_not_awaited()
+    rerank.assert_awaited_once()
+    assert rerank.await_args.kwargs['passages'] == [parent.text for parent in pool[:expected_depth]]
+    assert rerank.await_args.kwargs['top_k'] == final_depth
+    assert rerank.await_args.kwargs['score_threshold'] == 0.0
+    assert result.rag_result.parent_chunks[0].id == pool[target_rank - 1].id
+    assert result.rag_result.parent_chunks[0].reranker_score == 0.95
+    assert len(result.rag_result.parent_chunks) == final_depth
+    assert result.rag_result.retrieval_count == expected_depth
+
+
+@pytest.mark.asyncio
 async def test_lean_retrieval_keeps_authorized_candidates_without_slot_bindings(monkeypatch):
     parent = RetrievedParentChunk(id="p", document_id="allowed", text="Pump capacity is 7 litres.")
     search = AsyncMock(return_value=[parent])
@@ -780,7 +848,7 @@ async def test_owned_document_retrieves_each_missing_slot_at_beginning_and_end(
     )
     monkeypatch.setattr(
         "app.services.lean_retrieval.get_settings",
-        lambda: SimpleNamespace(rag_lean_top_k=3, rag_lean_min_rerank_score=0),
+        lambda: SimpleNamespace(vector_search_top_k=20, rag_lean_top_k=3, rag_lean_min_rerank_score=0),
     )
     result = await plan_and_retrieve(
         user_query=query,
@@ -945,7 +1013,7 @@ async def test_required_slot_reservation_obeys_enabled_global_relevance_floor(
     )
     monkeypatch.setattr(
         "app.services.lean_retrieval.get_settings",
-        lambda: SimpleNamespace(rag_lean_top_k=1, rag_lean_min_rerank_score=0.4),
+        lambda: SimpleNamespace(vector_search_top_k=20, rag_lean_top_k=1, rag_lean_min_rerank_score=0.4),
     )
     result = await plan_and_retrieve(
         user_query=query,

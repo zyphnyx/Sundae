@@ -954,16 +954,17 @@ async def plan_lean_retrieval(
         )
         raw_parents = list(candidates.parent_chunks)
     else:
+        effective_retrieval_top_k = max(1, retrieval_top_k, settings.vector_search_top_k)
         try:
             raw_parents = await search_parent_chunks_hybrid(
                 query_embedding=embedding, query_text=transformed.lexical_query,
                 organization_id=organization_id, bot_id=bot_id,
-                top_k=max(1, retrieval_top_k), supabase=supabase,
+                top_k=effective_retrieval_top_k, supabase=supabase,
             )
         except RuntimeError:
             raw_parents = await search_parent_chunks(
                 query_embedding=embedding, organization_id=organization_id, bot_id=bot_id,
-                top_k=max(1, retrieval_top_k), supabase=supabase,
+                top_k=effective_retrieval_top_k, supabase=supabase,
             )
     retrieved = len(raw_parents)
     trace["preselection_parent_ids"] = [parent.id for parent in raw_parents]
