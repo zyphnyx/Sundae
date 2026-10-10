@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from dataclasses import dataclass, field, replace
 from typing import Any, Awaitable, Callable, Mapping, Sequence
 
@@ -28,6 +29,17 @@ SEMANTIC_PLAN_VERSION = "semantic-v1"
 MAX_PLANNER_TEXT = 1200
 MAX_REQUESTED_FIELDS = 8
 MAX_CONSTRAINTS = 12
+_DEICTIC_REFERENCE_RE = re.compile(
+    r"\b(?:this|the\s+attached|attached)\s+(?:document|file|pdf|deck)\b"
+    r"|\b(?:this\s+one|here)\b"
+    r"|เอกสาร(?:นี้|นั้น|ดังกล่าว|ที่แนบ)"
+    r"|ไฟล์(?:นี้|นั้น|ดังกล่าว|ที่แนบ)"
+    r"|ฉบับ(?:นี้|นั้น|ดังกล่าว)"
+    r"|pdf\s*(?:นี้|นั้น)"
+    r"|deck\s*(?:นี้|นั้น)"
+    r"|ในนี้",
+    re.IGNORECASE,
+)
 _REPAIRABLE_CONSTRAINT_ERRORS = {
     "incomplete_qualifiers_constraint",
     "incomplete_relations_constraint",
@@ -334,6 +346,10 @@ def _validate_constraint_repair(
             raise SemanticPlannerError("constraint_repair_changed_existing_data")
 
 
+def _has_deictic_reference_in_query(query: str) -> bool:
+    return bool(_DEICTIC_REFERENCE_RE.search(query))
+
+
 def parse_semantic_decision(
     payload: Mapping[str, Any],
     *,
@@ -406,6 +422,9 @@ def parse_semantic_decision(
                 reference_text = None
         elif raw_reference.get("text") not in (None, ""):
             raise SemanticPlannerError("unexpected_document_reference_text")
+        if reference_kind == "deictic" and not _has_deictic_reference_in_query(user_query):
+            # A model-proposed demonstrative cannot establish document scope.
+            reference_kind = "none"
 
     fields: list[PlannedField] = []
     raw_fields = payload.get("requested_fields") or []
