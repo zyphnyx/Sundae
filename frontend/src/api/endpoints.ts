@@ -10,6 +10,7 @@ import type {
     AccessGroup,
     Bot,
     ChatAskResponse,
+    SystemNotice,
     Document,
     IngestionOverview,
     DocumentProcessingStatus,
@@ -151,6 +152,7 @@ export const chatApi = {
             platform_user_id: platformUserId,
             platform_source: platformSource,
             session_id: sessionId,
+            supports_notices: true,
         }, {
             timeout: 300_000,
         }),
@@ -165,6 +167,7 @@ export const chatApi = {
         onError: (error: string) => void,
         onReplace?: (content: string) => void,
         onStatus?: (status: ChatStreamStatus) => void,
+        onNotices?: (notices: SystemNotice[]) => void,
     ): AbortController => {
         // Create controller upfront so caller can abort before the async work starts
         const controller = new AbortController();
@@ -221,6 +224,7 @@ export const chatApi = {
                     platform_user_id: params.platformUserId,
                     platform_source: params.platformSource || "web",
                     session_id: params.sessionId,
+                    supports_notices: true,
                 };
 
                 const doFetch = async (accessToken: string) => {
@@ -308,6 +312,8 @@ export const chatApi = {
                             const data = JSON.parse(line.slice(6));
                             if (data.type === "token") {
                                 onToken(data.content);
+                            } else if (data.type === "metadata") {
+                                onNotices?.(data.notices ?? []);
                             } else if (data.type === "sources") {
                                 onSources(data.sources);
                             } else if (data.type === "replace") {
@@ -465,7 +471,7 @@ export const inboxApi = {
     /** Get messages for a specific session. */
     getMessages: (sessionId: string, organizationId: string) =>
         apiClient.get<ChatMessage[]>(`/api/inbox/sessions/${sessionId}/messages`, {
-            params: { organization_id: organizationId },
+            params: { organization_id: organizationId, supports_notices: true },
         }),
 
     /** Update session status. */
@@ -487,7 +493,7 @@ export const inboxApi = {
     /** Poll for new messages after a given timestamp. */
     getNewMessages: (sessionId: string, organizationId: string, after: string) =>
         apiClient.get(`/api/inbox/sessions/${sessionId}/messages/new`, {
-            params: { organization_id: organizationId, after },
+            params: { organization_id: organizationId, after, supports_notices: true },
         }),
 
     /** List current user's own chat sessions (any approved role). */

@@ -59,6 +59,8 @@ from app.services.answer_presentation import (
     answer_message, lean_error_message,
 )
 
+from app.services.system_notices import SystemNotice
+
 PlanAndRetrieveFn = Callable[..., Awaitable[PlannedRetrieval]]
 GenerateResponseFn = Callable[..., Awaitable[str]]
 
@@ -86,6 +88,7 @@ class FinalizedGeneratedAnswer:
     repair_trace: RepairTrace = RepairTrace()
     canonical_draft: CanonicalAnswerDraft | None = None
     outcome: AnswerOutcome | None = None
+    system_notices: tuple[SystemNotice, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "outcome", classify_answer_outcome(
@@ -116,6 +119,7 @@ class GroundedTurnResult:
     raw_answer: str | None = None
     generation_trace: dict[str, Any] = field(default_factory=dict)
     outcome: AnswerOutcome | None = None
+    system_notices: tuple[SystemNotice, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "outcome", classify_answer_outcome(
@@ -773,6 +777,7 @@ async def execute_grounded_turn(
         raw_answer=raw_answer,
         generation_trace=generation_trace,
         outcome=finalized.outcome,
+        system_notices=finalized.system_notices,
     )
 
 
@@ -849,10 +854,11 @@ async def finalize_response_for_path(
                 acceptance=acceptance, rejection_reason=acceptance.failure_reason,
             )
         delivered = result.answer
+        notices = ()
         if acceptance.source_quality is SourceQuality.DEGRADED:
-            delivered = f"{answer_message('degraded', planned.plan.standalone_query)}\n{delivered}"
+            notices = (SystemNotice("source_quality_degraded", answer_message("degraded", planned.plan.standalone_query)),)
         return FinalizedGeneratedAnswer(
-            answer=delivered, parent_chunks=result.parents,
+            answer=delivered, parent_chunks=result.parents, system_notices=notices,
             strategy=GroundedAnswerStrategy.LEAN_VALIDATED,
             acceptance=acceptance,
         )

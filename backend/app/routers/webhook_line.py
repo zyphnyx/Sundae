@@ -41,6 +41,7 @@ from app.services.ai_models import get_embedding_service
 from app.services.bot_access import get_group_accessible_bot_ids
 from app.services.llm_generator import FALLBACK_MESSAGE, NO_EVIDENCE_MESSAGE, generate_response
 from app.services.grounded_answer import execute_grounded_turn, grounded_trace_metadata
+from app.services.system_notices import public_notices, inline_notices
 from app.services.answer_outcome import delivery_outcome_metadata, planner_retry_metadata
 from app.services.query_orchestrator import (
     build_semantic_query_plan,
@@ -674,6 +675,7 @@ async def _process_line_message(
         answer = "ขออภัยค่ะ ระบบไม่สามารถประมวลผลได้ในขณะนี้ กรุณาลองใหม่อีกครั้ง"
 
     metadata = {
+        "notices": public_notices(turn) if "turn" in locals() else [],
         "answer_strategy": answer_strategy.value, **(delivery_outcome_metadata(turn) if "turn" in locals() else {"answer_outcome": "SYSTEM_ERROR"}),
         "answer_rejection_reason": answer_rejection_reason,
         "answer_acceptance": answer_acceptance,
@@ -689,7 +691,8 @@ async def _process_line_message(
             repair_trace=turn.repair_trace, canonical_draft=turn.canonical_draft,
             generation_trace=turn.generation_trace))
     await _save_message(session_id, organization_id, "assistant", answer, metadata)
-    await _deliver_line_answer(reply_token, line_user_id, answer, access_token)
+    line_text = inline_notices(answer, metadata["notices"])
+    await _deliver_line_answer(reply_token, line_user_id, line_text, access_token)
 
 
 # ── Webhook Endpoint ─────────────────────────────────────────────

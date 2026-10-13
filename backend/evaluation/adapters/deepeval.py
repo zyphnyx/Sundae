@@ -363,7 +363,7 @@ class DeepEvalAdapter:
                 "temperature": temperature_raw,
                 "saas_login_performed": False,
             }, "explicit SUNDAE_EVAL_PROVIDER and SUNDAE_EVAL_MODEL are required"
-        if provider != "ollama":
+        if provider not in ("ollama", "gemini", "google"):
             return None, {
                 "provider": provider,
                 "model": model_name,
@@ -371,7 +371,7 @@ class DeepEvalAdapter:
                 "temperature": temperature_raw,
                 "independence": independence or None,
                 "saas_login_performed": False,
-            }, f"unsupported local evaluator provider {provider!r}; only ollama is wired"
+            }, f"unsupported local evaluator provider {provider!r}; only ollama and gemini are wired"
         try:
             temperature = float(temperature_raw)
         except ValueError:
@@ -385,7 +385,8 @@ class DeepEvalAdapter:
             }, "SUNDAE_EVAL_TEMPERATURE must be numeric"
         try:
             from deepeval.models import DeepEvalBaseLLM  # type: ignore[import-not-found]
-            import ollama  # type: ignore[import-not-found]
+            if provider == "ollama":
+                import ollama  # type: ignore[import-not-found]
         except Exception as exc:
             return None, {
                 "provider": provider,
@@ -411,6 +412,97 @@ class DeepEvalAdapter:
                 "independence": independence or None,
                 "saas_login_performed": False,
             }, "SUNDAE_EVAL_NUM_PREDICT must be an integer"
+
+        if provider in ("gemini", "google"):
+            gemini_api_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
+            if not gemini_api_key or not gemini_api_key.strip():
+                return None, {
+                    "provider": provider,
+                    "model": model_name,
+                    "base_url": base_url,
+                    "temperature": temperature,
+                    "independence": independence or None,
+                    "saas_login_performed": False,
+                }, "GEMINI_API_KEY or GOOGLE_API_KEY is required for Gemini provider"
+
+            from openai import OpenAI, AsyncOpenAI
+
+            identity = {
+                "provider": provider,
+                "runtime": "cloud_gemini",
+                "model": model_name,
+                "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
+                "temperature": temperature,
+                "generation_kwargs": generation_kwargs,
+                "async_mode": False,
+                "independence": independence or None,
+                "telemetry_opt_out": telemetry_opt_out,
+                "saas_login_performed": False,
+            }
+
+            class SundaeGeminiEvaluator(DeepEvalBaseLLM):
+                def __init__(self) -> None:
+                    self.base_url = "https://generativelanguage.googleapis.com/v1beta/openai/"
+                    self.temperature = temperature
+                    self.api_key = gemini_api_key.strip()
+                    super().__init__(model_name)
+
+                def load_model(self) -> Any:
+                    return OpenAI(base_url=self.base_url, api_key=self.api_key)
+
+                def generate(self, prompt: Any, schema: Any | None = None) -> Any:
+                    messages = [{"role": "user", "content": str(prompt)}]
+                    kwargs: dict[str, Any] = {
+                        "model": self.name,
+                        "messages": messages,
+                        "temperature": self.temperature,
+                    }
+                    if schema is not None:
+                        kwargs["response_format"] = {"type": "json_object"}
+                    resp = self.model.chat.completions.create(**kwargs)
+                    content = resp.choices[0].message.content or ""
+                    if schema is not None:
+                        try:
+                            return schema.model_validate_json(content)
+                        except Exception:
+                            return content
+                    return content
+
+                async def a_generate(self, prompt: Any, schema: Any | None = None) -> Any:
+                    client = AsyncOpenAI(base_url=self.base_url, api_key=self.api_key)
+                    messages = [{"role": "user", "content": str(prompt)}]
+                    kwargs: dict[str, Any] = {
+                        "model": self.name,
+                        "messages": messages,
+                        "temperature": self.temperature,
+                    }
+                    if schema is not None:
+                        kwargs["response_format"] = {"type": "json_object"}
+                    resp = await client.chat.completions.create(**kwargs)
+                    content = resp.choices[0].message.content or ""
+                    if schema is not None:
+                        try:
+                            return schema.model_validate_json(content)
+                        except Exception:
+                            return content
+                    return content
+
+                def get_model_name(self) -> str:
+                    return f"{self.name} (Gemini)"
+
+                def supports_log_probs(self) -> bool:
+                    return False
+
+                def supports_temperature(self) -> bool:
+                    return True
+
+                def supports_structured_outputs(self) -> bool:
+                    return True
+
+                def supports_json_mode(self) -> bool:
+                    return True
+
+            return SundaeGeminiEvaluator(), identity, None
 
         identity = {
             "provider": provider,

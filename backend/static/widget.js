@@ -335,7 +335,19 @@
     msgDiv.appendChild(div);
   }
 
-  function addMessage(text, role) {
+  function renderNotices(bubble, notices) {
+    var container = bubble.querySelector(".sw-notices");
+    container.textContent = "";
+    (notices || []).forEach(function (notice) {
+      var label = document.createElement("div");
+      label.setAttribute("role", "note");
+      label.style.cssText = "font-size:12px;margin-bottom:8px;color:#92400e";
+      label.textContent = "⚠ " + notice.message;
+      container.appendChild(label);
+    });
+  }
+
+  function addMessage(text, role, notices) {
     var welcome = msgDiv.querySelector(".sw-welcome");
     if (welcome) welcome.remove();
 
@@ -352,7 +364,14 @@
       div.appendChild(document.createTextNode(text));
     } else {
       div.className = "sw-msg sw-msg-bot";
-      div.textContent = text;
+      var noticeBox = document.createElement("div");
+      noticeBox.className = "sw-notices";
+      var contentBox = document.createElement("div");
+      contentBox.className = "sw-content";
+      contentBox.textContent = text;
+      div.appendChild(noticeBox);
+      div.appendChild(contentBox);
+      renderNotices(div, notices);
     }
     msgDiv.appendChild(div);
     msgDiv.scrollTop = msgDiv.scrollHeight;
@@ -372,12 +391,13 @@
     addMessage(text, "user");
     var botBubble = addMessage("กำลังพิมพ์...", "bot");
     botBubble.classList.add("sw-typing");
+    var botContent = botBubble.querySelector(".sw-content");
 
     try {
       var resp = await fetch(SERVER + "/api/widget/chat/" + currentBotId, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ message: text, session_id: sessionId, session_token: sessionToken }),
+        body: JSON.stringify({ message: text, session_id: sessionId, session_token: sessionToken, supports_notices: true }),
       });
 
       if (!resp.ok) {
@@ -407,16 +427,18 @@
             var data = JSON.parse(jsonStr);
             if (data.type === "token") {
               if (firstToken) {
-                botBubble.textContent = "";
+                botContent.textContent = "";
                 botBubble.classList.remove("sw-typing");
                 firstToken = false;
               }
               fullAnswer += data.content;
-              botBubble.textContent = fullAnswer;
+              botContent.textContent = fullAnswer;
               msgDiv.scrollTop = msgDiv.scrollHeight;
+            } else if (data.type === "metadata") {
+              renderNotices(botBubble, data.notices);
             } else if (data.type === "replace") {
               fullAnswer = data.content;
-              botBubble.textContent = fullAnswer;
+              botContent.textContent = fullAnswer;
               msgDiv.scrollTop = msgDiv.scrollHeight;
             } else if (data.type === "done") {
               if (data.session_id) {
@@ -435,11 +457,11 @@
 
       if (firstToken) {
         botBubble.classList.remove("sw-typing");
-        if (!botBubble.textContent) botBubble.textContent = "ขออภัยค่ะ ไม่สามารถประมวลผลได้ในขณะนี้";
+        if (!botContent.textContent) botContent.textContent = "ขออภัยค่ะ ไม่สามารถประมวลผลได้ในขณะนี้";
       }
     } catch (err) {
       console.error("[SUNDAE Widget]", err);
-      botBubble.textContent = "เกิดข้อผิดพลาด กรุณาลองใหม่อีกครั้ง";
+      botContent.textContent = "เกิดข้อผิดพลาด กรุณาลองใหม่อีกครั้ง";
       botBubble.classList.remove("sw-typing");
     } finally {
       isLoading = false;
@@ -455,7 +477,7 @@
     if (!sessionId || !sessionToken) { addWelcome(); return; }
     try {
       var url = SERVER + "/api/widget/history/" + encodeURIComponent(sessionId) +
-                "?session_token=" + encodeURIComponent(sessionToken);
+                "?supports_notices=true&session_token=" + encodeURIComponent(sessionToken);
       var res = await fetch(url);
       if (!res.ok) {
         // Invalid or expired session — start fresh
@@ -471,7 +493,7 @@
 
       msgs.forEach(function (msg) {
         if (msg.role === "user" || msg.role === "assistant" || msg.role === "admin") {
-          addMessage(msg.content, msg.role === "assistant" ? "bot" : msg.role);
+          addMessage(msg.content, msg.role === "assistant" ? "bot" : msg.role, msg.notices);
         }
       });
 
@@ -555,7 +577,7 @@
     if (!sessionId || !sessionToken || !lastPollTs) return;
     try {
       var url = SERVER + "/api/widget/poll/" + encodeURIComponent(sessionId) +
-                "?after=" + encodeURIComponent(lastPollTs) +
+                "?supports_notices=true&after=" + encodeURIComponent(lastPollTs) +
                 "&token=" + encodeURIComponent(sessionToken);
       var res = await fetch(url);
       if (!res.ok) return;

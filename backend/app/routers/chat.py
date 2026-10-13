@@ -40,6 +40,7 @@ from app.core.telemetry import get_request_id, log_event, new_trace_id
 from app.core.utils import sanitize_user_input
 from app.services.ai_models import get_embedding_service
 from app.services.bot_access import can_user_access_bot
+from app.services.system_notices import public_notices, inline_notices
 from app.services.answer_outcome import delivery_outcome_metadata, planner_retry_metadata
 from app.services.grounded_answer import (
     execute_grounded_turn,
@@ -90,6 +91,7 @@ async def _build_live_query_plan(**kwargs):
 class ChatRequest(BaseModel):
     """Request schema for the omnichannel RAG chat endpoint."""
 
+    supports_notices: bool = False
     user_query: str = Field(..., min_length=1, max_length=5000, description="The user's question")
     organization_id: str = Field(..., description="UUID of the tenant organization")
     bot_id: str = Field(..., description="UUID of the bot handling this chat")
@@ -123,6 +125,7 @@ class ChatResponse(BaseModel):
     session_id: Optional[str] = None
     sources: list[SourceChunk] = []
     answer_outcome: Optional[str] = None
+    notices: list[dict[str, str]] = Field(default_factory=list)
 
 
 # ── Bot Validation ───────────────────────────────────────────────
@@ -389,6 +392,7 @@ async def ask_question(
                         "query_intent": planned.plan.intent.value,
                         "effective_query_intent": planned.plan.effective_intent.value,
                         "answer_contract": planned.plan.answer_contract.value,
+                        "notices": public_notices(turn),
                         "answer_strategy": answer_strategy.value, **delivery_outcome_metadata(turn),
                         "answer_rejection_reason": answer_rejection_reason,
                         "answer_acceptance": (
@@ -416,7 +420,8 @@ async def ask_question(
                 )
 
         return ChatResponse(
-            answer=answer,
+            answer=answer if request.supports_notices else inline_notices(answer, public_notices(turn)),
+            notices=public_notices(turn) if request.supports_notices else [],
             session_id=session_id,
             sources=sources,
             **delivery_outcome_metadata(turn),
@@ -651,6 +656,7 @@ async def _ask_question_stream_legacy(
                             "query_intent": planned.plan.intent.value,
                             "effective_query_intent": planned.plan.effective_intent.value,
                             "answer_contract": planned.plan.answer_contract.value,
+                            "notices": public_notices(finalized),
                             "answer_strategy": answer_strategy.value, **delivery_outcome_metadata(finalized),
                             "answer_rejection_reason": answer_rejection_reason,
                             "answer_acceptance": (
@@ -679,6 +685,9 @@ async def _ask_question_stream_legacy(
                 ensure_ascii=False,
             )
             yield f"data: {sources_data}\n\n"
+            yield _sse_frame({"type": "metadata", "notices": public_notices(finalized) if request.supports_notices else []})
+            if not request.supports_notices:
+                answer_text = inline_notices(answer_text, public_notices(finalized))
             if answer_text:
                 token_data = json.dumps(
                     {"type": "token", "content": answer_text},
@@ -1040,6 +1049,7 @@ async def ask_question_stream(
                             "query_intent": planned.plan.intent.value,
                             "effective_query_intent": planned.plan.effective_intent.value,
                             "answer_contract": planned.plan.answer_contract.value,
+                            "notices": public_notices(finalized),
                             "answer_strategy": finalized.strategy.value, **delivery_outcome_metadata(finalized),
                             "answer_rejection_reason": finalized.rejection_reason,
                             "answer_acceptance": (
@@ -1092,6 +1102,9 @@ async def ask_question_stream(
                 "sources": [source.model_dump() for source in final_sources],
             }
         )
+        yield _sse_frame({"type": "metadata", "notices": public_notices(finalized) if request.supports_notices else []})
+        if not request.supports_notices:
+            answer_text = inline_notices(answer_text, public_notices(finalized))
         if answer_text:
             yield _sse_frame({"type": "token", "content": answer_text})
         yield _sse_frame(

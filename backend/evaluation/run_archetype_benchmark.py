@@ -297,6 +297,7 @@ async def run_bot_query(
     start_time = time.perf_counter()
     error_msg = None
     generated_answer = None
+    system_notices = []
     raw_answer = None
     strategy = None
     rejection_reason = None
@@ -358,6 +359,8 @@ async def run_bot_query(
             query_timings = turn.planned.timings.as_dict()
 
         generated_answer = turn.answer
+        from app.services.system_notices import public_notices
+        system_notices = public_notices(turn)
         raw_answer = turn.raw_answer
         strategy = (
             str(turn.answer_strategy.value)
@@ -509,6 +512,7 @@ async def run_bot_query(
         "raw_model_response": raw_model_response,
         "raw_answer": raw_answer,
         "generated_answer": generated_answer,
+        "system_notices": system_notices,
         "strategy": strategy,
         "rejection_reason": rejection_reason,
         "acceptance_status": acceptance_status,

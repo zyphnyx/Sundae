@@ -30,6 +30,7 @@ interface ChatBubble {
     role: "user" | "assistant" | "admin" | "system";
     content: string;
     sources?: SourceReference[];
+    notices?: { code: string; message: string }[];
     timestamp: Date;
 }
 
@@ -317,11 +318,12 @@ export default function WebChatPage() {
                 if (cancelled) return;
                 if (msgRes.data && msgRes.data.length > 0) {
                     const loaded: ChatBubble[] = msgRes.data.map(
-                        (m: { id: string; role: string; content: string; metadata?: { sources?: SourceReference[] }; created_at: string }) => ({
+                        (m: { id: string; role: string; content: string; metadata?: { sources?: SourceReference[]; notices?: { code: string; message: string }[] }; created_at: string }) => ({
                             id: m.id,
                             role: m.role as ChatBubble["role"],
                             content: m.content,
                             sources: m.metadata?.sources,
+                            notices: m.metadata?.notices ?? [],
                             timestamp: new Date(m.created_at),
                         })
                     );
@@ -626,6 +628,7 @@ export default function WebChatPage() {
         let created = false;
         let finished = false;
         // Buffer sources — they arrive before the first token (before bubble exists)
+        let pendingNotices: { code: string; message: string }[] = [];
         let pendingSources: SourceReference[] | null = null;
         // Keep a durable copy so onDone can always re-apply sources
         let finalSources: SourceReference[] | null = null;
@@ -662,6 +665,7 @@ export default function WebChatPage() {
                             role: "assistant",
                             content: token,
                             sources: pendingSources ?? undefined,
+                            notices: pendingNotices,
                             timestamp: new Date(),
                         },
                     ]);
@@ -748,6 +752,10 @@ export default function WebChatPage() {
             (status) => {
                 setPipelineStage(status.stage);
                 setPipelineTraceId(status.trace_id);
+            },
+            (notices) => {
+                pendingNotices = notices;
+                setMessages(prev => prev.map(m => m.id === assistantId ? { ...m, notices } : m));
             }
         );
     };
@@ -1002,6 +1010,7 @@ export default function WebChatPage() {
                                             {isAdmin && (
                                                 <p className="text-[10px] font-semibold text-blue-500 mb-1">{t("chat.staffLabel")}</p>
                                             )}
+                                            {msg.notices?.map((notice, i) => <p key={`${notice.code}-${i}`} role="note" className="mb-2 text-sm text-amber-700">⚠ {notice.message}</p>)}
                                             <p className="text-[14px] leading-relaxed">{renderWithCitations(msg.content, msg.sources)}</p>
 
                                             {/* Source Pills */}

@@ -237,7 +237,10 @@ export interface SourceReference {
     score: number;
 }
 
+export interface SystemNotice { code: string; message: string; }
+
 export interface ChatAskResponse {
+    notices?: SystemNotice[];
     answer: string;
     sources: SourceReference[];
     session_id: string | null;

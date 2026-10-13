@@ -20,6 +20,7 @@ SECURITY:
 """
 
 from __future__ import annotations
+from app.services.system_notices import project_message
 
 import logging
 import re
@@ -420,6 +421,7 @@ async def get_session_messages(
     session_id: str,
     organization_id: str,
     user: CurrentUser = Depends(require_approved),
+    supports_notices: bool = False,
 ) -> list[MessageResponse]:
     """Get all messages in a chat session, ordered by creation time.
 
@@ -445,7 +447,7 @@ async def get_session_messages(
         except Exception:
             pass
 
-        return [MessageResponse(**m) for m in (result.data or [])]
+        return [MessageResponse(**project_message(m, supports_notices)) for m in (result.data or [])]
 
     except Exception as exc:
         logger.error("Failed to get messages for session %s: %s", session_id, exc)
@@ -624,6 +626,7 @@ async def get_new_messages(
     organization_id: str,
     after: str,
     user: CurrentUser = Depends(require_approved),
+    supports_notices: bool = False,
 ) -> PollResponse:
     """Poll for new messages created after a given timestamp.
 
@@ -679,7 +682,7 @@ async def get_new_messages(
             pass
 
         return PollResponse(
-            messages=[MessageResponse(**m) for m in new_msgs],
+            messages=[MessageResponse(**project_message(m, supports_notices)) for m in new_msgs],
             session_status=current_status,
         )
 

@@ -46,7 +46,7 @@ interface Message {
     organization_id: string;
     role: string;
     content: string;
-    metadata: { sources?: SourceRef[]; [key: string]: unknown } | null;
+    metadata: { notices?: { code: string; message: string }[]; sources?: SourceRef[]; [key: string]: unknown } | null;
     created_at: string;
 }
 
@@ -639,6 +639,7 @@ export default function InboxPage() {
                                                         {msg.role === "assistant" ? t("inbox.aiLabel") : selectedParticipantName}
                                                     </p>
                                                 )}
+                                                {msg.metadata?.notices?.map((notice, i) => <p key={`${notice.code}-${i}`} role="note" className="mb-2 text-sm text-amber-700">⚠ {notice.message}</p>)}
                                                 {renderWithCitations(msg.content, msg.metadata?.sources)}
                                                 {/* Source References */}
                                                 {msg.role === "assistant" && msg.metadata?.sources && msg.metadata.sources.length > 0 && (

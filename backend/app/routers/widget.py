@@ -38,6 +38,7 @@ from app.core.database import get_supabase
 from app.core.limiter import limiter
 from app.core.utils import sanitize_user_input
 from app.services.ai_models import get_embedding_service
+from app.services.system_notices import public_notices, inline_notices
 from app.services.answer_outcome import delivery_outcome_metadata, planner_retry_metadata
 from app.services.grounded_answer import (
     finalize_generated_answer,
@@ -118,6 +119,7 @@ def _verify_session_token(session_id: str, token: str) -> bool:
 class WidgetChatRequest(BaseModel):
     """Request for sending a chat message from the widget."""
 
+    supports_notices: bool = False
     message: str = Field(..., min_length=1, max_length=5000, description="The visitor's question")
     session_id: Optional[str] = Field(
         None, description="Existing session ID (from localStorage)"
@@ -142,6 +144,7 @@ class WidgetMessageResponse(BaseModel):
     role: str
     content: str
     created_at: str
+    notices: list[dict[str, str]] = Field(default_factory=list)
 
 
 class SourceChunk(BaseModel):
@@ -498,6 +501,7 @@ async def widget_chat(
                         "query_intent": planned.plan.intent.value,
                         "effective_query_intent": planned.plan.effective_intent.value,
                         "answer_contract": planned.plan.answer_contract.value,
+                        "notices": public_notices(finalized),
                         "answer_strategy": answer_strategy.value, **delivery_outcome_metadata(finalized),
                         "answer_rejection_reason": answer_rejection_reason,
                         "answer_acceptance": (
@@ -532,6 +536,9 @@ async def widget_chat(
             ensure_ascii=False,
         )
         yield f"data: {sources_data}\n\n"
+        yield f"data: {json.dumps({'type': 'metadata', 'notices': public_notices(finalized) if body.supports_notices else []})}\n\n"
+        if not body.supports_notices:
+            answer_text = inline_notices(answer_text, public_notices(finalized))
         if answer_text:
             token_data = json.dumps(
                 {"type": "token", "content": answer_text},
@@ -555,6 +562,15 @@ async def widget_chat(
     )
 
 
+def _widget_message(record, supports_notices):
+    notices = (record.get("metadata") or {}).get("notices") or []
+    return WidgetMessageResponse(
+        id=record["id"], role=record["role"], created_at=record["created_at"],
+        content=record["content"] if supports_notices else inline_notices(record["content"], notices),
+        notices=notices if supports_notices else [],
+    )
+
+
 # ── Chat History ─────────────────────────────────────────────────
 
 
@@ -564,6 +580,7 @@ async def get_widget_history(
     request: Request,
     session_id: str,
     session_token: str = Query(..., description="HMAC token for session ownership verification"),
+    supports_notices: bool = False,
 ) -> list[WidgetMessageResponse]:
     """Get chat history for a widget session.
 
@@ -579,12 +596,12 @@ async def get_widget_history(
     try:
         result = await (
             supabase.table("chat_messages")
-            .select("id, role, content, created_at")
+            .select("id, role, content, created_at, metadata")
             .eq("session_id", session_id)
             .order("created_at", desc=False)
         ).execute()
 
-        return [WidgetMessageResponse(**m) for m in (result.data or [])]
+        return [_widget_message(m, supports_notices) for m in (result.data or [])]
 
     except Exception as exc:
         logger.error("[Widget] Failed to get history for session %s: %s", session_id, exc)
@@ -660,6 +677,7 @@ async def poll_widget_session(
     session_id: str,
     after: str = Query(..., description="ISO timestamp — return messages created after this"),
     token: str = Query(..., description="HMAC session token for ownership verification"),
+    supports_notices: bool = False,
 ) -> WidgetPollResponse:
     """Poll for new messages in a widget session (admin replies).
 
@@ -686,14 +704,14 @@ async def poll_widget_session(
 
         msgs = await (
             supabase.table("chat_messages")
-            .select("id, role, content, created_at")
+            .select("id, role, content, created_at, metadata")
             .eq("session_id", session_id)
             .gt("created_at", after)
             .order("created_at", desc=False)
         ).execute()
 
         return WidgetPollResponse(
-            messages=[WidgetMessageResponse(**m) for m in (msgs.data or [])],
+            messages=[_widget_message(m, supports_notices) for m in (msgs.data or [])],
             session_status=session_status,
         )
     except HTTPException:
