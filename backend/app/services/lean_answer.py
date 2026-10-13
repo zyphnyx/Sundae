@@ -90,7 +90,12 @@ _GENERATION_PROMPT = (
     "the requested topic, program, degree, or entity, use status not_found with empty evidence and claims. "
     "Use partial and missing_fields (requested field keys only) when coverage is incomplete. Do not claim an "
     "exhaustive list from a sample. Arithmetic is unsupported except counting distinct items explicitly "
-    "enumerated in your cited evidence; for any count claim where the count number is not written as a digit in a cited unit, "
+    "enumerated in your cited evidence. A stated total applies only when its subject, property, unit, period "
+    "and scope match the request. If that total is stated as digits or number words in a cited unit, "
+    "state it directly without derivation. Cite every unit establishing these relationships. "
+    "Unrelated numbers, list ordinals and subgroup quantities do not establish the requested total. "
+    "Do not re-sum subgroup quantities. Only when no applicable stated total exists and the answer "
+    "requires counting distinct eligible items, "
     "you MUST include derivation: {\"operation\":\"count\",\"items\":[\"verbatim item 1\", ...]} with those distinct items. "
     "Write an atomic count claim containing only its total; the server renders the items as the response list. "
     "Every item must be one individually supported item of the requested kind. Never count samples as a complete total. "
@@ -98,8 +103,9 @@ _GENERATION_PROMPT = (
     '"claims":[{"text":"supported factual answer","evidence":[1],"entities":[]}],'
     '"status":"answered","missing_fields":[]}. '
     'For not_found return evidence:[], claims:[], missing_fields:[]. '
-    'A count claim must add "derivation":{"operation":"count","items":["verbatim item"]}.'
-    ' When the question asks for a count and a list, include that derivation on the COUNT claim, '
+    'An unstated item count must add "derivation":{"operation":"count","items":["verbatim item"]}.'
+    ' Never use count to sum quantities within items; its total must equal the number of distinct eligible items. '
+    ' When the question asks for a count and a list, include that derivation on the COUNT claim only for an unstated item count, '
     'even if a companion claim already lists the items or names. For enumerated-item questions '
     '(how many, กี่คน, กี่รายการ), count distinct eligible items, preserve each item verbatim, '
     'and link the count claim to every unit proving those items. Affiliation labels and list '
