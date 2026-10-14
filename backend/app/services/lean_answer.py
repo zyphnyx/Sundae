@@ -75,6 +75,10 @@ _GENERATION_PROMPT = (
     "and units. Select units by their text; a title alone cannot prove body facts. "
     "Copy proper names, titles, degree names and technical terms verbatim from cited unit text, "
     "letter-by-letter without alteration. "
+    "Output only substantive facts directly answering the request. Do not add unrequested document "
+    "disclaimers, metadata notices, copyright statements, sample-data labels or testing boilerplate "
+    "as answer claims. If the user explicitly asks about such a notice, quote or explain its "
+    "supported content as requested. "
     "Include entities: "
     "the exact named people, organizations, products, places and technical names appearing in that claim, "
     "or [] when none. Do not normalize or guess source names. Separate row, role and paragraph units "
@@ -124,6 +128,8 @@ _LOCATOR_GENERATION_PROMPT = _GENERATION_PROMPT + (
     "proving the requested facts. A heading alone does not prove body facts. "
     "\nAnswer the requested content concisely. A structural heading is context, not a substantive list item. "
     "Document filenames identify evidence sources; do not repeat them as factual answer content. "
+    "Keep unrequested disclaimers and testing boilerplate out of the answer; a literal request "
+    "about a notice still requires its supported text. "
     "Structural locator labels are references, not named entities. In entities, list only the named "
     "people, organizations, products, places and technical names supported by cited source text."
 )
@@ -998,6 +1004,12 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
                    'Use [] for a missing field. Include only fully supported claims whose entity '
                    'and item checks pass. Check these surviving '
                    'claims, excluding rejected auxiliary claims. '
+                   'A single claim may supply MULTIPLE required fields. If claim 1 proves both '
+                   'the owner and inspection day, map both fields to [1]. There is no one-to-one '
+                   'assignment between fields and claims. Never map a field to a claim that does '
+                   'not contain its fact. Unrequested disclaimers, background commentary and '
+                   'testing notices never supply required fields. A notice can supply a field '
+                   'only when the request explicitly asks for that notice itself. '
                    'Field references never override a failed entity, item, subject or condition check.')
     if unit_citations:
         prompt += ('\nReturn entities_complete: one boolean per claim. It is true only if claims[].entities '
@@ -1402,12 +1414,24 @@ async def finalize_lean_response(
             else (not required_fields or all(verdicts)) if legacy_review else not required_fields
         )
         dropped.extend((claim.text, "claim_unsupported") for claim, ok in zip(kept, verdicts) if not ok)
-        kept = [claim for claim, ok in zip(kept, verdicts) if ok]
+        selected = list(verdicts)
+        if (required_fields and retained_fields_complete and field_support is not None
+                and spec.answer_shape.value != 'summary'):
+            field_mapped_indices = set().union(*(field_support[key] for key in required_fields))
+            pruned_auxiliary = []
+            for index, (claim, ok) in enumerate(zip(kept, verdicts), 1):
+                if ok and index not in field_mapped_indices and claim.derivation is None:
+                    selected[index - 1] = False
+                    pruned_auxiliary.append({'claim_index': index, 'text': claim.text,
+                                             'reason': 'unrequested_auxiliary'})
+            if trace is not None and pruned_auxiliary:
+                trace['lean_pruned_auxiliary_claims'] = pruned_auxiliary
+        kept = [claim for claim, ok in zip(kept, selected) if ok]
         if not kept:
             if trace is not None:
                 trace["lean_dropped_claims"] = dropped
             return LeanAnswerResult(None, rejection_reason="lean_claim_unsupported", dropped=tuple(dropped))
-        if not all(verdicts):
+        if not all(selected):
             reviewed = _compact_review_draft(draft, kept)
             draft = reviewed
             kept = list(reviewed.claims)
