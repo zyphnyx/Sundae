@@ -151,25 +151,19 @@ _REVIEW_PROMPT = (
     "subject, reject it. Reject unquoted factual additions, contradictions, misassigned table cells, dropped "
     "qualifications, and unsupported causal inferences. Count derivations require distinct enumerated items "
     "and evidence of completeness for a total count. The user's question is not evidence. Set one supported "
-    "boolean for EVERY claim in order. query_satisfied means the supported claims directly and fully "
-    "address the user's specific question, its specific topic, qualifiers, and required fields. If the "
+    "boolean for EVERY claim in order. Verify the user's specific topic, qualifiers and required fields. If the "
     "question asks about a specific condition, program, degree, or entity that is not proven by the "
-    "surviving claims, or if the claims only address a different or substitute topic, query_satisfied must "
-    "be false. scope_complete means every required field, operand and requested "
-    "exhaustive boundary is proven, not merely asserted by the draft. Be conservative when uncertain. "
-    "Return status not_found when the response only states that the requested information is absent from "
-    "the supplied documents; do not treat that absence statement as a factual answer. A negative fact "
+    "surviving claims, or if the claims only address a different or substitute topic, map that field to []. "
+    "Count claims require proof of every operand and requested exhaustive boundary, not merely assertion. "
+    "Be conservative when uncertain. Do not treat document absence as a factual answer. A negative fact "
     "(stating something does not exist, is not provided, is false, or 'ไม่') is supported ONLY if the cited "
     "text explicitly and directly asserts that negation. If the source text merely does not mention or omits "
-    "the requested topic or condition, the claim is NOT supported (supported=false, query_satisfied=false). "
-    "If all claims are unsupported or merely declare absence/denial of unmentioned topics, set status not_found. "
-    "Use partial for an answer missing requested information. "
-    "If every required field has valid supported surviving claim references in field_support, "
-    "query_satisfied must be true; empty field references cannot establish satisfaction. "
+    "the requested topic or condition, the claim is NOT supported (supported=false). "
+    "Map only fully proven requested fields to supported claims; use [] for missing fields. "
     "Bare denials omit the proposition and cannot be verified; use a self-contained negative claim "
     "only when linked text explicitly proves that exact subject and condition. A negation about "
     "another subject or condition is not support. "
-    'Return JSON of this shape: {"supported":[true],"query_satisfied":true,"scope_complete":true,"status":"answered"}.'
+    'Return JSON with supported and the requested entity, item and field checks only.'
 )
 _THAI_DIGITS = str.maketrans("๐๑๒๓๔๕๖๗๘๙", "0123456789")
 _NUMBER = re.compile(r"(?<![0-9])[-+]?\d+(?:,\d{3})*(?:\.\d+)?(?![0-9])")
@@ -614,6 +608,7 @@ async def _chat_completion(
 ) -> _ChatCompletion:
     settings = get_settings()
     requested_output_tokens = output_tokens
+    model = (getattr(settings, 'reviewer_model', None) or settings.llm_model) if stage == 'review' else settings.llm_model
     estimated_prompt_tokens = _estimated_prompt_tokens(messages)
     available_output_tokens = settings.ollama_num_ctx - estimated_prompt_tokens
     output_tokens = min(output_tokens, available_output_tokens)
@@ -626,7 +621,7 @@ async def _chat_completion(
         raise ValueError("lean_prompt_budget_exceeded")
     async with httpx.AsyncClient(timeout=_lean_timeout_seconds(settings)) as client:
         response = await client.post(settings.ollama_base_url.rstrip("/") + "/api/chat", json={
-            "model": settings.llm_model,
+            "model": model,
             "messages": messages,
             "format": schema,
             "stream": False,
@@ -644,7 +639,7 @@ async def _chat_completion(
         # Deliberately source-free: this object is projected into public metadata.
         trace.setdefault("lean_ollama", []).append({
             "stage": stage,
-            "model": settings.llm_model,
+            "model": model,
             "num_ctx": settings.ollama_num_ctx,
             "estimated_prompt_tokens": estimated_prompt_tokens,
             "requested_output_tokens": requested_output_tokens,
@@ -935,7 +930,10 @@ def _review_schema(claim_count: int, *, unit_citations: bool = False,
                    derived_counts: bool = False, required_fields: tuple[str, ...] = (),
                    item_counts: tuple[int, ...] = ()) -> dict:
     schema = SupportReview.model_json_schema()
-    schema["required"].append("status")
+    for field in ('query_satisfied', 'scope_complete', 'status'):
+        schema['properties'].pop(field, None)
+        if field in schema['required']:
+            schema['required'].remove(field)
     schema["properties"]["supported"]["minItems"] = claim_count
     schema["properties"]["supported"]["maxItems"] = claim_count
     if unit_citations:
@@ -998,10 +996,8 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
                    'level, category, or topic, that field is NOT supplied; you MUST map it to []. '
                    'An assertion of negation, absence, or "ไม่" when the sources merely omit the topic does NOT supply the field; map it to []. '
                    'Use [] for a missing field. Include only fully supported claims whose entity '
-                   'and item checks pass. query_satisfied and scope_complete describe these surviving '
-                   'claims, excluding rejected auxiliary claims. When every required field has a '
-                   'fully supported surviving claim reference, query_satisfied must be true. '
-                   'When no required field has such support, query_satisfied must be false. '
+                   'and item checks pass. Check these surviving '
+                   'claims, excluding rejected auxiliary claims. '
                    'Field references never override a failed entity, item, subject or condition check.')
     if unit_citations:
         prompt += ('\nReturn entities_complete: one boolean per claim. It is true only if claims[].entities '
@@ -1016,7 +1012,7 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
                    'property, source, row, role, negation and every condition/exception. Groups, samples, '
                    'ineligible items or duplicates cannot establish a total. The items are rendered as an '
                    'explicit response list. supported is true only when the count equals these grounded items '
-                   'and scope_complete proves the requested counting boundary.')
+                   'and the evidence proves the requested counting boundary.')
         prompt += f'\nRequired items_supported lengths in claim order: {json.dumps(item_counts)}. '
         prompt += ('Provide a separate verdict for every listed item; an empty array is required for '
                    'each non-count claim. Do not collapse item verdicts into one claim verdict.')
@@ -1058,7 +1054,9 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
             stage="review",
         )
         try:
-            return SupportReview.model_validate_json(raw)
+            parsed = SupportReview.model_validate_json(raw)
+            # Wire-level aggregate fields are obsolete and never authoritative.
+            return parsed.model_copy(update={'query_satisfied': None, 'scope_complete': None, 'status': None})
         except ValidationError as exc:
             raise ValueError("lean_review_malformed_response") from exc
     finally:
@@ -1075,7 +1073,7 @@ def _is_thai(text: str) -> bool:
 
 def _requested_field_keys(planned: Any) -> tuple[str, ...]:
     spec = planned.plan.answer_spec
-    return tuple(field.key for field in spec.requested_fields) if spec else ()
+    return tuple(field.key for field in spec.requested_fields if field.required) if spec else ()
 
 
 def _link_locator_heading_units(draft: LeanDraft, planned: Any, spans: list[dict],
@@ -1371,6 +1369,7 @@ async def finalize_lean_response(
         entity_coverage = getattr(review, 'entities_complete', None)
         item_verdicts = getattr(review, 'items_supported', None)
         field_support = getattr(review, 'field_support', None)
+        legacy_review = getattr(review, 'query_satisfied', None) is not None
         spec = planned.plan.answer_spec
         required_fields = tuple(field.key for field in spec.requested_fields if field.required) if spec else ()
         derived_counts = any(claim.derivation is not None for claim in kept)
@@ -1388,7 +1387,7 @@ async def finalize_lean_response(
                 trace["lean_error_code"] = "lean_review_malformed_response"
             _record_final_error(trace, stage="review", code="lean_review_malformed_response")
             return LeanAnswerResult(None, rejection_reason="lean_review_malformed_response")
-        if getattr(review, "status", "answered") == "not_found":
+        if legacy_review and getattr(review, "status", None) == "not_found":
             if trace is not None:
                 trace["lean_status"] = "not_found"
             _clear_final_error(trace)
@@ -1400,7 +1399,7 @@ async def finalize_lean_response(
         retained_fields_complete = (
             all(retained_indices.intersection(field_support[key]) for key in required_fields)
             if field_support is not None
-            else not required_fields or all(verdicts)
+            else (not required_fields or all(verdicts)) if legacy_review else not required_fields
         )
         dropped.extend((claim.text, "claim_unsupported") for claim, ok in zip(kept, verdicts) if not ok)
         kept = [claim for claim, ok in zip(kept, verdicts) if ok]
@@ -1429,7 +1428,18 @@ async def finalize_lean_response(
             return LeanAnswerResult(None, refused=True)
         # Field references and the aggregate verdict share one model authority.
         # They cannot independently justify overriding an unsatisfied verdict.
-        query_satisfied = bool(review.query_satisfied)
+        query_satisfied = bool(review.query_satisfied) if legacy_review else retained_fields_complete
+        if trace is not None and not legacy_review:
+            derived_scope = retained_fields_complete and (
+                not required_count or any(claim.derivation is not None for claim in kept))
+            trace['_lean_private_derived_review'] = {
+                'query_satisfied': query_satisfied,
+                'scope_complete': derived_scope,
+                'status': ('answered' if derived_scope else 'partial') if query_satisfied else 'insufficient_evidence',
+                'authority': 'surviving_claims_and_required_fields',
+            }
+        if not legacy_review and strict_scope and not retained_fields_complete:
+            return LeanAnswerResult(None, rejection_reason='lean_required_scope_incomplete', dropped=tuple(dropped))
         if field_support is not None and required_fields and not any(
                 retained_indices.intersection(field_support[key]) for key in required_fields):
             # Preserve the strict-scope rejection contract. No requested fact
@@ -1439,7 +1449,8 @@ async def finalize_lean_response(
         if not query_satisfied:
             return LeanAnswerResult(None, rejection_reason="lean_query_unsatisfied")
         verified_query_satisfied = True
-        scope_complete = (review.scope_complete and getattr(review, "status", "answered") != "partial"
+        scope_complete = ((bool(review.scope_complete) and getattr(review, "status", None) != "partial") if legacy_review else True)
+        scope_complete = (scope_complete
                           and retained_fields_complete)
         # The existing count contract requires a verified derivation. An
         # unrelated surviving fact cannot replace a rejected count.

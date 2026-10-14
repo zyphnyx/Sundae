@@ -57,11 +57,13 @@ class LeanDraft(BaseModel):
 class SupportReview(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     supported: list[bool] = Field(max_length=20)
-    query_satisfied: bool
-    scope_complete: bool
+    # Historical in-process reviewers may still provide these conservative
+    # vetoes. The model-facing schema excludes them; new reviews leave them None.
+    query_satisfied: bool | None = None
+    scope_complete: bool | None = None
     # Disposition describes the requested information, not the polarity of a
     # supported fact. The default keeps existing in-process reviewers compatible.
-    status: Literal["answered", "partial", "not_found"] = "answered"
+    status: Literal["answered", "partial", "not_found"] | None = None
     entities_complete: list[bool] | None = Field(default=None, max_length=20)
     items_supported: list[list[bool]] | None = Field(default=None, max_length=20)
     # One-based claim references let the server recompute required-field
