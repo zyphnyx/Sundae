@@ -43,7 +43,8 @@ async def test_locator_generation_allows_heading_and_body_units(monkeypatch, hea
     prompt = calls[0]["messages"][0]["content"]
     assert "at most ONE unit per cited source" not in prompt
     assert "cite its heading unit AND the body units" in prompt
-    assert "source numbers for evidence-array indexes" in prompt
+    assert '"spans":["s1.b1"]' in prompt
+    assert "evidence-array indexes" not in prompt
     review = unit_review(True)
     result = await lean.finalize_lean_response(raw, p, review_fn=review)
     assert result.answer and heading in result.answer and body in result.answer

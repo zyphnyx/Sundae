@@ -40,7 +40,11 @@ async def test_protocol_retry_schema_rejects_source_number_used_as_quote_index(
     assert trace["lean_retry"]["attempts"] == 1 and trace["lean_retry"]["recovered"]
     initial = Draft202012Validator(calls[0]["format"])
     retry = Draft202012Validator(calls[1]["format"])
-    assert initial.is_valid(value), "Initial generation cannot know its eventual quote count"
+    direct = {"claims": [{"text": proof, "spans": [f"s{source_number}.b1"], "entities": []}],
+              "status": "answered", "missing_fields": []}
+    assert initial.is_valid(direct), "New generation decodes catalog IDs directly"
+    # Legacy payloads remain accepted by the parser and bounded repair above.
+    assert not initial.is_valid(value), "New generation no longer decodes integer claim references"
     assert not retry.is_valid(value), "Repair must not permit source numbers outside the frozen evidence array"
     assert retry.is_valid(corrected)
     assert calls[0]["format"] != calls[1]["format"]

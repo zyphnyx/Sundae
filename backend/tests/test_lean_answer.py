@@ -223,7 +223,7 @@ async def test_decoding_schema_avoids_large_repeats_but_server_still_enforces_qu
         assert "maxLength" not in json.dumps(payload["format"])
         assert payload["format"]["additionalProperties"] is False
         assert list(payload["format"]["properties"])[:3] == ["evidence", "claims", "status"]
-        assert '"evidence":[{"source":1,"span_id"' in payload["messages"][0]["content"]
+        assert '"spans":["s1.b1"]' in payload["messages"][0]["content"]
         return httpx.Response(200, json={"message": {"content": draft("Capacity is 2 litres.", "x" * 12001)}})
 
     client = httpx.AsyncClient(transport=httpx.MockTransport(respond))

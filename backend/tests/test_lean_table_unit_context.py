@@ -40,7 +40,8 @@ async def test_generation_links_unit_heading_and_row_from_same_parent(monkeypatc
     prompt = calls[0]["messages"][0]["content"]
     assert "at most ONE unit per cited source" not in prompt
     assert "measurement unit or scaling factor" in prompt
-    assert '"evidence":[1,2],"entities":[]' in prompt
+    assert '"spans":["s1.b1"]' in prompt
+    assert "Cite every unit necessary" in prompt
     review = unit_review(True)
     result = await lean.finalize_lean_response(raw, p, review_fn=review)
     assert result.answer and claim in result.answer and result.grounded

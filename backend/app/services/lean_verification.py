@@ -47,7 +47,7 @@ class LeanClaim(BaseModel):
 
 class LeanDraft(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
-    evidence: list[LeanQuote] = Field(max_length=24)
+    evidence: list[LeanQuote] = Field(default_factory=list, max_length=24)
     claims: list[LeanClaim] = Field(max_length=20)
     status: Literal["answered", "partial", "not_found"]
     missing_fields: list[str] = Field(max_length=20)
@@ -66,6 +66,70 @@ class SupportReview(BaseModel):
     # One-based claim references let the server recompute required-field
     # coverage after pruning without asking the reviewer a second time.
     field_support: dict[str, list[Annotated[int, Field(ge=1, le=20)]]] | None = None
+
+
+def normalize_span_payload(payload: dict, spans: Sequence[Mapping[str, Any]]) -> dict:
+    """Convert direct model references to the unchanged internal quote protocol.
+
+    Resolve only exact server catalog IDs. Never infer source ownership from an
+    ID's spelling, broaden evidence, or alter a claim's factual content.
+    Historical integer references pass through unchanged.
+    """
+    result = deepcopy(payload)
+    if not isinstance(result.get('claims'), list):
+        return result  # Preserve strict schema validation for malformed claims.
+    catalog = {span['span_id']: span for span in spans}
+    if len(catalog) != len(spans):
+        raise ValueError('lean_invalid_reference_protocol')
+    original_evidence = result.get('evidence', [])
+    has_direct = any(isinstance(c, dict) and ('spans' in c or
+                     (isinstance(c.get('evidence'), list) and
+                      any(isinstance(r, str) for r in c['evidence'])))
+                     for c in result.get('claims', []))
+    if has_direct:
+        if not isinstance(original_evidence, list):
+            raise ValueError('lean_invalid_reference_protocol')
+        for claim in result.get('claims', []):
+            if isinstance(claim, dict) and isinstance(claim.get('evidence'), list):
+                if any(type(r) is int and not 1 <= r <= len(original_evidence)
+                       for r in claim['evidence']):
+                    raise ValueError('lean_invalid_reference_protocol')
+    for claim in result.get('claims', []):
+        if not isinstance(claim, dict):
+            continue  # The strict draft validator handles malformed objects.
+        references = claim.get('evidence', [])
+        direct = 'spans' in claim
+        string_refs = isinstance(references, list) and any(isinstance(ref, str) for ref in references)
+        if not direct and not string_refs:
+            continue
+        if direct:
+            if references:
+                raise ValueError('lean_invalid_reference_protocol')
+            references = claim.pop('spans')
+        if not isinstance(references, list) or len(references) > 24:
+            raise ValueError('lean_invalid_reference_protocol')
+        evidence = result.setdefault('evidence', [])
+        if not isinstance(evidence, list):
+            raise ValueError('lean_invalid_reference_protocol')
+        bound = []
+        for ref in references:
+            if not direct and type(ref) is int:
+                bound.append(ref)
+                continue
+            if not isinstance(ref, str) or ref not in catalog:
+                raise ValueError('lean_invalid_reference_protocol')
+            source = catalog[ref]['source']
+            index = next((i for i, item in enumerate(evidence, 1)
+                          if isinstance(item, dict) and item.get('span_id') == ref
+                          and item.get('source') == source and item.get('quote') is None), None)
+            if index is None:
+                if len(evidence) >= 24:
+                    raise ValueError('lean_evidence_limit')
+                evidence.append({'source': source, 'span_id': ref})
+                index = len(evidence)
+            bound.append(index)
+        claim['evidence'] = list(dict.fromkeys(bound))
+    return result
 
 
 _THAI_DIGITS = str.maketrans("๐๑๒๓๔๕๖๗๘๙", "0123456789")
