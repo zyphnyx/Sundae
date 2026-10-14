@@ -85,7 +85,8 @@ _GENERATION_PROMPT = (
     "Do not invent boolean denial claims (such as 'key: ไม่' or 'key: ไม่มี') when information is missing; "
     "use status not_found with empty evidence and claims. "
     "A negative fact (stating something does not exist, is not provided, or is false) is supported ONLY "
-    "if the cited text explicitly and directly asserts that negation; if the sources merely omit or do not mention "
+    "when it is a self-contained proposition naming its subject and condition, and the cited text "
+    "explicitly and directly asserts that negation. Never use a bare denial; if the sources omit or do not mention "
     "the requested topic, program, degree, or entity, use status not_found with empty evidence and claims. "
     "Use partial and missing_fields (requested field keys only) when coverage is incomplete. Do not claim an "
     "exhaustive list from a sample. Arithmetic is unsupported except counting distinct items explicitly "
@@ -163,6 +164,11 @@ _REVIEW_PROMPT = (
     "the requested topic or condition, the claim is NOT supported (supported=false, query_satisfied=false). "
     "If all claims are unsupported or merely declare absence/denial of unmentioned topics, set status not_found. "
     "Use partial for an answer missing requested information. "
+    "If every required field has valid supported surviving claim references in field_support, "
+    "query_satisfied must be true; empty field references cannot establish satisfaction. "
+    "Bare denials omit the proposition and cannot be verified; use a self-contained negative claim "
+    "only when linked text explicitly proves that exact subject and condition. A negation about "
+    "another subject or condition is not support. "
     'Return JSON of this shape: {"supported":[true],"query_satisfied":true,"scope_complete":true,"status":"answered"}.'
 )
 _THAI_DIGITS = str.maketrans("๐๑๒๓๔๕๖๗๘๙", "0123456789")
@@ -993,7 +999,10 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
                    'An assertion of negation, absence, or "ไม่" when the sources merely omit the topic does NOT supply the field; map it to []. '
                    'Use [] for a missing field. Include only fully supported claims whose entity '
                    'and item checks pass. query_satisfied and scope_complete describe these surviving '
-                   'claims, excluding rejected auxiliary claims.')
+                   'claims, excluding rejected auxiliary claims. When every required field has a '
+                   'fully supported surviving claim reference, query_satisfied must be true. '
+                   'When no required field has such support, query_satisfied must be false. '
+                   'Field references never override a failed entity, item, subject or condition check.')
     if unit_citations:
         prompt += ('\nReturn entities_complete: one boolean per claim. It is true only if claims[].entities '
                    'includes EVERY named person, organization, product, place and technical name in that claim. '
@@ -1418,7 +1427,20 @@ async def finalize_lean_response(
                 trace["lean_status"] = "not_found"
             _clear_final_error(trace)
             return LeanAnswerResult(None, refused=True)
-        if not review.query_satisfied:
+        field_proves_satisfaction = bool(required_fields) and field_support is not None and retained_fields_complete
+        query_satisfied = bool(review.query_satisfied) or field_proves_satisfaction
+        if field_support is not None and required_fields and not any(
+                retained_indices.intersection(field_support[key]) for key in required_fields):
+            # Preserve the strict-scope rejection contract. No requested fact
+            # survives, so unrelated claims cannot turn this into a partial pass.
+            return LeanAnswerResult(None, rejection_reason=(
+                "lean_required_scope_incomplete" if strict_scope else "lean_query_unsatisfied"))
+        if trace is not None and query_satisfied != bool(review.query_satisfied):
+            trace['_lean_private_verdict_reconciliation'] = {
+                'original_query_satisfied': bool(review.query_satisfied),
+                'query_satisfied': query_satisfied, 'authority': 'surviving_required_field_support',
+            }
+        if not query_satisfied:
             return LeanAnswerResult(None, rejection_reason="lean_query_unsatisfied")
         verified_query_satisfied = True
         scope_complete = (review.scope_complete and getattr(review, "status", "answered") != "partial"

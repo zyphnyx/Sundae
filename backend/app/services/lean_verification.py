@@ -16,6 +16,7 @@ from typing import Annotated, Any, Literal, Mapping, Sequence
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
 from app.services.lean_source_spans import catalog_source_spans
+from app.services.refusal_utils import has_explicit_negation, has_negative_proposition, is_bare_denial, is_pure_refusal
 from app.services.vector_search import RetrievedParentChunk
 from app.utils.text_normalization import (
     extract_normalized_identifiers,
@@ -850,6 +851,16 @@ def check_claim(
                     )
             if not supported:
                 return None, 'unsupported_entity'
+    # Absence notices are disposition metadata; the shared refusal path and
+    # reviewer handle those separately. Literal extraction of negative text is
+    # content. A bare denial still omits the proposition needed for verification.
+    if is_bare_denial(text) and not _QUOTATION_REQUEST.search(planned_question):
+        return None, 'unsupported_negative_assertion'
+    if (has_negative_proposition(text)
+            and not is_pure_refusal(text, query_text=planned_question)
+            and not any(is_quote_in_block(text, quote) for quote in quotes)
+            and not any(has_explicit_negation(quote) for quote in quotes)):
+        return None, 'unsupported_negative_assertion'
     return claim.model_copy(
         update={
             "text": text,

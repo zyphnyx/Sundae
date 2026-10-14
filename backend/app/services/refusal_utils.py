@@ -14,6 +14,42 @@ from app.utils.text_normalization import extract_normalized_identifiers
 
 NO_EVIDENCE_MESSAGE = "ไม่พบข้อมูลในเอกสาร"
 
+# Linguistic polarity markers are a necessary check, never proof of the
+# proposition they negate. Subject, condition and exception remain review duties.
+_NEGATION_MARKER_RE = re.compile(
+    r"ไม่|มิได้|ห้าม|ยกเว้น|\b(?:no|not|never|neither|without|prohibited|forbidden)\b|"
+    r"\b\w+n['’]t\b", re.IGNORECASE,
+)
+_BARE_DENIAL_RE = re.compile(
+    r"(?:ไม่|ไม่มี|ไม่ใช่|มิได้|ไม่ได้|no|not|does\s+not|do\s+not|false)", re.IGNORECASE,
+)
+_ABSENCE_COMMENTARY_RE = re.compile(
+    r"(?:\bno\b[^.!?;\n]*\binformation\b[^.!?;\n]*\bdocuments?\b[^.!?;\n]*|"
+    r"\b(?:the\s+)?(?:supplied\s+)?documents?\s+(?:do|does)\s+not\s+"
+    r"(?:state|mention|specify|provide)[^.!?;\n]*|"
+    r"(?:ไม่มี|ไม่พบ)ข้อมูล[^.!?;\n]*?(?=แต่|อย่างไรก็ตาม|[.!?;\n]|$))", re.IGNORECASE,
+)
+
+
+def is_bare_denial(text: str) -> bool:
+    """A polarity-only answer carries no verifiable proposition."""
+    value = normalize_refusal_presentation(text).strip(' .!?。！？')
+    return bool(_BARE_DENIAL_RE.fullmatch(value))
+
+
+def has_explicit_negation(text: str) -> bool:
+    """Recognize explicit polarity; callers must still verify its relationship."""
+    return bool(_NEGATION_MARKER_RE.search(text or ''))
+
+
+def has_negative_proposition(text: str) -> bool:
+    """Check factual polarity separately from statements about missing evidence.
+
+    Absence commentary stays subject to existing disposition review. Remove
+    only that clause; any accompanying negative factual claim is still checked.
+    """
+    return has_explicit_negation(_ABSENCE_COMMENTARY_RE.sub('', text or ''))
+
 # Standard refusal citation pattern [1], [1][2], etc.
 CITATION_PATTERN = re.compile(r"\[(\d+)\]")
 _GROUNDED_REFUSAL_CITATION_RE = re.compile(r"\[(?P<values>\d+(?:\s*,\s*\d+)*)\]")
