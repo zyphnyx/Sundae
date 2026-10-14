@@ -24,7 +24,7 @@ from app.utils.text_normalization import (
 )
 
 
-EVIDENCE_CAPACITY = 48
+EVIDENCE_CAPACITY = 64
 
 
 class LeanQuote(BaseModel):

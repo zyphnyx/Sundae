@@ -162,7 +162,7 @@ async def test_incomplete_eligible_review_stays_partial():
 
 @pytest.mark.asyncio
 async def test_evidence_budget_failure_happens_before_review():
-    paragraphs = [f'Workshop rule {i} remains mandatory.' for i in range(49)]
+    paragraphs = [f'Workshop rule {i} remains mandatory.' for i in range(65)]
     source = '\n\n'.join(paragraphs)
     review = reviewer(True)
     result = await lean.finalize_lean_response(draft('Workshop rules remain mandatory.', source),

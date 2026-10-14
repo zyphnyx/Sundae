@@ -38,7 +38,7 @@ _OPERATIONAL_REASONS = frozenset({
     "lean_unknown_missing_field", "lean_invalid_source_reference",
     "lean_invalid_evidence_reference", "lean_invalid_span_reference",
     "lean_context_budget_empty", "semantic_planner_unavailable",
-    "lean_evidence_limit", "lean_generation_transport_error", "lean_review_transport_error",
+    "lean_generation_transport_error", "lean_review_transport_error",
     "lean_review_malformed_response", "lean_invalid_model_response", "lean_invalid_model_content",
 })
 

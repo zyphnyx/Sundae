@@ -25,7 +25,7 @@ def inventory(count):
     return source, spans, payload, lines
 
 
-@pytest.mark.parametrize('count', [30, 40, 48])
+@pytest.mark.parametrize('count', [30, 48, 64])
 def test_capacity_normalizes_resolves_compacts_and_validates(count):
     source, spans, payload, _ = inventory(count)
     draft = LeanDraft.model_validate(normalize_span_payload(payload, spans))
@@ -38,21 +38,21 @@ def test_capacity_normalizes_resolves_compacts_and_validates(count):
 
 
 def test_repeated_references_deduplicate_without_discarding_unique_evidence():
-    _, spans, payload, _ = inventory(48)
+    _, spans, payload, _ = inventory(64)
     payload['claims'][0]['spans'] *= 2
     result = normalize_span_payload(payload, spans)
-    assert len(result['evidence']) == 48
-    assert result['claims'][0]['evidence'] == list(range(1, 49))
+    assert len(result['evidence']) == 64
+    assert result['claims'][0]['evidence'] == list(range(1, 65))
 
 
 def test_duplicate_legacy_table_remaps_old_indices_safely():
-    source, spans, payload, _ = inventory(48)
+    source, spans, payload, _ = inventory(64)
     payload = normalize_span_payload(payload, spans)
     payload['evidence'].append(dict(payload['evidence'][0]))
-    payload['claims'][0]['evidence'] = [49, 48]
+    payload['claims'][0]['evidence'] = [65, 64]
     result = LeanDraft.model_validate(normalize_span_payload(payload, spans))
-    assert len(result.evidence) == 48
-    assert result.claims[0].evidence == [1, 48]
+    assert len(result.evidence) == 64
+    assert result.claims[0].evidence == [1, 64]
 
 
 def test_duplicate_legacy_claim_links_are_bounded_by_unique_references():
@@ -64,22 +64,22 @@ def test_duplicate_legacy_claim_links_are_bounded_by_unique_references():
 
 
 def test_duplicate_quote_expansion_compacts_and_remaps_resolution_trace():
-    source, spans, _, lines = inventory(30)
+    source, spans, _, lines = inventory(40)
     quote = {'source': 1, 'quote': ' ... '.join(lines)}
     draft = LeanDraft.model_validate({'evidence': [quote, quote],
         'claims': [{'text': lines[0], 'evidence': [1, 2]}], 'status': 'answered', 'missing_fields': []})
     trace = {}
     resolved, valid = resolve_evidence_spans(draft, spans, {1: source}, stage='test', trace=trace)
     LeanDraft.model_validate(resolved.model_dump())
-    assert len(resolved.evidence) == 30 and valid == set(range(1, 31))
-    assert resolved.claims[0].evidence == list(range(1, 31))
+    assert len(resolved.evidence) == 40 and valid == set(range(1, 41))
+    assert resolved.claims[0].evidence == list(range(1, 41))
     mappings = trace['_lean_private_reference_mappings'][0]['original_to_resolved_evidence']
-    assert mappings == {'1': list(range(1, 31)), '2': list(range(1, 31))}
+    assert mappings == {'1': list(range(1, 41)), '2': list(range(1, 41))}
 
 
 @pytest.mark.asyncio
 async def test_unique_legacy_table_overflow_is_clarification():
-    source, spans, _, lines = inventory(49)
+    source, spans, _, lines = inventory(65)
     payload = {'evidence': [{'source': 1, 'span_id': s['span_id']} for s in spans],
                'claims': [{'text': lines[0], 'evidence': [1]}], 'status': 'answered', 'missing_fields': []}
     result = await finalize_response_for_path(json.dumps(payload), planned(source), generation_trace={})
@@ -88,7 +88,7 @@ async def test_unique_legacy_table_overflow_is_clarification():
 
 @pytest.mark.asyncio
 async def test_unique_overflow_is_controlled_and_never_system_error():
-    source, _, payload, _ = inventory(49)
+    source, _, payload, _ = inventory(65)
     result = await finalize_response_for_path(json.dumps(payload), planned(source), generation_trace={})
     assert result.outcome is AnswerOutcome.CLARIFICATION
     assert not result.outcome.answered and not result.outcome.refused
@@ -97,10 +97,19 @@ async def test_unique_overflow_is_controlled_and_never_system_error():
 
 @pytest.mark.asyncio
 async def test_quote_expansion_overflow_is_controlled():
-    source, _, _, lines = inventory(49)
+    source, _, _, lines = inventory(65)
     payload = {'evidence': [{'source': 1, 'quote': ' ... '.join(lines)}],
                'claims': [{'text': lines[0], 'evidence': [1]}], 'status': 'answered', 'missing_fields': []}
     result = await finalize_response_for_path(json.dumps(payload), planned(source), generation_trace={})
+    assert result.outcome is AnswerOutcome.CLARIFICATION
+    assert result.rejection_reason == 'lean_evidence_limit'
+
+
+@pytest.mark.asyncio
+async def test_generation_empty_with_evidence_limit_error_code_is_clarification():
+    source, _, _, _ = inventory(10)
+    trace = {'lean_error_code': 'lean_evidence_limit'}
+    result = await finalize_response_for_path("", planned(source), generation_trace=trace)
     assert result.outcome is AnswerOutcome.CLARIFICATION
     assert result.rejection_reason == 'lean_evidence_limit'
 
@@ -116,7 +125,7 @@ async def test_large_valid_draft_reaches_semantic_review():
 
 def test_wire_schema_uses_expanded_capacity():
     schema = lean._generation_schema(unit_ids=('s1.b1',), direct_spans=True)
-    assert schema['properties']['evidence']['maxItems'] == 48
-    assert schema['$defs']['LeanClaim']['properties']['spans']['maxItems'] == 48
+    assert schema['properties']['evidence']['maxItems'] == 64
+    assert schema['$defs']['LeanClaim']['properties']['spans']['maxItems'] == 64
     legacy = lean._generation_schema()
-    assert legacy['$defs']['LeanClaim']['properties']['evidence']['items']['maximum'] == 48
+    assert legacy['$defs']['LeanClaim']['properties']['evidence']['items']['maximum'] == 64

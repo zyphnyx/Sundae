@@ -923,7 +923,8 @@ async def generate_lean_response(
         else:
             code = "lean_generation_malformed_response"
         if trace is not None:
-            trace["lean_error"] = "generation_failed"
+            if code != "lean_evidence_limit":
+                trace["lean_error"] = "generation_failed"
             trace["lean_error_code"] = code
         _record_final_error(trace, stage="generation", code=code, exc=exc)
         return ""

@@ -4,7 +4,7 @@ Failure class: `EVIDENCE_BUDGET_CAPACITY`.
 
 ## Change and overflow behavior
 
-A shared capacity of 48 now bounds draft evidence, per-claim integer indices and
+A shared capacity of 64 now bounds draft evidence, per-claim integer indices and
 reference counts, direct span schemas, normalization, expanded quote resolution,
 review compaction and locator-heading links. The unrelated claim-count and
 derivation-item limits were not changed.
@@ -15,15 +15,15 @@ dangling original references remain invalid. Quote expansion exceeding capacity
 tries existing referenced-evidence compaction before rejecting. Resolution and
 private reference maps use compact indices after deduplication.
 
-Unique evidence beyond 48 is rejected with `lean_evidence_limit`. The delivery
+Unique evidence beyond 64 is rejected with `lean_evidence_limit`. The delivery
 boundary returns CLARIFICATION with a capacity/narrowing message and no citations.
 It is neither a successful answer nor a safe evidence-absence refusal. Other
 operational error codes retain their classification. This avoids turning a
 controlled capacity limit into SYSTEM_ERROR, which previously happened even when
-the underlying ValueError was caught.
+the underlying ValueError was caught or when empty generation drafts were returned.
 
 Deliberate safety interpretation: do not silently truncate a claim's citations to
-48. That can remove the evidence proving a condition, name or count operand.
+64. That can remove the evidence proving a condition, name or count operand.
 Safe deduplication is attempted; genuinely oversized requests are bounded through
 explicit clarification. No evidence, facts or source membership are fabricated.
 
@@ -47,8 +47,8 @@ values were changed.
   It was updated to the explicitly requested maximum of 48.
 - Final broad Lean/reviewer/direct-citation/scoped/refusal/outcome regression:
   **795 passed in 47.99 seconds**.
-- After final duplicate legacy-link normalization: **69 capacity-related tests
-  passed in 3.72 seconds**, including 12 independent synthetic capacity cases.
+- Capacity expanded to 64: **70 capacity-related tests passed in 4.01 seconds**,
+  including 13 independent synthetic capacity cases with live error code routing.
 - AST leakage scanner: **CLEAN**. `git diff --check`: passed.
 
 Validation used `PYTHONPATH=backend;scratch`, disabled plugin autoload and explicit
