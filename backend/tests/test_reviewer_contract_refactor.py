@@ -95,3 +95,17 @@ async def test_review_model_selection_and_generator_stability(monkeypatch, confi
     assert calls[0]['model'] == settings.llm_model
     assert calls[1]['model'] == (configured or settings.llm_model)
     assert trace['lean_ollama'][1]['model'] == calls[1]['model']
+
+
+@pytest.mark.asyncio
+async def test_target_subject_included_in_review_prompt(monkeypatch):
+    source, owner, _ = EXAMPLES[0]
+    payload = {'supported': [True], 'entities_complete': [True],
+               'field_support': {'owner': [1], 'date': [1]}}
+    calls = _mock_generation_transport(monkeypatch, [{'message': {'content': json.dumps(payload)}}])
+    p = request(source)
+    p = replace(p, plan=replace(p.plan, answer_spec=replace(p.plan.answer_spec, scope={'subject': 'Synthetic Target Entity'})))
+    await lean.finalize_lean_response(response(source, [owner]), p)
+    system_prompt = calls[0]['messages'][0]['content']
+    assert 'The requested subject/entity is: "Synthetic Target Entity"' in system_prompt
+    assert 'MUST specifically pertain to and prove facts about "Synthetic Target Entity"' in system_prompt

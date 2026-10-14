@@ -994,7 +994,17 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
         "draft": draft.model_dump(),
         "reference_mapping": review_reference_mapping(draft),
     }, ensure_ascii=False)
+    target_subject = None
+    if spec and isinstance(spec.scope, dict):
+        target_subject = spec.scope.get("subject") or spec.scope.get("organization") or spec.scope.get("entity")
     prompt = _REVIEW_PROMPT + f"\nThere are exactly {claim_count} claims. You must return exactly {claim_count} booleans in the supported array."
+    if target_subject:
+        prompt += (f'\nThe requested subject/entity is: "{target_subject}". '
+                   f'Claims and supporting evidence MUST specifically pertain to and prove facts about "{target_subject}". '
+                   f'If the evidence describes a different organization, institution, entity, or topic, '
+                   f'or if the sources do not establish that the facts apply to "{target_subject}", '
+                   f'the claim is NOT supported (mark supported=false)'
+                   + (' and does NOT supply any required field (map to []).' if required_fields else '.'))
     if required_fields:
         prompt += ('\nReturn field_support: an object with every required field key mapped to the '
                    '1-based indices of claims supplying that field for the requested subject. '
