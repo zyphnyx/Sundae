@@ -24,6 +24,9 @@ from app.utils.text_normalization import (
 )
 
 
+EVIDENCE_CAPACITY = 48
+
+
 class LeanQuote(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     source: int = Field(ge=1)
@@ -41,14 +44,14 @@ class CountDerivation(BaseModel):
 class LeanClaim(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     text: str = Field(min_length=1, max_length=2000)
-    evidence: list[Annotated[int, Field(ge=1, le=24)]] = Field(min_length=1, max_length=24)
+    evidence: list[Annotated[int, Field(ge=1, le=EVIDENCE_CAPACITY)]] = Field(min_length=1, max_length=EVIDENCE_CAPACITY)
     derivation: CountDerivation | None = None
     entities: list[Annotated[str, Field(min_length=1, max_length=160)]] = Field(default_factory=list, max_length=32)
 
 
 class LeanDraft(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
-    evidence: list[LeanQuote] = Field(default_factory=list, max_length=24)
+    evidence: list[LeanQuote] = Field(default_factory=list, max_length=EVIDENCE_CAPACITY)
     claims: list[LeanClaim] = Field(max_length=20)
     status: Literal["answered", "partial", "not_found"]
     missing_fields: list[str] = Field(max_length=20)
@@ -97,6 +100,29 @@ def normalize_span_payload(payload: dict, spans: Sequence[Mapping[str, Any]]) ->
                 if any(type(r) is int and not 1 <= r <= len(original_evidence)
                        for r in claim['evidence']):
                     raise ValueError('lean_invalid_reference_protocol')
+    if isinstance(original_evidence, list) and len(original_evidence) > EVIDENCE_CAPACITY:
+        # Deduplicate the legacy table only with an explicit index remap.
+        # Never truncate facts or let appends rescue dangling original links.
+        identities = {}
+        compact = []
+        remap = {}
+        for index, item in enumerate(original_evidence, 1):
+            quote = LeanQuote.model_validate(item)
+            identity = (quote.source, quote.span_id, quote.quote)
+            if identity not in identities:
+                compact.append(item)
+                identities[identity] = len(compact)
+            remap[index] = identities[identity]
+        if len(compact) > EVIDENCE_CAPACITY:
+            raise ValueError('lean_evidence_limit')
+        for claim in result['claims']:
+            if not isinstance(claim, dict) or not isinstance(claim.get('evidence'), list):
+                continue
+            references = claim['evidence']
+            if any(type(ref) is int and ref not in remap for ref in references):
+                raise ValueError('lean_invalid_reference_protocol')
+            claim['evidence'] = [remap[ref] if type(ref) is int else ref for ref in references]
+        result['evidence'] = compact
     for claim in result.get('claims', []):
         if not isinstance(claim, dict):
             continue  # The strict draft validator handles malformed objects.
@@ -104,13 +130,20 @@ def normalize_span_payload(payload: dict, spans: Sequence[Mapping[str, Any]]) ->
         direct = 'spans' in claim
         string_refs = isinstance(references, list) and any(isinstance(ref, str) for ref in references)
         if not direct and not string_refs:
+            if isinstance(references, list) and all(type(ref) is int for ref in references):
+                claim['evidence'] = list(dict.fromkeys(references))
+                if len(claim['evidence']) > EVIDENCE_CAPACITY:
+                    raise ValueError('lean_evidence_limit')
             continue
         if direct:
             if references:
                 raise ValueError('lean_invalid_reference_protocol')
             references = claim.pop('spans')
-        if not isinstance(references, list) or len(references) > 24:
+        if not isinstance(references, list) or any(type(ref) not in (str, int) for ref in references):
             raise ValueError('lean_invalid_reference_protocol')
+        references = list(dict.fromkeys(references))
+        if len(references) > EVIDENCE_CAPACITY:
+            raise ValueError('lean_evidence_limit')
         evidence = result.setdefault('evidence', [])
         if not isinstance(evidence, list):
             raise ValueError('lean_invalid_reference_protocol')
@@ -126,7 +159,7 @@ def normalize_span_payload(payload: dict, spans: Sequence[Mapping[str, Any]]) ->
                           if isinstance(item, dict) and item.get('span_id') == ref
                           and item.get('source') == source and item.get('quote') is None), None)
             if index is None:
-                if len(evidence) >= 24:
+                if len(evidence) >= EVIDENCE_CAPACITY:
                     raise ValueError('lean_evidence_limit')
                 evidence.append({'source': source, 'span_id': ref})
                 index = len(evidence)
@@ -688,8 +721,18 @@ def resolve_evidence_spans(
         for claim in draft.claims
     ]
     expanded = draft.model_copy(update={"evidence": evidence, "claims": claims})
-    if len(evidence) > 24:
-        raise ValueError("lean_evidence_limit")
+    if len(evidence) > EVIDENCE_CAPACITY:
+        resolved_identities = {(evidence[i - 1].source, evidence[i - 1].span_id, evidence[i - 1].quote)
+                               for i in resolved_indexes}
+        expanded = compact_review_draft(expanded, claims)
+        compact_indices = {(quote.source, quote.span_id, quote.quote): i
+                           for i, quote in enumerate(expanded.evidence, 1)}
+        reference_map = {original: list(dict.fromkeys(
+            compact_indices[(evidence[i - 1].source, evidence[i - 1].span_id, evidence[i - 1].quote)]
+            for i in mapped if (evidence[i - 1].source, evidence[i - 1].span_id, evidence[i - 1].quote)
+            in compact_indices)) for original, mapped in reference_map.items()}
+        resolved_indexes = {i for i, quote in enumerate(expanded.evidence, 1)
+                            if (quote.source, quote.span_id, quote.quote) in resolved_identities}
     if trace is not None and any(len(mapped) != 1 for mapped in reference_map.values()):
         trace.setdefault("_lean_private_reference_mappings", []).append({
             "stage": stage,
@@ -891,7 +934,7 @@ def compact_review_draft(
             compact = len(evidence)
             identity_to_compact[identity] = compact
         original_to_compact[original] = compact
-    if len(evidence) > 24:
+    if len(evidence) > EVIDENCE_CAPACITY:
         raise ValueError("lean_evidence_limit")
     return draft.model_copy(update={
         "evidence": evidence,

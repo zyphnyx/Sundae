@@ -863,6 +863,14 @@ async def finalize_response_for_path(
             acceptance=acceptance,
         )
     error_code = generation_trace.get("lean_error_code")
+    if result.rejection_reason == 'lean_evidence_limit' and error_code in (None, 'lean_evidence_limit'):
+        # Capacity is a bounded request constraint, not evidence of factual
+        # absence. Keep rejection explicit and ask for a narrower request.
+        return FinalizedGeneratedAnswer(
+            answer=lean_error_message('lean_evidence_limit', planned.plan.standalone_query),
+            parent_chunks=(), strategy=GroundedAnswerStrategy.DETERMINISTIC_CLARIFICATION,
+            rejection_reason='lean_evidence_limit', outcome=AnswerOutcome.CLARIFICATION,
+        )
     outcome = classify_answer_outcome(
         answer="Final status", strategy=GroundedAnswerStrategy.VALID_REFUSAL if result.refused else GroundedAnswerStrategy.INSUFFICIENT_EVIDENCE,
         rejection_reason=error_code or result.rejection_reason,

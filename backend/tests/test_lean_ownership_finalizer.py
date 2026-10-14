@@ -90,4 +90,4 @@ def test_decoding_schema_has_distinct_bounded_reference_types():
     assert "span_id" not in quote["properties"]
     assert "span_id" not in quote["required"]
     reference = schema["$defs"]["LeanClaim"]["properties"]["evidence"]["items"]
-    assert reference["minimum"] == 1 and reference["maximum"] == 24
+    assert reference["minimum"] == 1 and reference["maximum"] == 48

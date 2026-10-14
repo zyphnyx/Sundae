@@ -25,6 +25,7 @@ from app.core.config import get_settings
 from app.services.evidence_ownership import OwnershipDecision, assess_evidence_ownership
 from app.services.lean_source_spans import catalog_source_spans, quote_owned_by_role
 from app.services.lean_verification import (
+    EVIDENCE_CAPACITY,
     CountDerivation,
     LeanClaim,
     LeanDraft,
@@ -717,7 +718,7 @@ def _generation_schema(field_keys: tuple[str, ...] = (), *, source_count: int | 
         if direct_spans:
             claim_schema = schema['$defs']['LeanClaim']
             claim_schema['properties'].pop('evidence')
-            claim_schema['properties']['spans'] = {'type': 'array', 'minItems': 1, 'maxItems': 24,
+            claim_schema['properties']['spans'] = {'type': 'array', 'minItems': 1, 'maxItems': EVIDENCE_CAPACITY,
                                                   'items': {'type': 'string', 'enum': list(unit_ids)}}
             claim_schema['required'].remove('evidence')
             claim_schema['required'].append('spans')
@@ -1135,14 +1136,14 @@ def _link_locator_heading_units(draft: LeanDraft, planned: Any, spans: list[dict
                                   if quote.source == span["source"] and quote.span_id == span["span_id"]
                                   and quote._unit_citation and i in valid_quotes), None)
                 if reference is None:
-                    if len(evidence) >= 24 or len(links) >= 24:
+                    if len(evidence) >= EVIDENCE_CAPACITY or len(links) >= EVIDENCE_CAPACITY:
                         continue
                     quote = LeanQuote(source=span["source"], span_id=span["span_id"], quote=heading)
                     quote._unit_citation = True
                     evidence.append(quote)
                     reference = len(evidence)
                     valid_quotes.add(reference)
-                if reference not in links and len(links) < 24:
+                if reference not in links and len(links) < EVIDENCE_CAPACITY:
                     links.append(reference)
                     if trace is not None:
                         trace.setdefault("lean_locator_heading_links", []).append({
@@ -1214,7 +1215,10 @@ async def finalize_lean_response(
             raise ValueError("lean_invalid_schema")
         payload = normalize_span_payload(payload, catalog_source_spans(planned.rag_result.parent_chunks))
         draft = LeanDraft.model_validate(_sanitize_refusal_payload(payload, trace=trace))
-    except (ValidationError, ValueError, TypeError):
+    except (ValidationError, ValueError, TypeError) as exc:
+        if str(exc) == 'lean_evidence_limit':
+            _record_final_error(trace, stage='verification', code='lean_evidence_limit', exc=exc)
+            return LeanAnswerResult(None, rejection_reason='lean_evidence_limit')
         if trace and trace.get("lean_error_code"):
             return LeanAnswerResult(None, rejection_reason=trace["lean_error_code"])
         return LeanAnswerResult(None, rejection_reason="lean_invalid_schema")
@@ -1432,7 +1436,13 @@ async def finalize_lean_response(
                 trace["lean_dropped_claims"] = dropped
             return LeanAnswerResult(None, rejection_reason="lean_claim_unsupported", dropped=tuple(dropped))
         if not all(selected):
-            reviewed = _compact_review_draft(draft, kept)
+            try:
+                reviewed = _compact_review_draft(draft, kept)
+            except ValueError as exc:
+                if str(exc) != 'lean_evidence_limit':
+                    raise
+                _record_final_error(trace, stage='verification', code='lean_evidence_limit', exc=exc)
+                return LeanAnswerResult(None, rejection_reason='lean_evidence_limit')
             draft = reviewed
             kept = list(reviewed.claims)
         retained_refusal = (

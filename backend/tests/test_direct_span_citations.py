@@ -114,13 +114,13 @@ def test_all_generation_prompts_use_direct_references_and_verbatim_names():
 
 
 def test_unique_evidence_limit_and_shared_claim_spans():
-    catalog = [{'span_id': f's1.b{i}', 'source': 1} for i in range(1, 26)]
-    obj = payload('A supported fact.', [], [s['span_id'] for s in catalog[:24]])
+    catalog = [{'span_id': f's1.b{i}', 'source': 1} for i in range(1, 50)]
+    obj = payload('A supported fact.', [], [s['span_id'] for s in catalog[:48]])
     obj['claims'].append({'text': 'Another supported fact.', 'spans': ['s1.b1']})
     normalized = normalize_span_payload(obj, catalog)
-    assert len(normalized['evidence']) == 24
+    assert len(normalized['evidence']) == 48
     assert normalized['claims'][1]['evidence'] == [1]
-    obj['claims'][1]['spans'] = ['s1.b25']
+    obj['claims'][1]['spans'] = ['s1.b49']
     with pytest.raises(ValueError, match='lean_evidence_limit'):
         normalize_span_payload(obj, catalog)
 
