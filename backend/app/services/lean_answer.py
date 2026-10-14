@@ -48,6 +48,7 @@ from app.services.lean_verification import (
 from app.services.vector_search import RetrievedParentChunk
 from app.services.refusal_utils import is_pure_refusal
 from app.utils.document_structure import build_locator_plan
+from app.utils.query_intent import QueryIntent
 
 
 @dataclass(frozen=True)
@@ -158,7 +159,12 @@ _LOCATOR_GENERATION_PROMPT = _GENERATION_PROMPT.replace(
     "and item 2 is from source 2, cite [1] for facts from source 1, [2] for facts from source 2, and [1, 2] if a claim combines both. ",
     "For example, if evidence[0] cites a heading and evidence[1] cites its body in the same source, "
     "link a claim requiring both to [1, 2]. Never substitute source numbers for evidence-array indexes. ",
-) + "\nAnswer the requested content concisely. A structural heading is context, not a substantive list item."
+) + (
+    "\nAnswer the requested content concisely. A structural heading is context, not a substantive list item. "
+    "Document filenames identify evidence sources; do not repeat them as factual answer content. "
+    "Structural locator labels are references, not named entities. In entities, list only the named "
+    "people, organizations, products, places and technical names supported by cited source text."
+)
 # Summaries need independent facts from several units of the same document.
 # Keep the summary variant independent of table-specific instructions.
 _SUMMARY_GENERATION_PROMPT = (
@@ -387,16 +393,31 @@ def _lean_context_reserve_tokens(output_tokens: int) -> int:
     return output_tokens + max(256, estimate_tokens(_CONCISE_REGENERATION_INSTRUCTION))
 
 
+def _generation_prompt(planned: Any) -> str:
+    """Keep output shape independent from the requested source scope."""
+    spec = planned.plan.answer_spec
+    scoped_lookup = bool(planned.locator_plan.mentions) and planned.plan.effective_intent in {
+        QueryIntent.SECTION_LOOKUP, QueryIntent.FACT_QA,
+    }
+    if spec and spec.answer_shape.value == "summary" and not scoped_lookup:
+        return _SUMMARY_GENERATION_PROMPT
+    if any("[Table row " in parent.text for parent in planned.rag_result.parent_chunks):
+        # Table values still require row and measurement-heading support.
+        prompt = _TABLE_GENERATION_PROMPT
+        if scoped_lookup:
+            prompt += "\nWhen naming a structural reference, cite its heading unit and the body units proving the requested facts."
+        return prompt
+    if planned.locator_plan.mentions:
+        return _LOCATOR_GENERATION_PROMPT
+    return _GENERATION_PROMPT
+
+
 def prepare_lean_context(planned: Any, system_prompt: str | None = None) -> Any:
     """Select complete source units and preserve source/index correspondence."""
     settings = get_settings()
     selected: list[RetrievedParentChunk] = []
     decisions: list[dict[str, Any]] = []
-    spec = planned.plan.answer_spec
-    prefix = (_SUMMARY_GENERATION_PROMPT if spec and spec.answer_shape.value == "summary"
-              else _TABLE_GENERATION_PROMPT if any("[Table row " in p.text for p in planned.rag_result.parent_chunks)
-              else _LOCATOR_GENERATION_PROMPT if planned.locator_plan.mentions
-              else _GENERATION_PROMPT)
+    prefix = _generation_prompt(planned)
     prefix += "\nStyle preferences: " + system_prompt if system_prompt else ""
     for parent in planned.rag_result.parent_chunks:
         candidate = [*selected, parent]
@@ -806,10 +827,7 @@ async def generate_lean_response(
     settings = get_settings()
     source_count = len(planned.rag_result.parent_chunks)
     spec = planned.plan.answer_spec
-    prompt = (_SUMMARY_GENERATION_PROMPT if spec and spec.answer_shape.value == "summary"
-              else _TABLE_GENERATION_PROMPT if any("[Table row " in p.text for p in planned.rag_result.parent_chunks)
-              else _LOCATOR_GENERATION_PROMPT if planned.locator_plan.mentions
-              else _GENERATION_PROMPT) + (
+    prompt = _generation_prompt(planned) + (
         "\nStyle preferences: " + system_prompt if system_prompt else ""
     )
     request_content = _user_payload(planned, planned.rag_result.parent_chunks, unit_ids=True)

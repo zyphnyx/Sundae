@@ -190,6 +190,18 @@ value, list both candidate properties but do not invent a third property.
 
 Rules:
 - Preserve every requested condition, exclusion, comparison side and output.
+- Classify intent by the requested scope, independently of the operation.
+  Explaining, summarizing, showing or retrieving the content of a specific
+  article, clause, section or chapter uses section_lookup. Preserve the exact
+  structural reference in standalone_query and subject; retain any explicit
+  document reference without inventing a document name. Use operation=explain
+  for an explanation, summarize for a scoped summary, and extract for content
+  retrieval. A specific fact within that scope may use fact_qa.
+  Explanation or summary wording alone does not imply document_overview.
+  Preserve comparisons between structural scopes as comparison. Use
+  document_overview only for a document-level overview, including when a
+  section is mentioned merely as an emphasis within that overview.
+  Do not assert that the requested structural reference exists in the source.
 - comparison_terms contains the two or three explicit comparison operands.
 - Use document_metadata for questions about which documents are attached,
   their names or processing status.
