@@ -58,8 +58,9 @@ def test_physical_negative_fact_without_document_absence_is_not_a_refusal(respon
     ("การตรวจสอบ_ห้องอาหาร: ไม่มี", "วันตรวจสอบห้องเก็บอาหาร"),
     ("เมล็ดพันธุ์_พิเศษ: false", "มีเมล็ดพันธุ์พิเศษหรือไม่"),
 ])
-def test_boolean_denial_of_query_owned_field_is_a_refusal(denial, query):
-    assert is_pure_refusal(denial, query_text=query)
+def test_boolean_denial_of_query_owned_field_is_not_document_absence(denial, query):
+    # Query ownership does not turn a factual boolean into an absence notice.
+    assert not is_pure_refusal(denial, query_text=query)
 
 
 def test_boolean_denial_of_unrelated_field_is_not_a_refusal():

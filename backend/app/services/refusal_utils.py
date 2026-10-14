@@ -24,9 +24,10 @@ _BARE_DENIAL_RE = re.compile(
     r"(?:ไม่|ไม่มี|ไม่ใช่|มิได้|ไม่ได้|no|not|does\s+not|do\s+not|false)", re.IGNORECASE,
 )
 _ABSENCE_COMMENTARY_RE = re.compile(
-    r"(?:\bno\b[^.!?;\n]*\binformation\b[^.!?;\n]*\bdocuments?\b[^.!?;\n]*|"
+    r"(?:\bno\b[^.!?;\n]*\binformation\b[^.!?;\n]*\bdocuments?\b[^.!?;\n]*?"
+    r"(?=\b(?:but|however|and)\b|[.!?;\n]|$)|"
     r"\b(?:the\s+)?(?:supplied\s+)?documents?\s+(?:do|does)\s+not\s+"
-    r"(?:state|mention|specify|provide)[^.!?;\n]*|"
+    r"(?:state|mention|specify|provide)[^.!?;\n]*?(?=\b(?:but|however|and)\b|[.!?;\n]|$)|"
     r"(?:ไม่มี|ไม่พบ)ข้อมูล[^.!?;\n]*?(?=แต่|อย่างไรก็ตาม|[.!?;\n]|$))", re.IGNORECASE,
 )
 
@@ -58,7 +59,7 @@ _GROUNDED_REFUSAL_CITATION_RE = re.compile(r"\[(?P<values>\d+(?:\s*,\s*\d+)*)\]"
 _GROUNDED_REFUSAL_RE = re.compile(
     r"^\s*"
     r"(?:(?:ขออภัย|ทางเรา|ระบบ)[\s,:，-]*(?:ครับ|ค่ะ|คะ|นะคะ|นะครับ)?[\s,:，-]*)?"
-    r"(?:ยังไม่พบ|ไม่พบ|ไม่ปรากฏ|ไม่มีการระบุ|ไม่มี|เอกสารไม่ได้ระบุ)\s*(?:ข้อมูล)?\s*"
+    r"(?:(?:ยังไม่พบ|ไม่พบ|ไม่ปรากฏ|ไม่มีการระบุ|เอกสารไม่ได้ระบุ)\s*(?:ข้อมูล)?|ไม่มี\s*ข้อมูล)\s*"
     r"(?:ที่เกี่ยวข้อง)?"
     r"(?:ในส่วนของ)?"
     r"(?:ในเอกสาร|ในไฟล์|ในเนื้อหา|ตามข้อบังคับ|ตามประกาศ|ที่ตรวจสอบ)?"
@@ -71,14 +72,14 @@ _GROUNDED_REFUSAL_RE = re.compile(
 
 # The named subject can occur on either side of the absence verb. Document
 # context or explicit information wording distinguishes absence from a negative
-# fact; an otherwise ambiguous subject must belong to the question.
+# fact. Query ownership checks scope, but never supplies an absence marker.
 _SCOPED_REFUSAL_RE = re.compile(
     r"^\s*"
     r"(?:(?:ขออภัย|ทางเรา|ระบบ)[\s,:，-]*(?:ครับ|ค่ะ|คะ|นะคะ|นะครับ)?[\s,:，-]*)?"
     r"(?:(?P<absence>ยังไม่พบ|ไม่พบ|ไม่ปรากฏ|ไม่มีการระบุ|ไม่มี|เอกสารไม่ได้ระบุ)"
     r"\s*(?P<information>ข้อมูล)?\s*(?P<scope>[^.!?。！？\n\[\]]{1,240}?)"
     r"|(?P<post_scope>[^.!?。！？\n\[\]]{1,240}?)\s*"
-    r"(?:ไม่ปรากฏ|ไม่มีระบุ|ไม่พบ)\s*"
+    r"(?P<post_absence>ไม่ปรากฏ|ไม่มีระบุ|ไม่พบ)\s*"
     r"(?P<post_document>ในเอกสาร|ในไฟล์|ในเนื้อหา|ตามข้อบังคับ|ตามประกาศ|ที่ตรวจสอบ)?)"
     r"(?:ครับ|ค่ะ|คะ|นะคะ|นะครับ)?"
     r"(?:\s*(?:,|และ)?\s*\[\s*\d+(?:\s*,\s*\d+)*\s*\])*"
@@ -98,6 +99,15 @@ _SCOPED_REFUSAL_SUBSTANTIVE_RE = re.compile(
     r"\b(?:however|but|therefore|is|are|was|were|has|have|"
     r"shows?|states?|means?|because|therefore)\b|"
     r"แต่|อย่างไรก็ตาม|ดังนั้น|คือ|ได้แก่|พบว่า|ระบุว่า|จำนวน|เป็นเวลา|มีผล",
+    re.IGNORECASE,
+)
+
+# A document as grammatical subject makes this an evidence-absence statement.
+# The bounded tail is checked for additional factual clauses below.
+_ENGLISH_DOCUMENT_ABSENCE_RE = re.compile(
+    r"(?:the\s+)?(?:supplied\s+)?documents?\s+(?:do|does)\s+not\s+"
+    r"(?:state|mention|specify|provide)(?:\s+(?P<scope>[^.!?;\n\[\]]+))?"
+    r"(?:\s*\[\s*\d+(?:\s*,\s*\d+)*\s*\])*\s*[.!?]?",
     re.IGNORECASE,
 )
 
@@ -190,10 +200,14 @@ def is_pure_refusal(
     if normalized == NO_EVIDENCE_MESSAGE:
         return True
 
-    if _SCOPED_REFUSAL_SUBSTANTIVE_RE.search(normalized):
+    english_absence = _ENGLISH_DOCUMENT_ABSENCE_RE.fullmatch(normalized)
+    if english_absence and has_explicit_negation(english_absence.group('scope') or ''):
+        return False
+    if _SCOPED_REFUSAL_SUBSTANTIVE_RE.search(
+            (english_absence.group('scope') or '') if english_absence else normalized):
         return False
 
-    is_refusal = bool(_GROUNDED_REFUSAL_RE.fullmatch(normalized))
+    is_refusal = bool(english_absence or _GROUNDED_REFUSAL_RE.fullmatch(normalized))
     if not is_refusal:
         scoped_match = _SCOPED_REFUSAL_RE.fullmatch(normalized)
         if scoped_match is not None:
@@ -204,15 +218,11 @@ def is_pure_refusal(
             scope_tail = _REFUSAL_DOCUMENT_RE.sub("", scope_tail).strip()
             scope_tail = _REFUSAL_SCOPE_CONNECTOR_RE.sub("", scope_tail).strip()
             is_refusal = bool(
-                (document_scoped or scoped_match.group("information") or query_text)
+                (document_scoped or scoped_match.group("information")
+                 or scoped_match.group("absence") in {"ยังไม่พบ", "ไม่พบ", "ไม่ปรากฏ", "ไม่มีการระบุ"}
+                 or scoped_match.group("post_absence"))
                 and (query_text is None or scope_tail_is_query_owned(scope_tail, query_text))
             )
-
-    if not is_refusal:
-        boolean_match = re.match(r"^[^\n:：]+[:：]\s*(?:ไม่(?:มี)?|เท็จ|no|false)\s*$", normalized, re.IGNORECASE)
-        if boolean_match is not None:
-            key = normalized.split(":", 1)[0].split("：", 1)[0].strip()
-            is_refusal = bool(query_text is not None and scope_tail_is_query_owned(key, query_text))
 
     if not is_refusal:
         return False

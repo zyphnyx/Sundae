@@ -17,7 +17,7 @@ EXAMPLES = [
     ("The seed vault contains 7 shelves.", "What is the seed vault humidity?",
      "No humidity information was found in the supplied documents."),
     ("The pantry shelves are green.", "What is the pantry inspection date?",
-     "The supplied documents do not state the pantry inspection date."),
+     "No pantry inspection date information was found in the supplied documents."),
 ]
 
 
@@ -140,7 +140,7 @@ async def test_retained_refusal_after_pruning_unsupported_claim():
         "evidence": [{"source": 1, "quote": "The nursery shelves are green."}],
         "claims": [
             {"text": "The nursery has blue pine seedlings.", "evidence": [1], "entities": []},
-            {"text": "blue_pine_seedling: no", "evidence": [1], "entities": []},
+            {"text": "ไม่พบข้อมูลในเอกสาร", "evidence": [1], "entities": []},
         ],
         "status": "answered",
         "missing_fields": [],

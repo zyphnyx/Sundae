@@ -39,14 +39,14 @@ def verdict(supported=True, satisfied=False, fields=None, complete=True):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('source,owner,date', EXAMPLES)
-async def test_complete_surviving_fields_reconcile_false_aggregate(source, owner, date):
+async def test_complete_surviving_fields_cannot_override_false_aggregate(source, owner, date):
     trace = {}
     result = await lean.finalize_lean_response(response(source, [owner]), request(source),
                                              trace=trace, review_fn=verdict())
-    assert result.answer == f'- {source} [1]'
-    assert result.query_satisfied and result.scope_complete and not result.partial
+    assert result.answer is None
+    assert result.rejection_reason == 'lean_query_unsatisfied'
     assert trace['lean_support']['query_satisfied'] is False
-    assert trace['_lean_private_verdict_reconciliation']['query_satisfied'] is True
+    assert '_lean_private_verdict_reconciliation' not in trace
 
 
 @pytest.mark.asyncio
@@ -130,7 +130,7 @@ async def test_rejected_auxiliary_claim_does_not_override_complete_surviving_fie
     obj = json.loads(response(source, [owner]))
     obj['claims'].append({'text': 'The service chamber is available for booking.',
                           'spans': ['s1.b1'], 'entities': []})
-    review = verdict()
+    review = verdict(satisfied=True)
     review.return_value.supported = [True, False]
     review.return_value.entities_complete = [True, False]
     result = await lean.finalize_lean_response(json.dumps(obj), request(source), review_fn=review)

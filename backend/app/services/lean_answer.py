@@ -1427,19 +1427,15 @@ async def finalize_lean_response(
                 trace["lean_status"] = "not_found"
             _clear_final_error(trace)
             return LeanAnswerResult(None, refused=True)
-        field_proves_satisfaction = bool(required_fields) and field_support is not None and retained_fields_complete
-        query_satisfied = bool(review.query_satisfied) or field_proves_satisfaction
+        # Field references and the aggregate verdict share one model authority.
+        # They cannot independently justify overriding an unsatisfied verdict.
+        query_satisfied = bool(review.query_satisfied)
         if field_support is not None and required_fields and not any(
                 retained_indices.intersection(field_support[key]) for key in required_fields):
             # Preserve the strict-scope rejection contract. No requested fact
             # survives, so unrelated claims cannot turn this into a partial pass.
             return LeanAnswerResult(None, rejection_reason=(
                 "lean_required_scope_incomplete" if strict_scope else "lean_query_unsatisfied"))
-        if trace is not None and query_satisfied != bool(review.query_satisfied):
-            trace['_lean_private_verdict_reconciliation'] = {
-                'original_query_satisfied': bool(review.query_satisfied),
-                'query_satisfied': query_satisfied, 'authority': 'surviving_required_field_support',
-            }
         if not query_satisfied:
             return LeanAnswerResult(None, rejection_reason="lean_query_unsatisfied")
         verified_query_satisfied = True
