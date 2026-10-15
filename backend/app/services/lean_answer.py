@@ -117,8 +117,13 @@ _GENERATION_PROMPT = (
     'ordinals do not state the number of items.'
 )
 _TABLE_GENERATION_PROMPT = _GENERATION_PROMPT + (
-    "\nWhen answering from a table, cite the row containing the requested value and any separate "
-    "heading establishing its measurement unit or scaling factor. Do not infer a unit from a bare "
+    "\nWhen answering from a table (including row-based or column-based formats), write full, "
+    "self-contained factual claims stating the entity, property, value, period and unit as established "
+    "by the evidence. Every claim stating a table value MUST cite ALL supporting spans needed to "
+    "prove that fact: cite the row/entity label span, the column header and cell value span, AND any "
+    "separate span establishing the measurement unit or scaling factor. For example, spans may "
+    "contain multiple unit IDs together. Never cite only the entity row span without the value span, "
+    "or the value span without the entity row span. Do not infer a unit from a bare "
     "number. Keep the question's subject, property and period aligned with the chosen cell. Answer "
     "the requested fields concisely; avoid duplicated claims and unsolicited comparisons. In entities, "
     "list exact proper names and named technical terms only, without descriptive labels or role prefixes. "
@@ -346,7 +351,8 @@ def _generation_prompt(planned: Any) -> str:
     }
     if spec and spec.answer_shape.value == "summary" and not scoped_lookup:
         return _SUMMARY_GENERATION_PROMPT
-    if any("[Table row " in parent.text for parent in planned.rag_result.parent_chunks):
+    if any("[Table row " in parent.text or "[Table column " in parent.text or "|---" in parent.text
+           for parent in planned.rag_result.parent_chunks):
         # Table values still require row and measurement-heading support.
         prompt = _TABLE_GENERATION_PROMPT
         if scoped_lookup:

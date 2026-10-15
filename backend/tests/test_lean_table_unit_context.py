@@ -4,6 +4,8 @@ import json
 import pytest
 
 from app.services import lean_answer as lean
+from app.services.lean_source_spans import catalog_source_spans
+from app.services.lean_verification import LeanDraft, check_claim, normalize_span_payload, resolve_evidence_spans
 from tests.test_lean_answer import planned
 from tests.test_lean_generation_retry import _mock_generation_transport
 from tests.test_lean_unit_citations import unit_review
@@ -57,3 +59,41 @@ async def test_uncited_unit_heading_cannot_supply_scale_number(example):
     result = await lean.finalize_lean_response(table_payload(claim, heading=False), p, review_fn=review)
     assert result.answer is None and result.rejection_reason == "lean_unsupported_number"
     review.assert_not_awaited()
+
+
+@pytest.mark.parametrize('table', [
+    '[Table column p1.t1.c1]\nNursery\n[/Table column p1.t1.c1]',
+    '[Table column 1]\nFreight\n[/Table column 1]',
+    '| Depot | Output |\n|---|---|\n| West | 18 |',
+])
+def test_generation_selects_table_prompt_for_column_formatted_tables(table):
+    prompt = lean._generation_prompt(planned(table))
+    assert prompt == lean._TABLE_GENERATION_PROMPT
+    assert 'measurement unit or scaling factor' in prompt
+
+
+@pytest.mark.parametrize('subject,period,amount,unit', [
+    ('Nursery', 'spring', '23.7', 'litres'),
+    ('Freight', 'autumn', '81.6', 'tonnes'),
+])
+def test_multi_span_table_citation_validates_cleanly(subject, period, amount, unit):
+    source = (f'Measurement unit: {unit}.\n\n'
+              f'[Table column p1.t1.c1]\nEntity: {subject}\n[/Table column p1.t1.c1]\n\n'
+              f'[Table column p1.t1.c3]\nOutput / {period}: {amount}\n[/Table column p1.t1.c3]')
+    p = planned(source, query=f'What was {subject} output in {period}?')
+    spans = catalog_source_spans(p.rag_result.parent_chunks)
+    assert len(spans) == 3
+    raw = {'claims': [{'text': f'{subject} output in {period} was {amount} {unit}.',
+                      'entities': [subject], 'spans': [span['span_id'] for span in spans]}],
+           'status': 'answered', 'missing_fields': []}
+    draft = LeanDraft.model_validate(normalize_span_payload(raw, spans))
+    draft, valid = resolve_evidence_spans(draft, spans, {1: source}, stage='test')
+    checked, reason = check_claim(draft.claims[0], draft, valid, p.rag_result.parent_chunks,
+                                  set(), p.plan.standalone_query)
+    assert checked is not None and reason is None
+    # Entity text alone cannot establish the numeric value, even when the
+    # omitted value appears elsewhere in the same retrieved parent.
+    under_cited = draft.claims[0].model_copy(update={'evidence': [2]})
+    checked, reason = check_claim(under_cited, draft, valid, p.rag_result.parent_chunks,
+                                  set(), p.plan.standalone_query)
+    assert checked is None and reason == 'unsupported_number'
