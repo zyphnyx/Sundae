@@ -1361,9 +1361,12 @@ async def finalize_lean_response(
     draft = reviewed
     kept = list(reviewed.claims)
     strict_scope = not _partial_allowed(planned) or required_count
+    spec = planned.plan.answer_spec
+    required_fields = tuple(field.key for field in spec.requested_fields if field.required) if spec else ()
     semantic_reviewed = False
     verified_query_satisfied = False
     verified_scope_complete = False
+    retained_fields_complete = False
     if get_settings().rag_lean_semantic_review:
         # One review supplies claim verdicts and required-field references.
         try:
@@ -1517,7 +1520,14 @@ async def finalize_lean_response(
 
     partial = draft.status == "partial" or bool(draft.missing_fields) or not scope_complete or bool(dropped)
     partial = partial or planned.rag_result.coverage_mode == "bounded_summary"
-    if strict_scope:
+    if strict_scope or (
+        required_fields
+        and retained_fields_complete
+        and verified_query_satisfied
+        and verified_scope_complete
+        and spec
+        and spec.answer_shape.value != "summary"
+    ):
         # Draft status and historical auxiliary drops do not override verified
         # completeness of the final retained claims. Declared missing fields
         # and a bounded document selection still cannot prove an exhaustive answer.

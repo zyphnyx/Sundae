@@ -97,3 +97,49 @@ def test_multi_span_table_citation_validates_cleanly(subject, period, amount, un
     checked, reason = check_claim(under_cited, draft, valid, p.rag_result.parent_chunks,
                                   set(), p.plan.standalone_query)
     assert checked is None and reason == 'unsupported_number'
+
+
+@pytest.mark.asyncio
+async def test_complete_scalar_table_answer_not_marked_partial_on_auxiliary_drop():
+    source = (
+        "Financial Unit: Million Baht\n\n"
+        "[Table row p1.t1.r1]\n"
+        "Business: Robotics Lab\n"
+        "Revenue / Q3: 500.00\n"
+        "[/Table row p1.t1.r1]"
+    )
+    p = planned(source, query="What was Robotics Lab revenue in Q3?")
+    from dataclasses import replace
+    from app.services.answer_spec import AnswerSpecification, AnswerShape, RequestedField
+    p = replace(p, plan=replace(p.plan, answer_spec=AnswerSpecification(
+        AnswerShape.SCALAR, operation="lookup",
+        requested_fields=(RequestedField("revenue", "Robotics Lab revenue", required=True),),
+        scope={"subject": "Robotics Lab"}
+    )))
+    spans = catalog_source_spans(p.rag_result.parent_chunks)
+    raw = {
+        "claims": [
+            {"text": "500.00", "entities": ["Robotics Lab"], "spans": [spans[1]["span_id"]]},
+            {"text": "Million Baht", "entities": [], "spans": [spans[0]["span_id"]]},
+        ],
+        "status": "answered",
+        "missing_fields": [],
+    }
+
+    async def mock_review(planned_q, draft):
+        from app.services.lean_answer import SupportReview
+        return SupportReview(
+            supported=[True, False],
+            entities_complete=[True, False],
+            field_support={"revenue": [1]},
+        )
+
+    result = await lean.finalize_lean_response(json.dumps(raw), p, review_fn=mock_review)
+    assert result.answer is not None
+    assert "- 500.00 [1]" in result.answer
+    assert "ข้อจำกัดของข้อมูล" not in result.answer
+    assert "Limitation:" not in result.answer
+    assert not result.partial
+    assert result.query_satisfied
+    assert result.scope_complete
+
