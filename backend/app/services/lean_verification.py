@@ -907,13 +907,26 @@ def check_claim(
     # content. A bare denial still omits the proposition needed for verification.
     if is_bare_denial(text) and not _QUOTATION_REQUEST.search(planned_question):
         return None, 'unsupported_negative_assertion'
+    # A PDF extractor can split one sentence into separate blank-line units.
+    # Permit only a verbatim continuation starting AT the cited quote, never
+    # polarity borrowed from arbitrary surrounding parent text. This does not
+    # supply numbers, identifiers or entities or bypass semantic relation review.
+    negative_support = [fragment for quote in quotes
+                        for fragment in negative_proposition_fragments(quote_key(quote))]
+    normalized_claim = quote_key(text)
+    for index in links:
+        evidence = draft.evidence[index - 1]
+        for match in quote_occurrences(evidence.quote, normalized_claim):
+            tail = normalized_claim[match.start():]
+            if is_quote_in_block(tail, parents[evidence.source - 1].text):
+                negative_support.extend(negative_proposition_fragments(tail))
     if (has_negative_proposition(text)
             and not is_pure_refusal(text, query_text=planned_question)
             and not any(is_quote_in_block(text, quote) for quote in quotes)
             and not all(
                 any(_is_entity_in_text(proposition, supported)
-                    for quote in quotes for supported in negative_proposition_fragments(quote))
-                for proposition in negative_proposition_fragments(text)
+                    for supported in negative_support)
+                for proposition in negative_proposition_fragments(normalized_claim)
             )):
         return None, 'unsupported_negative_assertion'
     return claim.model_copy(

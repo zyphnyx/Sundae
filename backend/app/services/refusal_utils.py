@@ -60,9 +60,28 @@ def negative_proposition_fragments(text: str) -> tuple[str, ...]:
     Subject, coreference and exceptions still require semantic verification.
     """
     content = _ABSENCE_COMMENTARY_RE.sub('', text or '')
-    clauses = re.split(r"(?<=[.!?;])\s+|[\r\n;|]+", content)
-    return tuple(clause[match.start():].strip() for clause in clauses
-                 for match in _NEGATION_MARKER_RE.finditer(clause))
+    # A single PDF newline is presentation, not a sentence boundary. Paragraphs
+    # and table cells remain separate; never join evidence from distinct units.
+    blocks = re.split(r"\n\s*\n|[;|]+", content)
+    fragments = []
+    # These are grammatical clause introducers, not exceptions to grounding.
+    # Tokenization prevents matching a connector inside an unrelated Thai word.
+    clause_links = {'และ', 'แต่', 'ซึ่ง', 'โดย', 'เพื่อ', 'รวมถึง', 'รวมทั้ง', 'เมื่อ', 'หาก', 'ถ้า'}
+    for block in blocks:
+        normalized = ' '.join(block.split())
+        for clause in re.split(r"(?<=[.!?])\s+|[:,()\[\]]", normalized):
+            boundaries = []
+            if re.search(r'[\u0e00-\u0e7f]', clause):
+                from pythainlp.tokenize import word_tokenize
+                offset = 0
+                for token in word_tokenize(clause, engine='newmm', keep_whitespace=True):
+                    if token in clause_links:
+                        boundaries.append(offset)
+                    offset += len(token)
+            for match in _NEGATION_MARKER_RE.finditer(clause):
+                end = next((offset for offset in boundaries if offset >= match.end()), len(clause))
+                fragments.append(clause[match.start():end].strip())
+    return tuple(fragments)
 
 # Standard refusal citation pattern [1], [1][2], etc.
 CITATION_PATTERN = re.compile(r"\[(\d+)\]")
