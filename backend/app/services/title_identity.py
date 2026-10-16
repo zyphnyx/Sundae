@@ -22,6 +22,12 @@ TITLE_IDENTITY_VERSION = "source-title-v2"
 MAX_TITLE_CANDIDATES = 12
 _THAI_SPACE_RE = re.compile(r"(?<=[\u0e00-\u0e7f])\s+(?=[\u0e00-\u0e7f])")
 _IDENTITY_CHARACTER_RE = re.compile(r"[a-z0-9\u0e00-\u0e7f]")
+# Thai functional words can introduce a title without a separating space:
+# ตาม/จาก/ใน express reference, source or location; เกี่ยวกับ/เรื่อง introduce
+# a topic; ฉบับ introduces an edition/document. These are grammar, not aliases.
+# The prefix itself must start at a separator so a suffix inside another word
+# cannot grant identity (for example, ตาม inside ติดตาม).
+_THAI_TITLE_PREFIX = r"(?:ตาม|จาก|ใน|เกี่ยวกับ|เรื่อง|ฉบับ)"
 _LAYOUT_MARKER_RE = re.compile(r"^\s*\[/?(?:table|row|column)(?:\s[^\]]*)?\]\s*$", re.IGNORECASE)
 _TABLE_UNIT_RE = re.compile(r"^\s*\[(?:table|row)(?:\s[^\]]*)?\]", re.IGNORECASE)
 _HEADING_LINE_RE = re.compile(r"^\s*#{1,6}\s+\S")
@@ -192,6 +198,10 @@ def _phrase_in_query(title: str, query: str, *, require_distinctive: bool) -> bo
         for index, char in enumerate(wanted)
     )
     left = r"(?<![a-z0-9\u0e00-\u0e7f])" if _IDENTITY_CHARACTER_RE.search(wanted[:1]) else ""
+    if "\u0e00" <= wanted[0] <= "\u0e7f":
+        # Keep the lexical boundary before the optional functional prefix;
+        # never permit an arbitrary Thai substring on either side of a title.
+        left += rf"(?:{_THAI_TITLE_PREFIX})?"
     right = r"(?![a-z0-9\u0e00-\u0e7f])" if _IDENTITY_CHARACTER_RE.search(wanted[-1:]) else ""
     return re.search(f"{left}{escaped}{right}", available) is not None
 

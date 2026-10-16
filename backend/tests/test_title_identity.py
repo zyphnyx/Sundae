@@ -23,7 +23,9 @@ from app.services.title_identity import (
     TITLE_IDENTITY_VERSION,
     SourceTitleIdentity,
     extract_source_title_identities,
+    literal_reference_in_query,
     matching_document_ids,
+    title_phrase_in_query,
 )
 from scripts.backfill_source_title_identities import _load_manifest
 
@@ -82,6 +84,96 @@ def test_exact_source_title_matches_despite_unrelated_filename(title: str, query
     document = _document("doc-a", "upload-7f31.pdf", title)
 
     assert matching_document_ids(query, (document,)) == ("doc-a",)
+
+
+# Independent safety/ventilation manuals, unrelated to evaluation documents.
+_THAI_BOUNDARY_TITLES = (
+    "แนวทางการรักษาความปลอดภัยของข้อมูลองค์กร",
+    "คู่มือการตรวจสอบระบบระบายอากาศ",
+)
+
+
+@pytest.mark.parametrize("title", _THAI_BOUNDARY_TITLES)
+@pytest.mark.parametrize("prefix", ("ตาม", "จาก", "ใน", "เกี่ยวกับ", "เรื่อง", "ฉบับ"))
+def test_joined_thai_functional_prefix_resolves_only_the_named_document(title, prefix):
+    intended = _document("doc-a", "opaque-a.pdf", title)
+    other = _document("doc-b", "opaque-b.pdf", "แผนบำรุงรักษาสะพานไม้", run_id="run-2")
+    for context in ("", "อ้างอิง: "):
+        query = f"{context}{prefix}{title} มีข้อยกเว้นอะไรบ้าง"
+        assert title_phrase_in_query(title, query)
+        assert literal_reference_in_query(title, query)
+        assert matching_document_ids(query, (intended, other)) == ("doc-a",)
+        assert matching_document_ids(query, (intended, other), reference_text=title) == ("doc-a",)
+
+
+@pytest.mark.parametrize("title", _THAI_BOUNDARY_TITLES)
+@pytest.mark.parametrize("embedded_prefix", ("หน่วยงาน", "ติดตาม", "ออกจาก", "ภายใน", "กล่าวเรื่อง", "xตาม", "7จาก"))
+def test_functional_prefix_must_itself_start_at_a_real_boundary(title, embedded_prefix):
+    query = f"{embedded_prefix}{title} มีข้อยกเว้นอะไรบ้าง"
+    document = _document("doc-a", "opaque-a.pdf", title)
+    assert not title_phrase_in_query(title, query)
+    assert not literal_reference_in_query(title, query)
+    assert matching_document_ids(query, (document,)) == ()
+
+
+@pytest.mark.parametrize("title", _THAI_BOUNDARY_TITLES)
+@pytest.mark.parametrize("suffix", ("เพิ่มเติม", "Plus", "2"))
+def test_joined_prefix_does_not_relax_the_title_right_boundary(title, suffix):
+    short = _document("doc-short", "opaque-a.pdf", title)
+    longer = _document("doc-long", "opaque-b.pdf", title + suffix)
+    query = f"ตาม{title}{suffix} มีข้อยกเว้นอะไรบ้าง"
+    assert not title_phrase_in_query(title, query)
+    assert not literal_reference_in_query(title, query)
+    assert matching_document_ids(query, (short, longer)) == ("doc-long",)
+
+
+@pytest.mark.parametrize("query", ("เหมาะสม", "ตามเหมาะสม", "เรื่องเหมาะสม"))
+def test_short_common_word_cannot_match_inside_an_unrelated_word(query):
+    assert not literal_reference_in_query("สม", query)
+    assert not title_phrase_in_query("สม", query)
+    assert matching_document_ids(query, (_document("doc-a", "opaque-a.pdf", "สม"),)) == ()
+
+
+def test_distinctiveness_is_still_required_after_a_functional_prefix():
+    assert literal_reference_in_query("สม", "ตามสม")
+    assert not title_phrase_in_query("สม", "ตามสม")
+    assert matching_document_ids("ตามสม", (_document("doc-a", "opaque-a.pdf", "สม"),)) == ()
+
+
+@pytest.mark.parametrize("title", ("Aurora Freight Manual", "2040 Harbor Handbook"))
+def test_thai_functional_prefix_does_not_relax_latin_or_numeric_boundaries(title):
+    assert not title_phrase_in_query(title, "ตาม" + title)
+    assert title_phrase_in_query(title, "ตาม " + title)
+
+
+@pytest.mark.parametrize("title", _THAI_BOUNDARY_TITLES)
+def test_joined_functional_prefix_preserves_duplicate_title_ambiguity(title):
+    first = _document("doc-a", "opaque-a.pdf", title)
+    second = _document("doc-b", "opaque-b.pdf", title, run_id="run-2")
+    assert matching_document_ids("จาก" + title, (first, second)) == ("doc-a", "doc-b")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("title", _THAI_BOUNDARY_TITLES)
+async def test_joined_reference_propagates_single_document_scope_to_semantic_plan(title):
+    intended = _document("doc-a", "opaque-a.pdf", title)
+    other = _document("doc-b", "opaque-b.pdf", "แผนบำรุงรักษาสะพานไม้", run_id="run-2")
+    query = f"ตาม{title} กำหนดเวลาตรวจสอบเมื่อใด"
+
+    async def planner(**_kwargs):
+        return SemanticDecision(
+            intent="fact_qa", operation="extract", answer_shape="scalar", cardinality="one",
+            evidence_domains=("document_content",), retrieval_query=query, standalone_query=query,
+            requested_fields=(PlannedField("deadline", "inspection deadline"),),
+            document_ids=(other.id,), document_reference_kind="named", document_reference_text=title,
+            confidence=.98,
+        )
+
+    plan = await build_semantic_query_plan(query, organization_id="org-a", bot_id="bot-a",
+        authorized_documents=(intended, other), semantic_plan_fn=planner)
+    assert plan.resolved_documents == (intended,)
+    assert plan.answer_spec.scope["document"] == title
+    assert plan.clarification_reason is None
 
 
 @pytest.mark.asyncio
