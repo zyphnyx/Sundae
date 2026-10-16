@@ -825,3 +825,31 @@ async def test_semantic_plan_in_lean_path_bypasses_redundant_llm_query_transform
     # Must be None so plan_lean_retrieval uses fallback_transformed_query directly without LLM
     assert captured_transform_fn is None
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("contract,direct_answer", [
+    (None, "Direct answers need no retrieval."),
+    (AnswerContract.CLARIFY, None),
+    (AnswerContract.REFUSE, None),
+])
+async def test_short_circuited_retrieval_preserves_requested_answer_path(contract, direct_answer):
+    plan = build_query_plan("What is the harbor schedule?")
+    if direct_answer is not None:
+        plan = replace(plan, direct_answer=direct_answer)
+    if contract is not None:
+        plan = replace(
+            plan,
+            effective_classification=replace(plan.effective_classification, answer_contract=contract),
+        )
+
+    result = await plan_and_retrieve(
+        user_query="What is the harbor schedule?",
+        organization_id="org-1",
+        bot_id="bot-1",
+        query_plan=plan,
+        answer_path="lean",
+    )
+    assert result.answer_path == "lean"
+    assert result.plan == plan
+
+

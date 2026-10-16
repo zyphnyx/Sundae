@@ -2284,6 +2284,7 @@ async def plan_and_retrieve(
             timings=current_timings(),
             locator_plan=plan.locator_plan,
             rollout_trace=rollout_trace,
+            answer_path=answer_path,
         )
 
     if plan.answer_contract in {AnswerContract.REFUSE, AnswerContract.CLARIFY}:
@@ -2316,6 +2317,7 @@ async def plan_and_retrieve(
             timings=current_timings(),
             locator_plan=plan.locator_plan,
             rollout_trace=rollout_trace,
+            answer_path=answer_path,
         )
 
     if plan.unresolved_follow_up:
@@ -2344,6 +2346,7 @@ async def plan_and_retrieve(
             timings=current_timings(),
             locator_plan=plan.locator_plan,
             rollout_trace=rollout_trace,
+            answer_path=answer_path,
         )
 
     if answer_path == "lean":
@@ -2499,6 +2502,7 @@ async def plan_and_retrieve(
                     locator_plan=locator_plan,
                     structural_navigation=structural_navigation,
                     rollout_trace=rollout_trace,
+                    answer_path=answer_path,
                 )
 
     skip_primary_embedding = plan.effective_intent in {
@@ -2775,6 +2779,7 @@ async def plan_and_retrieve(
                 locator_plan=locator_plan,
                 structural_navigation=structural_navigation,
                 rollout_trace=rollout_trace,
+                answer_path=answer_path,
             )
 
     legacy_result = apply_context_budget(
@@ -2876,4 +2881,5 @@ async def plan_and_retrieve(
         locator_plan=locator_plan,
         structural_navigation=structural_navigation,
         rollout_trace=rollout_trace,
+        answer_path=answer_path,
     )
