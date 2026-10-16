@@ -100,7 +100,7 @@ def test_multi_span_table_citation_validates_cleanly(subject, period, amount, un
 
 
 @pytest.mark.asyncio
-async def test_complete_scalar_table_answer_not_marked_partial_on_auxiliary_drop():
+async def test_scalar_table_value_is_partial_when_measurement_unit_is_rejected():
     source = (
         "Financial Unit: Million Baht\n\n"
         "[Table row p1.t1.r1]\n"
@@ -138,8 +138,10 @@ async def test_complete_scalar_table_answer_not_marked_partial_on_auxiliary_drop
     assert result.answer is not None
     assert "- 500.00 [1]" in result.answer
     assert "ข้อจำกัดของข้อมูล" not in result.answer
-    assert "Limitation:" not in result.answer
-    assert not result.partial
+    # Dropping the measurement unit is substantive; a value alone must not
+    # silently become a complete value-and-unit answer.
+    assert "Limitation:" in result.answer
+    assert result.partial
     assert result.query_satisfied
-    assert result.scope_complete
+    assert not result.scope_complete
 

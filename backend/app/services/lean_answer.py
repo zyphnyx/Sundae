@@ -1006,7 +1006,7 @@ async def generate_lean_response(
 
 def _review_schema(claim_count: int, *, unit_citations: bool = False,
                    derived_counts: bool = False, required_fields: tuple[str, ...] = (),
-                   item_counts: tuple[int, ...] = ()) -> dict:
+                   item_counts: tuple[int, ...] = (), excluded_count: int = 0) -> dict:
     schema = SupportReview.model_json_schema()
     for field in ('query_satisfied', 'scope_complete', 'status', 'entities_complete'):
         schema['properties'].pop(field, None)
@@ -1047,10 +1047,18 @@ def _review_schema(claim_count: int, *, unit_citations: bool = False,
         schema['required'].append('field_support')
     else:
         schema['properties'].pop('field_support', None)
+    for key, count in (('auxiliary_claims', claim_count), ('auxiliary_drops', excluded_count)):
+        if required_fields or excluded_count:
+            schema['properties'][key] = {'type': 'array', 'uniqueItems': True, 'maxItems': count,
+                'items': {'type': 'integer', 'minimum': 1, 'maximum': max(1, count)}}
+            schema['required'].append(key)
+        else:
+            schema['properties'].pop(key, None)
     return schema
 
 
-async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str, Any] | None = None) -> SupportReview:
+async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str, Any] | None = None,
+                           excluded_claims: tuple[tuple[str, str], ...] = ()) -> SupportReview:
     started = time.perf_counter()
     claim_count = len(draft.claims)
     unit_citations = any(quote._unit_citation for quote in draft.evidence)
@@ -1065,11 +1073,17 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
         "request": request,
         "draft": draft.model_dump(),
         "reference_mapping": review_reference_mapping(draft),
+        "excluded_claims": [{'text': text, 'reason': reason} for text, reason in excluded_claims],
     }, ensure_ascii=False)
     target_subject = None
     if spec and isinstance(spec.scope, dict):
         target_subject = spec.scope.get("subject") or spec.scope.get("organization") or spec.scope.get("entity")
     prompt = _REVIEW_PROMPT + f"\nThere are exactly {claim_count} claims. You must return exactly {claim_count} booleans in the supported array."
+    if required_fields or excluded_claims:
+        prompt += ('\nReport 1-based auxiliary_claims and auxiliary_drops (indices into excluded_claims) '
+                   'only for wholly UNREQUESTED topics. Rejected requested facts, missing items, values, '
+                   'conditions and units are substantive, never auxiliary. Use [] when unsure. '
+                   'Excluded claims remain rejected; do not restore or use them as evidence.')
     if target_subject:
         prompt += (f'\nThe requested subject/entity is: "{target_subject}". '
                    f'Claims and supporting evidence MUST specifically pertain to and prove facts about "{target_subject}". '
@@ -1147,7 +1161,7 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
         raw = await _chat(
             messages,
             _review_schema(claim_count, unit_citations=unit_citations, derived_counts=derived_counts,
-                           required_fields=required_fields, item_counts=item_counts),
+                           required_fields=required_fields, item_counts=item_counts, excluded_count=len(excluded_claims)),
             output_tokens=output_tokens,
             trace=trace,
             stage="review",
@@ -1438,13 +1452,14 @@ async def finalize_lean_response(
     verified_query_satisfied = False
     verified_scope_complete = False
     retained_fields_complete = False
+    substantive_drop_count = len(dropped)
     if get_settings().rag_lean_semantic_review:
         # One review supplies claim verdicts and required-field references.
         try:
             if review_fn is not None:
                 review = await review_fn(planned, reviewed)
             else:
-                review = await review_lean_claims(planned, reviewed, trace=trace)
+                review = await review_lean_claims(planned, reviewed, trace=trace, excluded_claims=tuple(dropped))
         except (httpx.HTTPError, ValidationError, ValueError, KeyError, TypeError) as exc:
             code = (
                 str(exc)
@@ -1480,6 +1495,13 @@ async def finalize_lean_response(
         legacy_review = getattr(review, 'query_satisfied', None) is not None
         spec = planned.plan.answer_spec
         required_fields = tuple(field.key for field in spec.requested_fields if field.required) if spec else ()
+        auxiliary_claims = set(getattr(review, 'auxiliary_claims', ()) or ())
+        auxiliary_drops = set(getattr(review, 'auxiliary_drops', ()) or ())
+        mapped_fields = set().union(*(field_support or {}).values()) if field_support else set()
+        if (any(type(index) is not int or not 1 <= index <= len(kept) for index in auxiliary_claims)
+                or any(type(index) is not int or not 1 <= index <= len(dropped) for index in auxiliary_drops)
+                or auxiliary_claims.intersection(mapped_fields)):
+            return LeanAnswerResult(None, rejection_reason='lean_review_malformed_response')
         derived_counts = any(claim.derivation is not None for claim in kept)
         if (field_support is not None and (
             set(field_support) != set(required_fields) or any(
@@ -1527,7 +1549,11 @@ async def finalize_lean_response(
             if field_support is not None
             else (not required_fields or all(verdicts)) if legacy_review else not required_fields
         )
+        substantive_drop_count = len(dropped) - len(auxiliary_drops) + sum(
+            not ok and index not in auxiliary_claims for index, ok in enumerate(verdicts, 1))
         dropped.extend((claim.text, "claim_unsupported") for claim, ok in zip(kept, verdicts) if not ok)
+        if trace is not None:
+            trace['lean_dropped_claims'] = list(dropped)
         selected = list(verdicts)
         if (required_fields and retained_fields_complete and field_support is not None
                 and spec.answer_shape.value != 'summary'):
@@ -1573,15 +1599,6 @@ async def finalize_lean_response(
         # Field references and the aggregate verdict share one model authority.
         # They cannot independently justify overriding an unsatisfied verdict.
         query_satisfied = bool(review.query_satisfied) if legacy_review else retained_fields_complete
-        if trace is not None and not legacy_review:
-            derived_scope = retained_fields_complete and (
-                not required_count or any(claim.derivation is not None for claim in kept))
-            trace['_lean_private_derived_review'] = {
-                'query_satisfied': query_satisfied,
-                'scope_complete': derived_scope,
-                'status': ('answered' if derived_scope else 'partial') if query_satisfied else 'insufficient_evidence',
-                'authority': 'surviving_claims_and_required_fields',
-            }
         if not legacy_review and strict_scope and not retained_fields_complete:
             return LeanAnswerResult(None, rejection_reason='lean_required_scope_incomplete', dropped=tuple(dropped))
         if field_support is not None and required_fields and not any(
@@ -1601,6 +1618,38 @@ async def finalize_lean_response(
         scope_complete = scope_complete and (
             not required_count or any(claim.derivation is not None for claim in kept)
         )
+        collection = bool(spec and (spec.cardinality.casefold() in {'many', 'all'}
+            or spec.cardinality.casefold().startswith('exact:')))
+        # Field references prove presence, not an exhaustive collection. The
+        # existing count contract supplies reviewed, distinct grounded items;
+        # legacy reviewers can separately attest scope. New field-only reviews
+        # cannot silently manufacture that missing coverage observation.
+        collection_covered = (not collection or required_count or
+            (legacy_review and bool(review.scope_complete) and getattr(review, 'status', None) != 'partial'))
+        cardinality = spec.cardinality.casefold() if spec else ''
+        if cardinality.startswith('exact:'):
+            expected = int(cardinality.split(':', 1)[1]) if cardinality.split(':', 1)[1].isdigit() else None
+            distinct_items = {item for claim in kept if claim.derivation
+                              for item in claim.derivation.items}
+            distinct_claims = {claim.text for claim in kept}
+            collection_covered = (collection_covered and expected is not None
+                and (len(distinct_items) == expected if required_count else len(distinct_claims) >= expected))
+        scope_complete = (scope_complete and collection_covered
+            and draft.status != 'partial' and not draft.missing_fields
+            and not substantive_drop_count and planned.rag_result.coverage_mode != 'bounded_summary')
+        if trace is not None:
+            trace['lean_scope_completeness'] = {
+                'fields_present': retained_fields_complete,
+                'collection': collection, 'collection_covered': collection_covered,
+                'draft_partial': draft.status == 'partial',
+                'substantive_drop_count': substantive_drop_count, 'scope_complete': scope_complete,
+            }
+            if not legacy_review:
+                trace['_lean_private_derived_review'] = {
+                    'query_satisfied': query_satisfied, 'scope_complete': scope_complete,
+                    'status': ('answered' if scope_complete else 'partial') if query_satisfied else 'insufficient_evidence',
+                    'authority': 'surviving_claims_and_required_fields',
+                }
         verified_scope_complete = scope_complete
     else:
         if trace is not None:
@@ -1608,22 +1657,8 @@ async def finalize_lean_response(
         scope_complete = (not strict_scope and draft.status == "answered" and not draft.missing_fields
                           and planned.rag_result.context_budget_status != "lean_whole_units_selected")
 
-    partial = draft.status == "partial" or bool(draft.missing_fields) or not scope_complete or bool(dropped)
+    partial = draft.status == "partial" or bool(draft.missing_fields) or not scope_complete or bool(substantive_drop_count)
     partial = partial or planned.rag_result.coverage_mode == "bounded_summary"
-    if strict_scope or (
-        required_fields
-        and retained_fields_complete
-        and verified_query_satisfied
-        and verified_scope_complete
-        and spec
-        and spec.answer_shape.value != "summary"
-    ):
-        # Draft status and historical auxiliary drops do not override verified
-        # completeness of the final retained claims. Declared missing fields
-        # and a bounded document selection still cannot prove an exhaustive answer.
-        partial = (not verified_query_satisfied or not verified_scope_complete
-                   or bool(draft.missing_fields)
-                   or planned.rag_result.coverage_mode == "bounded_summary")
     if partial and strict_scope:
         return LeanAnswerResult(None, rejection_reason="lean_required_scope_incomplete", dropped=tuple(dropped))
 

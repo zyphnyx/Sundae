@@ -134,6 +134,7 @@ async def test_rejected_auxiliary_claim_does_not_override_complete_surviving_fie
     review = verdict(satisfied=True)
     review.return_value.supported = [True, False]
     review.return_value.entities_complete = [True, False]
+    review.return_value.auxiliary_claims = [2]
     result = await lean.finalize_lean_response(json.dumps(obj), request(source), review_fn=review)
     assert result.answer and source in result.answer
     assert 'available for booking' not in result.answer

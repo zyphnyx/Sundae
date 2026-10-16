@@ -70,14 +70,15 @@ async def test_verified_unmapped_count_derivation_survives():
 
 
 @pytest.mark.asyncio
-async def test_pruning_uses_review_indices_before_semantic_compaction():
+async def test_pruning_indices_do_not_hide_substantive_inspection_rejection():
     source, auxiliary = EXAMPLES[0]
     p, payload = setup(source, auxiliary)
     payload['claims'].insert(0, {'text': 'Inspection is Tuesday.', 'evidence': [1]})
     trace = {}
     result = await lean.finalize_lean_response(json.dumps(payload), p,
         review_fn=reviewer({'owner': [2], 'date': [2]}, flags=(False, True, True)), trace=trace)
-    assert result.answer and source in result.answer and auxiliary not in result.answer
+    # The rejected inspection day is a requested property, not auxiliary.
+    assert result.answer is None and result.rejection_reason == 'lean_required_scope_incomplete'
     assert trace['lean_pruned_auxiliary_claims'][0]['claim_index'] == 3
 
 

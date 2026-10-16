@@ -36,6 +36,7 @@ def payload(source, *texts, missing=()):
 @pytest.mark.parametrize("subject,field,source", EXAMPLES)
 async def test_irrelevant_deterministic_drop_preserves_complete_strict_answer(subject, field, source):
     review = reviewer(True)
+    review.return_value.auxiliary_drops = [1]
     trace = {}
     result = await lean.finalize_lean_response(
         payload(source, source, "Delivery costs 99 credits."),
@@ -54,6 +55,7 @@ async def test_irrelevant_deterministic_drop_preserves_complete_strict_answer(su
 async def test_semantic_drop_uses_one_review_and_retained_field_support(subject, field, source):
     review = reviewer(True, False)
     review.return_value = review.return_value.model_copy(update={"field_support": {field: [1]}})
+    review.return_value.auxiliary_claims = [2]
     result = await lean.finalize_lean_response(
         payload(source, source, f"{subject} requires continuous attendance."),
         strict_plan(source, subject, field), review_fn=review,
@@ -99,6 +101,7 @@ async def test_multiple_auxiliary_drops_never_trigger_another_review():
     source = "Freezer temperature is -24 C."
     review = reviewer(True, False, False)
     review.return_value = review.return_value.model_copy(update={"field_support": {"temperature": [1]}})
+    review.return_value.auxiliary_claims = [2, 3]
     result = await lean.finalize_lean_response(
         payload(source, source, "Inspection is required.", "Attendance is required."),
         strict_plan(source, "Freezer", "temperature"), review_fn=review,
@@ -148,6 +151,7 @@ async def test_single_review_compacts_unit_links_and_retains_source_ownership():
         "claims": [{"text": first, "evidence": [1], "entities": []},
                    {"text": second, "evidence": [2], "entities": []}]})
     review = unit_review(False, True)
+    review.return_value.auxiliary_claims = [1]
     result = await lean.finalize_lean_response(raw, p, review_fn=review)
     review.assert_awaited_once()
     assert result.answer == f"- {second} [1]"

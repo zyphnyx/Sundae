@@ -75,6 +75,9 @@ class SupportReview(BaseModel):
     # One-based claim references let the server recompute required-field
     # coverage after pruning without asking the reviewer a second time.
     field_support: dict[str, list[Annotated[int, Field(ge=1, le=20)]]] | None = None
+    # Explicit scope findings; these never rehabilitate a rejected fact.
+    auxiliary_claims: list[Annotated[int, Field(ge=1, le=20)]] = Field(default_factory=list, max_length=20)
+    auxiliary_drops: list[Annotated[int, Field(ge=1, le=20)]] = Field(default_factory=list, max_length=20)
 
 
 def normalize_span_payload(payload: dict, spans: Sequence[Mapping[str, Any]]) -> dict:
