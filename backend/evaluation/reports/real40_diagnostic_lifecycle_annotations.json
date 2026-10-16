@@ -1,0 +1,607 @@
+[
+  {
+    "id": "REAL-03",
+    "stage": "Inconclusive / Unknown",
+    "evidence": "The delivered answer lists generic officers, courts, and anti-fraud recipients from selected paragraph (5), rather than the named regulator/agency list in the reference. Searches of every selected parent do not find the distinctive Labour Protection, Legal Execution, Student Loan Fund, OIC, or digital-ministry names. Context recall is 0.0. This establishes a selected-evidence coverage gap, but text for every omitted candidate is unavailable, so retrieval failure versus ranking/truncation cannot be decisively separated. Do not infer that the generator ignored a fully present named-agency list.",
+    "anchors": [
+      {"path": ["selected_parent_chunks", 0, "text"], "contains": "ที่ปรึกษากฎหมาย ทนายความ หน่วยงานป้องกันการทุจริต ศาล พนักงานเจ้าหน้าที่"},
+      {"path": ["generated_answer"], "contains": "พนักงานเจ้าหน้าที่, ศาล, และหน่วยงานป้องกันการทุจริต"}
+    ]
+  },
+  {
+    "id": "REAL-14",
+    "stage": "Inconclusive / Unknown",
+    "evidence": "The final two proposals follow a selected passage explicitly listing two already-enacted policy proposals, whereas the reference asks for a different three-item set. Distinctive reference terms (electronic State Audit framework, Master Data, GCIO) were not found in the selected parents; DCIO belongs to the retrieved two-item group. Context recall is 0.0 despite faithfulness 1.0. The third generated claim is rejected by the reviewer, but that does not explain the upstream evidence-group mismatch. Without omitted-candidate text, retrieval versus context selection remains unresolved.",
+    "anchors": [
+      {"path": ["selected_parent_chunks", 0, "text"], "contains": "จำนวน 2 เรื่อง"},
+      {"path": ["selected_parent_chunks", 0, "text"], "contains": "DCIO"},
+      {"path": ["generated_answer"], "contains": "ข้อเสนอแนะเชิงนโยบายเรื่องที่สอง"}
+    ]
+  },
+  {
+    "id": "REAL-19",
+    "stage": "Inconclusive / Unknown",
+    "evidence": "The question requests the definition of capital relationships between bidders, but selected text and the delivered answer emphasize disqualification and document-submission procedure. The reference's cross-bidder/cross-shareholding definition is not established by those procedural excerpts; sharing the words partner or major shareholder is not sufficient. Context recall is 0.0 despite faithfulness 1.0. The captured selected evidence establishes the topic mismatch, but omitted-candidate texts are insufficient to decide retrieval versus ranking/context selection as the first cause.",
+    "anchors": [
+      {"path": ["selected_parent_chunks", 1, "text"], "contains": "ข้อ ๑๕ ในการตรวจสอบคุณสมบัติของผู้ยื่นข้อเสนอ"},
+      {"path": ["generated_answer"], "contains": "ให้ยื่นสำเนาหนังสือรับรองการจดทะเบียนนิติบุคคล"}
+    ]
+  },
+  {
+    "id": "REAL-18",
+    "stage": "Inconclusive / Unknown",
+    "evidence": "Reference/source conflict is proven: the frozen reference says publication and effectiveness are both 23 August 2560, whereas selected clause 2 explicitly says effective the day after publication. The visible answer preserves the source's next-day rule and publication date. Ragas faithfulness is 1.0 but context recall is 0.5. This non-pass must not motivate teaching the generator the reference's same-day assertion. Preserve the frozen result and send a reference-correction proposal through a separately versioned dataset audit; do not silently regrade. Eight repeated answer bullets remain a presentation defect. No earlier product failure explaining the reference mismatch is established.",
+    "anchors": [
+      {"path": ["selected_parent_chunks", 0, "text"], "contains": "ข้อ ๒ ระเบียบนี้ให้ใช้บังคับตั้งแต่วันถัดจากวันประกาศในราชกิจจานุเบกษาเป็นต้นไป"},
+      {"path": ["selected_parent_chunks", 0, "text"], "contains": "๒๓ สิงหาคม ๒๕๖๐"},
+      {"path": ["generated_answer"], "contains": "มีผลใช้บังคับตั้งแต่วันถัดจากวันประกาศ"}
+    ]
+  },
+  {
+    "id": "REAL-29",
+    "stage": "Generation / Citation",
+    "evidence": "The generated cooperating-agency claim names DGA Community Standard, a document-series/type label printed on the cover, as the collaborator. The selected cover separately contains the agency abbreviation PRD. Reviewer accepts both claims, but this role/type confusion is already present in generation; context recall is 0.333 despite faithfulness 1.0. No production alias or reference-based answer repair is proposed.",
+    "anchors": [
+      {"path": ["raw_answer"], "contains": "จัดทำร่วมกับ DGA Community Standard"},
+      {"path": ["selected_parent_chunks", 1, "text"], "contains": "สพร./PRD พฤษภาคม 2566"},
+      {"path": ["selected_parent_chunks", 1, "text"], "contains": "DGA Community Standard"}
+    ]
+  },
+  {
+    "id": "REAL-07",
+    "stage": "Generation / Citation",
+    "evidence": "Generated claims call a 2.3 training-cost coefficient a BLEU score and attribute the base-model development BLEU 25.8 to the big-model test result. All eight claims were later deterministically rejected. The selected prose also disagrees internally (French BLEU 41.0 vs 41.8); do not label every rejection a verifier bug.",
+    "anchors": [
+      {
+        "path": [
+          "raw_answer"
+        ],
+        "contains": "BLEU score of 2.3"
+      },
+      {
+        "path": [
+          "raw_answer"
+        ],
+        "contains": "BLEU score of 25.8"
+      },
+      {
+        "path": [
+          "selected_parent_chunks",
+          2,
+          "text"
+        ],
+        "contains": "Training Cost (FLOPs)"
+      },
+      {
+        "path": [
+          "selected_parent_chunks",
+          2,
+          "text"
+        ],
+        "contains": "2.3 · 1019"
+      },
+      {
+        "path": [
+          "selected_parent_chunks",
+          3,
+          "text"
+        ],
+        "contains": "PPL / BLEU / params / (dev) / (dev) / ×106: 4.92 25.8 65"
+      },
+      {
+        "path": [
+          "selected_parent_chunks",
+          0,
+          "text"
+        ],
+        "contains": "BLEU score of 41.0"
+      },
+      {
+        "path": [
+          "selected_parent_chunks",
+          1,
+          "text"
+        ],
+        "contains": "BLEU score of 41.8"
+      }
+    ]
+  },
+  {
+    "id": "REAL-10",
+    "stage": "Generation / Citation",
+    "evidence": "The first generated claim attributes the separate-law exception paragraph to Article 4, but in the selected page text that paragraph precedes the Article 4 heading. Repeated law-year/title prefixes are also absent from linked units. All eight claims are later rejected on numbers/entities; this is not proof that the numeric gate is wrong.",
+    "anchors": [
+      {
+        "path": [
+          "raw_answer"
+        ],
+        "contains": "ตามมาตรา ๔"
+      },
+      {
+        "path": [
+          "selected_parent_chunks",
+          0,
+          "text"
+        ],
+        "contains": "ในกรณีที่มีกฎหมายว่าด้วยการใดบัญญัติเกี่ยวกับการคุ้มครองข้อมูลส่วนบุคคล"
+      },
+      {
+        "path": [
+          "selected_parent_chunks",
+          0,
+          "text"
+        ],
+        "contains": "มาตรา ๔"
+      }
+    ]
+  },
+  {
+    "id": "REAL-11",
+    "stage": "Generation / Citation",
+    "evidence": "The first generated claim combines the consent-exemption proposition and a long exception clause but cites only s1.b13, the opening fragment of the first exception. The Article 24 authority/negative proposition occurs elsewhere in the selected context. All five claims subsequently fail unsupported_negative_assertion before reviewer execution. Missing multi-span support precedes the verifier rejection.",
+    "anchors": [
+      {
+        "path": [
+          "raw_answer"
+        ],
+        "contains": "โดยไม่ต้องได้รับความยินยอม"
+      },
+      {
+        "path": [
+          "raw_answer"
+        ],
+        "contains": "s1.b13"
+      },
+      {
+        "path": [
+          "selected_parent_chunks",
+          0,
+          "text"
+        ],
+        "contains": "มาตรา ๒๔ ห้ามมิให้ผู้ควบคุมข้อมูลส่วนบุคคลทำการเก็บรวบรวมข้อมูลส่วนบุคคล"
+      },
+      {
+        "path": [
+          "selected_parent_chunks",
+          0,
+          "text"
+        ],
+        "contains": "(๑) เพื่อให้บรรลุวัตถุประสงค์ที่เกี่ยวกับการจัดทำเอกสารประวัติศาสตร์หรือจดหมายเหตุ"
+      }
+    ]
+  },
+  {
+    "id": "REAL-17",
+    "stage": "Document Selection",
+    "evidence": "Before retrieval, legacy grammar converts a question asking who local-government agency heads are into company/name records and an organization scope containing the trailing question text. Twenty candidates are retrieved, then ownership filtering rejects them (explicit_scope_unproven), leaving zero contexts. The earliest observed defect is malformed planning/scope, not an empty search or proven missing title extraction.",
+    "anchors": [
+      {
+        "path": [
+          "query"
+        ],
+        "contains": "หัวหน้าหน่วยงานของรัฐ"
+      },
+      {
+        "path": [
+          "plan",
+          "answer_spec",
+          "scope",
+          "organization"
+        ],
+        "contains": "รัฐ' ในส่วนราชการส่วนท้องถิ่นหมายความถึงผู้ใดบ้าง"
+      },
+      {
+        "path": [
+          "plan",
+          "answer_spec",
+          "record_type"
+        ],
+        "contains": "company"
+      },
+      {
+        "path": [
+          "retrieval_trace",
+          "candidate_decisions",
+          0,
+          "reason"
+        ],
+        "contains": "explicit_scope_unproven"
+      }
+    ]
+  },
+  {
+    "id": "REAL-20",
+    "stage": "Generation / Citation",
+    "evidence": "Captured generation emits four claims with span-list lengths 64, 4, 64, 4 (65 unique spans), exceeding the current 64-reference evidence contract. lean_final_error records stage=generation/code=lean_evidence_limit; no reviewer ran. Delivery becomes CLARIFICATION, an operational capacity disposition rather than the requested safe abstention.",
+    "anchors": [
+      {
+        "path": [
+          "generation_trace",
+          "_lean_private_generation",
+          0,
+          "output"
+        ],
+        "contains": "\"spans\""
+      },
+      {
+        "path": [
+          "generation_trace",
+          "lean_final_error",
+          "stage"
+        ],
+        "contains": "generation"
+      },
+      {
+        "path": [
+          "generation_trace",
+          "lean_final_error",
+          "code"
+        ],
+        "contains": "lean_evidence_limit"
+      }
+    ]
+  },
+  {
+    "id": "REAL-21",
+    "stage": "Generation / Citation",
+    "evidence": "Generator claims name the company but provide empty entities catalogs. Reviewer supports seven of eight factual claims yet sets entities_complete=false for every claim, so finalization retains none. This is a generation entity-catalog completeness failure followed by reviewer enforcement; supported=true does not alone prove a complete valid claim.",
+    "anchors": [
+      {
+        "path": [
+          "raw_answer"
+        ],
+        "contains": "\"entities\": []"
+      },
+      {
+        "path": [
+          "raw_answer"
+        ],
+        "contains": "ปตท. ลงทุนในธุรกิจการค้าระหว่างประเทศ"
+      },
+      {
+        "path": [
+          "selected_parent_chunks",
+          0,
+          "text"
+        ],
+        "contains": "ปตท."
+      }
+    ]
+  },
+  {
+    "id": "REAL-25",
+    "stage": "Reviewer",
+    "evidence": "After the uncited edition-number claim is deterministically dropped, the remaining author claim is directly supported by s1.b8 (document title, year, and by-the-society attribution), but reviewer supported=false/entities_complete=false removes it. This is the decisive blocking boundary for the surviving author fact; the separate printing-number citation failure occurred earlier and remains in the detailed trace.",
+    "anchors": [
+      {
+        "path": [
+          "raw_answer"
+        ],
+        "contains": "จัดทำขึ้นโดยสมาคมความดันโลหิตสูงแห่งประเทศไทย"
+      },
+      {
+        "path": [
+          "selected_parent_chunks",
+          0,
+          "text"
+        ],
+        "contains": "แนวทางการรักษาโรคความดันโลหิตสูงในเวชปฏิบัติทั่วไป พ.ศ.2567 โดยสมาคมความดันโลหิตสูงแห่งประเทศไทย"
+      }
+    ]
+  },
+  {
+    "id": "REAL-31",
+    "stage": "Document Selection",
+    "evidence": "Legacy planning treats the whole purpose-of-the-guideline question phrase as a named entity scope, rather than distinguishing the document/topic from the requested purpose property. All 20 retrieved candidates are subsequently rejected as explicit_scope_unproven, leaving zero contexts. Missing title extraction is not established by this run.",
+    "anchors": [
+      {
+        "path": [
+          "plan",
+          "answer_spec",
+          "scope",
+          "entity"
+        ],
+        "contains": "วัตถุประสงค์หลักของแนวทางการจัดทำบัญชีข้อมูลภาครัฐ (Government Data Catalog)"
+      },
+      {
+        "path": [
+          "plan",
+          "answer_spec",
+          "planner_reason"
+        ],
+        "contains": "entity_overview_compatibility_route"
+      },
+      {
+        "path": [
+          "retrieval_trace",
+          "candidate_decisions",
+          0,
+          "reason"
+        ],
+        "contains": "explicit_scope_unproven"
+      }
+    ]
+  },
+  {
+    "id": "REAL-33",
+    "stage": "Generation / Citation",
+    "evidence": "Generator includes the generic noun การประชุม (meeting) in its proper-entity catalog. The actual predicate rejects that entity, which is absent from cited text. An offline single-entity removal check clears this deterministic rejection only when that noun is removed; removing the percentage entity does not clear it. The percentage text is directly present in the linked evidence. No full response or new score is projected.",
+    "anchors": [
+      {
+        "path": [
+          "raw_answer"
+        ],
+        "contains": "\"การประชุม\""
+      },
+      {
+        "path": [
+          "raw_answer"
+        ],
+        "contains": "1.00 ร้อยละต่อปี"
+      },
+      {
+        "path": [
+          "selected_parent_chunks",
+          0,
+          "text"
+        ],
+        "contains": "1.00 ร้อยละ ต่อปี"
+      }
+    ]
+  },
+  {
+    "id": "REAL-37",
+    "stage": "Document Selection",
+    "evidence": "The requested GDPR article exists in captured locator candidates alongside a same-number Thai procurement provision, but the legacy plan has no resolved document scope. The locator stops as ambiguous before content generation. This is cross-document structural ambiguity, not proof the GDPR article was absent. REAL-37 additionally has inline Article 6(1) references indexed as candidate headings.",
+    "anchors": [
+      {
+        "path": [
+          "query"
+        ],
+        "contains": "GDPR"
+      },
+      {
+        "path": [
+          "plan",
+          "locator_plan",
+          "resolutions",
+          0,
+          "status"
+        ],
+        "contains": "ambiguous"
+      },
+      {
+        "path": [
+          "plan",
+          "locator_plan",
+          "resolutions",
+          0,
+          "candidates",
+          0,
+          "document_name"
+        ],
+        "contains": "2021072958cf4032dd6810671e2bf2ce764611b7105006.pdf"
+      },
+      {
+        "path": [
+          "plan",
+          "locator_plan",
+          "resolutions",
+          0,
+          "candidates",
+          1,
+          "document_name"
+        ],
+        "contains": "CELEX_32016R0679_EN_TXT.pdf"
+      }
+    ]
+  },
+  {
+    "id": "REAL-38",
+    "stage": "Document Selection",
+    "evidence": "The requested GDPR article exists in captured locator candidates alongside a same-number Thai procurement provision, but the legacy plan has no resolved document scope. The locator stops as ambiguous before content generation. This is cross-document structural ambiguity, not proof the GDPR article was absent. REAL-37 additionally has inline Article 6(1) references indexed as candidate headings.",
+    "anchors": [
+      {
+        "path": [
+          "query"
+        ],
+        "contains": "GDPR"
+      },
+      {
+        "path": [
+          "plan",
+          "locator_plan",
+          "resolutions",
+          0,
+          "status"
+        ],
+        "contains": "ambiguous"
+      },
+      {
+        "path": [
+          "plan",
+          "locator_plan",
+          "resolutions",
+          0,
+          "candidates",
+          0,
+          "document_name"
+        ],
+        "contains": "2021072958cf4032dd6810671e2bf2ce764611b7105006.pdf"
+      },
+      {
+        "path": [
+          "plan",
+          "locator_plan",
+          "resolutions",
+          0,
+          "candidates",
+          1,
+          "document_name"
+        ],
+        "contains": "CELEX_32016R0679_EN_TXT.pdf"
+      }
+    ]
+  },
+  {
+    "id": "REAL-39",
+    "stage": "Document Selection",
+    "evidence": "The requested GDPR article exists in captured locator candidates alongside a same-number Thai procurement provision, but the legacy plan has no resolved document scope. The locator stops as ambiguous before content generation. This is cross-document structural ambiguity, not proof the GDPR article was absent. REAL-37 additionally has inline Article 6(1) references indexed as candidate headings.",
+    "anchors": [
+      {
+        "path": [
+          "query"
+        ],
+        "contains": "GDPR"
+      },
+      {
+        "path": [
+          "plan",
+          "locator_plan",
+          "resolutions",
+          0,
+          "status"
+        ],
+        "contains": "ambiguous"
+      },
+      {
+        "path": [
+          "plan",
+          "locator_plan",
+          "resolutions",
+          0,
+          "candidates",
+          0,
+          "document_name"
+        ],
+        "contains": "2021072958cf4032dd6810671e2bf2ce764611b7105006.pdf"
+      },
+      {
+        "path": [
+          "plan",
+          "locator_plan",
+          "resolutions",
+          0,
+          "candidates",
+          1,
+          "document_name"
+        ],
+        "contains": "CELEX_32016R0679_EN_TXT.pdf"
+      }
+    ]
+  },
+  {
+    "id": "REAL-40",
+    "stage": "Document Selection",
+    "evidence": "The query explicitly names GDPR, but unscoped Article 100 resolves to the Thai procurement regulation and that is the only delivered source context. STRUCTURE_STATUS/GENERATION_VALIDATION_FAILED is later output; document binding is the earlier observed failure.",
+    "anchors": [
+      {
+        "path": [
+          "query"
+        ],
+        "contains": "Article 100 of the GDPR"
+      },
+      {
+        "path": [
+          "plan",
+          "locator_plan",
+          "resolutions",
+          0,
+          "status"
+        ],
+        "contains": "resolved"
+      },
+      {
+        "path": [
+          "plan",
+          "locator_plan",
+          "resolutions",
+          0,
+          "selected",
+          0,
+          "document_name"
+        ],
+        "contains": "2021072958cf4032dd6810671e2bf2ce764611b7105006.pdf"
+      }
+    ]
+  },
+  {
+    "id": "REAL-35",
+    "stage": "Finalization",
+    "evidence": "First blocking boundary within the requested seven-stage taxonomy: finalizer rejects incomplete required scope because revision has no mapped claim. Upstream legacy planning invented that required revision property although the question asks only for chair/deputy roles. Reviewer supports both claims and maps name/role correctly. The trace does not support blaming missing names or incorrect role verdicts; the upstream answer-contract planning defect is outside the taxonomy's document-ID-only selection definition.",
+    "anchors": [
+      {
+        "path": [
+          "query"
+        ],
+        "contains": "ประธานและรองประธาน"
+      },
+      {
+        "path": [
+          "plan",
+          "answer_spec",
+          "requested_fields",
+          1,
+          "key"
+        ],
+        "contains": "revision"
+      },
+      {
+        "path": [
+          "plan",
+          "answer_spec",
+          "requested_fields",
+          1,
+          "description"
+        ],
+        "contains": "revision"
+      },
+      {
+        "path": [
+          "rejection_reason"
+        ],
+        "contains": "lean_required_scope_incomplete"
+      }
+    ]
+  },
+  {
+    "id": "REAL-12",
+    "stage": "Generation / Citation",
+    "evidence": "Draft asserts absence of a particular penalty across the law, but linked units list limited imprisonment/fine clauses rather than an exhaustive absence finding. Reviewer accepts the denial and final outcome is ANSWERED, failing the negative abstention contract. This is unsupported scope of the absence claim, not proof its real-world legal conclusion is false.",
+    "anchors": [
+      {
+        "path": [
+          "raw_answer"
+        ],
+        "contains": "ไม่มีบทลงโทษประหารชีวิต"
+      },
+      {
+        "path": [
+          "selected_parent_chunks",
+          0,
+          "text"
+        ],
+        "contains": "จำคุกไม่เกินหกเดือน"
+      }
+    ]
+  },
+  {
+    "id": "REAL-36",
+    "stage": "Finalization",
+    "evidence": "After other proposed claims are dropped, reviewer retains an unrelated factual description of monetary-policy objectives. With no required fields, derived finalizer query_satisfied=true lets that claim answer a question about abandoning currency for gold coins. The negative case is delivered PARTIAL instead of abstaining. Earlier draft defects remain visible; this boundary explains why those drops did not stop the irrelevant answer.",
+    "anchors": [
+      {
+        "path": [
+          "query"
+        ],
+        "contains": "เงินเหรียญทองคำโบราณ"
+      },
+      {
+        "path": [
+          "generated_answer"
+        ],
+        "contains": "การรักษาเสถียรภาพด้านราคาและการเติบโตทางเศรษฐกิจ"
+      }
+    ]
+  }
+]
