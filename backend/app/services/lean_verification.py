@@ -71,6 +71,9 @@ class SupportReview(BaseModel):
     # Model-facing audit: enumerate concrete names, including names omitted by
     # the generator. The server checks each against the claim and evidence.
     entity_mentions: list[Annotated[list[Annotated[str, Field(min_length=1, max_length=160)]], Field(max_length=32)]] | None = Field(default=None, max_length=20)
+    # Orthogonal collection coverage, not claim support or field presence.
+    # None denotes an older review that never assessed list completeness.
+    collection_complete: bool | None = None
     items_supported: list[list[bool]] | None = Field(default=None, max_length=20)
     # One-based claim references let the server recompute required-field
     # coverage after pruning without asking the reviewer a second time.

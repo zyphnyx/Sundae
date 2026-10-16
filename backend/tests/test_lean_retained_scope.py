@@ -178,7 +178,7 @@ async def test_independent_reviews_record_total_review_time(monkeypatch):
     clock = Mock(side_effect=[1.0, 1.005, 2.0, 2.007])
     monkeypatch.setattr(lean, "time", SimpleNamespace(perf_counter=clock))
     raw = json.dumps({"supported": [True], "query_satisfied": True,
-        "scope_complete": True, "status": "answered"})
+        "scope_complete": True, "status": "answered", "collection_complete": True})
     monkeypatch.setattr(lean, "_chat", AsyncMock(return_value=raw))
     trace = {}
     await lean.review_lean_claims(p, value, trace=trace)
@@ -192,7 +192,8 @@ async def test_single_review_requests_bounded_required_field_references(monkeypa
     p = strict_plan(source, subject, field)
     draft = lean.LeanDraft.model_validate_json(payload(source, source))
     response = json.dumps({"supported": [True], "query_satisfied": True,
-        "scope_complete": True, "status": "answered", "field_support": {field: [1]}})
+        "scope_complete": True, "status": "answered", "collection_complete": True,
+        "field_support": {field: [1]}})
     chat = AsyncMock(return_value=response)
     monkeypatch.setattr(lean, "_chat", chat)
     result = await lean.review_lean_claims(p, draft)

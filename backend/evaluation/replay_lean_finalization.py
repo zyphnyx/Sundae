@@ -96,9 +96,20 @@ async def project(record):
     exec(compile(ast.Module(body=[node], type_ignores=[]), '<historical-pure-predicate>', 'exec'), namespace)
     q = plan.standalone_query
     qnums = verification.numbers(q) | verification.thai_word_numbers(q) | verification.english_word_numbers(q)
-    original_kept = [checked for c in draft.claims
-        if (checked := namespace['check_claim'](c, draft, valid, parents, qnums, q)[0]) is not None]
+    original_checks = [namespace['check_claim'](c, draft, valid, parents, qnums, q) for c in draft.claims]
+    current_checks = [verification.check_claim(c, draft, valid, parents, qnums, q) for c in draft.claims]
+    original_kept = [claim for claim, _ in original_checks if claim is not None]
     frozen = captured.get('lean_support')
+    unreviewed = [i for i, ((old, _), (new, _)) in enumerate(zip(original_checks, current_checks), 1)
+                  if old is None and new is not None]
+    summary['deterministic_verification'] = [
+        {'claim_index': i, 'text': claim.text, 'original_pass': old[0] is not None,
+         'current_pass': new[0] is not None, 'current_reason': new[1]}
+        for i, (claim, old, new) in enumerate(zip(draft.claims, original_checks, current_checks), 1)]
+    summary['newly_admitted_unreviewed_claims'] = unreviewed
+    if unreviewed:
+        return {**summary, 'projection_status': 'review_required', 'projected_outcome': None,
+                'limitation': 'Newly admitted claims never reached the captured reviewer. No verdict or end-to-end outcome is invented.'}
 
     def identity(claim, table):
         return (claim.text, tuple((table[i - 1].source, table[i - 1].span_id, table[i - 1].quote)
@@ -135,6 +146,7 @@ async def project(record):
             'projected_answer_sha256': hashlib.sha256((result.answer or '').encode()).hexdigest(),
             'dropped': [{'text': text, 'reason': reason} for text, reason in result.dropped],
             'derived_review': trace.get('_lean_private_derived_review'),
+            'scope_completeness': trace.get('lean_scope_completeness'),
             'limitation': 'Frozen reviewer decisions are reused only for identical surviving claims. No new entity audit or scope review is invented; live recovery is unproven.'}
 
 
@@ -158,7 +170,7 @@ def main():
     with args.output.open('x', encoding='utf-8', newline='\n') as stream:
         json.dump(output, stream, ensure_ascii=False, indent=2)
         stream.write('\n')
-    print(json.dumps([{k: v for k, v in row.items() if k not in ('dropped', 'limitation')}
+    print(json.dumps([{k: v for k, v in row.items() if k not in ('dropped', 'limitation', 'deterministic_verification')}
                       for row in rows], indent=2))
 
 

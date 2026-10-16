@@ -80,6 +80,9 @@ async def test_complete_scalar_record_with_verified_auxiliary_pruning_stays_comp
 async def test_strict_incomplete_collection_fails_closed():
     p, raw = setup('Inspection covers crates, pallets and seals.', ['Inspection covers crates.'],
                    collection=True, allow_partial=False)
+    # An exhaustive request is strict; an open-ended plural request may now
+    # deliver its verified subset with an explicit limitation.
+    p = replace(p, plan=replace(p.plan, answer_spec=replace(p.plan.answer_spec, cardinality='all')))
     result = await lean.finalize_lean_response(raw, p, review_fn=review([True], [1]))
     assert result.answer is None and result.rejection_reason == 'lean_required_scope_incomplete'
 

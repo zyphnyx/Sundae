@@ -1006,12 +1006,18 @@ async def generate_lean_response(
 
 def _review_schema(claim_count: int, *, unit_citations: bool = False,
                    derived_counts: bool = False, required_fields: tuple[str, ...] = (),
-                   item_counts: tuple[int, ...] = (), excluded_count: int = 0) -> dict:
+                   item_counts: tuple[int, ...] = (), excluded_count: int = 0,
+                   collection: bool = False) -> dict:
     schema = SupportReview.model_json_schema()
     for field in ('query_satisfied', 'scope_complete', 'status', 'entities_complete'):
         schema['properties'].pop(field, None)
         if field in schema['required']:
             schema['required'].remove(field)
+    if collection:
+        schema['properties']['collection_complete'] = {'type': 'boolean'}
+        schema['required'].append('collection_complete')
+    else:
+        schema['properties'].pop('collection_complete', None)
     schema["properties"]["supported"]["minItems"] = claim_count
     schema["properties"]["supported"]["maxItems"] = claim_count
     if unit_citations:
@@ -1066,6 +1072,8 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
     item_counts = tuple(len(claim.derivation.items) if claim.derivation else 0 for claim in draft.claims)
     spec = planned.plan.answer_spec
     required_fields = tuple(field.key for field in spec.requested_fields if field.required) if spec else ()
+    collection = bool(spec and (spec.cardinality.casefold() in {'many', 'all'}
+        or spec.cardinality.casefold().startswith('exact:')) and not derived_counts)
     request = json.loads(_user_payload(planned, planned.rag_result.parent_chunks))
     used_sources = {quote.source for quote in draft.evidence}
     request["sources"] = [source for source in request["sources"] if source["source"] in used_sources]
@@ -1079,6 +1087,13 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
     if spec and isinstance(spec.scope, dict):
         target_subject = spec.scope.get("subject") or spec.scope.get("organization") or spec.scope.get("entity")
     prompt = _REVIEW_PROMPT + f"\nThere are exactly {claim_count} claims. You must return exactly {claim_count} booleans in the supported array."
+    if collection:
+        prompt += ('\nReturn collection_complete: assess coverage of the requested collection separately '
+                   'from field presence. Compare the supported items with the relevant source enumeration, '
+                   'including any explicit stated total. Return false when an item is missing, a stated '
+                   'total is unmet, the source boundary is incomplete, or coverage cannot be established. '
+                   'A populated field alone never proves a complete list. This finding cannot override '
+                   'unsupported claims or missing required fields.')
     if required_fields or excluded_claims:
         prompt += ('\nReport 1-based auxiliary_claims and auxiliary_drops (indices into excluded_claims) '
                    'only for wholly UNREQUESTED topics. Rejected requested facts, missing items, values, '
@@ -1140,6 +1155,8 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
     ]
     output_tokens = 256 + (estimate_tokens(json.dumps({key: list(range(1, claim_count + 1))
                           for key in required_fields})) if required_fields else 0)
+    if collection:
+        output_tokens += 16
     if derived_counts:
         output_tokens += estimate_tokens(json.dumps([[False] * count for count in item_counts]))
     if not _prompt_fits(messages, output_tokens):
@@ -1161,7 +1178,8 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
         raw = await _chat(
             messages,
             _review_schema(claim_count, unit_citations=unit_citations, derived_counts=derived_counts,
-                           required_fields=required_fields, item_counts=item_counts, excluded_count=len(excluded_claims)),
+                           required_fields=required_fields, item_counts=item_counts, excluded_count=len(excluded_claims),
+                           collection=collection),
             output_tokens=output_tokens,
             trace=trace,
             stage="review",
@@ -1170,8 +1188,11 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
             parsed = SupportReview.model_validate_json(raw)
             if unit_citations and parsed.entity_mentions is None:
                 raise ValueError('lean_review_malformed_response')
+            if collection and parsed.collection_complete is None:
+                raise ValueError('lean_review_malformed_response')
             # Wire-level aggregate fields are obsolete and never authoritative.
-            return parsed.model_copy(update={'query_satisfied': None, 'scope_complete': None, 'status': None})
+            return parsed.model_copy(update={'query_satisfied': None, 'scope_complete': None, 'status': None,
+                                             **({} if collection else {'collection_complete': None})})
         except ValidationError as exc:
             raise ValueError("lean_review_malformed_response") from exc
     finally:
@@ -1493,6 +1514,7 @@ async def finalize_lean_response(
         item_verdicts = getattr(review, 'items_supported', None)
         field_support = getattr(review, 'field_support', None)
         legacy_review = getattr(review, 'query_satisfied', None) is not None
+        collection_complete = getattr(review, 'collection_complete', None)
         spec = planned.plan.answer_spec
         required_fields = tuple(field.key for field in spec.requested_fields if field.required) if spec else ()
         auxiliary_claims = set(getattr(review, 'auxiliary_claims', ()) or ())
@@ -1610,7 +1632,9 @@ async def finalize_lean_response(
         if not query_satisfied:
             return LeanAnswerResult(None, rejection_reason="lean_query_unsatisfied")
         verified_query_satisfied = True
-        scope_complete = ((bool(review.scope_complete) and getattr(review, "status", None) != "partial") if legacy_review else True)
+        scope_complete = ((bool(review.scope_complete) if legacy_review else review.scope_complete is not False)
+                          and getattr(review, 'status', None) != 'partial'
+                          and collection_complete is not False)
         scope_complete = (scope_complete
                           and retained_fields_complete)
         # The existing count contract requires a verified derivation. An
@@ -1620,12 +1644,12 @@ async def finalize_lean_response(
         )
         collection = bool(spec and (spec.cardinality.casefold() in {'many', 'all'}
             or spec.cardinality.casefold().startswith('exact:')))
-        # Field references prove presence, not an exhaustive collection. The
-        # existing count contract supplies reviewed, distinct grounded items;
-        # legacy reviewers can separately attest scope. New field-only reviews
-        # cannot silently manufacture that missing coverage observation.
+        # Coverage is independent of the obsolete aggregate query verdict.
+        # Old field-only captures remain unknown, never silently complete.
+        coverage_attestation = (collection_complete if collection_complete is not None
+                                else getattr(review, 'scope_complete', None))
         collection_covered = (not collection or required_count or
-            (legacy_review and bool(review.scope_complete) and getattr(review, 'status', None) != 'partial'))
+            (coverage_attestation is True and getattr(review, 'status', None) != 'partial'))
         cardinality = spec.cardinality.casefold() if spec else ''
         if cardinality.startswith('exact:'):
             expected = int(cardinality.split(':', 1)[1]) if cardinality.split(':', 1)[1].isdigit() else None
@@ -1641,6 +1665,7 @@ async def finalize_lean_response(
             trace['lean_scope_completeness'] = {
                 'fields_present': retained_fields_complete,
                 'collection': collection, 'collection_covered': collection_covered,
+                'coverage_attestation': coverage_attestation,
                 'draft_partial': draft.status == 'partial',
                 'substantive_drop_count': substantive_drop_count, 'scope_complete': scope_complete,
             }
@@ -1659,7 +1684,18 @@ async def finalize_lean_response(
 
     partial = draft.status == "partial" or bool(draft.missing_fields) or not scope_complete or bool(substantive_drop_count)
     partial = partial or planned.rag_result.coverage_mode == "bounded_summary"
-    if partial and strict_scope:
+    # An open-ended plural request can deliver verified requested facts with an
+    # explicit limitation even when an exhaustive answer cannot be established.
+    # Closed collections, operations, quotations and structural lookups retain
+    # their strict delivery contract, as do missing required fields.
+    spec = planned.plan.answer_spec
+    open_collection = bool(spec and spec.cardinality.casefold() == 'many'
+        and spec.operation.casefold() not in _STRICT_OPERATIONS
+        and spec.answer_shape.value != 'comparison' and not planned.locator_plan.mentions
+        and not _QUOTATION_REQUEST.search(planned.plan.standalone_query) and not required_count)
+    deliver_collection_partial = (open_collection and semantic_reviewed
+        and verified_query_satisfied and retained_fields_complete)
+    if partial and strict_scope and not deliver_collection_partial:
         return LeanAnswerResult(None, rejection_reason="lean_required_scope_incomplete", dropped=tuple(dropped))
 
     used = sorted({draft.evidence[index - 1].source for claim in kept for index in claim.evidence})
