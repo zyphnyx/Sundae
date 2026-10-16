@@ -391,11 +391,25 @@ def prepare_lean_context(planned: Any, system_prompt: str | None = None) -> Any:
     decisions: list[dict[str, Any]] = []
     prefix = _generation_prompt(planned)
     prefix += "\nStyle preferences: " + system_prompt if system_prompt else ""
-    for parent in planned.rag_result.parent_chunks:
+    reserve = _lean_context_reserve_tokens(settings.rag_lean_output_tokens)
+    required_slots = tuple(getattr(getattr(planned.plan, 'evidence_slot_plan', None), 'required_slots', ()))
+    selection_order = list(planned.rag_result.parent_chunks)
+    if len(required_slots) > 1 and not planned.locator_plan.mentions:
+        # The final model-token budget must not undo property reservations made
+        # during retrieval using a character budget. Reuse the same selector.
+        from app.services.lean_retrieval import _select_with_required_slot_coverage
+        def fits_sources(parents):
+            return _prompt_fits([{'role': 'system', 'content': prefix}, {'role': 'user',
+                'content': _user_payload(planned, parents, unit_ids=True)}], reserve)
+        reserved = _select_with_required_slot_coverage(parents=selection_order, ranked=selection_order,
+            required_slots=required_slots, limit=len(selection_order), fits_fn=fits_sources,
+            per_slot_candidates=(planned.rag_result.retrieval_trace or {}).get('per_slot_candidate_ids', {}))
+        reserved_ids = {parent.id for parent in reserved}
+        selection_order = [*reserved, *(parent for parent in selection_order if parent.id not in reserved_ids)]
+    for parent in selection_order:
         candidate = [*selected, parent]
         content = _user_payload(planned, candidate, unit_ids=True)
         messages = [{"role": "system", "content": prefix}, {"role": "user", "content": content}]
-        reserve = _lean_context_reserve_tokens(settings.rag_lean_output_tokens)
         fits = _prompt_fits(messages, reserve)
         decisions.append({"parent_id": parent.id,
             "estimated_prompt_tokens": _estimated_prompt_tokens(messages),

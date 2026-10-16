@@ -12,7 +12,7 @@ import math
 import re
 from dataclasses import replace
 from time import perf_counter
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from app.core.config import get_settings
 from app.services.ai_models import get_reranker_service
@@ -633,6 +633,21 @@ def _inventory_document_proof(
     return proof
 
 
+def _slot_acquisition_query(plan: Any, slot: Any, required_slots: Sequence[Any]) -> str:
+    """Focus shared broad queries using only the planned property and scope."""
+    query = ' '.join(str(slot.retrieval_query or slot.request_text or '').split())
+    shared = [other for other in required_slots
+        if ' '.join(str(other.retrieval_query or other.request_text or '').split()).casefold() == query.casefold()]
+    if len({other.property for other in shared}) < 2:
+        return query
+    description = ' '.join(str(slot.request_text or '').split())
+    if not description or description.casefold() == query.casefold():
+        description = next((field.description for field in getattr(plan.answer_spec, 'requested_fields', ())
+                            if field.key == slot.property), slot.property)
+    context = [*_scope(plan).values(), str(slot.subject or '')]
+    return ' '.join(dict.fromkeys(part.strip() for part in [*context, description] if part.strip()))
+
+
 async def _retrieve_missing_slots(
     *,
     plan: Any,
@@ -660,7 +675,11 @@ async def _retrieve_missing_slots(
             *(binding.slot_id for binding in parent.slot_evidence_bindings),
         )
     }
-    missing = [slot for slot in required_slots if slot.slot_id not in covered][:max_subqueries]
+    queries = {slot.slot_id: _slot_acquisition_query(plan, slot, required_slots) for slot in required_slots}
+    bound = {binding.slot_id for parent in parents for binding in parent.slot_evidence_bindings}
+    missing = [slot for slot in required_slots if slot.slot_id not in covered or (
+        slot.slot_id not in bound and queries[slot.slot_id].casefold()
+        != ' '.join(str(slot.retrieval_query or slot.request_text or '').split()).casefold())][:max_subqueries]
     if not missing:
         trace["slots_without_ranked_candidates"] = []
         return list(parents), 0
@@ -687,8 +706,9 @@ async def _retrieve_missing_slots(
         authorized_document_ids=authorized_document_ids,
     )
     trace["owned_document_pool_ids"] = [parent.id for parent in pool]
+    trace['per_slot_acquisition_queries'] = {slot.slot_id: queries[slot.slot_id] for slot in missing}
     for slot in missing:
-        query = " ".join(str(slot.retrieval_query or slot.request_text or "").split())
+        query = queries[slot.slot_id]
         if not query:
             per_slot_candidates[slot.slot_id] = []
             continue
@@ -754,12 +774,54 @@ def _select_with_required_slot_coverage(
     ranked: Sequence[RetrievedParentChunk],
     required_slots: Sequence[Any],
     limit: int,
+    per_slot_candidates: Mapping[str, Sequence[str]] | None = None,
+    context_budget_chars: int = 0,
+    fits_fn: Callable[[Sequence[RetrievedParentChunk]], bool] | None = None,
 ) -> list[RetrievedParentChunk]:
     """Reserve one available candidate per required slot, then fill by rank."""
 
     if limit <= 0:
         return []
     ordered = _merge_parent_chunks(ranked, parents)
+    if len(required_slots) > 1:
+        by_id = {parent.id: parent for parent in ordered}
+        def fits(ids):
+            candidates = [by_id[key] for key in ids]
+            return (len(ids) <= limit and (context_budget_chars <= 0
+                or sum(len(parent.text) for parent in candidates) <= context_budget_chars)
+                and (fits_fn is None or fits_fn(candidates)))
+        # Bounded reservation search keeps lower-cost alternatives alive until
+        # every planned property has had a turn. Rank is preference, not proof.
+        states = [((), 0, 0)]
+        for slot in required_slots[:_MAX_SLOT_RETRIEVALS]:
+            preferences = list(dict.fromkeys(key for key in (per_slot_candidates or {}).get(slot.slot_id, ())
+                                            if key in by_id))
+            if not preferences:
+                preferences = [parent.id for parent in ordered if slot.slot_id in _parent_slot_ids(parent)]
+            choices = preferences[:_MAX_SLOT_CANDIDATES]
+            if preferences:
+                cheapest = min(preferences, key=lambda key: len(by_id[key].text))
+                if cheapest not in choices:
+                    choices.append(cheapest)
+            expanded = {}
+            for ids, covered_count, rank_cost in states:
+                for key in [*choices, None]:
+                    proposed = ids if key is None or key in ids else (*ids, key)
+                    if not fits(proposed):
+                        continue
+                    state = (proposed, covered_count + (key is not None),
+                             rank_cost + (preferences.index(key) if key is not None else 0))
+                    identity = frozenset(proposed)
+                    previous = expanded.get(identity)
+                    if previous is None or (-state[1], state[2]) < (-previous[1], previous[2]):
+                        expanded[identity] = state
+            states = sorted(expanded.values(), key=lambda state: (
+                -state[1], state[2], sum(len(by_id[key].text) for key in state[0])))[:64]
+        ids = states[0][0] if states else ()
+        for parent in ranked if ranked else parents:
+            if parent.id not in ids and fits((*ids, parent.id)):
+                ids = (*ids, parent.id)
+        return [by_id[key] for key in ids]
     selected: list[RetrievedParentChunk] = []
     selected_ids: set[str] = set()
     for slot in required_slots:
@@ -1227,6 +1289,8 @@ async def plan_lean_retrieval(
         ranked=ranked,
         required_slots=required_slots,
         limit=max(1, rerank_top_k),
+        per_slot_candidates=trace['per_slot_candidate_ids'],
+        context_budget_chars=context_budget_chars,
     )
     trace["per_slot_selected_parent_ids"] = {
         slot.slot_id: [
@@ -1248,7 +1312,7 @@ async def plan_lean_retrieval(
         valid_scores = [parent.reranker_score for parent in selected]
         if max(valid_scores) < relevance_floor:
             return result([], "lean_relevance_floor", retrieved=retrieved, embedding=embedding)
-    if not selected:
+    if not selected and not required_slots:
         selected = parents[:max(1, rerank_top_k)]
     selected = await _include_boundary_continuations(selected, available=parents, plan=plan,
         organization_id=organization_id, bot_id=bot_id, supabase=supabase,
