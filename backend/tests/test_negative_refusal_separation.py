@@ -106,9 +106,10 @@ async def test_negative_plus_auxiliary_fact_cannot_pass_contradictory_review():
         AnswerShape.SCALAR, requested_fields=(RequestedField('availability', 'Maintenance availability', True),))))
     payload = json.loads(response('Maintenance is not available.'))
     payload['claims'].append({'text': 'The cabinet is green.', 'spans': ['s1.b1'], 'entities': []})
-    review = verdict(fields={'availability': [1, 2]}, complete=False)
-    review.return_value.supported = [True, True]
-    review.return_value.entities_complete = [True, True]
+    # Only the auxiliary claim reaches review after proposition binding.
+    review = verdict(fields={'availability': [1]}, complete=False)
+    review.return_value.supported = [True]
+    review.return_value.entities_complete = [True]
     result = await lean.finalize_lean_response(json.dumps(payload), p, review_fn=review)
     assert result.answer is None
     assert result.rejection_reason == 'lean_query_unsatisfied'

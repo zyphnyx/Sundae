@@ -51,6 +51,19 @@ def has_negative_proposition(text: str) -> bool:
     """
     return has_explicit_negation(_ABSENCE_COMMENTARY_RE.sub('', text or ''))
 
+
+def negative_proposition_fragments(text: str) -> tuple[str, ...]:
+    """Return polarity and its following proposition within a sentence/cell.
+
+    Keeping the marker and action together prevents a different sentence, table
+    cell or list item from lending its polarity to an otherwise positive fact.
+    Subject, coreference and exceptions still require semantic verification.
+    """
+    content = _ABSENCE_COMMENTARY_RE.sub('', text or '')
+    clauses = re.split(r"(?<=[.!?;])\s+|[\r\n;|]+", content)
+    return tuple(clause[match.start():].strip() for clause in clauses
+                 for match in _NEGATION_MARKER_RE.finditer(clause))
+
 # Standard refusal citation pattern [1], [1][2], etc.
 CITATION_PATTERN = re.compile(r"\[(\d+)\]")
 _GROUNDED_REFUSAL_CITATION_RE = re.compile(r"\[(?P<values>\d+(?:\s*,\s*\d+)*)\]")

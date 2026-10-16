@@ -16,7 +16,7 @@ from typing import Annotated, Any, Literal, Mapping, Sequence
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
 from app.services.lean_source_spans import catalog_source_spans
-from app.services.refusal_utils import has_explicit_negation, has_negative_proposition, is_bare_denial, is_pure_refusal
+from app.services.refusal_utils import has_negative_proposition, is_bare_denial, is_pure_refusal, negative_proposition_fragments
 from app.services.vector_search import RetrievedParentChunk
 from app.utils.text_normalization import (
     extract_normalized_identifiers,
@@ -904,7 +904,11 @@ def check_claim(
     if (has_negative_proposition(text)
             and not is_pure_refusal(text, query_text=planned_question)
             and not any(is_quote_in_block(text, quote) for quote in quotes)
-            and not any(has_explicit_negation(quote) for quote in quotes)):
+            and not all(
+                any(_is_entity_in_text(proposition, supported)
+                    for quote in quotes for supported in negative_proposition_fragments(quote))
+                for proposition in negative_proposition_fragments(text)
+            )):
         return None, 'unsupported_negative_assertion'
     return claim.model_copy(
         update={

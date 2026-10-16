@@ -111,7 +111,8 @@ async def test_negation_marker_does_not_override_negative_subject_review():
     source = 'Do not smoke near the cabinet.'
     result = await lean.finalize_lean_response(response('Do not open the cabinet.'), planned(source),
                                              review_fn=unit_review(False))
-    assert result.answer is None and result.rejection_reason == 'lean_claim_unsupported'
+    # The proposition gate now rejects this before the semantic reviewer.
+    assert result.answer is None and result.rejection_reason == 'lean_unsupported_negative_assertion'
 
 
 @pytest.mark.asyncio
