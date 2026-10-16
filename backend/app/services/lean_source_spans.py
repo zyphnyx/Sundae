@@ -20,6 +20,51 @@ from typing import Any, Callable, Sequence
 NormalizeText = Callable[[str], str]
 
 
+# Generic grammatical endings, never document/property aliases. This detects
+# obvious missing complements; it is not a general sentence-completeness proof.
+_DANGLING_END = re.compile(
+    r"(?:ที่ต้อง|ซึ่งต้อง|เพื่อ|โดยที่|ได้แก่|เช่น|"
+    r"\b(?:must|should|can|will|including|for|to|of|with|and|or|such as|in order to))"
+    r"[\s.!?…]*$", re.IGNORECASE,
+)
+
+
+def incomplete_fragment_reason(text: str) -> str | None:
+    """Recognize an unfinished complement or unbalanced paired delimiter.
+
+    Apostrophes inside words/possessives and inch marks are not opening quotes.
+    Source units and claims share this conservative syntax check.
+    """
+    value = str(text or '').strip()
+    closers = {'(': ')', '[': ']', '{': '}'}
+    quotes = {'“': '”', '‘': '’', '"': '"', "'": "'"}
+    stack: list[str] = []
+    quote_end = None
+    for index, char in enumerate(value):
+        previous = value[index - 1] if index else ''
+        following = value[index + 1:index + 2]
+        if quote_end:
+            if char == quote_end and not (char in {"'", '’'} and previous.isalnum() and following.isalnum()):
+                quote_end = None
+            continue
+        if char in quotes:
+            if char == "'" and previous.isalnum():
+                continue
+            if char == '"' and previous.isdigit():
+                continue
+            quote_end = quotes[char]
+        elif char in closers:
+            stack.append(closers[char])
+        elif char in closers.values():
+            # A bare closing marker can be list punctuation, such as a leading
+            # ordinal. Only an opened pair establishes a balancing obligation.
+            if stack and stack.pop() != char:
+                return 'unbalanced_delimiter'
+    if stack or quote_end:
+        return 'unbalanced_delimiter'
+    return 'dangling_complement' if _DANGLING_END.search(value) else None
+
+
 _ROLE_LABELS: dict[str, frozenset[str]] = {
     "reviewer": frozenset(
         {

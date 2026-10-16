@@ -18,6 +18,7 @@ from app.core.config import get_settings
 from app.services.ai_models import get_reranker_service
 from app.services.evidence_ownership import assess_evidence_ownership
 from app.services.locator_navigation import StructuralNavigationStatus
+from app.services.lean_source_spans import incomplete_fragment_reason
 from app.services.query_transformer import fallback_transformed_query
 from app.services.rag_pipeline import RerankedResult, retrieve_and_rerank
 from app.services.title_identity import title_phrase_in_query
@@ -38,6 +39,7 @@ _MAX_SLOT_RETRIEVALS = 8
 _MAX_SLOT_CANDIDATES = 3
 _MAX_OWNED_DOCUMENT_POOL = 48
 _MAX_OVERVIEW_CANDIDATES = 48
+_MAX_BOUNDARY_CONTINUATIONS = 4
 _OVERVIEW_HEADING_PREFIX_RE = re.compile(
     r"^(?:#{1,6}\s*|(?:\d+(?:\.\d+)*|[A-Z]|[IVXLCDM]+)[.)\-:]?\s+)",
     re.IGNORECASE,
@@ -783,6 +785,66 @@ def _select_with_required_slot_coverage(
     return selected
 
 
+async def _include_boundary_continuations(
+    selected: Sequence[RetrievedParentChunk], *, available: Sequence[RetrievedParentChunk],
+    plan: Any, organization_id: str, bot_id: str, supabase: Any,
+    context_budget_chars: int, trace: dict[str, Any],
+) -> list[RetrievedParentChunk]:
+    """Include unchanged adjacent sources, never stitch or inherit ownership.
+
+    Only one next chunk per incomplete anchor is inspected, under the same
+    active run, tenant and bot. Source text/citation identity remain untouched.
+    Inclusion is context acquisition, not proof that a sentence is completed.
+    """
+    result = list(selected)
+    seen = {parent.id for parent in result}
+    decisions = trace.setdefault('boundary_continuations', [])
+    authorized = _authorized_document_ids(plan)
+    anchors = [parent for parent in selected if incomplete_fragment_reason(parent.text)]
+    for anchor in anchors[:_MAX_BOUNDARY_CONTINUATIONS]:
+        decision = {'anchor_id': anchor.id, 'included': False}
+        decisions.append(decision)
+        if not anchor.ingestion_run_id:
+            decision['reason'] = 'active_run_unknown'
+            continue
+        def adjacent(parent):
+            return (parent.document_id == anchor.document_id
+                and parent.ingestion_run_id == anchor.ingestion_run_id
+                and parent.chunk_index == anchor.chunk_index + 1)
+        sibling = next((parent for parent in available if adjacent(parent)), None)
+        if sibling is None:
+            try:
+                page = await fetch_active_parent_page(document_id=anchor.document_id,
+                    ingestion_run_id=anchor.ingestion_run_id, organization_id=organization_id,
+                    bot_id=bot_id, start_chunk_index=anchor.chunk_index + 1, limit=1, supabase=supabase)
+                if page.status != 'ok':
+                    decision['reason'] = 'active_source_unavailable'
+                    continue
+                sibling = next((parent for parent in page.parents if adjacent(parent)), None)
+            except Exception as exc:
+                decision.update(reason='continuation_fetch_failed', error_type=type(exc).__name__)
+                continue
+        if sibling is None:
+            decision['reason'] = 'adjacent_active_source_unavailable'
+            continue
+        decision['continuation_id'] = sibling.id
+        proof = _ownership_proofs_for_parents(parents=[sibling], plan=plan,
+            authorized_document_ids=authorized)[sibling.id]
+        if not proof['accepted'] or (authorized and sibling.document_id not in authorized):
+            decision['reason'] = 'continuation_ownership_unproven'
+            continue
+        if sibling.id in seen:
+            decision.update(included=True, reason='already_selected')
+            continue
+        if context_budget_chars > 0 and sum(len(p.text) for p in result) + len(sibling.text) > context_budget_chars:
+            decision['reason'] = 'context_budget_exceeded'
+            continue
+        result.append(sibling)
+        seen.add(sibling.id)
+        decision.update(included=True, reason='adjacent_source_included')
+    return result
+
+
 async def plan_lean_retrieval(
     *,
     plan: Any,
@@ -1109,6 +1171,9 @@ async def plan_lean_retrieval(
             ]
             if max(parent.reranker_score for parent in selected) < relevance_floor:
                 return result([], "lean_relevance_floor", retrieved=retrieved, embedding=embedding)
+        selected = await _include_boundary_continuations(selected, available=parents, plan=plan,
+            organization_id=organization_id, bot_id=bot_id, supabase=supabase,
+            context_budget_chars=context_budget_chars, trace=trace)
         return result(selected, "lean_ranked_candidates", retrieved=retrieved, embedding=embedding)
 
     parents, slot_observations = await _retrieve_missing_slots(
@@ -1185,4 +1250,7 @@ async def plan_lean_retrieval(
             return result([], "lean_relevance_floor", retrieved=retrieved, embedding=embedding)
     if not selected:
         selected = parents[:max(1, rerank_top_k)]
+    selected = await _include_boundary_continuations(selected, available=parents, plan=plan,
+        organization_id=organization_id, bot_id=bot_id, supabase=supabase,
+        context_budget_chars=context_budget_chars, trace=trace)
     return result(selected, "lean_ranked_candidates", retrieved=retrieved, embedding=embedding)

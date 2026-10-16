@@ -15,7 +15,7 @@ from typing import Annotated, Any, Literal, Mapping, Sequence
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
-from app.services.lean_source_spans import catalog_source_spans
+from app.services.lean_source_spans import catalog_source_spans, incomplete_fragment_reason
 from app.services.refusal_utils import has_negative_proposition, is_bare_denial, is_pure_refusal, negative_proposition_fragments
 from app.services.vector_search import RetrievedParentChunk
 from app.utils.text_normalization import (
@@ -785,6 +785,8 @@ def check_claim(
     text = _CITATION_WITH_SPACE.sub("", claim.text).strip()
     if not text:
         return None, "invalid_claim_presentation"
+    if incomplete_fragment_reason(text):
+        return None, 'incomplete_claim_fragment'
     if any(index < 1 or index > len(draft.evidence) for index in claim.evidence):
         return None, "invalid_evidence_link"
     links = [index for index in claim.evidence if index in valid_quotes]
