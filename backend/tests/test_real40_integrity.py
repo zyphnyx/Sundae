@@ -9,7 +9,8 @@ import pytest
 from evaluation.real40_integrity import (METRICS, ROOT, evaluate_case, fingerprint,
     serialize, summarize, writable_output)
 from evaluation.run_ragas_real40 import run_evaluation
-from evaluation.generate_answers_real40 import telemetry, run_generation, validate_resume
+from evaluation.generate_answers_real40 import (telemetry, run_generation, validate_resume,
+    GENERATION_CONTRACT, SEMANTIC_PLAN_VERSION)
 
 
 def pair(domain="Archive", **changes):
@@ -108,7 +109,14 @@ def test_cache_fingerprint_changes_with_all_inputs():
 
 
 def test_generator_resume_rejects_legacy_and_changed_fingerprints():
-    validate_resume({"Archive": {"generation_fingerprint": "same"}}, {"Archive": "same"})
+    # Valid-cache fixture now identifies the semantic generation contract.
+    valid = {"generation_fingerprint": "same", "completed": True, "outcome": "ANSWERED",
+             "generation_provenance": {"generation_contract": GENERATION_CONTRACT,
+                 "planner_version_requested": SEMANTIC_PLAN_VERSION},
+             "plan_version": SEMANTIC_PLAN_VERSION, "effective_user_query": "When does Archive close?",
+             "plan": {"plan_version": SEMANTIC_PLAN_VERSION, "original_query": "When does Archive close?"},
+             "answer_path_actual": "lean"}
+    validate_resume({"Archive": valid}, {"Archive": "same"})
     for old in [{}, {"generation_fingerprint": "older"}]:
         with pytest.raises(ValueError, match="fingerprint"):
             validate_resume({"Archive": old}, {"Archive": "same"})
