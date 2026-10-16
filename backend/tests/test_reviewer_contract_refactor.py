@@ -70,7 +70,7 @@ async def test_wrong_role_and_unproven_negation_fail_closed(source, claim, query
 @pytest.mark.asyncio
 async def test_obsolete_wire_status_cannot_force_refusal(monkeypatch):
     source, owner, _ = EXAMPLES[0]
-    payload = {'supported': [True], 'entities_complete': [True],
+    payload = {'supported': [True], 'entity_mentions': [[owner]],
                'field_support': {'owner': [1], 'date': [1]},
                'status': 'not_found', 'query_satisfied': False, 'scope_complete': False}
     calls = _mock_generation_transport(monkeypatch, [{'message': {'content': json.dumps(payload)}}])
@@ -100,7 +100,7 @@ async def test_review_model_selection_and_generator_stability(monkeypatch, confi
 @pytest.mark.asyncio
 async def test_target_subject_included_in_review_prompt(monkeypatch):
     source, owner, _ = EXAMPLES[0]
-    payload = {'supported': [True], 'entities_complete': [True],
+    payload = {'supported': [True], 'entity_mentions': [[owner]],
                'field_support': {'owner': [1], 'date': [1]}}
     calls = _mock_generation_transport(monkeypatch, [{'message': {'content': json.dumps(payload)}}])
     p = request(source)

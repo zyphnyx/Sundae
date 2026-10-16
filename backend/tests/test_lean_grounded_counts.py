@@ -80,7 +80,7 @@ async def test_item_numeric_labels_do_not_change_response_count():
 @pytest.mark.asyncio
 async def test_real_reviewer_requests_individual_item_flags(monkeypatch):
     source,items,claim,question=DOMAINS[0]
-    value={'supported':[True],'entities_complete':[True],'items_supported':[[True,True,True]],
+    value={'supported':[True],'entity_mentions':[[]],'items_supported':[[True,True,True]],
         'query_satisfied':True,'scope_complete':True}
     calls=_mock_generation_transport(monkeypatch,[{'message':{'content':json.dumps(value)}}])
     result=await lean.finalize_lean_response(counted(claim,items),planned(source,query=question))

@@ -1008,18 +1008,20 @@ def _review_schema(claim_count: int, *, unit_citations: bool = False,
                    derived_counts: bool = False, required_fields: tuple[str, ...] = (),
                    item_counts: tuple[int, ...] = ()) -> dict:
     schema = SupportReview.model_json_schema()
-    for field in ('query_satisfied', 'scope_complete', 'status'):
+    for field in ('query_satisfied', 'scope_complete', 'status', 'entities_complete'):
         schema['properties'].pop(field, None)
         if field in schema['required']:
             schema['required'].remove(field)
     schema["properties"]["supported"]["minItems"] = claim_count
     schema["properties"]["supported"]["maxItems"] = claim_count
     if unit_citations:
-        schema['properties']['entities_complete'] = {'type':'array','items':{'type':'boolean'},
-            'minItems':claim_count,'maxItems':claim_count}
-        schema['required'].append('entities_complete')
+        schema['properties']['entity_mentions'] = {'type': 'array',
+            'items': {'type': 'array', 'maxItems': 32,
+                      'items': {'type': 'string', 'minLength': 1, 'maxLength': 160}},
+            'minItems': claim_count, 'maxItems': claim_count}
+        schema['required'].append('entity_mentions')
     else:
-        schema['properties'].pop('entities_complete', None)
+        schema['properties'].pop('entity_mentions', None)
     if derived_counts:
         schema['properties']['items_supported'] = {'type':'array','minItems':claim_count,'maxItems':claim_count,
             'items':{'type':'array','items':{'type':'boolean'},'maxItems':50}}
@@ -1094,9 +1096,12 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
                    'only when the request explicitly asks for that notice itself. '
                    'Field references never override a failed entity, item, subject or condition check.')
     if unit_citations:
-        prompt += ('\nReturn entities_complete: one boolean per claim. It is true only if claims[].entities '
-                   'includes EVERY named person, organization, product, place and technical name in that claim. '
-                   'Omitted or altered names must fail; token presence alone never establishes full meaning. '
+        prompt += ('\nReturn entity_mentions: one array per claim listing EVERY named person, organization, '
+                   'product, place and technical name actually written in that claim, including names omitted '
+                   'from claims[].entities. Copy exact mentions from claim text; use [] when none occur. '
+                   'Durations, dates, ordinary property labels and units are facts, not named entities. '
+                   'The server verifies these concrete mentions against the evidence. Mark unsupported or '
+                   'altered names supported=false; token presence alone never establishes full meaning. '
                    'Server-resolved quotes are individual units, not model transcriptions. Verify every condition, '
                    'exception, negation, row/role relationship and scope using surrounding source context.')
     if derived_counts:
@@ -1149,6 +1154,8 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
         )
         try:
             parsed = SupportReview.model_validate_json(raw)
+            if unit_citations and parsed.entity_mentions is None:
+                raise ValueError('lean_review_malformed_response')
             # Wire-level aggregate fields are obsolete and never authoritative.
             return parsed.model_copy(update={'query_satisfied': None, 'scope_complete': None, 'status': None})
         except ValidationError as exc:
@@ -1467,6 +1474,7 @@ async def finalize_lean_response(
             trace["lean_support"] = review.model_dump()
             trace.setdefault("_lean_private_support_reviews", []).append(review.model_dump())
         entity_coverage = getattr(review, 'entities_complete', None)
+        entity_mentions = getattr(review, 'entity_mentions', None)
         item_verdicts = getattr(review, 'items_supported', None)
         field_support = getattr(review, 'field_support', None)
         legacy_review = getattr(review, 'query_satisfied', None) is not None
@@ -1478,7 +1486,8 @@ async def finalize_lean_response(
                 type(index) is not int or not 1 <= index <= len(kept)
                 for indices in field_support.values() for index in indices
             ))) or len(review.supported) != len(kept) or (unit_citations and (
-            entity_coverage is None or len(entity_coverage) != len(kept))) or (derived_counts and (
+            (entity_mentions is None and (entity_coverage is None or len(entity_coverage) != len(kept)))
+            or (entity_mentions is not None and len(entity_mentions) != len(kept)))) or (derived_counts and (
             item_verdicts is None or len(item_verdicts) != len(kept) or any(
                 len(flags) != (len(claim.derivation.items) if claim.derivation else 0)
                 for claim,flags in zip(kept,item_verdicts)))):
@@ -1492,6 +1501,23 @@ async def finalize_lean_response(
                 trace["lean_status"] = "not_found"
             _clear_final_error(trace)
             return LeanAnswerResult(None, refused=True)
+        if unit_citations and entity_mentions is not None:
+            entity_coverage = []
+            audit = []
+            from app.services.lean_verification import _is_entity_in_text
+            for claim, mentions in zip(kept, entity_mentions):
+                quotes = [reviewed.evidence[index - 1] for index in claim.evidence]
+                sources = [parents[quote.source - 1].text for quote in quotes]
+                checked_mentions = list(dict.fromkeys([*claim.entities, *mentions]))
+                unsupported = [mention for mention in checked_mentions
+                    if _is_entity_in_text(mention, claim.text)
+                    and not any(_is_entity_in_text(mention, text)
+                                for text in [*(quote.quote for quote in quotes), *sources])]
+                invalid = [mention for mention in mentions if not _is_entity_in_text(mention, claim.text)]
+                entity_coverage.append(not unsupported and not invalid)
+                audit.append({'mentions': mentions, 'unsupported': unsupported, 'not_in_claim': invalid})
+            if trace is not None:
+                trace['lean_entity_audit'] = audit
         verdicts = [ok and (entity_coverage[index] if unit_citations else True)
                     and (all(item_verdicts[index]) if derived_counts else True)
                     for index, ok in enumerate(review.supported)]

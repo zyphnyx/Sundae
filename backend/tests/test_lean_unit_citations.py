@@ -126,13 +126,14 @@ async def test_not_found_sanitization_retains_no_unit_facts():
 @pytest.mark.asyncio
 async def test_real_review_schema_requests_coverage_and_keeps_private_unit_mapping(monkeypatch):
     source,claim,entities=EXAMPLES[0];p=planned(source)
-    verdict={'supported':[True],'entities_complete':[True],'query_satisfied':True,'scope_complete':True}
+    verdict={'supported':[True],'entity_mentions':[['Nora']],'query_satisfied':True,'scope_complete':True}
     calls=_mock_generation_transport(monkeypatch,[{'message':{'content':json.dumps(verdict)}}])
     result=await lean.finalize_lean_response(unit_draft(claim,entities),p)
     assert result.answer
     schema=calls[0]['format']
-    assert 'entities_complete' in schema['required']
-    assert schema['properties']['entities_complete']['minItems']==1
+    assert 'entity_mentions' in schema['required']
+    assert schema['properties']['entity_mentions']['minItems']==1
+    assert 'entities_complete' not in schema['properties']
     content=json.loads(calls[0]['messages'][1]['content'])
     assert content['draft']['claims'][0]['entities']==['Nora']
     assert content['draft']['evidence'][0]['quote']==source
