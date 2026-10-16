@@ -77,8 +77,10 @@ async def test_pruning_indices_do_not_hide_substantive_inspection_rejection():
     trace = {}
     result = await lean.finalize_lean_response(json.dumps(payload), p,
         review_fn=reviewer({'owner': [2], 'date': [2]}, flags=(False, True, True)), trace=trace)
-    # The rejected inspection day is a requested property, not auxiliary.
-    assert result.answer is None and result.rejection_reason == 'lean_required_scope_incomplete'
+    # The rejected alternative stays substantive: complete retained fields may
+    # now be delivered, but only as PARTIAL with the rejection disclosed.
+    assert result.answer and source in result.answer and 'Inspection is Tuesday.' not in result.answer
+    assert result.partial and not result.scope_complete and result.dropped
     assert trace['lean_pruned_auxiliary_claims'][0]['claim_index'] == 3
 
 

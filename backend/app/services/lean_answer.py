@@ -1684,18 +1684,23 @@ async def finalize_lean_response(
 
     partial = draft.status == "partial" or bool(draft.missing_fields) or not scope_complete or bool(substantive_drop_count)
     partial = partial or planned.rag_result.coverage_mode == "bounded_summary"
-    # An open-ended plural request can deliver verified requested facts with an
-    # explicit limitation even when an exhaustive answer cannot be established.
+    # Non-exhaustive requests can deliver verified requested facts with an
+    # explicit limitation even when supplementary claims were rejected.
     # Closed collections, operations, quotations and structural lookups retain
     # their strict delivery contract, as do missing required fields.
     spec = planned.plan.answer_spec
-    open_collection = bool(spec and spec.cardinality.casefold() == 'many'
-        and spec.operation.casefold() not in _STRICT_OPERATIONS
+    non_strict_request = bool(spec and spec.operation.casefold() not in _STRICT_OPERATIONS
         and spec.answer_shape.value != 'comparison' and not planned.locator_plan.mentions
-        and not _QUOTATION_REQUEST.search(planned.plan.standalone_query) and not required_count)
-    deliver_collection_partial = (open_collection and semantic_reviewed
+        and not _QUOTATION_REQUEST.search(planned.plan.standalone_query)
+        and not _COUNT_REQUEST.search(planned.plan.standalone_query) and not required_count)
+    open_collection = bool(spec and spec.cardinality.casefold() == 'many')
+    retained_single_record = bool(spec and spec.cardinality.casefold() == 'one'
+        and spec.answer_shape.value == 'record' and required_fields
+        and substantive_drop_count > 0 and draft.status != 'partial' and not draft.missing_fields)
+    deliver_retained_partial = (non_strict_request and (open_collection or retained_single_record)
+        and semantic_reviewed
         and verified_query_satisfied and retained_fields_complete)
-    if partial and strict_scope and not deliver_collection_partial:
+    if partial and strict_scope and not deliver_retained_partial:
         return LeanAnswerResult(None, rejection_reason="lean_required_scope_incomplete", dropped=tuple(dropped))
 
     used = sorted({draft.evidence[index - 1].source for claim in kept for index in claim.evidence})
