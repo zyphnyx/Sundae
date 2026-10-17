@@ -44,6 +44,7 @@ from app.services.lean_verification import (
     _resolve_quote_span,
     _sanitize_refusal_payload,
     normalize_span_payload,
+    normalize_ocr_acronym_lookalikes,
     _thai_word_numbers,
     review_reference_mapping,
 )
@@ -248,6 +249,11 @@ def _partial_allowed(planned: Any) -> bool:
 
 
 
+def _ocr_reading(text: str, key: str = 'text') -> dict[str, str]:
+    normalized = normalize_ocr_acronym_lookalikes(text)
+    return {f'ocr_normalized_{key}': normalized} if normalized != text else {}
+
+
 def _user_payload(planned: Any, parents: list | tuple, *, unit_ids: bool = False) -> str:
     spans = catalog_source_spans(parents) if unit_ids else []
     return json.dumps({
@@ -261,9 +267,10 @@ def _user_payload(planned: Any, parents: list | tuple, *, unit_ids: bool = False
             "chunk_index": parent.chunk_index,
             **({'units': [{'span_id': span['span_id'],
                           'text': parent.text[span['start']:span['end']],
+                          **_ocr_reading(parent.text[span['start']:span['end']]),
                           **({'role': span['role']} if span.get('role') else {})}
                          for span in spans if span['source'] == index]}
-               if unit_ids else {'text': parent.text}),
+               if unit_ids else {'text': parent.text, **_ocr_reading(parent.text)}),
         } for index, parent in enumerate(parents, 1)],
     }, ensure_ascii=False)
 
@@ -365,7 +372,7 @@ def _lean_context_reserve_tokens(output_tokens: int) -> int:
                                estimate_tokens(_LENGTH_REGENERATION_INSTRUCTION))
 
 
-def _generation_prompt(planned: Any) -> str:
+def _base_generation_prompt(planned: Any) -> str:
     """Keep output shape independent from the requested source scope."""
     spec = planned.plan.answer_spec
     scoped_lookup = bool(planned.locator_plan.mentions) and planned.plan.effective_intent in {
@@ -383,6 +390,15 @@ def _generation_prompt(planned: Any) -> str:
     if planned.locator_plan.mentions:
         return _LOCATOR_GENERATION_PROMPT
     return _GENERATION_PROMPT
+
+
+def _generation_prompt(planned: Any) -> str:
+    prompt = _base_generation_prompt(planned)
+    if any(_ocr_reading(parent.text) for parent in planned.rag_result.parent_chunks):
+        prompt += ('\nServer-supplied ocr_normalized_text is the canonical acronym reading of its raw unit. '
+                   'Use that spelling for names and cite the original span_id. Never invent other repairs; '
+                   'literal evidence quotes must copy raw text.')
+    return prompt
 
 
 def prepare_lean_context(planned: Any, system_prompt: str | None = None) -> Any:
@@ -1092,9 +1108,13 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
     request = json.loads(_user_payload(planned, planned.rag_result.parent_chunks))
     used_sources = {quote.source for quote in draft.evidence}
     request["sources"] = [source for source in request["sources"] if source["source"] in used_sources]
+    draft_view = draft.model_dump()
+    for quote in draft_view['evidence']:
+        if quote.get('quote'):
+            quote.update(_ocr_reading(quote['quote'], 'quote'))
     content = json.dumps({
         "request": request,
-        "draft": draft.model_dump(),
+        "draft": draft_view,
         "reference_mapping": review_reference_mapping(draft),
         "excluded_claims": [{'text': text, 'reason': reason} for text, reason in excluded_claims],
     }, ensure_ascii=False)
@@ -1102,6 +1122,11 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
     if spec and isinstance(spec.scope, dict):
         target_subject = spec.scope.get("subject") or spec.scope.get("organization") or spec.scope.get("entity")
     prompt = _REVIEW_PROMPT + f"\nThere are exactly {claim_count} claims. You must return exactly {claim_count} booleans in the supported array."
+    prompt += ('\nServer-supplied ocr_normalized_text and ocr_normalized_quote are canonical acronym '
+               'readings of their accompanying raw evidence, with identical source identity. Use these '
+               'readings for name comparisons; the bounded glyph correction alone is not an altered '
+               'name. Raw text remains authoritative for all facts, relationships, numbers and identifiers. '
+               'Do not infer additional repairs or let surface equivalence prove semantic support.')
     if collection:
         prompt += ('\nReturn collection_complete: assess coverage of the requested collection separately '
                    'from field presence. Compare the supported items with the relevant source enumeration, '
@@ -1570,6 +1595,7 @@ async def finalize_lean_response(
             request_context = [getattr(planned.plan, 'original_query', ''), planned.plan.standalone_query,
                 *(request_scope.get(key) or '' for key in ('subject', 'organization', 'entity')),
                 *(document.name for document in getattr(planned.plan, 'resolved_documents', ()))]
+            context_sources = [parent.text for parent in parents]
             for claim, mentions in zip(kept, entity_mentions):
                 quotes = [reviewed.evidence[index - 1] for index in claim.evidence]
                 sources = [parents[quote.source - 1].text for quote in quotes]
@@ -1579,14 +1605,19 @@ async def finalize_lean_response(
                     and not (is_entity_supported_by_quotes(mention, [quote.quote for quote in quotes])
                              or any(_is_entity_in_text(mention, text) for text in sources))]
                 extra_mentions = [mention for mention in mentions if not _is_entity_in_text(mention, claim.text)]
+                cross_claim_mentions = [mention for mention in extra_mentions if any(
+                    _is_entity_in_text(mention, other.text) for other in kept if other is not claim)]
                 context_coreferences = [mention for mention in extra_mentions
-                    if any(_is_entity_in_text(mention, text) for text in
-                           [*(quote.quote for quote in quotes), *sources, *request_context])]
-                invalid = [mention for mention in extra_mentions if mention not in context_coreferences]
+                    if mention not in cross_claim_mentions and is_entity_supported_by_quotes(
+                        mention, [*(quote.quote for quote in quotes), *context_sources, *request_context])]
+                invalid = [mention for mention in extra_mentions
+                           if mention not in context_coreferences and mention not in cross_claim_mentions]
                 entity_coverage.append(not unsupported and not invalid)
                 finding = {'mentions': mentions, 'unsupported': unsupported, 'not_in_claim': invalid}
                 if context_coreferences:
                     finding['context_coreferences'] = context_coreferences
+                if cross_claim_mentions:
+                    finding['cross_claim_mentions'] = cross_claim_mentions
                 audit.append(finding)
             if trace is not None:
                 trace['lean_entity_audit'] = audit

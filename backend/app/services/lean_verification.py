@@ -495,6 +495,11 @@ def normalize_acronym_ocr_glyphs(value: str) -> str:
     return re.sub(pattern, repair, value)
 
 
+def normalize_ocr_acronym_lookalikes(text: str) -> str:
+    """Canonical reading sidecar; raw sources and citation offsets stay intact."""
+    return normalize_acronym_ocr_glyphs(text)
+
+
 def is_entity_supported_by_quotes(entity: str, quotes: Sequence[str]) -> bool:
     """Prove presentation variants inside cited units, never a bag of tokens.
 
