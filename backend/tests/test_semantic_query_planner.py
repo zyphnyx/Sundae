@@ -24,6 +24,7 @@ from app.services.semantic_query_planner import (
     SemanticPlannerError,
     parse_semantic_decision,
     plan_semantic_query,
+    authorized_document_handles,
 )
 from app.services.rag_pipeline import RerankedResult
 from app.services.vector_search import RetrievedParentChunk
@@ -78,6 +79,18 @@ def _planner_payload(**overrides):
         "document_reference": {"kind": "none", "text": None},
     }
     payload.update(overrides)
+    return payload
+
+
+def _planner_wire_payload(*, authorized_documents=(READY_DOCUMENT,), **overrides):
+    """Model fixture uses issued handles; direct parser fixtures retain IDs.
+
+    Unknown addresses are deliberately preserved as invalid handles, so tests
+    cannot hide an attempted authorization expansion by filtering it out.
+    """
+    payload = _planner_payload(**overrides)
+    by_id = {value: key for key, value in authorized_document_handles(authorized_documents).items()}
+    payload['document_handles'] = [by_id.get(value, value) for value in payload.pop('document_ids')]
     return payload
 
 
@@ -933,8 +946,8 @@ async def test_partially_populated_constraint_gets_one_repair_within_same_plan(m
         "description": "requested quarter",
         "excluded": True,
     }
-    malformed = _planner_payload(qualifiers=[preserved, partial])
-    repaired = _planner_payload(qualifiers=[
+    malformed = _planner_wire_payload(qualifiers=[preserved, partial])
+    repaired = _planner_wire_payload(qualifiers=[
         preserved,
         {**partial, "value": "Q4"},
     ])
@@ -962,13 +975,13 @@ async def test_partially_populated_constraint_gets_one_repair_within_same_plan(m
 async def test_planner_repair_is_attempted_only_once(monkeypatch) -> None:
     from app.services import semantic_query_planner as module
 
-    malformed = _planner_payload(relations=[{
+    malformed = _planner_wire_payload(relations=[{
         "kind": "dependency",
         "key": "",
         "value": "Synthetic Relay",
         "description": "relay dependency",
     }])
-    client = _PlannerClient([malformed, malformed, _planner_payload()])
+    client = _PlannerClient([malformed, malformed, _planner_wire_payload()])
     monkeypatch.setattr(module, "get_settings", lambda: _planner_settings())
     monkeypatch.setattr(module.httpx, "AsyncClient", lambda **_kwargs: client)
 
@@ -1000,8 +1013,8 @@ async def test_planner_repair_cannot_drop_an_existing_exclusion(monkeypatch) -> 
         "description": "requested quarter",
         "excluded": False,
     }
-    malformed = _planner_payload(qualifiers=[exclusion, partial])
-    changed = _planner_payload(qualifiers=[{**partial, "value": "Q4"}])
+    malformed = _planner_wire_payload(qualifiers=[exclusion, partial])
+    changed = _planner_wire_payload(qualifiers=[{**partial, "value": "Q4"}])
     client = _PlannerClient([malformed, changed])
     monkeypatch.setattr(module, "get_settings", lambda: _planner_settings())
     monkeypatch.setattr(module.httpx, "AsyncClient", lambda **_kwargs: client)
@@ -1023,7 +1036,7 @@ async def test_planner_repair_cannot_drop_an_existing_exclusion(monkeypatch) -> 
 async def test_planner_repair_shares_the_original_overall_timeout(monkeypatch) -> None:
     from app.services import semantic_query_planner as module
 
-    malformed = _planner_payload(qualifiers=[{
+    malformed = _planner_wire_payload(qualifiers=[{
         "kind": "period",
         "key": "quarter",
         "value": "",
@@ -1047,13 +1060,13 @@ async def test_planner_repair_shares_the_original_overall_timeout(monkeypatch) -
 async def test_planner_repair_cannot_expand_document_authorization(monkeypatch) -> None:
     from app.services import semantic_query_planner as module
 
-    malformed = _planner_payload(qualifiers=[{
+    malformed = _planner_wire_payload(qualifiers=[{
         "kind": "period",
         "key": "quarter",
         "value": "",
         "description": "requested quarter",
     }])
-    unauthorized = _planner_payload(
+    unauthorized = _planner_wire_payload(
         qualifiers=[{
             "kind": "period",
             "key": "quarter",
@@ -1127,8 +1140,8 @@ async def test_plan_semantic_query_num_predict_and_configured_timeout(monkeypatc
         "value": "",
         "description": "requested quarter",
     }
-    malformed = _planner_payload(qualifiers=[partial])
-    repaired = _planner_payload(qualifiers=[{**partial, "value": "Q4"}])
+    malformed = _planner_wire_payload(qualifiers=[partial])
+    repaired = _planner_wire_payload(qualifiers=[{**partial, "value": "Q4"}])
     client = _PlannerClient([malformed, repaired])
     captured_timeouts = []
 

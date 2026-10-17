@@ -8,6 +8,7 @@ the server-provided authorized document inventory before retrieval.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import re
 from dataclasses import dataclass, field, replace
@@ -149,7 +150,7 @@ Allowed values:
 Required JSON keys:
 intent, operation, answer_shape, cardinality, evidence_domains,
 retrieval_query, standalone_query, subject, requested_fields, scope,
-qualifiers, relations, filters, document_ids, clarification_reason,
+qualifiers, relations, filters, document_handles, clarification_reason,
 comparison_terms, allow_partial, confidence, document_reference.
 
 requested_fields items: {"key":"...","description":"...","required":true}
@@ -158,7 +159,7 @@ qualifiers/relations items:
 scope is an object whose keys and values are strings; use {} when empty.
 filters is an array of short strings; use [] when empty.
 confidence is a JSON number between 0 and 1 (for example 0.95), never null
-or a word such as "high". document_ids is an array; use [] when none match.
+or a word such as "high". document_handles is an array; use [] when none match.
 document_reference is {"kind":"named|deictic|topical|none","text":null}.
 For named references, text is the complete literal document title/filename span
 from the current user query. Never shorten a longer name to fit the inventory.
@@ -168,7 +169,7 @@ from the inventory are still named references; never turn them into topics.
 For topical requests, text must be null and scope.document must be absent.
 An inventory title is not a named reference unless the user actually wrote
 that complete name. Do not invent a title from a topical request or an id.
-Selecting a relevant document_id does not make its title a user-written name.
+Selecting a relevant document handle does not make its title a user-written name.
 Ordinary factual questions without a written document name use none. A summary
 describing document subject matter uses topical; keep that content description.
 
@@ -222,7 +223,7 @@ Rules:
   content overview: intent=document_overview and document_content.
 - For a document overview, standalone_query must keep the full resolved
   content question, never only a file name. retrieval_query must describe
-  the requested summary. Use document_ids to scope a named file. subject is
+  the requested summary. Use document_handles to scope a named file. subject is
   a content topic, not the file name; use null for an overall summary.
   "What is this deck about? Summarize it" is one summary obligation:
   requested_fields=[{"key":"summary","description":"key points","required":true}]
@@ -233,7 +234,9 @@ Rules:
   status or requirement, uses intent=fact_qa, operation=extract and
   answer_shape=scalar. Do not classify it as document_overview merely because
   the answer must be found inside a document.
-- Select document_ids only from the supplied inventory. Never invent an id.
+- Copy document_handles exactly from the supplied inventory's handle values.
+  Never output document_ids or invent a handle. selected_document_handles is
+  trusted server selection context for deictic requests, not a written title.
 - verified_titles are source-observed identities for the active published run.
   A user may identify a document by an exact title phrase even when its upload
   filename differs. Put an explicitly requested title or filename in
@@ -362,6 +365,54 @@ def _has_deictic_reference_in_query(query: str) -> bool:
     return bool(_DEICTIC_REFERENCE_RE.search(query))
 
 
+def authorized_document_handles(documents: Sequence[AuthorizedDocument]) -> dict[str, str]:
+    """Bound handles to this exact inventory and its active ingestion runs.
+
+    Handles are protocol addresses, not authorization tokens. Every resolution
+    still uses only the current server-authorized inventory; never repair IDs.
+    """
+    inventory = [(item.id, item.active_ingestion_run_id, item.status) for item in documents]
+    if len({item.id for item in documents}) != len(documents):
+        raise SemanticPlannerError("invalid_authorized_document_inventory")
+    digest = hashlib.sha256(json.dumps(inventory, separators=(",", ":")).encode()).hexdigest()[:16]
+    return {f"d{index}:{digest}": document.id for index, document in enumerate(documents, 1)}
+
+
+def _planner_schema(handles: Mapping[str, str]) -> dict[str, Any]:
+    """Constrain model selections to issued handles; parsing remains authoritative."""
+    text = {"type": "string"}
+    optional_text = {"type": ["string", "null"]}
+    strings = {"type": "array", "items": text}
+    constraint = {"type": "object", "properties": {
+        "kind": text, "key": text, "value": text, "description": text, "excluded": {"type": "boolean"}},
+        "required": ["kind", "key", "value", "description", "excluded"], "additionalProperties": False}
+    properties = {
+        "intent": {"enum": ["fact_qa", "document_overview", "document_outline", "section_lookup",
+                            "comparison", "clarify", "refuse", "document_metadata"]},
+        "operation": {"enum": ["extract", "explain", "summarize", "compare", "list", "show"]},
+        "answer_shape": {"enum": ["scalar", "record", "records", "summary", "comparison"]},
+        "cardinality": {"enum": ["one", "many"]},
+        "evidence_domains": {"type": "array", "minItems": 1,
+            "items": {"enum": ["document_content", "document_metadata"]}},
+        "retrieval_query": text, "standalone_query": text, "subject": optional_text,
+        "requested_fields": {"type": "array", "maxItems": MAX_REQUESTED_FIELDS, "items": {
+            "type": "object", "properties": {"key": text, "description": text, "required": {"type": "boolean"}},
+            "required": ["key", "description", "required"], "additionalProperties": False}},
+        "scope": {"type": "object", "additionalProperties": text},
+        "qualifiers": {"type": "array", "maxItems": MAX_CONSTRAINTS, "items": constraint},
+        "relations": {"type": "array", "maxItems": MAX_CONSTRAINTS, "items": constraint},
+        "filters": strings,
+        "document_handles": {"type": "array", "maxItems": len(handles),
+            "items": {"type": "string", **({"enum": list(handles)} if handles else {})}},
+        "clarification_reason": optional_text, "comparison_terms": strings,
+        "allow_partial": {"type": "boolean"}, "confidence": {"type": "number", "minimum": 0, "maximum": 1},
+        "document_reference": {"type": "object", "properties": {
+            "kind": {"enum": ["named", "deictic", "topical", "none"]}, "text": optional_text},
+            "required": ["kind", "text"], "additionalProperties": False},
+    }
+    return {"type": "object", "properties": properties, "required": list(properties), "additionalProperties": False}
+
+
 def validate_selected_document_ids(values: Sequence[str], documents: Sequence[AuthorizedDocument]) -> tuple[str, ...]:
     if isinstance(values, (str, bytes)):
         raise SemanticPlannerError('invalid_selected_document_ids')
@@ -410,7 +461,29 @@ def parse_semantic_decision(
     user_query: str,
     authorized_documents: Sequence[AuthorizedDocument],
     selected_document_ids: Sequence[str] = (),
+    require_handles: bool = False,
 ) -> SemanticDecision:
+    # Validate addresses before any semantic cleanup or constraint repair.
+    # Legacy IDs remain supported only for direct callers, never the model wire.
+    if "document_handles" in payload:
+        if "document_ids" in payload:
+            raise SemanticPlannerError("conflicting_document_addresses")
+        handles = authorized_document_handles(authorized_documents)
+        raw_handles = payload["document_handles"]
+        if not isinstance(raw_handles, list) or len(raw_handles) > len(handles):
+            raise SemanticPlannerError("invalid_document_handles")
+        if any(not isinstance(value, str) or value not in handles for value in raw_handles):
+            raise SemanticPlannerError("unauthorized_document_handle")
+        document_ids = tuple(dict.fromkeys(handles[value] for value in raw_handles))
+    else:
+        if require_handles:
+            raise SemanticPlannerError("missing_document_handles")
+        raw_ids = payload.get("document_ids") or []
+        if not isinstance(raw_ids, list):
+            raise SemanticPlannerError("invalid_document_ids")
+        document_ids = tuple(dict.fromkeys(_bounded_text(value, field="document_id") for value in raw_ids))
+        if not set(document_ids).issubset({document.id for document in authorized_documents}):
+            raise SemanticPlannerError("unauthorized_document_id")
     raw_intent = _bounded_text(payload.get("intent"), field="intent").casefold()
     # ``document_content`` is the evidence domain for an ordinary factual
     # request. Some structured outputs place that valid domain in ``intent``;
@@ -567,13 +640,6 @@ def parse_semantic_decision(
         else:
             filters.append(_bounded_text(value, field="filter"))
 
-    allowed_ids = {document.id for document in authorized_documents}
-    raw_ids = payload.get("document_ids") or []
-    if not isinstance(raw_ids, list):
-        raise SemanticPlannerError("invalid_document_ids")
-    document_ids = tuple(dict.fromkeys(_bounded_text(value, field="document_id") for value in raw_ids))
-    if any(document_id not in allowed_ids for document_id in document_ids):
-        raise SemanticPlannerError("unauthorized_document_id")
     if inferred_reference is not None:
         # Validate proposals before discarding them; an inferred name must
         # never conceal an attempted access outside the authorized inventory.
@@ -646,14 +712,18 @@ async def plan_semantic_query(
 
     settings = get_settings()
     selected_document_ids = validate_selected_document_ids(selected_document_ids, authorized_documents)
+    handles = authorized_document_handles(authorized_documents)
+    by_id = {document_id: handle for handle, document_id in handles.items()}
     request_payload = {
         "current_user_query": _bounded_text(user_query, field="user_query"),
         "conversation_context": (
             _bounded_text(previous_query, field="previous_query")
             if previous_query else None
         ),
-        "authorized_documents": [document.prompt_dict() for document in authorized_documents],
-        'selected_document_ids': list(selected_document_ids),
+        "authorized_documents": [
+            {**{key: value for key, value in document.prompt_dict().items() if key != "id"},
+             "handle": by_id[document.id]} for document in authorized_documents],
+        "selected_document_handles": [by_id[document_id] for document_id in selected_document_ids],
     }
     payload = {
         "model": settings.query_transform_model or settings.llm_model,
@@ -666,7 +736,7 @@ async def plan_semantic_query(
         # trace. This also keeps the existing query-transformation timeout a
         # meaningful bound for the user-facing request.
         "think": False,
-        "format": "json",
+        "format": _planner_schema(handles),
         "options": {
             "temperature": 0,
             "num_predict": 768,
@@ -693,6 +763,7 @@ async def plan_semantic_query(
                         user_query=user_query,
                         authorized_documents=authorized_documents,
                         selected_document_ids=selected_document_ids,
+                        require_handles=True,
                     )
                 except SemanticPlannerError as exc:
                     original_error_code = str(exc)
@@ -717,7 +788,7 @@ async def plan_semantic_query(
                                 f"Validation error: {repair_error}. Complete the partially "
                                 "populated qualifier or relation without dropping "
                                 "conditions, exclusions, zero values, or changing "
-                                "document_ids. Do not add facts or document access."
+                                "document_handles. Do not add facts or document access."
                             ),
                         },
                     ],
@@ -742,6 +813,7 @@ async def plan_semantic_query(
                     user_query=user_query,
                     authorized_documents=authorized_documents,
                     selected_document_ids=selected_document_ids,
+                    require_handles=True,
                 )
                 return replace(decision, planner_retry={**planner_retry,
                     "recovered": True, "recovered_attempts": 1})

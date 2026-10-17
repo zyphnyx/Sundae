@@ -10,7 +10,7 @@ from app.services.grounded_answer import grounded_trace_metadata
 from evaluation import run_archetype_benchmark as runner
 from tests.test_lean_answer import planned
 from tests.test_semantic_query_planner import (
-    READY_DOCUMENT, _PlannerClient, _planner_payload, _planner_settings,
+    READY_DOCUMENT, _PlannerClient, _planner_wire_payload, _planner_settings,
 )
 
 
@@ -18,11 +18,11 @@ DOMAINS = ['What is the workshop access condition?', 'แปลงสมุน�
 
 
 def client_setup(monkeypatch, query, *, recover=False):
-    original = _planner_payload(standalone_query=query, qualifiers=[{
+    original = _planner_wire_payload(standalone_query=query, qualifiers=[{
         'kind': 'condition', 'key': 'access', 'value': '',
         'description': 'private synthetic condition', 'excluded': False,
     }])
-    repaired = _planner_payload(standalone_query=query, qualifiers=[{
+    repaired = _planner_wire_payload(standalone_query=query, qualifiers=[{
         **original['qualifiers'][0], 'value': 'permit required' if recover else '',
     }])
     client = _PlannerClient([original, repaired])

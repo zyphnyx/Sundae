@@ -5,15 +5,15 @@ from app.services import semantic_query_planner as planner
 from app.services.answer_outcome import AnswerOutcome, outcome_from_record, retry_metadata
 from app.services.grounded_answer import planned_generation_kwargs, generate_response_stream_for_path
 from app.services.query_orchestrator import build_semantic_query_plan, query_plan_from_metadata
-from tests.test_semantic_query_planner import _PlannerClient, _planner_payload, _planner_settings, READY_DOCUMENT
+from tests.test_semantic_query_planner import _PlannerClient, _planner_wire_payload, _planner_settings, READY_DOCUMENT
 from tests.test_grounded_answer import _planned
 
 DOMAINS = ["harbor crane", "orchard pump"]
 
 def payloads(domain, valid=True):
     partial = {"kind": "period", "key": "cycle", "value": "", "description": "requested cycle", "excluded": False}
-    original = _planner_payload(subject=domain, qualifiers=[partial])
-    fixed = _planner_payload(subject=domain, qualifiers=[{**partial, "value": "winter" if valid else ""}])
+    original = _planner_wire_payload(subject=domain, qualifiers=[partial])
+    fixed = _planner_wire_payload(subject=domain, qualifiers=[{**partial, "value": "winter" if valid else ""}])
     return original, fixed
 
 @pytest.mark.asyncio

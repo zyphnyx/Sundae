@@ -6,7 +6,7 @@ import pytest
 
 from app.services import semantic_query_planner as planner
 from tests.test_semantic_query_planner import (
-    READY_DOCUMENT, _PlannerClient, _planner_payload, _planner_settings,
+    READY_DOCUMENT, _PlannerClient, _planner_wire_payload, _planner_settings,
 )
 
 
@@ -26,7 +26,7 @@ async def test_request_can_plan_with_configured_budget(
     scoped_question = f"{question} Use {documents[0].name}."
     partial = {"kind": "exclusion", "key": "visit", "value": "",
                "description": "exclude volunteer visits", "excluded": True}
-    payload = _planner_payload(subject=subject, retrieval_query=question, standalone_query=scoped_question,
+    payload = _planner_wire_payload(authorized_documents=documents, subject=subject, retrieval_query=question, standalone_query=scoped_question,
         requested_fields=[{"key": field, "description": field, "required": True}],
         document_ids=[documents[0].id], scope={"document": documents[0].name},
         qualifiers=[partial] if repair else [])
@@ -75,7 +75,7 @@ async def test_request_can_plan_with_configured_budget(
 async def test_repair_still_expires_at_shared_configured_deadline(monkeypatch, timeout, call_seconds):
     partial = {"kind": "exclusion", "key": "visit", "value": "",
                "description": "exclude volunteer visits", "excluded": True}
-    malformed = _planner_payload(qualifiers=[partial])
+    malformed = _planner_wire_payload(qualifiers=[partial])
     client = _PlannerClient([malformed, {**malformed, "qualifiers": [
         {**partial, "value": "volunteer visits"}]}])
     loop = asyncio.get_running_loop()
