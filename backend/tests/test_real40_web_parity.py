@@ -393,3 +393,42 @@ def test_invalid_input_is_rejected_without_planning(runtime):
     result = runtime.run()[0]
     assert result["error_stage"] == "input" and result["outcome"] == "SYSTEM_ERROR"
     runtime.build.assert_not_awaited()
+
+
+def test_ids_select_only_requested_turns_in_canonical_order(runtime):
+    runtime.cases.extend(dict(id=name, question=f'When does {name} open?', is_answerable=True,
+        ground_truth='Noon.', document_name='Analysis label only.pdf') for name in ('Orchard', 'Nursery'))
+    runtime.dataset.write_text(json.dumps(runtime.cases), encoding='utf-8')
+    results = runtime.run(ids=['Nursery', 'Harbor'])
+    assert [row['id'] for row in results] == ['Harbor', 'Nursery']
+    assert [row['id'] for row in json.loads(runtime.output.read_text(encoding='utf-8'))] == ['Harbor', 'Nursery']
+    assert runtime.build.await_count == runtime.execute.await_count == 2
+    assert all(row['completed'] and row['plan_version'] == 'semantic-v1' for row in results)
+
+
+@pytest.mark.parametrize('ids', [[], ['Unknown'], ['Harbor', 'Harbor'], 'Harbor', [123]])
+def test_invalid_ids_fail_before_live_preflight(runtime, ids):
+    with pytest.raises(ValueError, match='[Ii][Dd][Ss]'):
+        runtime.run(ids=ids)
+    runtime.init.assert_not_awaited()
+    runtime.build.assert_not_awaited()
+    runtime.execute.assert_not_awaited()
+    assert not runtime.output.exists()
+
+
+def test_ids_cannot_combine_with_limit(runtime):
+    with pytest.raises(ValueError, match='either ids or limit'):
+        runtime.run(ids=['Harbor'], limit=1)
+    runtime.init.assert_not_awaited()
+
+
+def test_cli_ids_dry_run_has_no_live_calls(runtime, monkeypatch, capsys):
+    monkeypatch.setattr(sys, 'argv', ['generate_answers_real40.py', '--dataset', str(runtime.dataset),
+        '--output', str(runtime.output), '--ids', 'Harbor', '--dry-run'])
+    runner.main()
+    report = json.loads(capsys.readouterr().out)
+    assert report['selected_case_ids'] == ['Harbor'] and report['selected_cases'] == 1
+    assert report['network_calls'] == report['database_writes'] == 0
+    runtime.init.assert_not_awaited()
+    runtime.build.assert_not_awaited()
+    assert not runtime.output.exists()

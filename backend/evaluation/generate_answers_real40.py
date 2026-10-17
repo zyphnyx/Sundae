@@ -121,19 +121,31 @@ def telemetry(res):
 
 
 async def run_generation(*, dataset_path=BENCHMARK_FILE, output_path=OUTPUT_FILE,
-                         limit=None, resume=False, dry_run=False, corpus_version=None):
+                         limit=None, ids=None, resume=False, dry_run=False, corpus_version=None):
     output_path = writable_output(output_path)
     if output_path == Path(dataset_path).resolve():
         raise ValueError("Generation output cannot overwrite dataset")
     cases = json.loads(Path(dataset_path).read_text(encoding="utf-8"))
     indexed(cases)
     full_dataset = cases
+    if ids is not None:
+        if limit is not None:
+            raise ValueError("Use either ids or limit, not both")
+        if (not isinstance(ids, (list, tuple)) or not ids
+                or any(not isinstance(cid, str) or not cid for cid in ids)
+                or len(set(ids)) != len(ids)):
+            raise ValueError("ids must be a nonempty list of unique case IDs")
+        if set(ids) - {case['id'] for case in cases}:
+            raise ValueError("Unknown case IDs; no generation started")
+        # Preserve canonical dataset order and the full-dataset fingerprint.
+        cases = [case for case in cases if case['id'] in set(ids)]
     if limit is not None:
         if limit < 1:
             raise ValueError("limit must be positive")
         cases = cases[:limit]
     if dry_run:
         print(json.dumps({"status": "dry_run", "selected_cases": len(cases),
+                          "selected_case_ids": [case['id'] for case in cases],
                           "output": str(output_path), "network_calls": 0, "database_writes": 0,
                           "generation_contract": GENERATION_CONTRACT,
                           "requested_plan_version": SEMANTIC_PLAN_VERSION,
@@ -253,13 +265,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dataset", type=Path, default=BENCHMARK_FILE)
     parser.add_argument("--output", type=Path, default=OUTPUT_FILE)
-    parser.add_argument("--limit", type=int)
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--limit", type=int)
+    selection.add_argument("--ids", nargs="+", help="Run only these IDs in canonical dataset order")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--corpus-version")
     args = parser.parse_args()
     asyncio.run(run_generation(dataset_path=args.dataset, output_path=args.output,
-        limit=args.limit, dry_run=args.dry_run, resume=args.resume, corpus_version=args.corpus_version))
+        limit=args.limit, ids=args.ids, dry_run=args.dry_run, resume=args.resume, corpus_version=args.corpus_version))
 
 
 if __name__ == "__main__":
