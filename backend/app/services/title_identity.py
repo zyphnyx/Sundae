@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+import calendar
 from dataclasses import dataclass
 from pathlib import PurePath
 from typing import Any, Iterable, Sequence
@@ -35,6 +36,24 @@ _PAGE_FURNITURE_CUE_RE = re.compile(
     r"^\s*(?:#{1,6}\s*)?(?:page(?=\s)|หน้า(?=\s))",
     re.IGNORECASE,
 )
+# Cover metadata syntax, not document-name aliases. Only explicitly labelled
+# metadata, legal notice prefixes or a whole date line can release the opening
+# title position. Ordinary prose still consumes it.
+_TITLE_PREAMBLE_RE = re.compile(
+    r'^(?:©|copyright\b|all rights reserved\b|สงวนลิขสิทธิ์|'
+    r'(?:document (?:id|number|code)|publication date|published(?: on)?|issued(?: on)?|'
+    r'date|revision|version|วันที่|รหัสเอกสาร)\s*[:：])', re.IGNORECASE,
+)
+_MONTHS = '|'.join(re.escape(name) for name in (*calendar.month_name[1:], *calendar.month_abbr[1:]))
+_COVER_DATE_RE = re.compile(
+    rf'(?:\d{{4}}(?:[-/.]\d{{1,2}}){{2}}|\d{{1,2}}(?:[-/.]\d{{1,2}})[-/.]\d{{4}}|'
+    rf'(?:\d{{1,2}}\s+)?(?:{_MONTHS})(?:\s+\d{{1,2}},?)?\s+\d{{4}})', re.IGNORECASE,
+)
+
+
+def _is_title_preamble(value: str) -> bool:
+    line = re.sub(r'^\s*#{1,6}\s*', '', value).strip()
+    return bool(_TITLE_PREAMBLE_RE.match(line) or _COVER_DATE_RE.fullmatch(line))
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,6 +154,7 @@ def extract_source_title_identities(
             if line.strip() and not _LAYOUT_MARKER_RE.fullmatch(line)
             and not line.lstrip().startswith("|")
             and not is_page_furniture_title(line)
+            and not _is_title_preamble(line)
         ]
         if not lines:
             continue
