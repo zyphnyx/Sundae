@@ -237,12 +237,30 @@ def grounded_trace_metadata(
 
 def _proven_structure_failure(
     planned: PlannedRetrieval,
+    *, require_document_identity: bool = False,
 ) -> tuple[str, str] | None:
     """Map proven structure failures without claiming the content is absent."""
 
     navigation = getattr(planned, "structural_navigation", None)
     if navigation is None:
         return None
+    if require_document_identity:
+        parents = planned.rag_result.parent_chunks
+        proofs = (planned.rag_result.retrieval_trace or {}).get('ownership_proofs_by_parent_id', {})
+        documents = {document.id: document for document in planned.plan.resolved_documents}
+        if not parents or not all(
+            (proof := proofs.get(parent.id, {})).get('accepted') is True
+            and proof.get('document_owned') is True
+            and proof.get('parent_id') == parent.id
+            and proof.get('document_id') == parent.document_id
+            and proof.get('ingestion_run_id') == parent.ingestion_run_id
+            and proof.get('scope') == dict(planned.plan.answer_spec.scope if planned.plan.answer_spec else {})
+            and bool(parent.ingestion_run_id)
+            and (not documents or (parent.document_id in documents
+                 and documents[parent.document_id].active_ingestion_run_id == parent.ingestion_run_id))
+            for parent in parents
+        ):
+            return None
     reason_code = navigation.reason_code
     if reason_code is StructuralReasonCode.STRUCTURE_BOUNDARY_INCOMPLETE:
         return STRUCTURE_BOUNDARY_INCOMPLETE_MESSAGE, reason_code.value
@@ -880,7 +898,7 @@ async def finalize_response_for_path(
                if outcome is AnswerOutcome.SYSTEM_ERROR else
                answer_message("refused" if result.refused else "insufficient", planned.plan.standalone_query))
     if not generation_trace.get("lean_error"):
-        structural_failure = _proven_structure_failure(planned)
+        structural_failure = _proven_structure_failure(planned, require_document_identity=True)
         if structural_failure is not None:
             message, reason = structural_failure
             message = answer_message("structure_incomplete" if reason == StructuralReasonCode.STRUCTURE_BOUNDARY_INCOMPLETE.value else "structure_generation", planned.plan.standalone_query)

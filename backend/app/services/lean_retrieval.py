@@ -21,7 +21,7 @@ from app.services.locator_navigation import StructuralNavigationStatus
 from app.services.lean_source_spans import incomplete_fragment_reason
 from app.services.query_transformer import fallback_transformed_query
 from app.services.rag_pipeline import RerankedResult, retrieve_and_rerank
-from app.services.title_identity import title_phrase_in_query
+from app.services.title_identity import title_phrase_in_query, matching_document_ids
 from app.services.vector_search import (
     RetrievedParentChunk,
     fetch_active_parent_page,
@@ -294,14 +294,23 @@ async def _narrow_locator_by_ownership(
     scope = _scope(plan)
     context = _locator_document_context(plan.standalone_query)
     documents = {str(document.id): document for document in getattr(plan, "resolved_documents", ())}
+    identity_documents = tuple(document for document in documents.values()
+        if document.id in authorized_document_ids and getattr(document, 'ready', False))
+    references = tuple(_scope(plan, keys=_DOCUMENT_SCOPE_KEYS).values()) or ((context,) if context else ())
+    identity_sets = [set(matching_document_ids(plan.standalone_query, identity_documents, reference_text=reference))
+                     for reference in references]
+    verified_ids = (set.intersection(*identity_sets) if identity_sets else
+                    set(matching_document_ids(plan.standalone_query, identity_documents)))
     opening_pages: dict[tuple[str, str], Any] = {}
     for resolution in locator.resolutions:
         all_candidates = tuple(resolution.candidates or resolution.selected)
-        require_document = len({anchor.document_id for anchor in all_candidates}) > 1
+        require_document = bool(references or verified_ids or
+            len({anchor.document_id for anchor in all_candidates}) > 1)
         eligible: list[Any] = []
         eligible_proofs: dict[str, dict[str, dict[str, Any]]] = {}
         owned_documents: set[str] = set()
         for anchor in all_candidates:
+            anchor_verified_ids = tuple(verified_ids)
             matching_parents = [
                 parent for parent in parents
                 if parent.document_id == anchor.document_id
@@ -320,6 +329,7 @@ async def _narrow_locator_by_ownership(
                                *(parent.text for parent in matching_parents)),
                 query_text=plan.standalone_query, resolved_document_ids=authorized_document_ids,
                 require_document=require_document,
+                verified_document_ids=anchor_verified_ids,
             )
             context_title = None
             opening_parent_id = None
@@ -353,6 +363,7 @@ async def _narrow_locator_by_ownership(
                             opening_parent_id = parent.id
                             break
                 if context_title:
+                    anchor_verified_ids = (anchor.document_id,)
                     # Replace only the implicit full-filename requirement.
                     # Explicit document/entity constraints still use the same ownership check.
                     subject_decision = assess_evidence_ownership(
@@ -361,6 +372,7 @@ async def _narrow_locator_by_ownership(
                         text_surfaces=(str(anchor.raw_heading or ""), str(anchor.title or ""),
                                        *(parent.text for parent in matching_parents)),
                         query_text=plan.standalone_query, resolved_document_ids=authorized_document_ids,
+                        verified_document_ids=anchor_verified_ids,
                     )
                     decision = replace(subject_decision, document_owned=True,
                                        matched_requirements=(*subject_decision.matched_requirements,
@@ -409,6 +421,7 @@ async def _narrow_locator_by_ownership(
                 query_text=plan.standalone_query,
                 resolved_document_ids=authorized_document_ids,
                 require_document=require_document and not bool(context_title),
+                verified_document_ids=anchor_verified_ids,
             )
             decision = replace(
                 boundary_decision, document_owned=decision.document_owned or boundary_decision.document_owned,

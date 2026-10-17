@@ -110,6 +110,7 @@ def assess_evidence_ownership(
     query_text: str = "",
     resolved_document_ids: Sequence[str] = (),
     require_document: bool = False,
+    verified_document_ids: Sequence[str] = (),
 ) -> OwnershipDecision:
     """Prove explicit document/entity scope for one evidence candidate.
 
@@ -145,7 +146,15 @@ def assess_evidence_ownership(
         )
         if value.strip()
     ))
-    if document_requirements:
+    # This is identity evidence from server title/edition resolution, separate
+    # from inventory membership. Callers must bind it to this request and run.
+    identity_proven = bool(authorized_ids and candidate_id in authorized_ids
+                           and candidate_id in set(verified_document_ids))
+    if identity_proven:
+        document_owned = True
+        matched.extend(f'document:{value}' for value in document_requirements)
+        matched.append('document:verified_inventory_identity')
+    elif document_requirements:
         document_owned = all(
             any(_full_phrase_in(requirement, metadata) for metadata in metadata_names)
             and any(_full_phrase_in(metadata, requirement) for metadata in metadata_names)
