@@ -1142,6 +1142,8 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
         prompt += ('\nReturn entity_mentions: one array per claim listing EVERY named person, organization, '
                    'product, place and technical name actually written in that claim, including names omitted '
                    'from claims[].entities. Copy exact mentions from claim text; use [] when none occur. '
+                   'Do not resolve pronouns or generic nouns to the question subject or a source name. '
+                   'A context name belongs in entity_mentions only when literally written in that claim. '
                    'Durations, dates, ordinary property labels and units are facts, not named entities. '
                    'The server verifies these concrete mentions against the evidence. Mark unsupported or '
                    'altered names supported=false; token presence alone never establishes full meaning. '
@@ -1563,6 +1565,10 @@ async def finalize_lean_response(
             entity_coverage = []
             audit = []
             from app.services.lean_verification import _is_entity_in_text
+            request_scope = spec.scope if spec else {}
+            request_context = [getattr(planned.plan, 'original_query', ''), planned.plan.standalone_query,
+                *(request_scope.get(key) or '' for key in ('subject', 'organization', 'entity')),
+                *(document.name for document in getattr(planned.plan, 'resolved_documents', ()))]
             for claim, mentions in zip(kept, entity_mentions):
                 quotes = [reviewed.evidence[index - 1] for index in claim.evidence]
                 sources = [parents[quote.source - 1].text for quote in quotes]
@@ -1571,9 +1577,16 @@ async def finalize_lean_response(
                     if _is_entity_in_text(mention, claim.text)
                     and not any(_is_entity_in_text(mention, text)
                                 for text in [*(quote.quote for quote in quotes), *sources])]
-                invalid = [mention for mention in mentions if not _is_entity_in_text(mention, claim.text)]
+                extra_mentions = [mention for mention in mentions if not _is_entity_in_text(mention, claim.text)]
+                context_coreferences = [mention for mention in extra_mentions
+                    if any(_is_entity_in_text(mention, text) for text in
+                           [*(quote.quote for quote in quotes), *sources, *request_context])]
+                invalid = [mention for mention in extra_mentions if mention not in context_coreferences]
                 entity_coverage.append(not unsupported and not invalid)
-                audit.append({'mentions': mentions, 'unsupported': unsupported, 'not_in_claim': invalid})
+                finding = {'mentions': mentions, 'unsupported': unsupported, 'not_in_claim': invalid}
+                if context_coreferences:
+                    finding['context_coreferences'] = context_coreferences
+                audit.append(finding)
             if trace is not None:
                 trace['lean_entity_audit'] = audit
         verdicts = [ok and (entity_coverage[index] if unit_citations else True)
