@@ -675,7 +675,20 @@ async def _retrieve_missing_slots(
     trace: dict[str, Any],
     proof_context: dict[str, dict[str, Any]],
 ) -> tuple[list[RetrievedParentChunk], int]:
-    if len(owned_document_ids) != 1:
+    target_ids = set(owned_document_ids)
+    if not target_ids:
+        # A bounded topical overview intentionally retains only ranked context;
+        # it is not a request to expand an unidentified document's coverage.
+        if plan.effective_intent in {QueryIntent.DOCUMENT_SUMMARY, QueryIntent.DOCUMENT_OUTLINE}:
+            return list(parents), 0
+        # This bounds acquisition, not ownership: every fetched candidate still
+        # passes the existing tenant/document/scope proof below.
+        target_ids = {parent.document_id for parent in parents}
+        if not all(target_ids):
+            return list(parents), 0
+        if len(target_ids) == 1:
+            trace['slot_scope_source'] = 'unique_candidate_document'
+    if len(target_ids) != 1 or (authorized_document_ids and not target_ids.issubset(authorized_document_ids)):
         return list(parents), 0
     required_slots = tuple(getattr(plan.evidence_slot_plan, "required_slots", ()))
     max_subqueries = min(
@@ -700,7 +713,7 @@ async def _retrieve_missing_slots(
         return list(parents), 0
 
     merged = list(parents)
-    target_document_id = next(iter(owned_document_ids))
+    target_document_id = next(iter(target_ids))
     per_slot_candidates: dict[str, list[str]] = {}
     try:
         owned_pool = await fetch_document_overview_chunks(
@@ -874,6 +887,9 @@ async def _include_boundary_continuations(
     Inclusion is context acquisition, not proof that a sentence is completed.
     """
     result = list(selected)
+    # Ranking's chunk limit may be full. Permit one extra physical continuation
+    # without evicting a sole property carrier or relaxing the character budget.
+    max_chunks = len(result) + 1
     seen = {parent.id for parent in result}
     decisions = trace.setdefault('boundary_continuations', [])
     authorized = _authorized_document_ids(plan)
@@ -914,6 +930,9 @@ async def _include_boundary_continuations(
             result.remove(next(parent for parent in result if parent.id == sibling.id))
             result.insert(next(i for i, parent in enumerate(result) if parent.id == anchor.id) + 1, sibling)
             decision.update(included=True, reason='already_selected')
+            continue
+        if len(result) >= max_chunks:
+            decision['reason'] = 'boundary_extra_chunk_limit'
             continue
         if context_budget_chars > 0 and sum(len(p.text) for p in result) + len(sibling.text) > context_budget_chars:
             decision['reason'] = 'context_budget_exceeded'
