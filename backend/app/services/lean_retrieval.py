@@ -21,7 +21,7 @@ from app.services.locator_navigation import StructuralNavigationStatus
 from app.services.lean_source_spans import incomplete_fragment_reason
 from app.services.query_transformer import fallback_transformed_query
 from app.services.rag_pipeline import RerankedResult, retrieve_and_rerank
-from app.services.title_identity import title_phrase_in_query, matching_document_ids
+from app.services.title_identity import title_phrase_in_query, matching_document_ids, source_title_lines
 from app.services.vector_search import (
     RetrievedParentChunk,
     fetch_active_parent_page,
@@ -265,7 +265,9 @@ def _opening_document_titles(parent: RetrievedParentChunk) -> tuple[str, ...]:
     """Only opening/marked headings or an explicit quoted self-designation."""
     if parent.chunk_index != 0 or parent.page_start != 1:
         return ()
-    lines = [line.strip() for line in parent.text.splitlines() if line.strip()]
+    lines = source_title_lines(parent.text)
+    if not lines:
+        return ()
     titles = ([lines[0]] if lines and not lines[0].endswith((".", "?", "!", "。"))
               and not re.search('["“”]', lines[0]) else [])
     titles.extend(re.sub(r"^#{1,6}\s+", "", line)

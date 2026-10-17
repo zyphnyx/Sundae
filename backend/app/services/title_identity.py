@@ -51,9 +51,13 @@ _COVER_DATE_RE = re.compile(
 )
 
 
-def _is_title_preamble(value: str) -> bool:
+def is_title_preamble(value: str) -> bool:
     line = re.sub(r'^\s*#{1,6}\s*', '', value).strip()
     return bool(_TITLE_PREAMBLE_RE.match(line) or _COVER_DATE_RE.fullmatch(line))
+
+
+# Preserve existing offline audit imports while sharing the public predicate.
+_is_title_preamble = is_title_preamble
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,6 +131,16 @@ def is_page_furniture_title(value: str) -> bool:
     )
 
 
+def source_title_lines(text: str) -> tuple[str, ...]:
+    """Apply one opening-title filter to extraction and locator page recovery."""
+    if _TABLE_UNIT_RE.match(text):
+        return ()
+    return tuple(line.strip() for line in text.splitlines()
+        if line.strip() and not _LAYOUT_MARKER_RE.fullmatch(line)
+        and not line.lstrip().startswith('|')
+        and not is_page_furniture_title(line) and not is_title_preamble(line))
+
+
 def extract_source_title_identities(
     segments: Iterable[Any],
 ) -> tuple[SourceTitleIdentity, ...]:
@@ -147,15 +161,9 @@ def extract_source_title_identities(
         # Layout ownership denotes a table/column boundary, not a heading.
         # A generated table unit cannot supply a title or consume the opening
         # position. Column wrappers may surround a real printed title.
-        if not block_ids or _TABLE_UNIT_RE.match(text):
+        if not block_ids:
             continue
-        lines = [
-            line for line in text.splitlines()
-            if line.strip() and not _LAYOUT_MARKER_RE.fullmatch(line)
-            and not line.lstrip().startswith("|")
-            and not is_page_furniture_title(line)
-            and not _is_title_preamble(line)
-        ]
+        lines = source_title_lines(text)
         if not lines:
             continue
         opening = not first_page_segment_seen
@@ -287,7 +295,7 @@ def matching_document_ids(query: str, documents: Sequence[Any], *, reference_tex
             and getattr(document, "active_ingestion_run_id", None)
             and getattr(identity, "extractor_version", None) == TITLE_IDENTITY_VERSION
             and not is_page_furniture_title(str(getattr(identity, "title", "") or ""))
-            and not _is_title_preamble(str(getattr(identity, 'title', '') or ''))
+            and not is_title_preamble(str(getattr(identity, 'title', '') or ''))
         )
         observed: dict[str, set[str]] = {}
         for surface in surfaces:

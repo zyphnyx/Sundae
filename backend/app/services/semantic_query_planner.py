@@ -21,6 +21,7 @@ from app.services.title_identity import (
     TITLE_IDENTITY_VERSION,
     SourceTitleIdentity,
     is_page_furniture_title,
+    is_title_preamble,
     literal_reference_in_query,
     normalize_title_identity,
 )
@@ -72,7 +73,8 @@ class AuthorizedDocument:
         return tuple(item for item in self.title_identities
                      if self.active_ingestion_run_id and item.ingestion_run_id == self.active_ingestion_run_id
                      and item.extractor_version == TITLE_IDENTITY_VERSION
-                     and not is_page_furniture_title(item.title))
+                     and not is_page_furniture_title(item.title)
+                     and not is_title_preamble(item.title))
 
     def prompt_dict(self) -> dict[str, Any]:
         return {
