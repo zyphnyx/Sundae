@@ -226,6 +226,54 @@ def _phrase_in_query(title: str, query: str, *, require_distinctive: bool) -> bo
     return re.search(f"{left}{escaped}{right}", available) is not None
 
 
+_PERIOD_TOKEN = re.compile(
+    r'(?<![a-z0-9])(?:(?:q|quarter|ไตรมาส(?:\s*ที่)?)\s*(?P<quarter>[1-4])(?!\d)|'
+    r'(?:year\s*|ปี\s*|พ\.?\s*ศ\.?\s*)?(?P<year>[12]\d{3})(?!\d)|'
+    r'(?P<label>edition|issue|volume|ฉบับ(?:ที่)?|รุ่น)\s*(?P<edition>\d+)(?!\d))', re.IGNORECASE,
+)
+
+
+def _period_surface(value: str) -> str:
+    value = unicodedata.normalize('NFKC', value).translate(str.maketrans('๐๑๒๓๔๕๖๗๘๙', '0123456789'))
+    return ' '.join(re.sub(r'[-_/(),]+', ' ', value).split()).strip()
+
+
+def _period_value(match: Any) -> tuple[str, str]:
+    if match['quarter']:
+        return 'quarter', match['quarter']
+    if match['year']:
+        return 'year', match['year']
+    label = match['label'].casefold()
+    kind = 'issue' if label == 'issue' else 'volume' if label == 'volume' else 'edition'
+    return kind, str(int(match['edition']))
+
+
+def split_title_period(value: str) -> tuple[str, tuple[tuple[str, str], ...]]:
+    """Separate a contiguous typed period/edition suffix; never shorten words."""
+    text = _period_surface(value)
+    end = len(text)
+    qualifiers = []
+    for match in reversed(list(_PERIOD_TOKEN.finditer(text))):
+        if text[match.end():end].strip():
+            break
+        qualifiers.append(_period_value(match))
+        end = match.start()
+    return text[:end].strip(), tuple(reversed(qualifiers))
+
+
+def _period_after_title(query: str, base: str) -> tuple[tuple[str, str], ...]:
+    query_key, base_key = normalize_title_identity(query), normalize_title_identity(base)
+    position = query_key.find(base_key)
+    if position < 0:
+        return ()
+    tail = query_key[position + len(base_key):].lstrip()
+    qualifiers = []
+    while (match := _PERIOD_TOKEN.match(tail)) is not None:
+        qualifiers.append(_period_value(match))
+        tail = tail[match.end():].lstrip()
+    return tuple(qualifiers)
+
+
 def matching_document_ids(query: str, documents: Sequence[Any], *, reference_text: str | None = None) -> tuple[str, ...]:
     """Return every document with an exact normalized identity in ``query``."""
 
@@ -239,10 +287,28 @@ def matching_document_ids(query: str, documents: Sequence[Any], *, reference_tex
             and getattr(document, "active_ingestion_run_id", None)
             and getattr(identity, "extractor_version", None) == TITLE_IDENTITY_VERSION
             and not is_page_furniture_title(str(getattr(identity, "title", "") or ""))
+            and not _is_title_preamble(str(getattr(identity, 'title', '') or ''))
         )
-        if any(title_phrase_in_query(surface, query)
-               and (reference_text is None or normalize_title_identity(surface) == normalize_title_identity(reference_text))
-               for surface in surfaces):
-            matches.append(str(document.id))
+        observed: dict[str, set[str]] = {}
+        for surface in surfaces:
+            for key, value in split_title_period(surface)[1]:
+                observed.setdefault(key, set()).add(value)
+        for surface in surfaces:
+            base, _ = split_title_period(surface)
+            reference_base, requested = split_title_period(reference_text) if reference_text else (base, ())
+            if not base or normalize_title_identity(base) != normalize_title_identity(reference_base):
+                continue
+            # An unsegmented Thai suffix can adjoin the base title. The full
+            # typed reference supplies the boundary, never an arbitrary suffix.
+            full_period_reference = bool(reference_text and requested and _distinctive(base)
+                and literal_reference_in_query(reference_text, query))
+            if not title_phrase_in_query(base, query) and not full_period_reference:
+                continue
+            if reference_text and not literal_reference_in_query(reference_text, query):
+                continue
+            requested = requested or _period_after_title(query, base)
+            if all(observed.get(key) == {value} for key, value in requested):
+                matches.append(str(document.id))
+                break
     return tuple(dict.fromkeys(matches))
 

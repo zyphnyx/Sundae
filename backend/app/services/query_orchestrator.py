@@ -1741,6 +1741,18 @@ async def build_semantic_query_plan(
     )
     if len(identity_matches) == 1:
         decision = replace(decision, document_ids=identity_matches)
+        # Identity and edition are separately verified by the title matcher.
+        # Keep the source-backed base in document scope for downstream ownership;
+        # retain the written edition reference without requiring every chunk to
+        # repeat it as part of the lexical document title.
+        from app.services.title_identity import split_title_period
+        if decision.document_reference_text:
+            base_title, periods = split_title_period(decision.document_reference_text)
+            if periods:
+                decision = replace(decision, scope={
+                    **{key: value for key, value in decision.scope.items()
+                       if str(key).casefold() not in {'document', 'document_name', 'file', 'file_name'}},
+                    'document': base_title, 'document_edition_reference': decision.document_reference_text})
     elif len(identity_matches) > 1:
         decision = replace(
             decision,
