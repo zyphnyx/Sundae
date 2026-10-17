@@ -362,11 +362,54 @@ def _has_deictic_reference_in_query(query: str) -> bool:
     return bool(_DEICTIC_REFERENCE_RE.search(query))
 
 
+def validate_selected_document_ids(values: Sequence[str], documents: Sequence[AuthorizedDocument]) -> tuple[str, ...]:
+    if isinstance(values, (str, bytes)):
+        raise SemanticPlannerError('invalid_selected_document_ids')
+    selected = tuple(dict.fromkeys(_bounded_text(value, field='selected_document_id') for value in values))
+    if not set(selected).issubset({document.id for document in documents}):
+        raise SemanticPlannerError('unauthorized_selected_document_id')
+    return selected
+
+
+def reconcile_document_selection(decision: SemanticDecision, *, user_query: str,
+        authorized_documents: Sequence[AuthorizedDocument], selected_document_ids: Sequence[str] = ()) -> SemanticDecision:
+    """Apply the same request-anchor policy across intents and direct callers."""
+    selected = validate_selected_document_ids(selected_document_ids, authorized_documents)
+    if not set(decision.document_ids).issubset({document.id for document in authorized_documents}):
+        raise SemanticPlannerError('unauthorized_document_id')
+    named_scope = any(key.casefold() in {'document', 'document_name', 'file', 'file_name'}
+        and literal_reference_in_query(value, user_query) for key, value in decision.scope.items())
+    named = (decision.document_reference_kind == 'named' and decision.document_reference_text
+             and literal_reference_in_query(decision.document_reference_text, user_query))
+    if named or named_scope:
+        return decision
+    deictic = _has_deictic_reference_in_query(user_query) and (
+        'document_content' in decision.evidence_domains or decision.cardinality == 'one')
+    clean_scope = {key: value for key, value in decision.scope.items()
+                   if key.casefold() not in {'document', 'document_name', 'file', 'file_name'}}
+    if deictic:
+        targets = selected or (tuple(document.id for document in authorized_documents)
+                               if len(authorized_documents) == 1 else ())
+        if len(targets) == 1:
+            return replace(decision, document_ids=targets, scope=clean_scope, document_reference_kind='deictic')
+        return replace(decision, intent='clarify', document_ids=(), scope=clean_scope,
+                       document_reference_kind='deictic', clarification_reason='multiple_documents')
+    if 'document_content' in decision.evidence_domains and decision.intent not in {'clarify', 'refuse'}:
+        # A sole inventory file cannot exclude another authorized candidate.
+        # Explicit server selection also anchors non-deictic content requests.
+        targets = selected or (decision.document_ids if len(authorized_documents) == 1 else ())
+        return replace(decision, document_ids=targets, scope=clean_scope,
+            document_reference_kind=('none' if decision.document_reference_kind == 'deictic'
+                                     else decision.document_reference_kind))
+    return decision
+
+
 def parse_semantic_decision(
     payload: Mapping[str, Any],
     *,
     user_query: str,
     authorized_documents: Sequence[AuthorizedDocument],
+    selected_document_ids: Sequence[str] = (),
 ) -> SemanticDecision:
     raw_intent = _bounded_text(payload.get("intent"), field="intent").casefold()
     # ``document_content`` is the evidence domain for an ordinary factual
@@ -531,16 +574,7 @@ def parse_semantic_decision(
     document_ids = tuple(dict.fromkeys(_bounded_text(value, field="document_id") for value in raw_ids))
     if any(document_id not in allowed_ids for document_id in document_ids):
         raise SemanticPlannerError("unauthorized_document_id")
-    named_scope = any(
-        key.casefold() in {"document", "document_name", "file", "file_name"}
-        and literal_reference_in_query(value, user_query) for key, value in scope.items()
-    )
-    unanchored_content_selection = (
-        intent == "fact_qa" and "document_content" in domains
-        and reference_kind in {"none", "topical", "unspecified"}
-        and not named_scope and len(authorized_documents) > 1
-    )
-    if inferred_reference is not None or unanchored_content_selection:
+    if inferred_reference is not None:
         # Validate proposals before discarding them; an inferred name must
         # never conceal an attempted access outside the authorized inventory.
         # A topical content question does not justify a model-selected file
@@ -568,7 +602,7 @@ def parse_semantic_decision(
     if intent == "clarify" and not clarification:
         clarification = "ambiguous_request"
 
-    return SemanticDecision(
+    decision = SemanticDecision(
         intent=intent,
         operation=operation,
         answer_shape=answer_shape,
@@ -590,6 +624,8 @@ def parse_semantic_decision(
         document_reference_kind=reference_kind,
         document_reference_text=reference_text,
     )
+    return reconcile_document_selection(decision, user_query=user_query, authorized_documents=authorized_documents,
+                                        selected_document_ids=selected_document_ids)
 
 
 async def plan_semantic_query(
@@ -598,6 +634,7 @@ async def plan_semantic_query(
     previous_query: str | None,
     authorized_documents: Sequence[AuthorizedDocument],
     private_trace: dict[str, Any] | None = None,
+    selected_document_ids: Sequence[str] = (),
 ) -> SemanticDecision:
     # Explicit private benchmark sink only. No exception attributes, logs,
     # public metadata or ordinary-channel capture of model output.
@@ -608,6 +645,7 @@ async def plan_semantic_query(
             })
 
     settings = get_settings()
+    selected_document_ids = validate_selected_document_ids(selected_document_ids, authorized_documents)
     request_payload = {
         "current_user_query": _bounded_text(user_query, field="user_query"),
         "conversation_context": (
@@ -615,6 +653,7 @@ async def plan_semantic_query(
             if previous_query else None
         ),
         "authorized_documents": [document.prompt_dict() for document in authorized_documents],
+        'selected_document_ids': list(selected_document_ids),
     }
     payload = {
         "model": settings.query_transform_model or settings.llm_model,
@@ -653,6 +692,7 @@ async def plan_semantic_query(
                         parsed,
                         user_query=user_query,
                         authorized_documents=authorized_documents,
+                        selected_document_ids=selected_document_ids,
                     )
                 except SemanticPlannerError as exc:
                     original_error_code = str(exc)
@@ -701,6 +741,7 @@ async def plan_semantic_query(
                     repaired,
                     user_query=user_query,
                     authorized_documents=authorized_documents,
+                    selected_document_ids=selected_document_ids,
                 )
                 return replace(decision, planner_retry={**planner_retry,
                     "recovered": True, "recovered_attempts": 1})

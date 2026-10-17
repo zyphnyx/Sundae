@@ -1593,6 +1593,7 @@ async def build_semantic_query_plan(
     supabase: AsyncClient | None = None,
     semantic_plan_fn: SemanticPlanFn | None = None,
     authorized_documents: tuple[AuthorizedDocument, ...] | None = None,
+    selected_document_ids: tuple[str, ...] = (),
 ) -> QueryPlan:
     """Build the single semantic plan used by every live chat channel."""
 
@@ -1611,11 +1612,16 @@ async def build_semantic_query_plan(
     except Exception as exc:
         raise SemanticPlannerError("document_inventory_unavailable") from exc
     planner = semantic_plan_fn or plan_semantic_query
+    from app.services.semantic_query_planner import validate_selected_document_ids, reconcile_document_selection
+    selected_document_ids = validate_selected_document_ids(selected_document_ids, documents)
     decision = await planner(
         user_query=user_query,
         previous_query=previous_query,
         authorized_documents=documents,
+        **({'selected_document_ids': selected_document_ids} if selected_document_ids else {}),
     )
+    decision = reconcile_document_selection(decision, user_query=user_query, authorized_documents=documents,
+                                            selected_document_ids=selected_document_ids)
     # The planner proposes semantic scope, while the server owns inventory
     # facts. A one-document inventory cannot be ambiguous for the reason
     # "multiple_documents"; normalize that contradiction without inspecting
@@ -1647,6 +1653,7 @@ async def build_semantic_query_plan(
     elif (
         decision.intent == "clarify"
         and decision.clarification_reason == "multiple_documents"
+        and decision.document_reference_kind != 'deictic'
         and not _is_unresolved_deictic_reference(user_query)
     ):
         decision = replace(
@@ -1683,7 +1690,8 @@ async def build_semantic_query_plan(
         is_document_overview_query(user_query)
         and decision.intent in {"fact_qa", "clarify"}
         and not extract_query_locators(user_query)
-        and not (decision.intent == "clarify" and _is_unresolved_deictic_reference(user_query))
+        and not (decision.intent == "clarify" and (
+            decision.document_reference_kind == 'deictic' or _is_unresolved_deictic_reference(user_query)))
     ):
         decision = replace(
             decision,
@@ -1697,7 +1705,7 @@ async def build_semantic_query_plan(
     # Explicit quoted identities/filenames and bare deictic ambiguity retain
     # their identity checks. No inferred title grants ownership.
     if (decision.intent == "document_overview"
-            and decision.document_reference_kind in {"named", "none", "deictic", "topical"}
+            and decision.document_reference_kind in {"named", "none", "topical"}
             and not _is_unresolved_deictic_reference(user_query)):
         identity_values = [decision.document_reference_text, *(str(value)
             for key, value in decision.scope.items()
@@ -1771,8 +1779,8 @@ async def build_semantic_query_plan(
           and not decision.document_ids and len(documents) > 1):
         decision = replace(decision, intent="clarify", clarification_reason="multiple_documents")
     elif decision.intent in {"document_overview", "document_outline"} and decision.document_reference_kind != "topical":
-        if decision.document_reference_kind == "deictic" and len(documents) == 1:
-            decision = replace(decision, document_ids=(documents[0].id,))
+        if decision.document_reference_kind == "deictic" and len(decision.document_ids) == 1:
+            pass  # The common policy already bound this to selected context or the sole inventory document.
         else:
             decision = replace(decision, intent="clarify", document_ids=(),
                 clarification_reason="document_reference_unproven")

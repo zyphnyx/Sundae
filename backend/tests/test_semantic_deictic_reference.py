@@ -63,19 +63,21 @@ def test_hallucinated_deictic_scope_is_removed_for_factual_questions(query, subj
     'สรุป deck นั้น',
     'มีอะไรในนี้',
 ])
-def test_actual_deictic_wording_preserves_reference_and_proposed_authorized_id(query):
+def test_actual_deictic_wording_clarifies_without_selected_context(query):
     decision = parse_semantic_decision(
         deictic_payload(query), user_query=query, authorized_documents=DOCUMENTS,
     )
     assert decision.document_reference_kind == 'deictic'
-    assert decision.document_ids == ('committee-doc',)
+    # Intentional contract change: a model guess is not trusted UI selection.
+    assert decision.document_ids == ()
+    assert decision.intent == 'clarify' and decision.clarification_reason == 'multiple_documents'
 
 
 def test_deictic_summary_intent_is_preserved():
     query = 'Summarize this document'
     decision = parse_semantic_decision(
         deictic_payload(query, intent='document_overview', operation='summarize', answer_shape='summary'),
-        user_query=query, authorized_documents=DOCUMENTS,
+        user_query=query, authorized_documents=DOCUMENTS, selected_document_ids=('committee-doc',),
     )
     assert decision.intent == 'document_overview' and decision.document_reference_kind == 'deictic'
 
