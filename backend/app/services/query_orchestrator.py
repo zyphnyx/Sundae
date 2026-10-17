@@ -1658,7 +1658,8 @@ async def build_semantic_query_plan(
     ):
         decision = replace(
             decision,
-            intent="fact_qa",
+            intent=('document_overview' if decision.operation == 'summarize'
+                    or decision.answer_shape == 'summary' else 'fact_qa'),
             clarification_reason=None,
             evidence_domains=("document_content",) if not decision.evidence_domains else decision.evidence_domains,
         )
@@ -1749,6 +1750,10 @@ async def build_semantic_query_plan(
     )
     if len(identity_matches) == 1:
         decision = replace(decision, document_ids=identity_matches)
+        if decision.intent == 'clarify' and decision.clarification_reason in {
+                'multiple_documents', 'document_not_found', 'document_reference_unproven'}:
+            decision = replace(decision, intent=('document_overview' if decision.operation == 'summarize'
+                or decision.answer_shape == 'summary' else 'fact_qa'), clarification_reason=None)
         # Identity and edition are separately verified by the title matcher.
         # Keep the source-backed base in document scope for downstream ownership;
         # retain the written edition reference without requiring every chunk to

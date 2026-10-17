@@ -231,6 +231,10 @@ def _phrase_in_query(title: str, query: str, *, require_distinctive: bool) -> bo
         # never permit an arbitrary Thai substring on either side of a title.
         left += rf"(?:{_THAI_TITLE_PREFIX})?"
     right = r"(?![a-z0-9\u0e00-\u0e7f])" if _IDENTITY_CHARACTER_RE.search(wanted[-1:]) else ""
+    if right:
+        # A demonstrative edition classifier can adjoin a full written title.
+        # Only this grammatical suffix releases the lexical right boundary.
+        right = rf'(?:{right}|(?=ฉบับ(?:นี้|นั้น|ดังกล่าว)))'
     return re.search(f"{left}{escaped}{right}", available) is not None
 
 

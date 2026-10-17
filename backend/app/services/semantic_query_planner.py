@@ -364,7 +364,18 @@ def _validate_constraint_repair(
 
 
 def _has_deictic_reference_in_query(query: str) -> bool:
-    return bool(_DEICTIC_REFERENCE_RE.search(query))
+    # A classifier attached to a descriptive Thai head is not a bare file
+    # selection. These suffixes are grammatical verbs/prepositions and generic
+    # file nouns, never document aliases or topic vocabulary.
+    generic_heads = ('สรุป', 'อธิบาย', 'ดู', 'อ่าน', 'เปิด', 'แสดง', 'ขอ', 'ใน', 'ของ',
+                     'จาก', 'ตาม', 'เกี่ยวกับ', 'เรื่อง', 'เอกสาร', 'ไฟล์')
+    for match in _DEICTIC_REFERENCE_RE.finditer(query):
+        if not match.group().startswith('ฉบับ'):
+            return True
+        preceding = re.search(r'[\u0e00-\u0e7f]+$', query[:match.start()])
+        if preceding is None or preceding.group().endswith(generic_heads):
+            return True
+    return False
 
 
 def authorized_document_handles(documents: Sequence[AuthorizedDocument]) -> dict[str, str]:
@@ -447,7 +458,10 @@ def reconcile_document_selection(decision: SemanticDecision, *, user_query: str,
             return replace(decision, document_ids=targets, scope=clean_scope, document_reference_kind='deictic')
         return replace(decision, intent='clarify', document_ids=(), scope=clean_scope,
                        document_reference_kind='deictic', clarification_reason='multiple_documents')
-    if 'document_content' in decision.evidence_domains and decision.intent not in {'clarify', 'refuse'}:
+    was_deictic = decision.document_reference_kind == 'deictic'
+    if was_deictic:
+        decision = replace(decision, document_reference_kind='none')
+    if ('document_content' in decision.evidence_domains and decision.intent != 'refuse') or was_deictic:
         # A sole inventory file cannot exclude another authorized candidate.
         # Explicit server selection also anchors non-deictic content requests.
         targets = selected or (decision.document_ids if len(authorized_documents) == 1 else ())
