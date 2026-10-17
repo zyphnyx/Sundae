@@ -911,12 +911,14 @@ async def _include_boundary_continuations(
             decision['reason'] = 'continuation_ownership_unproven'
             continue
         if sibling.id in seen:
+            result.remove(next(parent for parent in result if parent.id == sibling.id))
+            result.insert(next(i for i, parent in enumerate(result) if parent.id == anchor.id) + 1, sibling)
             decision.update(included=True, reason='already_selected')
             continue
         if context_budget_chars > 0 and sum(len(p.text) for p in result) + len(sibling.text) > context_budget_chars:
             decision['reason'] = 'context_budget_exceeded'
             continue
-        result.append(sibling)
+        result.insert(next(i for i, parent in enumerate(result) if parent.id == anchor.id) + 1, sibling)
         seen.add(sibling.id)
         decision.update(included=True, reason='adjacent_source_included')
     return result

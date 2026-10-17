@@ -258,6 +258,7 @@ def _user_payload(planned: Any, parents: list | tuple, *, unit_ids: bool = False
         "omitted_source_count": len(planned.rag_result.context_omitted_parent_ids),
         "sources": [{
             "source": index, "document_name": parent.document_name,
+            "chunk_index": parent.chunk_index,
             **({'units': [{'span_id': span['span_id'],
                           'text': parent.text[span['start']:span['end']],
                           **({'role': span['role']} if span.get('role') else {})}

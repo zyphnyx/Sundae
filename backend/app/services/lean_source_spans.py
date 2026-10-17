@@ -23,7 +23,7 @@ NormalizeText = Callable[[str], str]
 # Generic grammatical endings, never document/property aliases. This detects
 # obvious missing complements; it is not a general sentence-completeness proof.
 _DANGLING_END = re.compile(
-    r"(?:ที่ต้อง|ซึ่งต้อง|เพื่อ|โดยที่|ได้แก่|เช่น|"
+    r"(?:ที่ต้อง|ซึ่งต้อง|เพื่อ|โดยที่|ได้แก่|เช่น|อื่นที่|ทั้งที่|ส่วนที่|ผู้ที่|บุคคลที่|กรณีที่|และ|หรือ|รวมถึง|ตลอดจน|"
     r"\b(?:must|should|can|will|including|for|to|of|with|and|or|such as|in order to))"
     r"[\s.!?…]*$", re.IGNORECASE,
 )
@@ -62,6 +62,8 @@ def incomplete_fragment_reason(text: str) -> str | None:
                 return 'unbalanced_delimiter'
     if stack or quote_end:
         return 'unbalanced_delimiter'
+    if re.search(r'[\u0e31\u0e47\u0e40-\u0e44]$', value):
+        return 'incomplete_syllable'
     return 'dangling_complement' if _DANGLING_END.search(value) else None
 
 

@@ -1,0 +1,65 @@
+"""NONADJACENT_SOURCE_FRAGMENT_SPLICE: independent workshop/nursery sources."""
+from dataclasses import replace
+import json
+
+import pytest
+
+from app.services import lean_answer as lean, lean_retrieval as retrieval
+from app.services.lean_source_spans import incomplete_fragment_reason
+from app.services.vector_search import RetrievedParentChunk
+from tests.test_lean_answer import planned
+from tests.test_lean_unit_citations import unit_review
+
+
+@pytest.mark.parametrize('text', ['ผู้รับอื่นที่', 'เก็บถาดและ', 'ต้นพั', 'เ', 'รายการรวมถึง'])
+def test_incomplete_thai_syntax(text):
+    assert incomplete_fragment_reason(text)
+
+
+@pytest.mark.parametrize('text', ['เก็บถาดและล้างเครื่องมือ', 'พื้นที่', 'ระยะไกล', 'คนอื่น', '“และ”', '1) Inspect tools.'])
+def test_complete_thai_syntax_and_literal_quotation(text):
+    assert incomplete_fragment_reason(text) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('existing', [False, True])
+async def test_sibling_inserted_after_anchor_before_unrelated_ranked_chunk(existing):
+    anchor = RetrievedParentChunk(id='head', document_id='nursery', ingestion_run_id='active', chunk_index=5, text='Workers must')
+    tail = replace(anchor, id='tail', chunk_index=6, text='inspect trays.')
+    other = replace(anchor, id='other', chunk_index=20, text='Separate inventory.')
+    p = planned(anchor.text)
+    selected = [anchor, other, tail] if existing else [anchor, other]
+    result = await retrieval._include_boundary_continuations(selected, available=[anchor, tail, other],
+        plan=p.plan, organization_id='org', bot_id='bot', supabase=None, context_budget_chars=10000, trace={})
+    assert [parent.id for parent in result] == ['head', 'tail', 'other']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('first_index,second_index,run,accepted', [(5,6,'active',True), (20,6,'active',False), (5,6,'stale',False)])
+async def test_fragment_requires_actual_source_adjacency(first_index, second_index, run, accepted):
+    p = planned('Workers must', 'inspect trays.')
+    a,b = p.rag_result.parent_chunks
+    parents = [replace(a, document_id='workshop', ingestion_run_id='active', chunk_index=first_index),
+               replace(b, document_id='workshop', ingestion_run_id=run, chunk_index=second_index)]
+    p = replace(p, rag_result=replace(p.rag_result, parent_chunks=parents))
+    raw = json.dumps({'status':'answered','missing_fields':[], 'claims':[
+        {'text':'Workers must inspect trays.', 'spans':['s1.b1','s2.b1'], 'entities':[]}]})
+    review = unit_review(True)
+    result = await lean.finalize_lean_response(raw,p,review_fn=review)
+    assert bool(result.answer) is accepted
+    if not accepted:
+        assert result.rejection_reason == 'lean_incomplete_fragment'
+        review.assert_not_awaited()
+    assert [s['chunk_index'] for s in json.loads(lean._user_payload(p, parents))['sources']] == [first_index,second_index]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('block,accepted', [(2,True),(3,False)])
+async def test_same_chunk_requires_immediate_next_block(block, accepted):
+    p = planned('Workers must\n\ninspect trays.\n\nrecord dispatch.')
+    raw = json.dumps({'status':'answered','missing_fields':[], 'claims':[
+        {'text':'Workers must inspect trays.', 'spans':['s1.b1',f's1.b{block}'], 'entities':[]}]})
+    result = await lean.finalize_lean_response(raw,p,review_fn=unit_review(True))
+    assert bool(result.answer) is accepted
+    if not accepted:
+        assert result.rejection_reason == 'lean_incomplete_fragment'

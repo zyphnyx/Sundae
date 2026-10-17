@@ -807,6 +807,20 @@ def thai_word_numbers(text: str) -> set[str]:
     return found
 
 
+def _adjacent_fragment_spans(first: LeanQuote, second: LeanQuote, parents: Sequence[RetrievedParentChunk]) -> bool:
+    """A grammatical continuation needs server-owned physical adjacency."""
+    left = re.fullmatch(r's(\d+)\.b(\d+)', first.span_id or '')
+    right = re.fullmatch(r's(\d+)\.b(\d+)', second.span_id or '')
+    if not left or not right or int(left[1]) != first.source or int(right[1]) != second.source:
+        return False
+    if first.source == second.source:
+        return int(right[2]) == int(left[2]) + 1
+    a, b = parents[first.source - 1], parents[second.source - 1]
+    return bool(a.ingestion_run_id and a.document_id == b.document_id
+        and a.ingestion_run_id == b.ingestion_run_id and b.chunk_index == a.chunk_index + 1
+        and int(right[2]) == 1 and a.text.rstrip().endswith(first.quote.rstrip()))
+
+
 def check_claim(
     claim: LeanClaim,
     draft: LeanDraft,
@@ -832,6 +846,10 @@ def check_claim(
 
     claim_nums = numbers(text) | thai_word_numbers(text) | english_word_numbers(text)
     quotes = [draft.evidence[index - 1].quote for index in links]
+    for first, second in zip(links, links[1:]):
+        left, right = draft.evidence[first - 1], draft.evidence[second - 1]
+        if incomplete_fragment_reason(left.quote) and not _adjacent_fragment_spans(left, right, parents):
+            return None, 'incomplete_fragment'
     source_text = "\n".join(quotes)
     allowed_numbers = (
         numbers(source_text)
