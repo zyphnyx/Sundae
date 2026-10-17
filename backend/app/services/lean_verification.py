@@ -478,6 +478,40 @@ def _is_entity_in_text(entity: str, source: str) -> bool:
     return _ocr_glyph_entity_in_source(entity, source)
 
 
+def normalize_acronym_ocr_glyphs(value: str) -> str:
+    """Matching-only repair of Thai ro at the edges of an uppercase acronym.
+
+    Require two uppercase Latin core letters and full token boundaries. Thai
+    words, lowercase words, identifier digits and adjacent marks stay unchanged.
+    """
+    pattern = r'(?<![A-Za-z0-9_\u0e00-\u0e7f])(?:ร[A-Z]{2,}(?:ร|s)?|[A-Z]{2,}ร)(?![A-Za-z0-9_\u0e00-\u0e7f])'
+    def repair(match: re.Match[str]) -> str:
+        token = match.group()
+        if token.startswith('ร'):
+            token = 'S' + token[1:]
+        if token.endswith('ร'):
+            token = token[:-1] + 's'
+        return token
+    return re.sub(pattern, repair, value)
+
+
+def is_entity_supported_by_quotes(entity: str, quotes: Sequence[str]) -> bool:
+    """Prove presentation variants inside cited units, never a bag of tokens.
+
+    Internal group/department classifiers are grammatical wrappers already
+    recognized as entity prefixes. Removing one still requires the complete
+    head+target phrase in one linked quote; role/relation review remains needed.
+    """
+    canonical = _normalize_entity_phrase(normalize_acronym_ocr_glyphs(entity), casefold=False)
+    variants = {canonical}
+    match = re.fullmatch(r'(?P<head>[\u0e00-\u0e7f]{2,}?)(?:กลุ่มธุรกิจ|กลุ่มงาน|กลุ่ม|ฝ่าย|แผนก|สายงาน|หน่วยงาน)'
+                        r'(?P<target>[A-Za-z\u0e00-\u0e7f].+)', canonical)
+    if match:
+        variants.add(match['head'] + match['target'])
+    return any(_is_entity_in_text(variant, normalize_acronym_ocr_glyphs(quote))
+               for quote in quotes for variant in variants)
+
+
 def quote_span_resolution(
     quote: LeanQuote,
     spans: list[dict],
@@ -890,7 +924,7 @@ def check_claim(
             if not _is_entity_in_text(entity, text):
                 continue
             supported = (
-                any(_is_entity_in_text(entity, quote) for quote in quotes)
+                is_entity_supported_by_quotes(entity, quotes)
                 or _is_entity_in_text(entity, cited_text)
             )
             if not supported:

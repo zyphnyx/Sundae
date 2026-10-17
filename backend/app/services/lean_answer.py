@@ -1564,7 +1564,7 @@ async def finalize_lean_response(
         if unit_citations and entity_mentions is not None:
             entity_coverage = []
             audit = []
-            from app.services.lean_verification import _is_entity_in_text
+            from app.services.lean_verification import _is_entity_in_text, is_entity_supported_by_quotes
             request_scope = spec.scope if spec else {}
             request_context = [getattr(planned.plan, 'original_query', ''), planned.plan.standalone_query,
                 *(request_scope.get(key) or '' for key in ('subject', 'organization', 'entity')),
@@ -1575,8 +1575,8 @@ async def finalize_lean_response(
                 checked_mentions = list(dict.fromkeys([*claim.entities, *mentions]))
                 unsupported = [mention for mention in checked_mentions
                     if _is_entity_in_text(mention, claim.text)
-                    and not any(_is_entity_in_text(mention, text)
-                                for text in [*(quote.quote for quote in quotes), *sources])]
+                    and not (is_entity_supported_by_quotes(mention, [quote.quote for quote in quotes])
+                             or any(_is_entity_in_text(mention, text) for text in sources))]
                 extra_mentions = [mention for mention in mentions if not _is_entity_in_text(mention, claim.text)]
                 context_coreferences = [mention for mention in extra_mentions
                     if any(_is_entity_in_text(mention, text) for text in
