@@ -2,6 +2,7 @@
 from dataclasses import replace
 import json
 from unittest.mock import AsyncMock
+from types import SimpleNamespace
 
 import pytest
 
@@ -299,3 +300,94 @@ async def test_review_budget_accounts_for_excluded_claim_indices(monkeypatch, te
     await lean.review_lean_claims(p, draft, excluded_claims=(('Unrequested color.', 'unsupported_entity'),
         ('Unrequested shape.', 'claim_unsupported')))
     assert chat.await_args.kwargs['output_tokens'] >= without + 32
+
+
+def _verbose_review_fixture(domain, count):
+    facts = [f'{domain} device รVX{chr(65 + i)} opens after inspection.' for i in range(count)]
+    texts = ['\n\n'.join(facts[i::2]) + '\n\n' +
+             (f'{domain} equipment is checked inside the covered maintenance bay. ' * 60)
+             for i in range(2)]
+    p = planned(*texts)
+    p = replace(p, plan=replace(p.plan, answer_spec=AnswerSpecification(AnswerShape.RECORDS,
+        cardinality='many', requested_fields=(RequestedField('devices', 'Inspected devices', True),))))
+    quotes = [lean.LeanQuote(source=i % 2 + 1, span_id=f's{i % 2 + 1}.b{i // 2 + 1}', quote=fact)
+              for i, fact in enumerate(facts)]
+    for quote in quotes:
+        quote._unit_citation = True
+    verbose = (f'{domain} equipment inspection details are described in complete clauses instead of short proper names. ' * 2)[:150]
+    draft = lean.LeanDraft(status='answered', missing_fields=[], evidence=quotes,
+        claims=[lean.LeanClaim(text=fact, evidence=[i + 1], entities=[verbose, verbose])
+                for i, fact in enumerate(facts)])
+    response = json.dumps({'supported': [False] * count, 'entity_mentions': [[] for _ in facts],
+        'field_support': {'devices': []}, 'collection_complete': False,
+        'auxiliary_claims': [], 'auxiliary_drops': []})
+    return p, draft, response
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('domain,count', [('Nursery', 8), ('Freight', 10)])
+@pytest.mark.parametrize('headroom', ['safe', 'insufficient'])
+async def test_review_deduplicates_ocr_and_bounds_verbose_entity_budget(monkeypatch, domain, count, headroom):
+    p, draft, response = _verbose_review_fixture(domain, count)
+    snapshots = [parent.text for parent in p.rag_result.parent_chunks]
+    settings = SimpleNamespace(ollama_num_ctx=50000)
+    monkeypatch.setattr(lean, 'get_settings', lambda: settings)
+    chat = AsyncMock(return_value=response)
+    monkeypatch.setattr(lean, '_chat', chat)
+    await lean.review_lean_claims(p, draft)
+    roomy_messages = chat.await_args.args[0]
+    payload = json.loads(roomy_messages[-1]['content'])
+    assert all('ocr_normalized_text' in source for source in payload['request']['sources'])
+    assert all('ocr_normalized_quote' in quote for quote in payload['draft']['evidence'])
+    for source in payload['request']['sources']:
+        source.pop('ocr_normalized_text')
+    reduced = [roomy_messages[0], {'role': 'user', 'content': json.dumps(payload, ensure_ascii=False)}]
+    min_review = 256 + 40 * count + 16
+    settings.ollama_num_ctx = lean._estimated_prompt_tokens(reduced) + min_review + (64 if headroom == 'safe' else -1)
+    chat.reset_mock()
+    trace = {}
+    if headroom == 'insufficient':
+        with pytest.raises(ValueError, match='^lean_review_budget_exceeded$'):
+            await lean.review_lean_claims(p, draft, trace=trace)
+        chat.assert_not_awaited()
+        assert trace['lean_budget'][-1]['status'] == 'exceeded'
+        assert trace['lean_budget'][-1]['available_output_tokens'] < min_review
+    else:
+        review = await lean.review_lean_claims(p, draft, trace=trace)
+        messages = chat.await_args.args[0]
+        output = chat.await_args.kwargs['output_tokens']
+        sent = json.loads(messages[-1]['content'])
+        assert not any('ocr_normalized_text' in source for source in sent['request']['sources'])
+        assert [source['text'] for source in sent['request']['sources']] == snapshots
+        assert sent['draft'] == payload['draft'] and sent['reference_mapping'] == payload['reference_mapping']
+        assert min_review <= output <= settings.ollama_num_ctx - lean._estimated_prompt_tokens(messages)
+        assert output >= lean.estimate_tokens(response)
+        assert review.supported == [False] * count  # Budget changes never override a rejection.
+    assert [parent.text for parent in p.rag_result.parent_chunks] == snapshots
+    assert draft.claims[0].entities == [draft.claims[0].entities[0]] * 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('domain,count', [('Nursery', 8), ('Freight', 10)])
+async def test_review_preserves_parent_reading_without_canonical_cited_unit(monkeypatch, domain, count):
+    p, draft, response = _verbose_review_fixture(domain, count)
+    # One source's corrected name is outside its quoted units: its parent
+    # reading must remain available even while another source is deduplicated.
+    for quote in draft.evidence:
+        if quote.source == 2:
+            quote.quote = f'{domain} unnamed device opens after inspection.'
+    settings = SimpleNamespace(ollama_num_ctx=50000)
+    monkeypatch.setattr(lean, 'get_settings', lambda: settings)
+    chat = AsyncMock(return_value=response)
+    monkeypatch.setattr(lean, '_chat', chat)
+    await lean.review_lean_claims(p, draft)
+    messages = chat.await_args.args[0]
+    payload = json.loads(messages[-1]['content'])
+    payload['request']['sources'][0].pop('ocr_normalized_text')
+    reduced = [messages[0], {'role': 'user', 'content': json.dumps(payload, ensure_ascii=False)}]
+    settings.ollama_num_ctx = lean._estimated_prompt_tokens(reduced) + 256 + 40 * count + 16 + 64
+    await lean.review_lean_claims(p, draft)
+    sent = json.loads(chat.await_args.args[0][-1]['content'])
+    assert 'ocr_normalized_text' not in sent['request']['sources'][0]
+    assert sent['request']['sources'][1]['ocr_normalized_text'] == payload['request']['sources'][1]['ocr_normalized_text']
+    assert sent['draft'] == payload['draft']

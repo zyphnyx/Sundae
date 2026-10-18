@@ -1136,12 +1136,13 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
     for quote in draft_view['evidence']:
         if quote.get('quote'):
             quote.update(_ocr_reading(quote['quote'], 'quote'))
-    content = json.dumps({
+    review_payload = {
         "request": request,
         "draft": draft_view,
         "reference_mapping": review_reference_mapping(draft),
         "excluded_claims": [{'text': text, 'reason': reason} for text, reason in excluded_claims],
-    }, ensure_ascii=False)
+    }
+    content = json.dumps(review_payload, ensure_ascii=False)
     target_subject = None
     if spec and isinstance(spec.scope, dict):
         target_subject = spec.scope.get("subject") or spec.scope.get("organization") or spec.scope.get("entity")
@@ -1235,19 +1236,39 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
         {"role": "system", "content": prompt},
         {"role": "user", "content": content},
     ]
-    # The response repeats a verdict and an entity audit for every claim;
-    # field references alone do not account for that output. Known names need
-    # their own space in addition to the allowance for omitted-name discovery.
-    output_tokens = ((384 + 72 * claim_count + estimate_tokens(json.dumps(
-        [claim.entities for claim in draft.claims], ensure_ascii=False)))
+    # Entity arrays are untrusted generation output: clause-length entries
+    # must not consume an unbounded review reserve. Keep the complete arrays
+    # on the wire; only their contribution to the output estimate is bounded.
+    entity_tokens = sum(min(32, estimate_tokens(json.dumps(claim.entities, ensure_ascii=False)))
+                        for claim in draft.claims)
+    output_tokens = ((384 + 56 * claim_count + entity_tokens)
         if unit_citations else 256 + 32 * claim_count)
-    output_tokens += 16 * len(excluded_claims)
-    output_tokens += (estimate_tokens(json.dumps({key: list(range(1, claim_count + 1))
+    extra_tokens = 16 * len(excluded_claims)
+    extra_tokens += (estimate_tokens(json.dumps({key: list(range(1, claim_count + 1))
                           for key in required_fields})) if required_fields else 0)
-    if collection:
-        output_tokens += 16
+    extra_tokens += 16 if collection else 0
     if derived_counts:
-        output_tokens += estimate_tokens(json.dumps([[False] * count for count in item_counts]))
+        extra_tokens += estimate_tokens(json.dumps([[False] * count for count in item_counts]))
+    output_tokens += extra_tokens
+    ideal_output_tokens = output_tokens
+    min_review_tokens = 256 + 40 * claim_count + extra_tokens
+    removed_readings = 0
+    if not _prompt_fits(messages, output_tokens):
+        # Drop only a derived duplicate, never raw parent context or unit
+        # readings. Preserve legacy quote reviews and sources without a
+        # canonical unit reading of their own.
+        normalized_sources = {quote['source'] for quote in draft_view['evidence']
+                              if quote.get('ocr_normalized_quote')}
+        for source in request['sources']:
+            if (source['source'] in normalized_sources
+                    and all(quote._unit_citation for quote in draft.evidence
+                            if quote.source == source['source'])):
+                removed_readings += int(source.pop('ocr_normalized_text', None) is not None)
+        if removed_readings:
+            messages[-1]['content'] = json.dumps(review_payload, ensure_ascii=False)
+        available = get_settings().ollama_num_ctx - _estimated_prompt_tokens(messages)
+        if available >= min_review_tokens:
+            output_tokens = min(output_tokens, available)
     if not _prompt_fits(messages, output_tokens):
         estimated = _estimated_prompt_tokens(messages)
         if trace is not None:
@@ -1256,6 +1277,8 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
                 "estimated_prompt_tokens": estimated,
                 "requested_output_tokens": output_tokens,
                 "available_output_tokens": max(0, get_settings().ollama_num_ctx - estimated),
+                "minimum_output_tokens": min_review_tokens,
+                "removed_parent_ocr_readings": removed_readings,
                 "status": "exceeded",
             })
             timings = trace.setdefault("lean_stage_timings_ms", {})
@@ -1263,6 +1286,16 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
                 timings.get("review", 0.0) + (time.perf_counter() - started) * 1000, 3,
             )
         raise ValueError("lean_review_budget_exceeded")
+    if trace is not None and (removed_readings or output_tokens != ideal_output_tokens):
+        trace.setdefault('lean_budget', []).append({
+            'stage': 'review', 'status': 'adjusted',
+            'estimated_prompt_tokens': _estimated_prompt_tokens(messages),
+            'requested_output_tokens': ideal_output_tokens,
+            'output_token_budget': output_tokens,
+            'minimum_output_tokens': min_review_tokens,
+            'available_output_tokens': get_settings().ollama_num_ctx - _estimated_prompt_tokens(messages),
+            'removed_parent_ocr_readings': removed_readings,
+        })
     try:
         raw = await _chat(
             messages,

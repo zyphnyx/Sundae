@@ -1,0 +1,17 @@
+# Review budget inflation
+
+Failure class: `REVIEW_PROMPT_DUPLICATION_AND_OUTPUT_RESERVE_INFLATION`.
+
+The reviewer request can repeat an entire parent as both raw text and a canonical OCR reading, while cited unit quotes already carry their own canonical readings. Generator-provided entity arrays can contain whole clauses rather than names, making the old unbounded output estimate disproportionately large. Neither mechanism establishes that review cannot run.
+
+Only the reserve estimate changes: unit review uses a base of 384 plus 56 tokens per claim, with at most 32 extra entity tokens per claim. All entity strings remain in the request and all entity/numeric/causal/negative checks remain mandatory. Existing allowances for required field references, excluded claims, collections and count-item verdicts remain. Legacy review retains its existing base estimate.
+
+When the ideal budget does not fit, remove only parent-level `ocr_normalized_text` for sources whose cited unit evidence already supplies `ocr_normalized_quote`. Keep raw parent text, raw quotes, unit readings, field descriptions and reference mapping. Keep parent readings for legacy quotes and for sources without their own canonical cited-unit reading. Requests that already fit retain the original payload.
+
+If reduced input leaves sufficient safe headroom, clamp to available output tokens. The minimum is 256 plus 40 per claim, plus the existing allowances for mandatory field/index/item/collection output. Below that minimum, fail preflight without calling the reviewer. Clamping does not authorize accepting truncated or malformed output; existing response/schema checks still apply. This is an estimated allocation, not a tokenizer bound or proof that every possible response fits.
+
+Synthetic evidence: independent nursery (eight claims) and freight (ten claims) drafts with verbose entity strings and multiple duplicated parent readings. Safe headroom reaches review while preserving the entire draft and raw evidence; insufficient headroom rejects without a completion. Separate source-local controls keep a parent's canonical context when its cited quotes have no normalized reading. Existing multi-name response-size and OCR review tests remain unchanged and pass.
+
+Offline captured-state projection uses the current source-unit trim, the original generation output, unchanged parents, and the real finalizer's eight-claim compacted draft. Historical preflight requires 1,527 output tokens with 939 available (input 11,349); this differs from the earlier observed input because the later boundary trim shortens quoted evidence. New input is 10,045, leaving 2,243 tokens for a 1,380-token reserve. Two unsupported causes remain dropped. The probe stops at the completion boundary without making a model call or inventing a reviewer verdict, answer or outcome. Details are in `scratch/review-budget-round3-20261018/captured-budget-projection.json`.
+
+Validation: 1,664 relevant offline regressions and 39 native web-parity tests pass with live transports blocked. AST leakage and diff checks are clean. The alternate requested parity-test filename does not exist; `test_real40_web_parity.py` is the existing suite. Scratch preservation is verified against a SHA-256 manifest of all 13,352 pre-existing files. Live captures and the conditional gate are recorded separately; development observations do not establish independent holdout qualification.
