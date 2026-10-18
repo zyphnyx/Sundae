@@ -1,0 +1,13 @@
+# Balanced secondary evidence and independent verbatim-entity review
+
+Failure class: `BALANCED_MULTI_SLOT_FILL_AND_ACRONYM_VERBATIM_REVIEW_ISOLATION`.
+
+After the existing budget-aware required-slot reservation, bounded secondary candidate ranks are considered round-robin, choosing the currently underrepresented slot first and retaining planner order for ties. Shared candidate coverage is recalculated after each addition. Only then does global rank fill spare capacity. Count, character, model-prompt budgets and ownership checks are unchanged; rank still does not prove facts.
+
+The Thai trailing modifier is recognized as a dangling complement only when the shared Thai tokenizer identifies the modifier as the final token. Complete compound nouns/pronouns are not suffix-matched; no word exceptions or fixture aliases are added.
+
+Generation instructions require exact source abbreviations/acronyms in text and entities. Expansion requires the exact full name in cited evidence; a separate defining unit must be cited with the relation unit. Equivalent surrounding instructions are made concise to retain the existing context-capacity contracts. Review instructions separate per-claim support and field mapping from excluded claims and other missing fields, allow same-source split qualifier attribution, prohibit cross-document attribution/title-only relation proof, and require literal claim-local entity mentions. Deterministic verification, collaboration and negative-assertion gates and aggregate completeness logic are unchanged.
+
+Synthetic evidence (23 tests): independent orchard/workshop secondary pools; metadata-only candidates; shared coverage, blocked secondary, chunk/character/prompt budgets; two unfinished Thai modifiers and complete compounds; two independent fictional abbreviations with copied forms, rejected invented expansions and cited definitions; two split-cover records with excluded unsupported names and independently mapped surviving versions. Mocked prompts prove wire contracts, not live model compliance. Initial reproduction: 10 failures / 8 passes. Existing table prompt wording and expected outcomes are preserved.
+
+Validation: 1,526 relevant offline tests including leakage policy tests, plus 39 separate web-parity/selection tests pass. AST leakage CLEAN, diff check clean. Real network transports blocked. All 65 prior parity artifacts hash-identical. Existing history remains intact. Live qualification pending: run the authorized two-case check first; the new eight-case Round 5 capture is conditional on supported recovery without regression, and must not be synthesized from older records.

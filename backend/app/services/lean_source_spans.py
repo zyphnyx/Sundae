@@ -23,7 +23,7 @@ NormalizeText = Callable[[str], str]
 # Generic grammatical endings, never document/property aliases. This detects
 # obvious missing complements; it is not a general sentence-completeness proof.
 _DANGLING_END = re.compile(
-    r"(?:ที่ต้อง|ซึ่งต้อง|เพื่อ|โดยที่|ได้แก่|เช่น|อื่นที่|ทั้งที่|ส่วนที่|ผู้ที่|บุคคลที่|กรณีที่|และ|หรือ|รวมถึง|ตลอดจน|"
+    r"(?:ที่ต้อง|ซึ่งต้อง|เพื่อ|โดยที่|ได้แก่|เช่น|อื่นที่|ทั้งที่|ส่วนที่|ผู้ที่|บุคคลที่|กรณีที่|และ|หรือ|รวมถึง|ตลอดจน|(?P<modifier>อย่าง)|"
     r"\b(?:must|should|can|will|including|for|to|of|with|and|or|such as|in order to))"
     r"[\s.!?…]*$", re.IGNORECASE,
 )
@@ -64,7 +64,15 @@ def incomplete_fragment_reason(text: str) -> str | None:
         return 'unbalanced_delimiter'
     if re.search(r'[\u0e31\u0e47\u0e40-\u0e44]$', value):
         return 'incomplete_syllable'
-    return 'dangling_complement' if _DANGLING_END.search(value) else None
+    ending = _DANGLING_END.search(value)
+    if ending and ending.group('modifier'):
+        # Match a modifier token, not an arbitrary suffix of a complete noun
+        # or pronoun. Use the shared Thai tokenizer, not word exceptions.
+        from app.utils.text_normalization import semantic_terms
+        terms = semantic_terms(value)
+        if not terms or terms[-1] != ending.group('modifier'):
+            return None
+    return 'dangling_complement' if ending else None
 
 
 _ROLE_LABELS: dict[str, frozenset[str]] = {

@@ -822,7 +822,7 @@ def _select_with_required_slot_coverage(
     context_budget_chars: int = 0,
     fits_fn: Callable[[Sequence[RetrievedParentChunk]], bool] | None = None,
 ) -> list[RetrievedParentChunk]:
-    """Reserve one available candidate per required slot, then fill by rank."""
+    """Reserve each property, balance secondary candidates, then fill by rank."""
 
     if limit <= 0:
         return []
@@ -837,11 +837,13 @@ def _select_with_required_slot_coverage(
         # Bounded reservation search keeps lower-cost alternatives alive until
         # every planned property has had a turn. Rank is preference, not proof.
         states = [((), 0, 0)]
+        slot_preferences = {}
         for slot in required_slots[:_MAX_SLOT_RETRIEVALS]:
             preferences = list(dict.fromkeys(key for key in (per_slot_candidates or {}).get(slot.slot_id, ())
                                             if key in by_id))
             if not preferences:
                 preferences = [parent.id for parent in ordered if slot.slot_id in _parent_slot_ids(parent)]
+            slot_preferences[slot.slot_id] = preferences
             choices = preferences[:_MAX_SLOT_CANDIDATES]
             if preferences:
                 cheapest = min(preferences, key=lambda key: len(by_id[key].text))
@@ -862,6 +864,21 @@ def _select_with_required_slot_coverage(
             states = sorted(expanded.values(), key=lambda state: (
                 -state[1], state[2], sum(len(by_id[key].text) for key in state[0])))[:64]
         ids = states[0][0] if states else ()
+        for rank_index in range(1, _MAX_SLOT_CANDIDATES):
+            pending = list(required_slots[:_MAX_SLOT_RETRIEVALS])
+            while pending and len(ids) < limit:
+                # Recompute after every addition: shared candidates may also
+                # cover another property. Equal coverage keeps planner order.
+                slot = min(pending, key=lambda slot: sum(
+                    key in slot_preferences[slot.slot_id]
+                    or slot.slot_id in _parent_slot_ids(by_id[key]) for key in ids))
+                pending.remove(slot)
+                preferences = slot_preferences[slot.slot_id]
+                if rank_index >= len(preferences):
+                    continue
+                key = preferences[rank_index]
+                if key not in ids and fits((*ids, key)):
+                    ids = (*ids, key)
         for parent in ranked if ranked else parents:
             if parent.id not in ids and fits((*ids, parent.id)):
                 ids = (*ids, parent.id)
