@@ -16,7 +16,7 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from app.core.config import get_settings
 from app.services.ai_models import get_reranker_service
-from app.services.evidence_ownership import assess_evidence_ownership
+from app.services.evidence_ownership import assess_evidence_ownership, _full_phrase_in
 from app.services.locator_navigation import StructuralNavigationStatus
 from app.services.lean_source_spans import incomplete_fragment_reason
 from app.services.query_transformer import fallback_transformed_query
@@ -688,6 +688,22 @@ async def _retrieve_missing_slots(
             return list(parents), 0
         if len(target_ids) == 1:
             trace['slot_scope_source'] = 'unique_candidate_document'
+        elif len(target_ids) > 1:
+            from app.utils.text_normalization import semantic_terms
+
+            subject = str(_scope(plan).get('subject') or '').strip()
+            terms = {term for term in semantic_terms(subject) if len(term) >= 3}
+            # Require the whole phrase, or every substantive term together in
+            # one surface. A common word or dominant rank cannot pick a scope.
+            matches = [parent for parent in parents if subject and any(
+                _full_phrase_in(subject, surface) or (len(terms) >= 2
+                    and terms.issubset(set(semantic_terms(surface))))
+                for surface in _parent_surfaces(parent))]
+            matched_ids = {parent.document_id for parent in matches}
+            if len(matched_ids) == 1:
+                target_ids = matched_ids
+                trace['slot_scope_source'] = 'unique_subject_matched_document'
+                trace['slot_scope_matching_parent_ids'] = [parent.id for parent in matches]
     if len(target_ids) != 1 or (authorized_document_ids and not target_ids.issubset(authorized_document_ids)):
         return list(parents), 0
     required_slots = tuple(getattr(plan.evidence_slot_plan, "required_slots", ()))

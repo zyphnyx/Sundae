@@ -899,6 +899,17 @@ def _adjacent_fragment_spans(first: LeanQuote, second: LeanQuote, parents: Seque
         and int(right[2]) == 1 and a.text.rstrip().endswith(first.quote.rstrip()))
 
 
+_COLLABORATION_ASSERTION = re.compile(
+    r'จัดทำร่วมกับ|ร่วมจัดทำ(?:กับ)?|โดยความร่วมมือกับ|บูรณาการร่วมกับ|ร่วมมือกับ|ร่วมกัน|'
+    r'\b(?:in collaboration with|jointly(?:\s+with)?|co[- ]authored(?:\s+with)?|in partnership with)\b',
+    re.IGNORECASE,
+)
+_COLLABORATION_EVIDENCE = re.compile(
+    r'ร่วมกับ|ร่วมจัดทำ|ความร่วมมือ|ร่วมมือ|บูรณาการร่วม|คณะทำงานร่วม|ร่วมกัน|'
+    r'\b(?:jointly|collaboration|co[- ]authored|in partnership with)\b', re.IGNORECASE,
+)
+
+
 def check_claim(
     claim: LeanClaim,
     draft: LeanDraft,
@@ -929,6 +940,12 @@ def check_claim(
         if incomplete_fragment_reason(left.quote) and not _adjacent_fragment_spans(left, right, parents):
             return None, 'incomplete_fragment'
     source_text = "\n".join(quotes)
+    # Necessary relation evidence must be in the cited units, never borrowed
+    # from names co-occurring in headers or elsewhere in the parent. A cue is
+    # not sufficient: the reviewer still checks participants/action/scope.
+    if _COLLABORATION_ASSERTION.search(quote_key(text)) and not any(
+            _COLLABORATION_EVIDENCE.search(quote_key(quote)) for quote in quotes):
+        return None, 'unsupported_collaboration_relation'
     allowed_numbers = (
         numbers(source_text)
         | thai_word_numbers(source_text)

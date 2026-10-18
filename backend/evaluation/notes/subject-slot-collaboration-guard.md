@@ -1,0 +1,11 @@
+# Subject-scoped acquisition and collaboration relation guard
+
+Failure class: `SUBJECT_SCOPED_SINGLE_DOCUMENT_SLOT_ACQUISITION_AND_COLLABORATION_RELATION_GUARD`.
+
+A mixed candidate pool may bound missing-slot acquisition to the unique document matching the complete planned subject phrase, or all its substantive lexical terms together on one text/metadata surface. Common-word, dominant-rank, ambiguous and unauthorized guesses do not qualify. This is an acquisition hint, not an identity/ownership attestation: fetched candidates still pass existing tenant/bot/active-run/scope checks. The existing 48-parent source-ordered pool includes front matter and early body while preserving a bounded scan; initial ranked candidates are retained. Slot-scope source and matched parent IDs are traced.
+
+Explicit collaboration assertions require a joint-action cue in their cited units. Standalone author/parent-ministry headings cannot supply it; an uncited collaboration elsewhere cannot supply it. A cue is necessary, not sufficient: participant/action attribution still requires independent reviewer approval. Rejections are recorded as unsupported_collaboration_relation. Existing partial-delivery and required-field contracts remain intact: a supported record can be PARTIAL after a rejected extra relation, but a missing strict required field cannot be relabeled complete.
+
+Synthetic evidence: independent orchard/workshop subject matches despite a second-document noise pool, full-phrase and reordered-term metadata/text variants; no-match, common-word, two-document and unauthorized counterexamples. Independent English/Thai joint-action versus affiliation claims; uncited cue and semantic veto checks; retained supported version remains partial after the invalid extra relation is dropped. Initial reproduction: 8 failures / 6 passes.
+
+Validation: 1,503 relevant offline tests (including test_eval_leakage.py) and 39 separate parity tests passed. AST leakage CLEAN; diff check clean. Real transports blocked in tests; all 60 existing parity artifacts unchanged. No full-corpus, judge or holdout qualification is claimed. The requested eight-case fresh development smoke is a separate live observation, pending at commit time.
