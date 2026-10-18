@@ -8,6 +8,7 @@ import pytest
 from app.services import lean_answer as lean
 from app.services.answer_spec import AnswerShape, AnswerSpecification, RequestedField
 from tests.test_lean_answer import planned
+from tests.test_lean_generation_retry import _mock_generation_transport
 
 
 DOMAINS = [
@@ -196,3 +197,68 @@ async def test_duplicate_boundary_item_is_covered_by_either_identical_occurrence
     payload['claims'][2]['spans'] = ['s2.b2']
     result = await lean.finalize_lean_response(json.dumps(payload), p, review_fn=reviewer)
     assert result.answer and not result.partial
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('domain', ['Nursery', 'Freight'])
+@pytest.mark.parametrize('claim_count', [4, 7])
+async def test_multi_claim_unit_review_reserves_complete_entity_audit(monkeypatch, domain, claim_count):
+    names = [[f'{domain} Northern Equipment Cooperative {chr(65 + i)}',
+              f'{domain} Southern Distribution Association {chr(65 + i)}',
+              f'{domain} Central Packaging Laboratory {chr(65 + i)}'] for i in range(claim_count)]
+    facts = [f'{a} supplies {b} through {c}.' for a, b, c in names]
+    p = planned('\n\n'.join(facts))
+    p = replace(p, plan=replace(p.plan, answer_spec=AnswerSpecification(AnswerShape.RECORDS,
+        cardinality='many', requested_fields=(RequestedField('suppliers', 'Supplier names', True),
+        RequestedField('recipients', 'Recipient names', True)))))
+    payload = {'status': 'answered', 'missing_fields': [], 'claims': [
+        {'text': text, 'entities': names[i], 'spans': [f's1.b{i + 1}']} for i, text in enumerate(facts)]}
+    response = json.dumps({'supported': [True] * claim_count, 'entity_mentions': names,
+        'field_support': {'suppliers': list(range(1, claim_count + 1)), 'recipients': list(range(1, claim_count + 1))},
+        'collection_complete': True, 'auxiliary_claims': [], 'auxiliary_drops': []})
+    required = lean.estimate_tokens(response)
+
+    async def reply():
+        budget = calls[-1]['options']['num_predict']
+        return {'message': {'content': response if budget >= required else response[:40]},
+                'done_reason': 'stop' if budget >= required else 'length'}
+
+    calls = _mock_generation_transport(monkeypatch, [reply])
+    trace = {}
+    result = await lean.finalize_lean_response(json.dumps(payload), p, trace=trace)
+    assert result.answer and not result.dropped
+    assert calls[0]['options']['num_predict'] >= required
+    assert calls[0]['options']['num_predict'] >= 384 + 72 * claim_count
+    assert trace['lean_ollama'][0]['finish_reason'] == 'stop'
+    assert trace['lean_ollama'][0]['output_token_budget'] <= trace['lean_ollama'][0]['available_output_tokens']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('claim_count', [3, 8])
+async def test_legacy_review_budget_scales_with_claim_count(monkeypatch, claim_count):
+    facts = [f'The bay uses a bronze latch {chr(65 + i)}.' for i in range(claim_count)]
+    p = planned(' '.join(facts))
+    raw = json.dumps({'status': 'answered', 'missing_fields': [],
+        'evidence': [{'source': 1, 'quote': text} for text in facts],
+        'claims': [{'text': text, 'evidence': [i + 1]} for i, text in enumerate(facts)]})
+    calls = _mock_generation_transport(monkeypatch, [{'message': {'content': json.dumps({'supported': [True] * claim_count})}}])
+    result = await lean.finalize_lean_response(raw, p)
+    assert result.answer and not result.dropped
+    assert calls[0]['options']['num_predict'] >= 256 + 32 * claim_count
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('text', ['The nursery gate is locked.', 'The freight bay is closed.'])
+async def test_review_budget_accounts_for_excluded_claim_indices(monkeypatch, text):
+    p = planned(text)
+    quote = lean.LeanQuote(source=1, span_id='s1.b1', quote=text)
+    quote._unit_citation = True
+    draft = lean.LeanDraft(status='answered', missing_fields=[], evidence=[quote],
+        claims=[lean.LeanClaim(text=text, evidence=[1])])
+    chat = AsyncMock(return_value=json.dumps({'supported': [True], 'entity_mentions': [[]]}))
+    monkeypatch.setattr(lean, '_chat', chat)
+    await lean.review_lean_claims(p, draft)
+    without = chat.await_args.kwargs['output_tokens']
+    await lean.review_lean_claims(p, draft, excluded_claims=(('Unrequested color.', 'unsupported_entity'),
+        ('Unrequested shape.', 'claim_unsupported')))
+    assert chat.await_args.kwargs['output_tokens'] >= without + 32

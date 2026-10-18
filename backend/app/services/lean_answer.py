@@ -1235,7 +1235,14 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
         {"role": "system", "content": prompt},
         {"role": "user", "content": content},
     ]
-    output_tokens = 256 + (estimate_tokens(json.dumps({key: list(range(1, claim_count + 1))
+    # The response repeats a verdict and an entity audit for every claim;
+    # field references alone do not account for that output. Known names need
+    # their own space in addition to the allowance for omitted-name discovery.
+    output_tokens = ((384 + 72 * claim_count + estimate_tokens(json.dumps(
+        [claim.entities for claim in draft.claims], ensure_ascii=False)))
+        if unit_citations else 256 + 32 * claim_count)
+    output_tokens += 16 * len(excluded_claims)
+    output_tokens += (estimate_tokens(json.dumps({key: list(range(1, claim_count + 1))
                           for key in required_fields})) if required_fields else 0)
     if collection:
         output_tokens += 16
