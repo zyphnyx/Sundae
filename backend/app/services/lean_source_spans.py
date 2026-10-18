@@ -28,6 +28,38 @@ _DANGLING_END = re.compile(
     r"[\s.!?…]*$", re.IGNORECASE,
 )
 
+# Bounded grammatical cues, not organization/title aliases. A subject/co-actor
+# phrase without a predicate can continue across a physical source boundary.
+_COACTOR = re.compile(r'ร่วมมือกับ|ร่วมกับ|โดยความร่วมมือของ|ภายใต้ความร่วมมือระหว่าง')
+_CLAUSE_PREDICATES = frozenset({
+    'ได้', 'จัดทำ', 'จัด', 'ทำ', 'กำหนด', 'พัฒนา', 'ออกแบบ', 'รวบรวม', 'ศึกษา',
+    'บูรณาการ', 'เสนอ', 'ประกาศ', 'เป็น', 'มี', 'เพื่อ', 'ให้', 'จะ', 'ต้อง',
+    'สามารถ', 'โดย', 'ดำเนิน', 'ตรวจ', 'ผลิต',
+})
+
+
+def _unfinished_coactor_clause(value: str) -> bool:
+    tail = re.split(r'\n\s*\n', value)[-1].strip()
+    if ('\n' in tail or '\r' in tail or len(tail) > 180
+            or not re.fullmatch(r'[\w\u0e00-\u0e7f\s().&/,\-]+', tail)
+            or tail.endswith(('.', '!', '?'))):
+        return False
+    marker = _COACTOR.search(tail)
+    if marker is None:
+        return False
+    before, after = tail[:marker.start()].strip(), tail[marker.end():].strip()
+    if not before or not after:
+        return False
+    # Do not mistake a completed verb-object clause followed by a co-actor for
+    # a subject awaiting its predicate. Word boundaries avoid verbs inside names.
+    if re.search(r'(?:^|\s)(?:' + '|'.join(sorted(_CLAUSE_PREDICATES)) + ')', before):
+        return False
+    from app.utils.text_normalization import semantic_terms
+    # Parenthetical acronyms are names, not clause predicates. Tokenize Thai
+    # rather than finding short verb strings inside arbitrary noun spellings.
+    actor_terms = semantic_terms(re.sub(r'\([^()\r\n]*\)', '', after))
+    return bool(actor_terms) and not _CLAUSE_PREDICATES.intersection(actor_terms)
+
 
 def incomplete_fragment_reason(text: str) -> str | None:
     """Recognize an unfinished complement or unbalanced paired delimiter.
@@ -64,6 +96,8 @@ def incomplete_fragment_reason(text: str) -> str | None:
         return 'unbalanced_delimiter'
     if re.search(r'[\u0e31\u0e47\u0e40-\u0e44]$', value):
         return 'incomplete_syllable'
+    if _unfinished_coactor_clause(value):
+        return 'dangling_complement'
     ending = _DANGLING_END.search(value)
     if ending and ending.group('modifier'):
         # Match a modifier token, not an arbitrary suffix of a complete noun
