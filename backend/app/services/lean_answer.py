@@ -1431,7 +1431,7 @@ async def finalize_lean_response(
     try:
         draft, resolved_quotes = _resolve_evidence_spans(
             draft, spans, {index: parent.text for index, parent in enumerate(parents, 1)},
-            trace=resolution_trace, stage="finalization",
+            trace=resolution_trace, stage="finalization", parents=parents,
             allow_literal_fragments=(get_settings().rag_lean_semantic_review
                 and _partial_allowed(planned)
                 and not any(claim.derivation is not None for claim in draft.claims)),

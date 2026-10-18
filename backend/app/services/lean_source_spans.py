@@ -125,6 +125,18 @@ _TABLE_ROW = re.compile(
     re.IGNORECASE,
 )
 _LINE = re.compile(r"[^\r\n]*(?:\r\n|\r|\n|$)")
+_ENUMERATED_ITEM = re.compile(r'^\s*(?:\(\d+\)|\([ก-ฮa-zA-Z]+\)|\d+(?:\.\d+)*[.)])\s+')
+
+
+def starts_new_plain_block(text: str) -> bool:
+    """Recognize explicit structure that cannot continue a preceding clause."""
+    from app.utils.document_structure import canonical_structural_heading
+
+    line = next((line.strip() for line in text.splitlines() if line.strip()), '')
+    return bool(_role_header(line) or _canonical_role(line) or _ENUMERATED_ITEM.match(line)
+        or re.match(r'^(?:[-•*]\s+|#{1,6}\s+|\[/?(?:Table|Page)\b)', line, re.IGNORECASE)
+        or re.fullmatch(r'[^:：\n]{1,80}[:：]', line)
+        or canonical_structural_heading(line))
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,12 +175,13 @@ def _trim_span(text: str, start: int, end: int) -> tuple[int, int] | None:
 
 
 def _plain_blocks(text: str, start: int, end: int) -> list[_SourceBlock]:
-    """Split one table-free range without extending a role across a blank line."""
+    """Keep hanging plain clauses contiguous; roles never cross blank lines."""
 
     blocks: list[_SourceBlock] = []
     block_start: int | None = None
     block_end = start
     block_role: str | None = None
+    blank_pending = False
 
     def flush() -> None:
         nonlocal block_start, block_end, block_role
@@ -188,8 +201,17 @@ def _plain_blocks(text: str, start: int, end: int) -> list[_SourceBlock]:
         line_end = start + line_match.end()
         line = line_match.group(0).rstrip("\r\n")
         if not line.strip():
-            flush()
+            blank_pending = True
             continue
+
+        if blank_pending and block_start is not None:
+            current = text[block_start:block_end].strip()
+            single_item_line = (len(current.splitlines()) == 1 and _ENUMERATED_ITEM.match(current)
+                                and not re.search(r'[.!?。]$', current))
+            if not (block_role is None and not starts_new_plain_block(line)
+                    and (single_item_line or incomplete_fragment_reason(current))):
+                flush()
+        blank_pending = False
 
         role = _role_header(line)
         if role is not None:

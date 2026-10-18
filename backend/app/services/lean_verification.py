@@ -15,7 +15,7 @@ from typing import Annotated, Any, Literal, Mapping, Sequence
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
-from app.services.lean_source_spans import catalog_source_spans, incomplete_fragment_reason
+from app.services.lean_source_spans import catalog_source_spans, incomplete_fragment_reason, starts_new_plain_block
 from app.services.refusal_utils import has_negative_proposition, is_bare_denial, is_pure_refusal, negative_proposition_fragments
 from app.services.vector_search import RetrievedParentChunk
 from app.utils.text_normalization import (
@@ -654,6 +654,7 @@ def resolve_evidence_spans(
     stage: str,
     allow_ellipsis: bool = True,
     allow_literal_fragments: bool = False,
+    parents: Sequence[RetrievedParentChunk] = (),
 ) -> tuple[LeanDraft, set[int]]:
     """Resolve exact quotes and remap ellipsis omissions to independent spans."""
     evidence: list[LeanQuote] = []
@@ -769,6 +770,9 @@ def resolve_evidence_spans(
         for claim in draft.claims
     ]
     expanded = draft.model_copy(update={"evidence": evidence, "claims": claims})
+    if parents:
+        expanded, resolved_indexes = _pair_boundary_spans(expanded, resolved_indexes, spans, parents, trace=trace)
+        evidence, claims = expanded.evidence, expanded.claims
     if len(evidence) > EVIDENCE_CAPACITY:
         resolved_identities = {(evidence[i - 1].source, evidence[i - 1].span_id, evidence[i - 1].quote)
                                for i in resolved_indexes}
@@ -789,6 +793,75 @@ def resolve_evidence_spans(
             },
         })
     return expanded, resolved_indexes
+
+
+def _pair_boundary_spans(draft: LeanDraft, valid: set[int], spans: list[dict],
+                         parents: Sequence[RetrievedParentChunk], *, trace: dict | None) -> tuple[LeanDraft, set[int]]:
+    """Acquire a missing physical half of a cited clause, never invent a quote.
+
+    Only direct, server-resolved unit references qualify. Lexical overlap is an
+    acquisition hint; deterministic checks and the reviewer still prove facts.
+    """
+    from app.utils.text_normalization import semantic_terms
+
+    units = {source: [s for s in spans if s['source'] == source] for source in range(1, len(parents) + 1)}
+    pairs = []
+    for source, parent in enumerate(parents, 1):
+        if not units[source] or not parent.document_id or not parent.ingestion_run_id:
+            continue
+        head = units[source][-1]
+        head_text = parent.text[head['start']:head['end']]
+        if head.get('role') or not incomplete_fragment_reason(head_text):
+            continue
+        following = [i for i, p in enumerate(parents, 1) if p.document_id == parent.document_id
+            and p.ingestion_run_id == parent.ingestion_run_id and p.chunk_index == parent.chunk_index + 1
+            and units[i]]
+        if len(following) != 1:
+            continue
+        tail = units[following[0]][0]
+        tail_parent = parents[following[0] - 1]
+        tail_text = tail_parent.text[tail['start']:tail['end']]
+        if tail.get('role') or starts_new_plain_block(tail_text):
+            continue
+        pairs.append((head, head_text, tail, tail_text))
+    evidence = list(draft.evidence)
+    valid = set(valid)
+    claims = []
+    for ordinal, claim in enumerate(draft.claims, 1):
+        links = list(claim.evidence)
+        claim_terms = set(semantic_terms(claim.text)) if pairs else set()
+        for head, head_text, tail, tail_text in pairs:
+            addresses = {evidence[i - 1].span_id for i in links if i in valid and evidence[i - 1]._unit_citation}
+            if not addresses.intersection((head['span_id'], tail['span_id'])):
+                continue
+            h, t = set(semantic_terms(head_text)), set(semantic_terms(tail_text))
+            meaningful = lambda terms: {term for term in terms if len(term) >= 2 or term.isdigit()}
+            if not (claim_terms & meaningful(h - t) and claim_terms & meaningful(t - h)):
+                continue
+            pair_links = []
+            missing = [unit for unit in (head, tail) if not any(i in valid and q._unit_citation
+                and q.source == unit['source'] and q.span_id == unit['span_id'] for i, q in enumerate(evidence, 1))]
+            if len(evidence) + len(missing) > EVIDENCE_CAPACITY:
+                continue
+            for unit, text in ((head, head_text), (tail, tail_text)):
+                index = next((i for i, q in enumerate(evidence, 1) if i in valid and q._unit_citation
+                    and q.source == unit['source'] and q.span_id == unit['span_id']), None)
+                if index is None:
+                    quote = LeanQuote(source=unit['source'], span_id=unit['span_id'], quote=text)
+                    quote._unit_citation = True
+                    evidence.append(quote)
+                    index = len(evidence)
+                    valid.add(index)
+                pair_links.append(index)
+            at = next(i for i, link in enumerate(links) if link in pair_links)
+            links = [*links[:at], *pair_links, *(link for link in links[at:] if link not in pair_links)]
+            links = list(dict.fromkeys(links))
+            if trace is not None:
+                trace.setdefault('_lean_private_boundary_span_pairs', []).append({
+                    'claim_index': ordinal, 'spans': [head['span_id'], tail['span_id']],
+                    'reason': 'adjacent_active_clause_with_two_sided_overlap'})
+        claims.append(claim.model_copy(update={'evidence': links}))
+    return draft.model_copy(update={'evidence': evidence, 'claims': claims}), valid
 
 
 def thai_word_numbers(text: str) -> set[str]:

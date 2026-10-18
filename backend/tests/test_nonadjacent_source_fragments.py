@@ -56,7 +56,8 @@ async def test_fragment_requires_actual_source_adjacency(first_index, second_ind
 @pytest.mark.asyncio
 @pytest.mark.parametrize('block,accepted', [(2,True),(3,False)])
 async def test_same_chunk_requires_immediate_next_block(block, accepted):
-    p = planned('Workers must\n\ninspect trays.\n\nrecord dispatch.')
+    # Explicit item boundaries keep three units under hanging-indent merging.
+    p = planned('Workers must\n\n(1) inspect trays.\n\n(2) record dispatch.')
     raw = json.dumps({'status':'answered','missing_fields':[], 'claims':[
         {'text':'Workers must inspect trays.', 'spans':['s1.b1',f's1.b{block}'], 'entities':[]}]})
     result = await lean.finalize_lean_response(raw,p,review_fn=unit_review(True))
