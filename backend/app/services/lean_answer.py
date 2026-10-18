@@ -1406,6 +1406,107 @@ def _recover_count_derivations(
     return draft.model_copy(update={"claims": claims})
 
 
+_COLLECTION_ORDINAL = re.compile(
+    r'(?m)^(?P<indent>[ \t]*)(?:\((?P<paren>[0-9๐-๙]+)\)|'
+    r'(?P<plain>[0-9๐-๙]+)(?P<end>[.)])(?![0-9๐-๙.]))[ \t]*(?=\S)'
+)
+
+
+def _has_uncovered_enumerated_items(
+    kept: list[LeanClaim], parents: list[RetrievedParentChunk],
+    spans: list[dict[str, Any]], evidence: list[LeanQuote],
+) -> bool:
+    """Veto observable omissions in an evidenced sibling sequence, never prove completeness.
+
+    Restarted lists, headings, distinct sources/runs and physical gaps terminate
+    a sequence. Ordinals are positions, never item counts or document aliases.
+    """
+    from app.services.lean_source_spans import starts_new_plain_block
+
+    references: dict[tuple[int, str | None], list[LeanClaim]] = {}
+    quotes_by_source: dict[int, list[LeanQuote]] = {}
+    for claim in kept:
+        for index in claim.evidence:
+            quote = evidence[index - 1]
+            references.setdefault((quote.source, quote.span_id), []).append(claim)
+            quotes_by_source.setdefault(quote.source, []).append(quote)
+    units_by_source: dict[int, list[dict[str, Any]]] = {}
+    for span in spans:
+        units_by_source.setdefault(span['source'], []).append(span)
+    documents: dict[tuple[str, str], list[tuple[int, RetrievedParentChunk]]] = {}
+    for source, parent in enumerate(parents, 1):
+        # Without document/run identity, only a single parent's own list is safe
+        # to inspect. Never stitch anonymous or stale contexts into a sequence.
+        key = (parent.document_id, parent.ingestion_run_id) if (
+            parent.document_id and parent.ingestion_run_id) else ('', str(source))
+        documents.setdefault(key, []).append((source, parent))
+
+    def omitted(sequence):
+        coverage = {}
+        anchored = False
+        for ordinal, _style, _body, referenced, covered in sequence:
+            anchored = anchored or referenced
+            coverage[ordinal] = coverage.get(ordinal, False) or covered
+        return len(coverage) >= 2 and anchored and not all(coverage.values())
+
+    for rows in documents.values():
+        if not any(source in quotes_by_source for source, _ in rows):
+            continue
+        sequence = []
+        previous_chunk = None
+        for source, parent in sorted(rows, key=lambda row: (row[1].chunk_index, row[0])):
+            adjacent = previous_chunk is not None and parent.chunk_index == previous_chunk + 1
+            if not adjacent:
+                if omitted(sequence):
+                    return True
+                sequence = []
+            previous_chunk = parent.chunk_index
+            for unit_index, span in enumerate(units_by_source.get(source, [])):
+                text = parent.text[span['start']:span['end']]
+                markers = list(_COLLECTION_ORDINAL.finditer(text))
+                if span.get('role') or re.search(r'\[/?Table\b', text):
+                    markers = []
+                if not markers:
+                    # A first body fragment may finish the last item of the
+                    # physically preceding chunk; a new heading may not.
+                    if not (unit_index == 0 and adjacent and not starts_new_plain_block(text)):
+                        if omitted(sequence):
+                            return True
+                        sequence = []
+                    continue
+                if text[:markers[0].start()].strip():
+                    if omitted(sequence):
+                        return True
+                    sequence = []
+                linked = references.get((source, span['span_id']), [])
+                for index, marker in enumerate(markers):
+                    ordinal = int(marker['paren'] or marker['plain'])
+                    style = (marker['end'] or 'paren', len(marker['indent'].expandtabs()))
+                    end = markers[index + 1].start() if index + 1 < len(markers) else len(text)
+                    body = text[marker.end():end].strip()
+                    key = _quote_match_key(body)
+                    anchored = bool(linked) or any(
+                        _is_quote_in_parent(body, quote.quote or '') for quote in quotes_by_source.get(source, []))
+                    # A coarse unit containing several items does not by itself
+                    # establish which items a surviving claim actually covers.
+                    cited = bool(linked) and (len(markers) == 1 or any(
+                        int(m['paren'] or m['plain']) == ordinal
+                        for claim in linked for m in _COLLECTION_ORDINAL.finditer(claim.text)))
+                    mentioned = bool(key) and any(_is_quote_in_parent(body, claim.text) for claim in kept)
+                    literal = any(not quote._unit_citation and len(list(_COLLECTION_ORDINAL.finditer(quote.quote or ''))) <= 1
+                        and _is_quote_in_parent(body, quote.quote or '') for quote in quotes_by_source.get(source, []))
+                    if sequence and (style != sequence[-1][1] or (
+                            ordinal != sequence[-1][0] + 1
+                            and not (ordinal == sequence[-1][0] and key == sequence[-1][2]))):
+                        if omitted(sequence):
+                            return True
+                        sequence = []
+                    sequence.append((ordinal, style, key, anchored, cited or mentioned or literal))
+        if omitted(sequence):
+            return True
+    return False
+
+
 async def finalize_lean_response(
     raw_answer: str,
     planned: Any,
@@ -1749,6 +1850,10 @@ async def finalize_lean_response(
                                 else getattr(review, 'scope_complete', None))
         collection_covered = (not collection or required_count or
             (coverage_attestation is True and getattr(review, 'status', None) != 'partial'))
+        uncovered_enumerated_items = bool(collection and
+            _has_uncovered_enumerated_items(kept, parents, spans, draft.evidence))
+        if uncovered_enumerated_items:
+            collection_covered = False
         cardinality = spec.cardinality.casefold() if spec else ''
         if cardinality.startswith('exact:'):
             expected = int(cardinality.split(':', 1)[1]) if cardinality.split(':', 1)[1].isdigit() else None
@@ -1765,6 +1870,7 @@ async def finalize_lean_response(
                 'fields_present': retained_fields_complete,
                 'collection': collection, 'collection_covered': collection_covered,
                 'coverage_attestation': coverage_attestation,
+                'uncovered_enumerated_items': uncovered_enumerated_items,
                 'draft_partial': draft.status == 'partial',
                 'substantive_drop_count': substantive_drop_count, 'scope_complete': scope_complete,
             }
