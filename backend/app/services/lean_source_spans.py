@@ -168,6 +168,60 @@ _TABLE_ROW = re.compile(
 )
 _LINE = re.compile(r"[^\r\n]*(?:\r\n|\r|\n|$)")
 _ENUMERATED_ITEM = re.compile(r'^\s*(?:\(\d+\)|\([ก-ฮa-zA-Z]+\)|\d+(?:\.\d+)*[.)])\s+')
+CAUSAL_CONNECTOR = re.compile(
+    r'อันเนื่องจาก|เนื่องจาก|เพราะว่า|เพราะ|เหตุจาก|'
+    r'\bbecause(?:\s+of)?\b|\bsince\b|\bdue\s+to\b', re.IGNORECASE,
+)
+
+
+def _without_glyph_noise_tail(text: str, start: int, end: int) -> int:
+    """Bound a plain unit before a dense final-line glyph run, never repair text.
+
+    Numeric lists, capital initials, formulas and whole-line symbol inventories
+    are ambiguous rather than evidence of damaged prose; leave them untouched.
+    """
+    line_start = max(start, text.rfind('\n', start, end) + 1, text.rfind('\r', start, end) + 1)
+    line = text[line_start:end]
+    if re.search(r'[|=+*/<>\[\]]', line):
+        return end
+    tokens = list(re.finditer(r'\S+', line))
+    tiny = lambda token: bool(re.fullmatch(
+        r'[a-z\d\W]|[\u0e40-\u0e44]?[ก-ฮ][\u0e30-\u0e3a\u0e47-\u0e4e]*', token))
+    run = []
+    exceptions = 0
+    for token in reversed(tokens):
+        value = token.group()
+        if not tiny(value):
+            exceptions += 1
+            if exceptions > 2 or len(value) > 10:
+                break
+        else:
+            # Short corrupt tokens can separate several glyph clusters. Bound
+            # each gap, not the total across an otherwise dense noise run.
+            exceptions = 0
+        run.append(token)
+    fragments = [token for token in reversed(run) if tiny(token.group())]
+    if len(fragments) < 4:
+        return end
+    tail_tokens = [token for token in run if token.start() >= fragments[0].start()]
+    if len(fragments) < 0.6 * len(tail_tokens):
+        return end
+    # Require letters as well as punctuation/numbers, not a numeric series.
+    if sum(any(char.isalpha() for char in token.group()) for token in fragments) < 2:
+        return end
+    cut = line_start + fragments[0].start()
+    prefix = text[line_start:cut].rstrip(' .…')
+    if not prefix or prefix.endswith(':'):
+        return end
+    # A connector in an earlier sentence cannot govern this damaged tail.
+    lookback = max(line_start, cut - 40)
+    connectors = [m for m in CAUSAL_CONNECTOR.finditer(text, lookback, cut)
+                  if not re.search(r'[.!?;。]', text[m.end():cut])]
+    if connectors:
+        cut = connectors[-1].start()
+    while cut > start and (text[cut - 1].isspace() or text[cut - 1] in '.…'):
+        cut -= 1
+    return cut if cut > start else end
 
 
 def starts_new_plain_block(text: str) -> bool:
@@ -230,7 +284,10 @@ def _plain_blocks(text: str, start: int, end: int) -> list[_SourceBlock]:
         if block_start is not None:
             trimmed = _trim_span(text, block_start, block_end)
             if trimmed is not None:
-                blocks.append(_SourceBlock(*trimmed, role=block_role))
+                left, right = trimmed
+                if block_role is None:
+                    right = _without_glyph_noise_tail(text, left, right)
+                blocks.append(_SourceBlock(left, right, role=block_role))
         block_start = None
         block_end = start
         block_role = None

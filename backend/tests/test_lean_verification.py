@@ -9,6 +9,43 @@ from app.services import lean_answer as lean
 from app.services.answer_spec import AnswerShape, AnswerSpecification, RequestedField
 from tests.test_lean_answer import planned
 from tests.test_lean_generation_retry import _mock_generation_transport
+from tests.test_lean_unit_citations import unit_draft, unit_review
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('source,claim', [
+    ('The seedlings wilted because the irrigation valve jammed.',
+     'The seedlings wilted because the irrigation valve jammed.'),
+    ('รถเข็นหยุดเนื่องจากเพลาหัก', 'รถเข็นหยุดเพราะเพลาหัก'),
+    ('The seal cracked. The pump stopped.', 'The pump stopped because the seal cracked.'),
+    ('The nursery closed since the roof collapsed.', 'The nursery closed because the roof collapsed.'),
+    ('Inspection note: because the latch broke', 'because the latch broke'),
+])
+async def test_legible_causal_explanation_reaches_review(source, claim):
+    reviewer = unit_review(True)
+    result = await lean.finalize_lean_response(unit_draft(claim, []), planned(source), review_fn=reviewer)
+    assert result.answer and not result.dropped
+    reviewer.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('source,claim', [
+    ('The seedlings wilted. The gate closed because the latch broke.',
+     'The seedlings wilted because the irrigation valve jammed.'),
+    ('รถเข็นหยุด ประตูปิดเพราะสลักชำรุด', 'รถเข็นหยุดเพราะเพลาหัก'),
+    ('The seedlings wilted. The gate closed because the irrigation valve jammed.',
+     'The seedlings wilted because the irrigation valve jammed.'),
+    ('The seal cracked. The pump stopped because the battery failed.',
+     'The pump stopped because the seal cracked.'),
+    ('The filter is blocked. The valve is open.', 'The filter is blocked because the filter is blocked.'),
+    ('The crates shifted because the floor tilted. The light failed because the cable snapped.',
+     'The crates shifted because the floor tilted; the light failed because the bulb shattered.'),
+])
+async def test_unrelated_cause_or_shared_effect_cannot_prove_causal_completion(source, claim):
+    reviewer = unit_review(True)
+    result = await lean.finalize_lean_response(unit_draft(claim, []), planned(source), review_fn=reviewer)
+    assert not result.answer and result.rejection_reason == 'lean_unsupported_causal_clause'
+    reviewer.assert_not_awaited()
 
 
 DOMAINS = [

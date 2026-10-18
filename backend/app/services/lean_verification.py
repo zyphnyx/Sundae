@@ -15,7 +15,7 @@ from typing import Annotated, Any, Literal, Mapping, Sequence
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
-from app.services.lean_source_spans import catalog_source_spans, incomplete_fragment_reason, starts_new_plain_block
+from app.services.lean_source_spans import CAUSAL_CONNECTOR, catalog_source_spans, incomplete_fragment_reason, starts_new_plain_block
 from app.services.refusal_utils import has_negative_proposition, is_bare_denial, is_pure_refusal, negative_proposition_fragments
 from app.services.vector_search import RetrievedParentChunk
 from app.utils.text_normalization import (
@@ -910,6 +910,51 @@ _COLLABORATION_EVIDENCE = re.compile(
 )
 
 
+def _causal_clauses_supported(text: str, quotes: Sequence[str]) -> bool:
+    """Necessary lexical support for each cause, not a semantic verdict.
+
+    Match the explanation itself within one cited clause. Shared effect terms
+    or an unrelated causal marker elsewhere in a unit cannot supply it. The
+    reviewer must still verify causality, participants and scope after this gate.
+    """
+    if not CAUSAL_CONNECTOR.search(text):
+        return True
+    if any(quote_key(text) in quote_key(quote) for quote in quotes):
+        return True
+    from app.utils.text_normalization import semantic_terms
+
+    function_words = {'the', 'a', 'an', 'of', 'is', 'are', 'was', 'were', 'to',
+                      'การ', 'ที่', 'เป็น', 'มี'}
+    terms = lambda value: set(semantic_terms(value)) - function_words
+    # Keep distinct sentences/clauses separate rather than assembling a cause
+    # from words scattered across the retrieved unit or unrelated parent text.
+    sentences = lambda value: re.split(r'[;\r\n]|(?<=[.!?。])\s+', value)
+    support = []
+    for quote in quotes:
+        for sentence in sentences(quote):
+            connectors = list(CAUSAL_CONNECTOR.finditer(sentence))
+            if connectors:
+                for i, marker in enumerate(connectors):
+                    stop = connectors[i + 1].start() if i + 1 < len(connectors) else len(sentence)
+                    support.append((terms(sentence[:marker.start()]), terms(sentence[marker.end():stop]), True))
+            else:
+                support.append((set(), terms(sentence), False))
+    for sentence in sentences(text):
+        connectors = list(CAUSAL_CONNECTOR.finditer(sentence))
+        for i, marker in enumerate(connectors):
+            stop = connectors[i + 1].start() if i + 1 < len(connectors) else len(sentence)
+            cause = terms(sentence[marker.end():stop])
+            effect = terms(sentence[:marker.start()])
+            explicit_for_effect = any(explicit and effect <= premise
+                                      for premise, _, explicit in support)
+            if not cause or not any(cause <= explanation and (
+                    bool((effect - cause) & premise) if explicit else
+                    not explicit_for_effect and bool(cause - effect))
+                    for premise, explanation, explicit in support):
+                return False
+    return True
+
+
 def check_claim(
     claim: LeanClaim,
     draft: LeanDraft,
@@ -940,6 +985,8 @@ def check_claim(
         if incomplete_fragment_reason(left.quote) and not _adjacent_fragment_spans(left, right, parents):
             return None, 'incomplete_fragment'
     source_text = "\n".join(quotes)
+    if unit_citation and not _causal_clauses_supported(text, quotes):
+        return None, 'unsupported_causal_clause'
     # Necessary relation evidence must be in the cited units, never borrowed
     # from names co-occurring in headers or elsewhere in the parent. A cue is
     # not sufficient: the reviewer still checks participants/action/scope.
