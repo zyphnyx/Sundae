@@ -45,6 +45,8 @@ from app.services.lean_verification import (
     _sanitize_refusal_payload,
     normalize_span_payload,
     normalize_ocr_acronym_lookalikes,
+    is_entity_clause_echo,
+    is_span_address_mention,
     _thai_word_numbers,
     review_reference_mapping,
 )
@@ -838,8 +840,11 @@ def _generation_schema(field_keys: tuple[str, ...] = (), *, source_count: int | 
             claim_schema['properties'].pop('evidence')
             claim_schema['properties']['spans'] = {'type': 'array', 'minItems': 1, 'maxItems': EVIDENCE_CAPACITY,
                                                   'items': {'type': 'string', 'enum': list(unit_ids)}}
-            claim_schema['required'].remove('evidence')
-            claim_schema['required'].append('spans')
+            properties = claim_schema['properties']
+            claim_schema['properties'] = {key: properties[key] for key in ('text', 'spans', 'entities', 'derivation')}
+            claim_schema['required'] = ['text', 'spans', 'entities']
+            schema['properties'].pop('evidence', None)
+            schema['required'] = [key for key in schema['required'] if key != 'evidence']
     else:
         # Compatibility decoder for historical quote drafts and address repair.
         quote_schema['properties'].pop('span_id', None)
@@ -1212,6 +1217,8 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
                    'Do not resolve pronouns or generic nouns to the question subject or a source name. '
                    'A context name belongs in entity_mentions only when literally written in that claim. '
                    'Durations, dates, ordinary property labels and units are facts, not named entities. '
+                   'Never copy the whole claim sentence, an action/purpose clause, or a date clause into '
+                   'entity_mentions. If a claim contains no specific proper name or acronym, return []. '
                    'The server verifies these concrete mentions against the evidence. Mark unsupported or '
                    'altered names supported=false; token presence alone never establishes full meaning. '
                    'Server-resolved quotes are individual units, not model transcriptions. Verify every condition, '
@@ -1323,6 +1330,87 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
             timings["review"] = round(
                 timings.get("review", 0.0) + (time.perf_counter() - started) * 1000, 3,
             )
+
+
+async def _sanitize_entity_mentions(draft: LeanDraft, mentions: list[list[str]], *,
+                                    trace: dict[str, Any] | None = None) -> tuple[list[list[str]], list[list[str]]]:
+    """Remove protocol/prose artifacts without treating names inside them as safe.
+
+    A verbatim claim already proves its names in cited text. Otherwise one
+    source-blind extraction-only repair restores the original name-audit
+    contract; it cannot change support verdicts, field maps, claims or links.
+    Failed/malformed extraction retains the original strict audit veto.
+    """
+    from app.services.lean_verification import is_entity_supported_by_quotes
+    clean, ignored, pending = [], [], []
+    for index, (claim, entries) in enumerate(zip(draft.claims, mentions)):
+        addresses = [entry for entry in entries if is_span_address_mention(entry)]
+        echoes = [entry for entry in entries if is_entity_clause_echo(entry, claim.text)]
+        clean.append([entry for entry in entries if entry not in addresses])
+        ignored.append(list(addresses))
+        if not echoes:
+            continue
+        wanted = _quote_match_key(normalize_ocr_acronym_lookalikes(claim.text))
+        quotes = [draft.evidence[i - 1].quote for i in claim.evidence]
+        if (wanted and any(wanted in _quote_match_key(normalize_ocr_acronym_lookalikes(quote)) for quote in quotes)
+                or all(is_entity_supported_by_quotes(entry, quotes) for entry in echoes)):
+            clean[index] = [entry for entry in clean[index] if entry not in echoes]
+            ignored[index].extend(echoes)
+        else:
+            pending.append((index, claim, echoes))
+    if not pending:
+        return clean, ignored
+    # Source text is intentionally absent: extract literal names from these
+    # claims, never borrow a context name or rejudge factual support.
+    texts = [claim.text for _, claim, _ in pending]
+    prompt = ('Extract EVERY literal named person, organization, product, place, technical name and acronym '
+              'from each claim. Return only entity_mentions, one array per claim in order. Copy short exact '
+              'complete names without splitting them into component tokens, never whole sentences, '
+              'action/purpose clauses, dates, durations, units, span IDs or '
+              'generic nouns. Return [] for a claim with no names. Do not invent names, resolve pronouns, '
+              'change claims or judge support. A name embedded in prose must still be listed.')
+    messages = [{'role': 'system', 'content': prompt},
+                {'role': 'user', 'content': json.dumps({'claims': texts}, ensure_ascii=False)}]
+    schema = _review_schema(len(pending), unit_citations=True)
+    schema['properties'] = {'entity_mentions': schema['properties']['entity_mentions']}
+    schema['required'] = ['entity_mentions']
+    available = get_settings().ollama_num_ctx - _estimated_prompt_tokens(messages)
+    budget = min(384 + 104 * len(pending), available)
+    status = 'insufficient_budget'
+    if budget >= 256 + 32 * len(pending):
+        try:
+            raw = await _chat(messages, schema, output_tokens=budget, trace=trace, stage='review')
+            parsed = json.loads(raw)
+            if not isinstance(parsed, dict) or set(parsed) != {'entity_mentions'}:
+                raise ValueError('invalid_entity_extraction')
+            extracted = SupportReview(supported=[False] * len(pending), entity_mentions=parsed['entity_mentions']).entity_mentions
+            if extracted is None or len(extracted) != len(pending) or any(
+                    is_span_address_mention(name) or is_entity_clause_echo(name, claim.text)
+                    or _quote_match_key(name) not in _quote_match_key(claim.text)
+                    for names, (_, claim, _) in zip(extracted, pending) for name in names):
+                raise ValueError('invalid_entity_extraction')
+            merged = [list(dict.fromkeys([entry for entry in clean[index] if entry not in echoes] + names))
+                      for names, (index, _, echoes) in zip(extracted, pending)]
+            if any(len(names) > 32 for names in merged):
+                raise ValueError('invalid_entity_extraction')
+            for names, (index, _, echoes) in zip(merged, pending):
+                clean[index] = names
+                ignored[index].extend(echoes)
+            status = 'extracted'
+        except httpx.HTTPError:
+            raise
+        except ValidationError as exc:
+            raise ValueError('lean_review_malformed_response') from exc
+        except ValueError as exc:
+            if str(exc).startswith('lean_') or isinstance(exc, json.JSONDecodeError):
+                raise ValueError(str(exc) if str(exc).startswith('lean_') else 'lean_review_malformed_response') from exc
+            status = 'failed_closed'
+        except (KeyError, TypeError):
+            status = 'failed_closed'
+    if trace is not None:
+        trace['lean_entity_mention_repair'] = {'attempts': int(status != 'insufficient_budget'),
+            'claim_indices': [index + 1 for index, _, _ in pending], 'status': status}
+    return clean, ignored
 
 
 def _is_thai(text: str) -> bool:
@@ -1769,6 +1857,16 @@ async def finalize_lean_response(
             _clear_final_error(trace)
             return LeanAnswerResult(None, refused=True)
         if unit_citations and entity_mentions is not None:
+            try:
+                entity_mentions, ignored_mentions = await _sanitize_entity_mentions(reviewed, entity_mentions, trace=trace)
+            except (httpx.HTTPError, ValueError) as exc:
+                code = (str(exc) if isinstance(exc, ValueError) and str(exc).startswith('lean_')
+                        else 'lean_review_timeout' if isinstance(exc, httpx.TimeoutException)
+                        else 'lean_review_transport_error')
+                _record_final_error(trace, stage='review', code=code, exc=exc)
+                if trace is not None:
+                    trace['lean_entity_mention_repair'] = {'attempts': 1, 'status': 'system_error'}
+                return LeanAnswerResult(None, rejection_reason='lean_support_review_failed', dropped=tuple(dropped))
             entity_coverage = []
             audit = []
             from app.services.lean_verification import _is_entity_in_text, is_entity_supported_by_quotes
@@ -1777,7 +1875,7 @@ async def finalize_lean_response(
                 *(request_scope.get(key) or '' for key in ('subject', 'organization', 'entity')),
                 *(document.name for document in getattr(planned.plan, 'resolved_documents', ()))]
             context_sources = [parent.text for parent in parents]
-            for claim, mentions in zip(kept, entity_mentions):
+            for claim_index, (claim, mentions) in enumerate(zip(kept, entity_mentions)):
                 quotes = [reviewed.evidence[index - 1] for index in claim.evidence]
                 sources = [parents[quote.source - 1].text for quote in quotes]
                 checked_mentions = list(dict.fromkeys([*claim.entities, *mentions]))
@@ -1795,6 +1893,8 @@ async def finalize_lean_response(
                            if mention not in context_coreferences and mention not in cross_claim_mentions]
                 entity_coverage.append(not unsupported and not invalid)
                 finding = {'mentions': mentions, 'unsupported': unsupported, 'not_in_claim': invalid}
+                if ignored_mentions[claim_index]:
+                    finding['ignored_mentions'] = ignored_mentions[claim_index]
                 if context_coreferences:
                     finding['context_coreferences'] = context_coreferences
                 if cross_claim_mentions:

@@ -96,6 +96,21 @@ def normalize_span_payload(payload: dict, spans: Sequence[Mapping[str, Any]]) ->
     catalog = {span['span_id']: span for span in spans}
     if len(catalog) != len(spans):
         raise ValueError('lean_invalid_reference_protocol')
+    claims = result['claims']
+    # Uniform single-address fallback is a protocol signal, not a factual
+    # inference. Only catalog entries can rescue a misplaced address; explicit
+    # varied links and legacy indices remain authoritative.
+    singletons = [c.get('spans') for c in claims if isinstance(c, dict)]
+    collapsed = bool(claims) and len(singletons) == len(claims) and all(
+        isinstance(refs, list) and len(refs) == 1 and isinstance(refs[0], str)
+        and refs[0] in catalog and refs == singletons[0] for refs in singletons)
+    for claim in claims:
+        if not isinstance(claim, dict) or not isinstance(claim.get('entities'), list):
+            continue
+        misplaced = [ref for ref in claim['entities'] if isinstance(ref, str) and ref in catalog]
+        claim['entities'] = [ref for ref in claim['entities'] if not (isinstance(ref, str) and ref in catalog)]
+        if misplaced and not claim.get('evidence') and (collapsed or not claim.get('spans')):
+            claim['spans'] = list(dict.fromkeys(misplaced))
     original_evidence = result.get('evidence', [])
     has_direct = any(isinstance(c, dict) and ('spans' in c or
                      (isinstance(c.get('evidence'), list) and
@@ -515,6 +530,33 @@ def is_entity_supported_by_quotes(entity: str, quotes: Sequence[str]) -> bool:
         variants.add(match['head'] + match['target'])
     return any(_is_entity_in_text(variant, normalize_acronym_ocr_glyphs(quote))
                for quote in quotes for variant in variants)
+
+
+def is_span_address_mention(value: str) -> bool:
+    return bool(re.fullmatch(r's\d+\.b\d+', value))
+
+
+def is_entity_clause_echo(mention: str, claim_text: str) -> bool:
+    """Identify malformed prose entries, never declare a claim entity-free.
+
+    Length alone cannot distinguish a long proper name from a sentence. A
+    recognized echo still needs verbatim evidence or an independent name audit.
+    """
+    text = _normalize_entity_phrase(claim_text).strip(' .;:!?')
+    value = _normalize_entity_phrase(mention).strip(' .;:!?')
+    if len(value) < 16 or value not in text:
+        return False
+    def has_predicate(value: str) -> bool:
+        if re.search(r'\b(?:is|are|was|were|has|have|must|shall|should|can|will|'
+                     r'starts?|ends?|begins?|lasts?|covers?|includes?|requires?|permits?)\b', value):
+            return True
+        if re.search(r'[\u0e00-\u0e7f]', value):
+            from app.utils.text_normalization import semantic_terms
+            return bool(set(semantic_terms(value)).intersection({
+                'คือ', 'เป็น', 'มี', 'ต้อง', 'เพื่อ', 'เกี่ยวกับ', 'ครอบคลุม', 'เริ่มต้น', 'สิ้นสุด'}))
+        return False
+    return has_predicate(text) and (value == text or len(value) >= 0.6 * len(text)
+        or text.startswith(value) and len(value) >= 96 or len(value) >= 24 and has_predicate(value))
 
 
 def quote_span_resolution(

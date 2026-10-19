@@ -42,7 +42,7 @@ async def test_summary_generation_allows_all_needed_units_from_one_source(monkey
     assert raw and len(calls) == 1
     prompt = calls[0]["messages"][0]["content"]
     assert "at most ONE unit per cited source" not in prompt
-    assert next(iter(calls[0]["format"]["properties"])) == "evidence"
+    assert next(iter(calls[0]["format"]["properties"])) == "claims"
     request = json.loads(calls[0]["messages"][1]["content"])
     assert [u["text"] for u in request["sources"][0]["units"]] == list(parts)
     result = await lean.finalize_lean_response(raw, p, review_fn=unit_review(True, True, True, True))
@@ -78,7 +78,7 @@ async def test_non_summary_generation_keeps_existing_prompt(monkeypatch, shape):
     calls = _mock_generation_transport(monkeypatch, [{"message": {"content": payload}}])
     assert await lean.generate_lean_response(p)
     assert calls[0]["messages"][0]["content"] == lean._GENERATION_PROMPT
-    assert next(iter(calls[0]["format"]["properties"])) == "evidence"
+    assert next(iter(calls[0]["format"]["properties"])) == "claims"
 
 
 @pytest.mark.asyncio

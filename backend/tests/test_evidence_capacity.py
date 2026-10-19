@@ -125,7 +125,8 @@ async def test_large_valid_draft_reaches_semantic_review():
 
 def test_wire_schema_uses_expanded_capacity():
     schema = lean._generation_schema(unit_ids=('s1.b1',), direct_spans=True)
-    assert schema['properties']['evidence']['maxItems'] == 64
+    assert 'evidence' not in schema['properties']
+    assert lean.LeanDraft.model_json_schema()['properties']['evidence']['maxItems'] == 64
     assert schema['$defs']['LeanClaim']['properties']['spans']['maxItems'] == 64
     legacy = lean._generation_schema()
     assert legacy['$defs']['LeanClaim']['properties']['evidence']['items']['maximum'] == 64
