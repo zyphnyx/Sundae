@@ -837,6 +837,122 @@ def resolve_evidence_spans(
     return expanded, resolved_indexes
 
 
+_LEADING_LIST_ORDINAL = re.compile(r"^(?:\([0-9๐-๙]+\)|[0-9๐-๙]+[.)])\s*")
+
+
+def _literal_list_item_key(value: str, *, source_unit: bool = False) -> str:
+    """Return an exact comparison key, ignoring layout-only list numbering."""
+
+    key = " ".join(unicodedata.normalize("NFKC", value).casefold().split())
+    if source_unit:
+        key = _LEADING_LIST_ORDINAL.sub("", key)
+    return key
+
+
+def align_unique_literal_unit_citations(
+    draft: LeanDraft,
+    spans: Sequence[Mapping[str, Any]],
+    sources: Mapping[int, str],
+    resolved_indexes: set[int],
+    *,
+    trace: dict[str, Any] | None = None,
+) -> tuple[LeanDraft, set[int]]:
+    """Realign an exact list item to its unique sibling source unit.
+
+    This is deliberately narrower than semantic address repair. It applies only
+    to a single direct-unit citation with no derivation, stays inside the same
+    retrieved parent and structural role, and requires equality after removing
+    only an explicit leading list ordinal from the source unit. Paraphrases,
+    multi-span claims, duplicate matches and cross-role matches are unchanged.
+    """
+
+    evidence = list(draft.evidence)
+    claims = list(draft.claims)
+    resolved = set(resolved_indexes)
+    span_by_identity = {
+        (int(span["source"]), str(span["span_id"])): span
+        for span in spans
+    }
+
+    for claim_index, claim in enumerate(claims, 1):
+        if claim.derivation is not None or len(claim.evidence) != 1:
+            continue
+        evidence_index = claim.evidence[0]
+        if evidence_index not in resolved or not 1 <= evidence_index <= len(evidence):
+            continue
+        current_quote = evidence[evidence_index - 1]
+        if not current_quote._unit_citation or current_quote.span_id is None:
+            continue
+        current_span = span_by_identity.get((current_quote.source, current_quote.span_id))
+        source_text = sources.get(current_quote.source)
+        if current_span is None or source_text is None:
+            continue
+
+        claim_key = _literal_list_item_key(_CITATION_WITH_SPACE.sub("", claim.text).strip())
+        if not claim_key:
+            continue
+        current_key = _literal_list_item_key(current_quote.quote or "", source_unit=True)
+        if current_key == claim_key:
+            continue
+
+        current_role = current_span.get("role")
+        matches: list[Mapping[str, Any]] = []
+        for candidate in spans:
+            if int(candidate["source"]) != current_quote.source:
+                continue
+            if candidate.get("role") != current_role:
+                continue
+            start, end = int(candidate["start"]), int(candidate["end"])
+            if not 0 <= start < end <= len(source_text):
+                continue
+            candidate_text = source_text[start:end]
+            candidate_key = " ".join(
+                unicodedata.normalize("NFKC", candidate_text).casefold().split()
+            )
+            if _LEADING_LIST_ORDINAL.match(candidate_key) is None:
+                continue
+            if _literal_list_item_key(candidate_text, source_unit=True) == claim_key:
+                matches.append(candidate)
+        if len(matches) != 1:
+            continue
+
+        target = matches[0]
+        target_span_id = str(target["span_id"])
+        if target_span_id == current_quote.span_id:
+            continue
+        target_index = next((
+            index for index, quote in enumerate(evidence, 1)
+            if quote._unit_citation and quote.source == current_quote.source
+            and quote.span_id == target_span_id
+        ), None)
+        if target_index is None:
+            if len(evidence) >= EVIDENCE_CAPACITY:
+                continue
+            start, end = int(target["start"]), int(target["end"])
+            target_quote = LeanQuote(
+                source=current_quote.source,
+                span_id=target_span_id,
+                quote=source_text[start:end],
+            )
+            target_quote._unit_citation = True
+            evidence.append(target_quote)
+            target_index = len(evidence)
+            resolved.add(target_index)
+        elif target_index not in resolved:
+            continue
+
+        claims[claim_index - 1] = claim.model_copy(update={"evidence": [target_index]})
+        if trace is not None:
+            trace.setdefault("_lean_private_citation_alignment", []).append({
+                "claim_index": claim_index,
+                "original_span_id": current_quote.span_id,
+                "resolved_span_id": target_span_id,
+                "method": "unique_exact_list_item_same_source_role",
+            })
+
+    return draft.model_copy(update={"evidence": evidence, "claims": claims}), resolved
+
+
 def _pair_boundary_spans(draft: LeanDraft, valid: set[int], spans: list[dict],
                          parents: Sequence[RetrievedParentChunk], *, trace: dict | None) -> tuple[LeanDraft, set[int]]:
     """Acquire a missing physical half of a cited clause, never invent a quote.
@@ -1283,6 +1399,7 @@ _is_quote_in_parent = is_quote_in_parent
 _quote_span_resolution = quote_span_resolution
 _resolve_quote_span = resolve_quote_span
 _resolve_evidence_spans = resolve_evidence_spans
+_align_unique_literal_unit_citations = align_unique_literal_unit_citations
 _thai_word_numbers = thai_word_numbers
 _check_claim = check_claim
 _compact_review_draft = compact_review_draft

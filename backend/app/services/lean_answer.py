@@ -31,6 +31,7 @@ from app.services.lean_verification import (
     LeanDraft,
     LeanQuote,
     SupportReview,
+    _align_unique_literal_unit_citations,
     _check_claim,
     _compact_review_draft,
     _english_word_numbers,
@@ -1745,6 +1746,13 @@ async def finalize_lean_response(
             raise
         _record_final_error(trace, stage="verification", code="lean_evidence_limit", exc=exc)
         return LeanAnswerResult(None, rejection_reason="lean_evidence_limit")
+    draft, resolved_quotes = _align_unique_literal_unit_citations(
+        draft,
+        spans,
+        {index: parent.text for index, parent in enumerate(parents, 1)},
+        resolved_quotes,
+        trace=resolution_trace,
+    )
     if not get_settings().rag_lean_semantic_review and any(
         any(fragment["status"] == "unresolved" for fragment in resolution["fragments"])
         for resolution in resolution_trace.get("_lean_private_ellipsis_resolution", [])

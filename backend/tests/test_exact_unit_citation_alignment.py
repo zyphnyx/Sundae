@@ -1,0 +1,116 @@
+"""Exact unit citation alignment without ordinal arithmetic or fuzzy matching."""
+from __future__ import annotations
+
+from app.services.lean_source_spans import catalog_source_spans
+from app.services.lean_verification import (
+    LeanClaim,
+    LeanDraft,
+    LeanQuote,
+    align_unique_literal_unit_citations,
+    resolve_evidence_spans,
+)
+
+
+def _resolved(source: str, cited_span: str, claim_text: str, *, evidence=None):
+    spans = catalog_source_spans([type("Source", (), {"text": source})()])
+    quotes = evidence or [LeanQuote(source=1, span_id=cited_span)]
+    draft = LeanDraft(
+        evidence=quotes,
+        claims=[LeanClaim(text=claim_text, evidence=list(range(1, len(quotes) + 1)))],
+        status="answered",
+        missing_fields=[],
+    )
+    resolved, valid = resolve_evidence_spans(draft, spans, {1: source}, stage="test")
+    trace = {}
+    aligned, valid = align_unique_literal_unit_citations(
+        resolved, spans, {1: source}, valid, trace=trace,
+    )
+    return aligned, valid, trace
+
+
+def test_nursery_item_is_aligned_to_unique_exact_sibling_unit():
+    source = (
+        "The nursery follows these care steps.\n\n"
+        "(1) Mist the seedlings before sunrise.\n\n"
+        "(2) Inspect the irrigation valves on Thursday."
+    )
+
+    draft, valid, trace = _resolved(
+        source, "s1.b2", "Inspect the irrigation valves on Thursday.",
+    )
+
+    quote = draft.evidence[draft.claims[0].evidence[0] - 1]
+    assert quote.span_id == "s1.b3"
+    assert draft.claims[0].evidence[0] in valid
+    assert trace["_lean_private_citation_alignment"] == [{
+        "claim_index": 1,
+        "original_span_id": "s1.b2",
+        "resolved_span_id": "s1.b3",
+        "method": "unique_exact_list_item_same_source_role",
+    }]
+
+
+def test_freight_item_is_aligned_without_assuming_block_number_equals_ordinal():
+    source = (
+        "Freight handling requirements are listed below.\n\n"
+        "1. Record the depot temperature at arrival.\n\n"
+        "2. Audit every container seal before release."
+    )
+
+    draft, _, _ = _resolved(
+        source, "s1.b2", "Audit every container seal before release.",
+    )
+
+    quote = draft.evidence[draft.claims[0].evidence[0] - 1]
+    assert quote.span_id == "s1.b3"
+
+
+def test_duplicate_literal_siblings_are_ambiguous_and_remain_unchanged():
+    source = (
+        "(1) Inspect the blue gate.\n\n"
+        "(2) Inspect the red gate.\n\n"
+        "(3) Inspect the red gate."
+    )
+
+    draft, _, trace = _resolved(source, "s1.b1", "Inspect the red gate.")
+
+    quote = draft.evidence[draft.claims[0].evidence[0] - 1]
+    assert quote.span_id == "s1.b1"
+    assert "_lean_private_citation_alignment" not in trace
+
+
+def test_paraphrase_is_not_realigned():
+    source = "(1) Check the cooling gauge daily.\n\n(2) Inspect the loading ramp weekly."
+
+    draft, _, trace = _resolved(source, "s1.b1", "The loading ramp requires weekly inspection.")
+
+    quote = draft.evidence[draft.claims[0].evidence[0] - 1]
+    assert quote.span_id == "s1.b1"
+    assert "_lean_private_citation_alignment" not in trace
+
+
+def test_multi_span_claim_is_not_realigned():
+    source = "(1) Depot North.\n\n(2) Opens on Monday.\n\n(3) Depot South opens on Tuesday."
+    evidence = [LeanQuote(source=1, span_id="s1.b1"), LeanQuote(source=1, span_id="s1.b2")]
+
+    draft, _, trace = _resolved(
+        source, "s1.b1", "Depot South opens on Tuesday.", evidence=evidence,
+    )
+
+    assert [draft.evidence[index - 1].span_id for index in draft.claims[0].evidence] == [
+        "s1.b1", "s1.b2",
+    ]
+    assert "_lean_private_citation_alignment" not in trace
+
+
+def test_cross_role_literal_match_is_not_realigned():
+    source = (
+        "Reviewer: (1) Release the north shipment.\n\n"
+        "Approver: (2) Release the south shipment."
+    )
+
+    draft, _, trace = _resolved(source, "s1.b1", "Release the south shipment.")
+
+    quote = draft.evidence[draft.claims[0].evidence[0] - 1]
+    assert quote.span_id == "s1.b1"
+    assert "_lean_private_citation_alignment" not in trace
