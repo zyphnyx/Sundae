@@ -1408,16 +1408,22 @@ async def _sanitize_entity_mentions(draft: LeanDraft, mentions: list[list[str]],
     A verbatim claim already proves its names in cited text. Otherwise one
     source-blind extraction-only repair restores the original name-audit
     contract; it cannot change support verdicts, field maps, claims or links.
-    Failed/malformed extraction retains the original strict audit veto.
+    Out-of-claim inventory entries require extraction even if present in a
+    source or another claim. Failed extraction is a reviewer protocol error.
     """
     from app.services.lean_verification import is_entity_supported_by_quotes
     clean, ignored, pending = [], [], []
     for index, (claim, entries) in enumerate(zip(draft.claims, mentions)):
         addresses = [entry for entry in entries if is_span_address_mention(entry)]
         echoes = [entry for entry in entries if is_entity_clause_echo(entry, claim.text)]
+        outside = [entry for entry in entries if entry not in addresses
+                   and _quote_match_key(entry) not in _quote_match_key(claim.text)]
         clean.append([entry for entry in entries if entry not in addresses])
         ignored.append(list(addresses))
-        if not echoes:
+        if not echoes and not outside:
+            continue
+        if outside:
+            pending.append((index, claim, list(dict.fromkeys([*echoes, *outside]))))
             continue
         wanted = _quote_match_key(normalize_ocr_acronym_lookalikes(claim.text))
         quotes = [draft.evidence[i - 1].quote for i in claim.evidence]
@@ -1479,6 +1485,8 @@ async def _sanitize_entity_mentions(draft: LeanDraft, mentions: list[list[str]],
     if trace is not None:
         trace['lean_entity_mention_repair'] = {'attempts': int(status != 'insufficient_budget'),
             'claim_indices': [index + 1 for index, _, _ in pending], 'status': status}
+    if status != 'extracted':
+        raise ValueError('lean_review_malformed_response')
     return clean, ignored
 
 
@@ -1945,36 +1953,21 @@ async def finalize_lean_response(
                 return LeanAnswerResult(None, rejection_reason='lean_support_review_failed', dropped=tuple(dropped))
             entity_coverage = []
             audit = []
-            from app.services.lean_verification import _is_entity_in_text, is_entity_supported_by_quotes
-            request_scope = spec.scope if spec else {}
-            request_context = [getattr(planned.plan, 'original_query', ''), planned.plan.standalone_query,
-                *(request_scope.get(key) or '' for key in ('subject', 'organization', 'entity')),
-                *(document.name for document in getattr(planned.plan, 'resolved_documents', ()))]
-            context_sources = [parent.text for parent in parents]
+            from app.services.lean_verification import is_entity_supported_by_quotes
             for claim_index, (claim, mentions) in enumerate(zip(kept, entity_mentions)):
                 quotes = [reviewed.evidence[index - 1] for index in claim.evidence]
                 checked_mentions = list(dict.fromkeys([*claim.entities, *mentions]))
                 unsupported = [mention for mention in checked_mentions
-                    if _is_entity_in_text(mention, claim.text)
+                    if _quote_match_key(mention) in _quote_match_key(claim.text)
                     and not is_entity_supported_by_quotes(
                         mention, [quote.quote for quote in quotes]
                     )]
-                extra_mentions = [mention for mention in mentions if not _is_entity_in_text(mention, claim.text)]
-                cross_claim_mentions = [mention for mention in extra_mentions if any(
-                    _is_entity_in_text(mention, other.text) for other in kept if other is not claim)]
-                context_coreferences = [mention for mention in extra_mentions
-                    if mention not in cross_claim_mentions and is_entity_supported_by_quotes(
-                        mention, [*(quote.quote for quote in quotes), *context_sources, *request_context])]
-                invalid = [mention for mention in extra_mentions
-                           if mention not in context_coreferences and mention not in cross_claim_mentions]
-                entity_coverage.append(not unsupported and not invalid)
-                finding = {'mentions': mentions, 'unsupported': unsupported, 'not_in_claim': invalid}
+                # Sanitization establishes claim locality. Only cited units can
+                # establish entity support; global context cannot repair names.
+                entity_coverage.append(not unsupported)
+                finding = {'mentions': mentions, 'unsupported': unsupported, 'not_in_claim': []}
                 if ignored_mentions[claim_index]:
                     finding['ignored_mentions'] = ignored_mentions[claim_index]
-                if context_coreferences:
-                    finding['context_coreferences'] = context_coreferences
-                if cross_claim_mentions:
-                    finding['cross_claim_mentions'] = cross_claim_mentions
                 audit.append(finding)
             if trace is not None:
                 trace['lean_entity_audit'] = audit

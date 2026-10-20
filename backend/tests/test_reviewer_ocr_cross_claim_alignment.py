@@ -24,7 +24,8 @@ def test_reading_preserves_ordinary_text_and_identifier_boundaries(text):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('first,second', [('Amber Crane','Birch Hoist'),('Cedar Valve','Maple Pump')])
-async def test_global_reviewer_union_does_not_contaminate_individual_claims(first,second):
+async def test_global_reviewer_union_does_not_contaminate_individual_claims(monkeypatch,first,second):
+    monkeypatch.setattr(lean, '_chat', AsyncMock(return_value=json.dumps({'entity_mentions':[[first],[second]]})))
     texts=[first+' opens at noon.',second+' closes at dusk.']
     p=planned(*texts)
     raw=json.dumps({'status':'answered','missing_fields':[], 'claims':[
@@ -33,8 +34,8 @@ async def test_global_reviewer_union_does_not_contaminate_individual_claims(firs
     result=await lean.finalize_lean_response(raw,p,trace=trace,review_fn=AsyncMock(return_value=lean.SupportReview(
         supported=[True,True],entity_mentions=[[first,second],[first,second]])))
     assert result.answer and all(text in result.answer for text in texts)
-    assert trace['lean_entity_audit'][0]['cross_claim_mentions']==[second]
-    assert trace['lean_entity_audit'][1]['cross_claim_mentions']==[first]
+    assert trace['lean_entity_audit'][0]['ignored_mentions']==[second]
+    assert trace['lean_entity_audit'][1]['ignored_mentions']==[first]
     assert all(not item['not_in_claim'] for item in trace['lean_entity_audit'])
 
 
@@ -62,7 +63,8 @@ async def test_raw_span_and_normalized_reading_reach_actual_review_wire(monkeypa
 
 
 @pytest.mark.asyncio
-async def test_extra_context_mention_uses_canonical_classifier_support():
+async def test_extra_context_mention_uses_canonical_classifier_support(monkeypatch):
+    monkeypatch.setattr(lean, '_chat', AsyncMock(return_value='{"entity_mentions":[[]]}'))
     source='ลูกค้า รXTร ได้รับบริการ\n\nThe service opens at noon.'
     p=planned(source)
     raw=json.dumps({'status':'answered','missing_fields':[], 'claims':[
@@ -71,7 +73,7 @@ async def test_extra_context_mention_uses_canonical_classifier_support():
     result=await lean.finalize_lean_response(raw,p,trace=trace,review_fn=AsyncMock(return_value=lean.SupportReview(
         supported=[True],entity_mentions=[['ลูกค้ากลุ่มSXTs']])))
     assert result.answer
-    assert trace['lean_entity_audit'][0]['context_coreferences']==['ลูกค้ากลุ่มSXTs']
+    assert trace['lean_entity_audit'][0]['ignored_mentions']==['ลูกค้ากลุ่มSXTs']
 
 
 @pytest.mark.asyncio

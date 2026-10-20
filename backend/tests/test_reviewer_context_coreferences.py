@@ -19,7 +19,8 @@ NAMES = ['Aster Mutual', 'Birch Cooperative']
 @pytest.mark.asyncio
 @pytest.mark.parametrize('name', NAMES)
 @pytest.mark.parametrize('context', ['source', 'query', 'document', 'subject'])
-async def test_supported_anaphoric_claim_survives_context_echo(name, context):
+async def test_supported_anaphoric_claim_survives_context_echo(monkeypatch, name, context):
+    monkeypatch.setattr(lean, "_chat", AsyncMock(return_value='{"entity_mentions":[[]]}'))
     claim = 'The company opens at noon.'
     p = planned(f'{name}. {claim}' if context == 'source' else claim,
                 query=f'When does {name} open?' if context == 'query' else 'When does the company open?')
@@ -34,7 +35,7 @@ async def test_supported_anaphoric_claim_survives_context_echo(name, context):
         review_fn=AsyncMock(return_value=lean.SupportReview(supported=[True], entity_mentions=[[name]])))
     assert result.answer and claim in result.answer
     audit = trace['lean_entity_audit'][0]
-    assert audit['context_coreferences'] == [name]
+    assert audit['ignored_mentions'] == [name]
     assert audit['unsupported'] == audit['not_in_claim'] == []
 
 
@@ -50,11 +51,12 @@ async def test_actual_unsupported_name_cannot_borrow_query_context(name):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('name', NAMES)
-async def test_unanchored_extra_audit_name_still_fails_closed(name):
+async def test_unanchored_extra_audit_name_still_fails_closed(monkeypatch, name):
+    monkeypatch.setattr(lean, "_chat", AsyncMock(return_value='{"entity_mentions":[["Still Outside"]]}'))
     claim = 'The company opens at noon.'
     result = await lean.finalize_lean_response(response(claim), planned(claim),
         review_fn=AsyncMock(return_value=lean.SupportReview(supported=[True], entity_mentions=[[name]])))
-    assert not result.answer and result.rejection_reason == 'lean_claim_unsupported'
+    assert not result.answer and result.rejection_reason == 'lean_support_review_failed'
 
 
 @pytest.mark.asyncio
