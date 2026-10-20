@@ -52,8 +52,10 @@ async def test_raw_span_and_normalized_reading_reach_actual_review_wire(monkeypa
     request=json.loads(calls[0]['messages'][-1]['content'])
     evidence=request['draft']['evidence'][0]
     assert evidence['quote']==source and evidence['ocr_normalized_quote']==claim
-    assert request['request']['sources'][0]['text']==source
-    assert request['request']['sources'][0]['ocr_normalized_text']==claim
+    assert request['request']['sources'][0] == {
+        'source': 1, 'document_name': None, 'chunk_index': 0}
+    bound=request['claim_evidence'][0]['evidence'][0]
+    assert bound['quote']==source and bound['ocr_normalized_quote']==claim
     assert p.rag_result.parent_chunks[0].text==source
     generator_view=json.loads(lean._user_payload(p,p.rag_result.parent_chunks,unit_ids=True))['sources'][0]['units'][0]
     assert generator_view=={'span_id':'s1.b1','text':source,'ocr_normalized_text':claim}

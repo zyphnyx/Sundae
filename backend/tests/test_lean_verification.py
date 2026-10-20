@@ -327,7 +327,7 @@ def _verbose_review_fixture(domain, count):
 @pytest.mark.asyncio
 @pytest.mark.parametrize('domain,count', [('Nursery', 8), ('Freight', 10)])
 @pytest.mark.parametrize('headroom', ['safe', 'insufficient'])
-async def test_review_deduplicates_ocr_and_bounds_verbose_entity_budget(monkeypatch, domain, count, headroom):
+async def test_review_bounds_verbose_entity_budget_with_claim_bound_units(monkeypatch, domain, count, headroom):
     p, draft, response = _verbose_review_fixture(domain, count)
     snapshots = [parent.text for parent in p.rag_result.parent_chunks]
     settings = SimpleNamespace(ollama_num_ctx=50000)
@@ -337,13 +337,13 @@ async def test_review_deduplicates_ocr_and_bounds_verbose_entity_budget(monkeypa
     await lean.review_lean_claims(p, draft)
     roomy_messages = chat.await_args.args[0]
     payload = json.loads(roomy_messages[-1]['content'])
-    assert all('ocr_normalized_text' in source for source in payload['request']['sources'])
+    assert all(set(source) == {'source', 'document_name', 'chunk_index'}
+               for source in payload['request']['sources'])
     assert all('ocr_normalized_quote' in quote for quote in payload['draft']['evidence'])
-    for source in payload['request']['sources']:
-        source.pop('ocr_normalized_text')
-    reduced = [roomy_messages[0], {'role': 'user', 'content': json.dumps(payload, ensure_ascii=False)}]
+    assert all(item['evidence'] for item in payload['claim_evidence'])
     min_review = 256 + 40 * count + 16
-    settings.ollama_num_ctx = lean._estimated_prompt_tokens(reduced) + min_review + (64 if headroom == 'safe' else -1)
+    settings.ollama_num_ctx = (lean._estimated_prompt_tokens(roomy_messages)
+                               + min_review + (64 if headroom == 'safe' else -1))
     chat.reset_mock()
     trace = {}
     if headroom == 'insufficient':
@@ -357,8 +357,8 @@ async def test_review_deduplicates_ocr_and_bounds_verbose_entity_budget(monkeypa
         messages = chat.await_args.args[0]
         output = chat.await_args.kwargs['output_tokens']
         sent = json.loads(messages[-1]['content'])
-        assert not any('ocr_normalized_text' in source for source in sent['request']['sources'])
-        assert [source['text'] for source in sent['request']['sources']] == snapshots
+        assert not any('text' in source or 'ocr_normalized_text' in source
+                       for source in sent['request']['sources'])
         assert sent['draft'] == payload['draft'] and sent['reference_mapping'] == payload['reference_mapping']
         assert min_review <= output <= settings.ollama_num_ctx - lean._estimated_prompt_tokens(messages)
         assert output >= lean.estimate_tokens(response)
@@ -369,10 +369,11 @@ async def test_review_deduplicates_ocr_and_bounds_verbose_entity_budget(monkeypa
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('domain,count', [('Nursery', 8), ('Freight', 10)])
-async def test_review_preserves_parent_reading_without_canonical_cited_unit(monkeypatch, domain, count):
+async def test_review_never_restores_parent_reading_outside_cited_unit(monkeypatch, domain, count):
     p, draft, response = _verbose_review_fixture(domain, count)
-    # One source's corrected name is outside its quoted units: its parent
-    # reading must remain available even while another source is deduplicated.
+    snapshots = [parent.text for parent in p.rag_result.parent_chunks]
+    # A corrected name outside the cited unit is intentionally unavailable to
+    # factual support review; source identity metadata remains present.
     for quote in draft.evidence:
         if quote.source == 2:
             quote.quote = f'{domain} unnamed device opens after inspection.'
@@ -383,11 +384,9 @@ async def test_review_preserves_parent_reading_without_canonical_cited_unit(monk
     await lean.review_lean_claims(p, draft)
     messages = chat.await_args.args[0]
     payload = json.loads(messages[-1]['content'])
-    payload['request']['sources'][0].pop('ocr_normalized_text')
-    reduced = [messages[0], {'role': 'user', 'content': json.dumps(payload, ensure_ascii=False)}]
-    settings.ollama_num_ctx = lean._estimated_prompt_tokens(reduced) + 256 + 40 * count + 16 + 64
-    await lean.review_lean_claims(p, draft)
-    sent = json.loads(chat.await_args.args[0][-1]['content'])
-    assert 'ocr_normalized_text' not in sent['request']['sources'][0]
-    assert sent['request']['sources'][1]['ocr_normalized_text'] == payload['request']['sources'][1]['ocr_normalized_text']
-    assert sent['draft'] == payload['draft']
+    assert all(not ({'text', 'ocr_normalized_text'} & set(source))
+               for source in payload['request']['sources'])
+    source_two = [item for item in payload['claim_evidence']
+                  if item['evidence'][0]['source'] == 2]
+    assert source_two and all('unnamed device' in item['evidence'][0]['quote'] for item in source_two)
+    assert [parent.text for parent in p.rag_result.parent_chunks] == snapshots
