@@ -154,6 +154,11 @@ def _ownership_proofs_for_parents(
         )
         for document in getattr(plan, "resolved_documents", ())
     }
+    verified_document_ids = tuple(
+        document_id
+        for document_id in getattr(plan, "verified_document_ids", ())
+        if document_id in set(authorized_document_ids)
+    )
     direct: dict[str, Any] = {
         parent.id: assess_evidence_ownership(
             scope=scope,
@@ -163,6 +168,7 @@ def _ownership_proofs_for_parents(
             text_surfaces=_parent_surfaces(parent),
             query_text=plan.standalone_query,
             resolved_document_ids=authorized_document_ids,
+            verified_document_ids=verified_document_ids,
         )
         for parent in parents
     }
@@ -189,6 +195,7 @@ def _ownership_proofs_for_parents(
                     text_surfaces=(*_parent_surfaces(parent), *_parent_surfaces(owner)),
                     query_text=plan.standalone_query,
                     resolved_document_ids=authorized_document_ids,
+                    verified_document_ids=verified_document_ids,
                 )
                 if inherited.accepted:
                     decision = inherited
@@ -623,6 +630,11 @@ def _inventory_document_proof(
 ) -> set[str]:
     proof: set[str] = set()
     document_scope = _scope(plan, keys=_DOCUMENT_SCOPE_KEYS)
+    verified_document_ids = tuple(
+        document_id
+        for document_id in getattr(plan, "verified_document_ids", ())
+        if document_id in set(authorized_document_ids)
+    )
     for document in getattr(plan, "resolved_documents", ()):
         decision = assess_evidence_ownership(
             scope=document_scope,
@@ -636,6 +648,7 @@ def _inventory_document_proof(
             query_text=plan.standalone_query,
             resolved_document_ids=authorized_document_ids,
             require_document=require_document and not document_scope,
+            verified_document_ids=verified_document_ids,
         )
         trace["candidate_decisions"].append(_candidate_trace(
             stage="document_inventory_ownership",
@@ -1212,6 +1225,35 @@ async def plan_lean_retrieval(
             owned_document_ids.add(parent.document_id)
     parents = scoped_parents
     trace["owned_document_ids"] = sorted(owned_document_ids)
+    request_verified_document_ids = tuple(dict.fromkeys(
+        document_id
+        for document_id in getattr(plan, "verified_document_ids", ())
+        if document_id
+    ))
+    verified_document_ids = tuple(
+        document_id for document_id in request_verified_document_ids
+        if document_id in authorized_document_id_set
+    )
+    if (
+        not parents
+        and len(request_verified_document_ids) == 1
+        and len(verified_document_ids) == 1
+        and owned_document_ids == {verified_document_ids[0]}
+        and tuple(getattr(plan.evidence_slot_plan, "required_slots", ()))
+    ):
+        trace["empty_global_pool_recovery"] = "required_slot_acquisition"
+        parents, slot_observations = await _retrieve_missing_slots(
+            plan=plan,
+            parents=(),
+            owned_document_ids=owned_document_ids,
+            organization_id=organization_id,
+            bot_id=bot_id,
+            supabase=supabase,
+            authorized_document_ids=authorized_document_ids,
+            trace=trace,
+            proof_context=proof_context,
+        )
+        retrieved += slot_observations
     if not parents:
         return result(
             [],

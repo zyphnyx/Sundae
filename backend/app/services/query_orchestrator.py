@@ -130,6 +130,7 @@ class QueryPlan:
     plan_version: str = "legacy-rules-v1"
     evidence_domains: tuple[str, ...] = ("document_content",)
     resolved_documents: tuple[AuthorizedDocument, ...] = ()
+    verified_document_ids: tuple[str, ...] = ()
     retrieval_query: str | None = None
     clarification_reason: str | None = None
     direct_answer: str | None = None
@@ -187,6 +188,7 @@ class QueryPlan:
             "resolved_documents": [
                 document.to_dict() for document in self.resolved_documents
             ],
+            "verified_document_ids": list(self.verified_document_ids),
             "retrieval_query": self.retrieval_query,
             "clarification_reason": self.clarification_reason,
             "direct_answer": self.direct_answer,
@@ -1845,6 +1847,10 @@ async def build_semantic_query_plan(
         document for document in documents
         if not selected_ids or document.id in selected_ids
     )
+    verified_document_ids = tuple(
+        document.id for document in resolved_documents
+        if document.id in set(identity_matches)
+    )
     ready_documents = tuple(document for document in resolved_documents if document.ready)
 
     direct_answer = None
@@ -1891,6 +1897,7 @@ async def build_semantic_query_plan(
         plan_version=SEMANTIC_PLAN_VERSION,
         evidence_domains=decision.evidence_domains,
         resolved_documents=resolved_documents,
+        verified_document_ids=verified_document_ids,
         retrieval_query=decision.retrieval_query,
         clarification_reason=decision.clarification_reason,
         direct_answer=direct_answer,
@@ -1973,6 +1980,12 @@ def query_plan_from_metadata(
             for item in metadata.get("resolved_documents", ())
             if isinstance(item, dict) and item.get("id")
         )
+        resolved_document_ids = {document.id for document in documents}
+        verified_document_ids = tuple(dict.fromkeys(
+            str(value)
+            for value in metadata.get("verified_document_ids", ())
+            if str(value) in resolved_document_ids
+        ))
         return QueryPlan(
             original_query=original_query,
             standalone_query=standalone,
@@ -1987,6 +2000,7 @@ def query_plan_from_metadata(
                 if str(value)
             ),
             resolved_documents=documents,
+            verified_document_ids=verified_document_ids,
             retrieval_query=(
                 str(metadata["retrieval_query"])
                 if metadata.get("retrieval_query") is not None
