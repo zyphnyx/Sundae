@@ -107,27 +107,28 @@ _GENERATION_PROMPT = (
     "A negative fact requires a self-contained subject and condition explicitly and directly negated in cited text. "
     "Never use a bare denial or infer absence from omission. "
     "Use partial and missing_fields (requested field keys only) when coverage is incomplete. Do not claim an "
-    "exhaustive list from a sample. Arithmetic is unsupported except counting distinct items explicitly "
-    "enumerated in your cited evidence. A stated total applies only when its subject, property, unit, period "
-    "and scope match the request. If that total is stated as digits or number words in a cited unit, "
-    "state it directly without derivation. Cite every unit establishing these relationships. "
-    "Unrelated numbers, list ordinals and subgroup quantities do not establish the requested total. "
-    "Do not re-sum subgroup quantities. Only when no applicable stated total exists and the answer "
-    "requires counting distinct eligible items, "
-    "you MUST include derivation: {\"operation\":\"count\",\"items\":[\"verbatim item 1\", ...]} with those distinct items. "
-    "Write an atomic count claim containing only its total; the server renders the items as the response list. "
-    "Every item must be one individually supported item of the requested kind. Never count samples as a complete total. "
+    "exhaustive list from a sample. "
     'Return only JSON of this shape: {"claims":[{"text":"supported factual answer",'
     '"spans":["s1.b1"],"entities":[]}],'
     '"status":"answered","missing_fields":[]}. '
-    'For not_found return claims:[], missing_fields:[]. '
-    'An unstated item count must add "derivation":{"operation":"count","items":["verbatim item"]}.'
-    ' Never use count to sum quantities within items; its total must equal the number of distinct eligible items. '
-    ' When the question asks for a count and a list, include that derivation on the COUNT claim only for an unstated item count, '
-    'even if a companion claim already lists the items or names. For enumerated-item questions '
-    '(how many, กี่คน, กี่รายการ), count distinct eligible items, preserve each item verbatim, '
-    'and link the count claim to every unit proving those items. Affiliation labels and list '
-    'ordinals do not state the number of items.'
+    'For not_found return claims:[], missing_fields:[].'
+)
+_COUNT_GENERATION_GUIDANCE = (
+    "Arithmetic is unsupported except counting distinct items explicitly enumerated in your cited evidence. "
+    "A stated total applies only when its subject, property, unit, period and scope match the request. "
+    "If that total is stated as digits or number words in a cited unit, state it directly without derivation. "
+    "Cite every unit establishing these relationships. Unrelated numbers, list ordinals and subgroup quantities "
+    "do not establish the requested total. Do not re-sum subgroup quantities. Only when no applicable stated "
+    "total exists and the answer requires counting distinct eligible items, you MUST include "
+    'derivation: {"operation":"count","items":["verbatim item 1", ...]} with those distinct items. '
+    "Write an atomic count claim containing only its total; the server renders the items as the response list. "
+    "Every item must be one individually supported item of the requested kind. Never count samples as a complete total. "
+    'An unstated item count must add "derivation":{"operation":"count","items":["verbatim item"]}. '
+    "Never use count to sum quantities within items; its total must equal the number of distinct eligible items. "
+    "When the question asks for a count and a list, include that derivation on the COUNT claim only for an "
+    "unstated item count, even if a companion claim already lists the items or names. For enumerated-item questions "
+    "(how many, กี่คน, กี่รายการ), count distinct eligible items, preserve each item verbatim, and link the count "
+    "claim to every unit proving those items. Affiliation labels and list ordinals do not state the number of items."
 )
 _TABLE_GENERATION_PROMPT = _GENERATION_PROMPT + (
     "\nWhen answering from a table (including row-based or column-based formats), write full, "
@@ -226,6 +227,25 @@ _THAI_CHAR = re.compile(r"[฀-๿]")
 _STRICT_OPERATIONS = {"compare", "count", "calculate"}
 _QUOTATION_REQUEST = re.compile(r"\b(?:quote|quotation|verbatim|transcribe)\b|คัด(?:ข้อความ|ลอก)|ข้อความตามต้นฉบับ", re.IGNORECASE)
 _COUNT_REQUEST = re.compile(r"\b(?:how\s+many|count|number\s+of)\b|กี่(?:คน|รายการ|อย่าง|ข้อ|แห่ง|ตัว|ชิ้น|ประเภท)|จำนวน(?:ทั้งหมด|รวม)", re.IGNORECASE)
+_CLEAR_NON_COUNT_OPERATIONS = frozenset({"extract", "summarize", "compare", "explain", "analyze"})
+
+
+def _count_derivation_allowed(planned: Any) -> bool:
+    """Expose count-only generation fields only when count intent is plausible.
+
+    Explicit question wording wins over a mistaken planner operation. Unknown
+    operations retain the historical capability so ambiguity fails at the
+    deterministic verifier rather than being silently discarded.
+    """
+    question = planned.plan.standalone_query or ""
+    if _COUNT_REQUEST.search(question):
+        return True
+    operation = str(getattr(planned.plan.answer_spec, "operation", "") or "").strip().casefold()
+    if operation == "count":
+        return True
+    if operation in _CLEAR_NON_COUNT_OPERATIONS:
+        return False
+    return True
 
 
 def _partial_allowed(planned: Any) -> bool:
@@ -394,6 +414,8 @@ def _base_generation_prompt(planned: Any) -> str:
 
 def _generation_prompt(planned: Any) -> str:
     prompt = _base_generation_prompt(planned)
+    if _count_derivation_allowed(planned):
+        prompt += "\n" + _COUNT_GENERATION_GUIDANCE
     if any(_ocr_reading(parent.text) for parent in planned.rag_result.parent_chunks):
         prompt += ('\nServer-supplied ocr_normalized_text is the canonical acronym reading of its raw unit. '
                    'Use that spelling for names and cite the original span_id. Never invent other repairs; '
@@ -807,7 +829,8 @@ async def _chat(
     return completion.content
 
 def _generation_schema(field_keys: tuple[str, ...] = (), *, source_count: int | None = None,
-                       unit_ids: tuple[str, ...] | None = None, direct_spans: bool = False) -> dict:
+                       unit_ids: tuple[str, ...] | None = None, direct_spans: bool = False,
+                       allow_count_derivation: bool = True) -> dict:
     """Keep server length limits out of Ollama's bounded-repeat grammar.
 
     Large maxLength values can exceed the runtime's grammar repetition limit.
@@ -828,6 +851,10 @@ def _generation_schema(field_keys: tuple[str, ...] = (), *, source_count: int | 
                 visit(value)
 
     visit(schema)
+    if not allow_count_derivation:
+        claim_schema = schema['$defs']['LeanClaim']
+        claim_schema['properties'].pop('derivation', None)
+        claim_schema['required'] = [key for key in claim_schema.get('required', []) if key != 'derivation']
     if source_count is not None:
         schema['$defs']['LeanQuote']['properties']['source']['maximum'] = source_count
     quote_schema = schema['$defs']['LeanQuote']
@@ -842,7 +869,11 @@ def _generation_schema(field_keys: tuple[str, ...] = (), *, source_count: int | 
             claim_schema['properties']['spans'] = {'type': 'array', 'minItems': 1, 'maxItems': EVIDENCE_CAPACITY,
                                                   'items': {'type': 'string', 'enum': list(unit_ids)}}
             properties = claim_schema['properties']
-            claim_schema['properties'] = {key: properties[key] for key in ('text', 'spans', 'entities', 'derivation')}
+            claim_schema['properties'] = {
+                key: properties[key]
+                for key in ('text', 'spans', 'entities', 'derivation')
+                if key in properties
+            }
             claim_schema['required'] = ['text', 'spans', 'entities']
             schema['properties'].pop('evidence', None)
             schema['required'] = [key for key in schema['required'] if key != 'evidence']
@@ -915,6 +946,7 @@ async def generate_lean_response(
     # model-facing units or any returned addresses.
     request_payload = json.loads(_user_payload(planned, planned.rag_result.parent_chunks))
     spans = catalog_source_spans(planned.rag_result.parent_chunks)
+    allow_count_derivation = _count_derivation_allowed(planned)
     base_messages = [
         {"role": "system", "content": prompt},
         {"role": "user", "content": request_content},
@@ -922,6 +954,7 @@ async def generate_lean_response(
     schema = _generation_schema(
         _requested_field_keys(planned), source_count=source_count,
         unit_ids=tuple(span['span_id'] for span in spans), direct_spans=True,
+        allow_count_derivation=allow_count_derivation,
     )
 
     try:
@@ -968,7 +1001,7 @@ async def generate_lean_response(
                     repair_base = _generation_schema(
                         _requested_field_keys(planned), source_count=source_count,
                         unit_ids=tuple(span['span_id'] for span in spans) if is_unit_protocol else None,
-                        direct_spans=False)
+                        direct_spans=False, allow_count_derivation=allow_count_derivation)
                     retry_schema = _protocol_repair_schema(repair_base, original_protocol.payload)
                     # Address repair needs the draft and possible source addresses,
                     # not a second copy of the full generation prompt and catalog.
