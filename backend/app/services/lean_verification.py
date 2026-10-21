@@ -413,6 +413,19 @@ def _ocr_glyph_entity_in_source(entity: str, source: str) -> bool:
     """
     phrase = _normalize_entity_phrase(entity, casefold=False)
     text = _normalize_entity_phrase(source, casefold=False)
+    # Thai PDF vowel composition can confuse sara aa with sara am. Do not
+    # equate these vowels globally: they distinguish valid words and names.
+    # Require the impossible nominalizer spelling ko-kai/sara-am/ro-ruea in
+    # the SAME matched phrase as a corruption witness, at most two errors,
+    # and keep every consonant, tone mark and other character unchanged.
+    if len(phrase) >= 8 and '\u0e01\u0e32\u0e23' in phrase:
+        pattern = re.escape(phrase).replace('\u0e32', '[\u0e32\u0e33]')
+        for match in re.finditer(pattern, text):
+            candidate = match.group()
+            if ('\u0e01\u0e33\u0e23' in candidate
+                    and sum(a != b for a, b in zip(phrase, candidate)) <= 2
+                    and _has_word_boundaries(match.start(), match.end(), phrase, text)):
+                return True
     glyphs = {'I': 'l1', 'l': 'I1', '1': 'IlL', 'L': '1'}
     for token in re.finditer(r'(?<![A-Za-z0-9_])[A-Za-z][A-Za-z1]*(?![A-Za-z0-9_])', phrase):
         word = token.group()
