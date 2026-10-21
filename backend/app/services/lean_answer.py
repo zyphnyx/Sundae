@@ -1296,7 +1296,9 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
                    'Never copy names from request.sources or excluded_claims unless written in that claim. '
                    'Do not resolve pronouns or generic nouns to the question subject or a source name. '
                    'A context name belongs in entity_mentions only when literally written in that claim. '
-                   'Durations, dates, ordinary property labels and units are facts, not named entities. '
+                   'Durations, dates, ordinary property labels, units and symbolic mathematical expressions '
+                   'are facts, not named entities. Verify equations semantically in supported, '
+                   'and retain actual named methods separately. '
                    'Never copy the whole claim sentence, an action/purpose clause, or a date clause into '
                    'entity_mentions. If a claim contains no specific proper name or acronym, return []. '
                    'The server verifies these concrete mentions against the evidence. Mark unsupported or '
@@ -1415,6 +1417,19 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
             )
 
 
+def _is_formula_mention(value: str) -> bool:
+    """Recognize symbolic values, preserving ordinary names and technical labels."""
+    value = value.strip()
+    function = re.fullmatch(r'[A-Za-z_][A-Za-z_0-9]*\((.+)\)', value)
+    body = function[1] if function else value
+    # A symbolic body needs operators or single-letter arguments, not prose.
+    if not re.fullmatch(r'[A-Za-z0-9\s_,.()+*/=^{}\\√−-]+', body):
+        return False
+    words = re.findall(r'[A-Za-z]+', body.replace(r'\sqrt', '√'))
+    return bool(words) and all(len(word) <= 3 for word in words) and bool(
+        re.search(r'[=^√*/]|\\sqrt', body) or function and re.search(r',', body))
+
+
 async def _sanitize_entity_mentions(draft: LeanDraft, mentions: list[list[str]], *,
                                     trace: dict[str, Any] | None = None) -> tuple[list[list[str]], list[list[str]]]:
     """Remove protocol/prose artifacts without treating names inside them as safe.
@@ -1428,7 +1443,7 @@ async def _sanitize_entity_mentions(draft: LeanDraft, mentions: list[list[str]],
     from app.services.lean_verification import is_entity_supported_by_quotes
     clean, ignored, pending = [], [], []
     for index, (claim, entries) in enumerate(zip(draft.claims, mentions)):
-        addresses = [entry for entry in entries if is_span_address_mention(entry)]
+        addresses = [entry for entry in entries if is_span_address_mention(entry) or _is_formula_mention(entry)]
         echoes = [entry for entry in entries if is_entity_clause_echo(entry, claim.text)]
         outside = [entry for entry in entries if entry not in addresses
                    and _quote_match_key(entry) not in _quote_match_key(claim.text)]
