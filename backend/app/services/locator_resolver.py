@@ -194,11 +194,25 @@ def _named_candidates(
     return candidates, "named_heading_ocr_tolerant", strongest
 
 
+def _statutory_marker(raw_text: str) -> str | None:
+    """Preserve explicit statutory vocabulary within the shared article level."""
+    match = re.match(r"^\s*(มาตรา|กฎ)(?:\s*ที่)?\s*[0-9๐-๙]", raw_text)
+    return match.group(1) if match else None
+
+
 def _resolve_one(
     mention: LocatorMention,
     anchors: Sequence[StructuralAnchor],
     scopes_by_anchor_id: dict[str, StructuralScope] | None = None,
 ) -> LocatorResolution:
+    # Structural depth is shared, but an explicit statutory marker is an
+    # identity constraint. Ordinal equality alone cannot prove that identity.
+    marker = _statutory_marker(mention.raw_text)
+    if marker is not None:
+        anchors = tuple(
+            anchor for anchor in anchors
+            if _statutory_marker(anchor.raw_heading) == marker
+        )
     confidence = 0.0
     if mention.ordinal is not None and mention.name:
         ordinal_candidates = tuple(
