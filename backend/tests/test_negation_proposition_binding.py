@@ -46,3 +46,9 @@ async def test_literal_negative_quotation_keeps_existing_contract():
     result = await lean.finalize_lean_response(response(source),
         planned(source, query='Quote the handling rule verbatim.'), review_fn=unit_review(True))
     assert result.answer == f'- {source} [1]'
+
+def test_interrogative_condition_whether_or_not_is_not_negative_proposition():
+    from app.services.refusal_utils import has_negative_proposition
+    assert not has_negative_proposition("confirmation as to whether or not personal data concerning him or her are being processed")
+    assert not has_negative_proposition("whether the shipment arrives or not, records must be kept")
+    assert has_negative_proposition("records must not be kept")

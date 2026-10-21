@@ -592,6 +592,11 @@ def _marker_first_lines(text: str) -> list[tuple[LocatorMention, str]]:
             index = line.casefold().find(mention.raw_text.casefold())
             if index < 0 or line[:index].strip(_MARKER_PREFIX_STRIP):
                 continue
+            # A subsection qualifier or comma immediately following the locator
+            # denotes a running-sentence citation, not a structural heading.
+            tail = line[index + len(mention.raw_text):]
+            if re.match(r"^\s*(?:\([^()\n]{1,40}\)|[,])", tail):
+                continue
             key = (mention.kind or "", mention.ordinal or "")
             if key not in seen:
                 accepted.append((mention, line))
@@ -874,6 +879,10 @@ def _line_anchor_occurrences(
         )
         compact_line = " ".join(undecorated.split())
         if compact_line:
+            # A wrapped citation remains part of its running sentence. Commas,
+            # semicolons, or a dangling conjunction cannot terminate a structural heading.
+            if re.search(r"(?:[,;]\s*(?:(?:and|or|และ|หรือ)\s*)?|(?:and|or)\s*)$", compact_line, re.IGNORECASE):
+                continue
             line_mentions = list(extract_explicit_locator_mentions(undecorated))
             leading_ordinal = _leading_ordinal_heading(compact_line)
             if leading_ordinal is not None:
@@ -888,6 +897,11 @@ def _line_anchor_occurrences(
                 if marker_index < 0:
                     continue
                 if undecorated[:marker_index].strip(_MARKER_PREFIX_STRIP):
+                    continue
+                # A subsection qualifier or comma immediately following the locator
+                # denotes a running-sentence citation, not a structural heading.
+                tail = compact_line[marker_index + len(mention.raw_text):]
+                if re.match(r"^\s*(?:\([^()\n]{1,40}\)|[,])", tail):
                     continue
                 raw_marker_index = raw_line.casefold().find(
                     mention.raw_text.casefold()

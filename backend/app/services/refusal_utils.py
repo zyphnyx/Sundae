@@ -43,13 +43,17 @@ def has_explicit_negation(text: str) -> bool:
     return bool(_NEGATION_MARKER_RE.search(text or ''))
 
 
+_INTERROGATIVE_CONDITION_RE = re.compile(r"\bwhether\s+(?:or\s+not\b|[^.!?;\n,()]+\s+or\s+not\b)", re.IGNORECASE)
+
+
 def has_negative_proposition(text: str) -> bool:
     """Check factual polarity separately from statements about missing evidence.
 
     Absence commentary stays subject to existing disposition review. Remove
     only that clause; any accompanying negative factual claim is still checked.
     """
-    return has_explicit_negation(_ABSENCE_COMMENTARY_RE.sub('', text or ''))
+    content = _INTERROGATIVE_CONDITION_RE.sub('', _ABSENCE_COMMENTARY_RE.sub('', text or ''))
+    return has_explicit_negation(content)
 
 
 def negative_proposition_fragments(text: str) -> tuple[str, ...]:
@@ -59,7 +63,7 @@ def negative_proposition_fragments(text: str) -> tuple[str, ...]:
     cell or list item from lending its polarity to an otherwise positive fact.
     Subject, coreference and exceptions still require semantic verification.
     """
-    content = _ABSENCE_COMMENTARY_RE.sub('', text or '')
+    content = _INTERROGATIVE_CONDITION_RE.sub('', _ABSENCE_COMMENTARY_RE.sub('', text or ''))
     # A single PDF newline is presentation, not a sentence boundary. Paragraphs
     # and table cells remain separate; never join evidence from distinct units.
     blocks = re.split(r"\n\s*\n|[;|]+", content)

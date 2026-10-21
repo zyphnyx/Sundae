@@ -137,6 +137,26 @@ def test_heading_with_internal_conjunction_remains_structural():
     assert [(item.kind, item.ordinal) for item in headings] == [("article", "6")]
 
 
+@pytest.mark.parametrize("line", [
+    "Article 6(1) of Regulation provides that...",
+    "Article 15, paragraph 2 requires notification.",
+    "Section 4(b) applies to all contractors.",
+])
+def test_inline_subsection_citations_are_not_structural_headings(line: str) -> None:
+    headings = extract_heading_locators(line)
+    assert headings == ()
+
+
+def test_line_anchor_occurrences_rejects_wrapped_and_subsection_citations() -> None:
+    parent = _parent(
+        "p0",
+        "Article 42; and\nArticle 43 Scope of authority\nDetails in Article 43(1).\nEnd.",
+        chunk_index=0,
+    )
+    index = build_document_structure_index([parent])
+    assert [(anchor.kind, anchor.ordinal) for anchor in index.anchors] == [("article", "43")]
+
+
 def _parent(
     parent_id: str,
     text: str,
