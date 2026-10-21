@@ -18,7 +18,7 @@ from app.core.config import get_settings
 from app.services.ai_models import get_reranker_service
 from app.services.evidence_ownership import assess_evidence_ownership, _full_phrase_in
 from app.services.locator_navigation import StructuralNavigationStatus
-from app.services.lean_source_spans import incomplete_fragment_reason
+from app.services.lean_source_spans import incomplete_fragment_reason, has_incomplete_enumeration_tail
 from app.services.query_transformer import fallback_transformed_query
 from app.services.rag_pipeline import RerankedResult, retrieve_and_rerank
 from app.services.title_identity import title_phrase_in_query, matching_document_ids, source_title_lines
@@ -966,7 +966,8 @@ async def _include_boundary_continuations(
     seen = {parent.id for parent in result}
     decisions = trace.setdefault('boundary_continuations', [])
     authorized = _authorized_document_ids(plan)
-    anchors = [parent for parent in selected if incomplete_fragment_reason(parent.text)]
+    anchors = [parent for parent in selected if incomplete_fragment_reason(parent.text)
+               or has_incomplete_enumeration_tail(parent.text)]
     for anchor in anchors[:_MAX_BOUNDARY_CONTINUATIONS]:
         decision = {'anchor_id': anchor.id, 'included': False}
         decisions.append(decision)

@@ -15,7 +15,7 @@ from typing import Annotated, Any, Literal, Mapping, Sequence
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
-from app.services.lean_source_spans import CAUSAL_CONNECTOR, catalog_source_spans, incomplete_fragment_reason, starts_new_plain_block
+from app.services.lean_source_spans import CAUSAL_CONNECTOR, catalog_source_spans, incomplete_fragment_reason, starts_new_plain_block, has_incomplete_enumeration_tail
 from app.services.refusal_utils import has_negative_proposition, is_bare_denial, is_pure_refusal, negative_proposition_fragments
 from app.services.vector_search import RetrievedParentChunk
 from app.utils.text_normalization import (
@@ -1094,6 +1094,7 @@ def _pair_boundary_spans(draft: LeanDraft, valid: set[int], spans: list[dict],
 
     units = {source: [s for s in spans if s['source'] == source] for source in range(1, len(parents) + 1)}
     pairs = []
+    literal_boundary_pairs = set()
     for source, parent in enumerate(parents, 1):
         # A literal sentence can span blank-line units without ending in an
         # obvious dangling connector. Join only adjacent non-structural prose;
@@ -1110,7 +1111,9 @@ def _pair_boundary_spans(draft: LeanDraft, valid: set[int], spans: list[dict],
             continue
         head = units[source][-1]
         head_text = parent.text[head['start']:head['end']]
-        if head.get('role') or not incomplete_fragment_reason(head_text):
+        enumeration_tail = (has_incomplete_enumeration_tail(parent.text)
+                            and not re.search(r'[.!?。;:]\s*$', head_text))
+        if head.get('role') or not (incomplete_fragment_reason(head_text) or enumeration_tail):
             continue
         following = [i for i, p in enumerate(parents, 1) if p.document_id == parent.document_id
             and p.ingestion_run_id == parent.ingestion_run_id and p.chunk_index == parent.chunk_index + 1
@@ -1123,6 +1126,8 @@ def _pair_boundary_spans(draft: LeanDraft, valid: set[int], spans: list[dict],
         if tail.get('role') or starts_new_plain_block(tail_text):
             continue
         pairs.append((head, head_text, tail, tail_text))
+        if enumeration_tail:
+            literal_boundary_pairs.add((head['span_id'], tail['span_id']))
     evidence = list(draft.evidence)
     valid = set(valid)
     claims = []
@@ -1130,7 +1135,8 @@ def _pair_boundary_spans(draft: LeanDraft, valid: set[int], spans: list[dict],
         links = list(claim.evidence)
         claim_terms = set(semantic_terms(claim.text)) if pairs else set()
         for head, head_text, tail, tail_text in pairs:
-            if head['source'] == tail['source']:
+            if (head['source'] == tail['source']
+                    or (head['span_id'], tail['span_id']) in literal_boundary_pairs):
                 combined = quote_key(head_text + ' ' + tail_text)
                 boundary = len(quote_key(head_text))
                 if not any(m.start() < boundary - 12 and m.end() > boundary + 12

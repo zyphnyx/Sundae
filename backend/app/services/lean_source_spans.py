@@ -61,6 +61,38 @@ def _unfinished_coactor_clause(value: str) -> bool:
     return bool(actor_terms) and not _CLAUSE_PREDICATES.intersection(actor_terms)
 
 
+_ENUMERATION_COUNT = re.compile(
+    r"(?:(?:จำนวน|ทั้งหมด)\s*(?P<thai>[0-9๐-๙]+|สอง|สาม|สี่|ห้า)"
+    r"\s*(?:เรื่อง|ข้อ|รายการ|ประการ|ด้าน|หมวด)\s*(?:ได้แก่|คือ)"
+    r"|(?:\bthe\s+)?(?:following\s+)?(?P<english>\d+|two|three|four|five)"
+    r"\s+(?:items|points|requirements|recommendations|steps|categories)"
+    r"\s*(?::|namely\b|including\b|such as\b))\s*:?",
+    re.IGNORECASE,
+)
+_ENUMERATION_ITEM = re.compile(r"(?:\(([0-9๐-๙]+)\)|(?:^|\s)([0-9๐-๙]+)[.)](?=\s))")
+
+
+def has_incomplete_enumeration_tail(text: str) -> bool:
+    """Acquisition hint only: an announced consecutive list stops before its count.
+
+    This must not classify individual claims as syntactically incomplete.
+    Missing ordinals suggest inspecting one adjacent source, not inventing items.
+    """
+    value = str(text or '')[-1600:]
+    announcements = list(_ENUMERATION_COUNT.finditer(value))
+    if not announcements:
+        return False
+    announcement = announcements[-1]
+    number = (announcement.group('thai') or announcement.group('english')).lower()
+    words = {'สอง': 2, 'สาม': 3, 'สี่': 4, 'ห้า': 5,
+             'two': 2, 'three': 3, 'four': 4, 'five': 5}
+    count = words[number] if number in words else int(number)
+    ordinals = [int(m.group(1) or m.group(2))
+                for m in _ENUMERATION_ITEM.finditer(value[announcement.end():])]
+    return bool(count > 1 and ordinals and ordinals[-1] < count
+                and ordinals == list(range(1, len(ordinals) + 1)))
+
+
 def incomplete_fragment_reason(text: str) -> str | None:
     """Recognize an unfinished complement or unbalanced paired delimiter.
 
