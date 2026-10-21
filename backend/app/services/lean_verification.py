@@ -1139,8 +1139,12 @@ def _pair_boundary_spans(draft: LeanDraft, valid: set[int], spans: list[dict],
                     or (head['span_id'], tail['span_id']) in literal_boundary_pairs):
                 combined = quote_key(head_text + ' ' + tail_text)
                 boundary = len(quote_key(head_text))
-                if not any(m.start() < boundary - 12 and m.end() > boundary + 12
-                           for m in quote_occurrences(claim.text, combined)):
+                margin = min(12, boundary, len(combined) - boundary)
+                crossing_window = combined[boundary - margin : boundary + margin]
+                claim_key = quote_key(claim.text)
+                if not (any(m.start() < boundary - 12 and m.end() > boundary + 12
+                           for m in quote_occurrences(claim.text, combined))
+                        or (margin >= 8 and crossing_window in claim_key)):
                     continue
             addresses = {evidence[i - 1].span_id for i in links if i in valid and evidence[i - 1]._unit_citation}
             if not addresses.intersection((head['span_id'], tail['span_id'])):
@@ -1357,9 +1361,8 @@ def check_claim(
     ):
         return None, "nonverbatim_quotation"
 
-    cited_text = "\n".join(
-        parents[draft.evidence[index - 1].source - 1].text for index in links
-    )
+    cited_parents = [parents[draft.evidence[index - 1].source - 1] for index in links]
+    cited_text = "\n".join(parent.text for parent in cited_parents)
     cited_numbers = (
         numbers(cited_text)
         | thai_word_numbers(cited_text)
@@ -1379,14 +1382,22 @@ def check_claim(
         str(Decimal(match[1]).normalize())
         for match in _QUESTION_YEAR.finditer(text.translate(_THAI_DIGITS))
     }
+    cited_doc_ids = {p.document_id for p in cited_parents if p.document_id}
+    cited_doc_years = set().union(*(
+        set(re.findall(r"(?<!\d)\d{4}(?!\d)", (p.document_name or "").translate(_THAI_DIGITS)))
+        | {match[1] for match in _QUESTION_YEAR.finditer(p.text.translate(_THAI_DIGITS))}
+        for p in parents
+        if (p.document_id and p.document_id in cited_doc_ids) or p in cited_parents
+    ))
     for match in _QUESTION_YEAR.finditer(planned_question.translate(_THAI_DIGITS)):
         year = int(match[1])
         requested_year = str(Decimal(year).normalize())
         if (requested_year not in question_numbers or requested_year not in claim_years
-                or not 2400 <= year <= 2600):
+                or not (1900 <= year <= 2100 or 2400 <= year <= 2600)):
             continue
         short_year = str(Decimal(year % 100).normalize())
-        if requested_year in cited_numbers or short_year in (allowed_numbers & short_years):
+        if (requested_year in cited_numbers or requested_year in cited_doc_years
+                or short_year in (allowed_numbers & short_years)):
             allowed_numbers.add(requested_year)
 
     if claim.derivation is not None:
