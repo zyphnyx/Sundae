@@ -966,6 +966,36 @@ def align_unique_literal_unit_citations(
     return draft.model_copy(update={"evidence": evidence, "claims": claims}), resolved
 
 
+def _negative_header_for_item(unit: dict, spans: list[dict], parent_text: str):
+    """Only an open negative clause governing a consecutive numbered list."""
+    marker = r'^\s*(?:\([0-9๐-๙]+\)|[0-9๐-๙]+[.)])\s*'
+    siblings = [s for s in spans if s['source'] == unit['source']]
+    position = next((i for i, s in enumerate(siblings) if s['span_id'] == unit['span_id']), None)
+    if position is None or unit.get('role'):
+        return None
+    body = parent_text[unit['start']:unit['end']]
+    current = re.match(marker, body)
+    if not current:
+        return None
+    ordinal = int(re.search(r'[0-9๐-๙]+', current.group())[0])
+    for candidate in reversed(siblings[:position]):
+        text = parent_text[candidate['start']:candidate['end']]
+        if candidate.get('role'):
+            return None
+        previous = re.match(marker, text)
+        if previous:
+            number = int(re.search(r'[0-9๐-๙]+', previous.group())[0])
+            if number != ordinal - 1:
+                return None
+            ordinal = number
+            continue
+        if (re.search(r'(?:[:：]|\bto|\bfor|แก่|ต่อ|สำหรับ)\s*$', text, re.IGNORECASE)
+                and has_negative_proposition(text)):
+            return candidate, text, re.sub(marker, '', body)
+        return None
+    return None
+
+
 def _pair_boundary_spans(draft: LeanDraft, valid: set[int], spans: list[dict],
                          parents: Sequence[RetrievedParentChunk], *, trace: dict | None) -> tuple[LeanDraft, set[int]]:
     """Acquire a missing physical half of a cited clause, never invent a quote.
@@ -1048,6 +1078,28 @@ def _pair_boundary_spans(draft: LeanDraft, valid: set[int], spans: list[dict],
                 trace.setdefault('_lean_private_boundary_span_pairs', []).append({
                     'claim_index': ordinal, 'spans': [head['span_id'], tail['span_id']],
                     'reason': 'adjacent_active_clause_with_two_sided_overlap'})
+        if has_negative_proposition(claim.text):
+            for link in list(links):
+                quote = evidence[link - 1]
+                unit = next((s for s in spans if s['source'] == quote.source and s['span_id'] == quote.span_id), None)
+                governed = (_negative_header_for_item(unit, spans, parents[quote.source - 1].text)
+                            if unit and quote._unit_citation else None)
+                if not governed:
+                    continue
+                header, header_text, _ = governed
+                index = next((i for i, q in enumerate(evidence, 1)
+                              if i in valid and q.span_id == header['span_id'] and q.source == header['source']), None)
+                if index is None and len(evidence) < EVIDENCE_CAPACITY:
+                    q = LeanQuote(source=header['source'], span_id=header['span_id'], quote=header_text)
+                    q._unit_citation = True
+                    evidence.append(q)
+                    index = len(evidence)
+                    valid.add(index)
+                if index is not None and index not in links:
+                    links.append(index)
+                    if trace is not None:
+                        trace.setdefault('lean_negative_header_bindings', []).append({
+                            'claim_index': ordinal, 'header_span': header['span_id'], 'item_span': unit['span_id']})
         claims.append(claim.model_copy(update={'evidence': links}))
     return draft.model_copy(update={'evidence': evidence, 'claims': claims}), valid
 
@@ -1300,6 +1352,18 @@ def check_claim(
     # supply numbers, identifiers or entities or bypass semantic relation review.
     negative_support = [fragment for quote in quotes
                         for fragment in negative_proposition_fragments(quote_key(quote))]
+    if unit_citation:
+        catalog = catalog_source_spans(parents)
+        for index in links:
+            quote = draft.evidence[index - 1]
+            unit = next((s for s in catalog if s['source'] == quote.source and s['span_id'] == quote.span_id), None)
+            governed = (_negative_header_for_item(unit, catalog, parents[quote.source - 1].text) if unit else None)
+            if governed:
+                header, header_text, body = governed
+                if any(draft.evidence[i - 1].span_id == header['span_id']
+                       and draft.evidence[i - 1].source == header['source'] for i in links):
+                    negative_support.extend(negative_proposition_fragments(
+                        quote_key(header_text.rstrip(':： ') + ' ' + body)))
     normalized_claim = quote_key(text)
     for index in links:
         evidence = draft.evidence[index - 1]
