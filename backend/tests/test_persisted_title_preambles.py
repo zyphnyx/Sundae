@@ -65,3 +65,41 @@ def test_opening_title_filter_keeps_body_and_table_boundaries_strict(preamble, t
     assert lean_retrieval._opening_document_titles(body) == ()
     table = replace(opening, text=f'[Table row p1.t1.r1]\n{title}')
     assert lean_retrieval._opening_document_titles(table) == ()
+
+
+@pytest.mark.parametrize('title', (
+    'General Harbor Protection Regulation',
+    'Freedom of Orchard Information Act',
+))
+def test_opening_parenthesized_title_is_available_for_locator_ownership(title):
+    _, _, _, openings = _scenario('Explain article 5.')
+    opening = replace(openings[0], text=f'2036-04-18\nRegional code\n({title})\nArticle 1')
+
+    assert title in lean_retrieval._opening_document_titles(opening)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('title', 'acronym'), (
+    ('Personal Device Protection Agreement', 'PDPA'),
+    ('California Cargo Processing Act', 'CCPA'),
+))
+async def test_preamble_only_inventory_matches_parenthesized_opening_title_acronym(
+    monkeypatch, title, acronym,
+):
+    query = f'Under Article 5 of the {acronym}, what is required?'
+    plan, locator, boundaries, openings = _scenario(
+        query, titles=('18.06.2034', 'Workshop Ventilation Guide'), persisted=True,
+    )
+    opening = replace(openings[0], text=f'18.06.2034\nRegional code\n({title})\nArticle 1')
+    fetch = AsyncMock(return_value=ActiveParentPage(parents=(opening,)))
+    monkeypatch.setattr(lean_retrieval, 'fetch_active_parent_page', fetch)
+    trace, proofs = {'candidate_decisions': []}, {}
+
+    result = await lean_retrieval._narrow_locator_by_ownership(
+        locator=locator, parents=boundaries, plan=plan,
+        authorized_document_ids=tuple(doc.id for doc in plan.resolved_documents),
+        trace=trace, proof_context=proofs, organization_id='org', bot_id='bot', supabase=None,
+    )
+
+    assert result and result.resolutions[0].selected[0].document_id == 'doc-0'
+    assert proofs['boundary-0']['document_context_title'] == title

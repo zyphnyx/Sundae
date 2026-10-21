@@ -86,6 +86,27 @@ def test_exact_source_title_matches_despite_unrelated_filename(title: str, query
     assert matching_document_ids(query, (document,)) == ("doc-a",)
 
 
+@pytest.mark.parametrize(("title", "acronym"), (
+    ("Personal Data Protection Act", "PDPA"),
+    ("California Consumer Privacy Act", "CCPA"),
+))
+def test_computed_uppercase_title_acronym_resolves_without_aliases(title, acronym):
+    intended = _document("doc-a", "opaque-a.pdf", title)
+    other = _document("doc-b", "opaque-b.pdf", "Maritime Cargo Handling Code", run_id="run-2")
+    query = f"Under Article 6 of the {acronym}, what safeguards apply?"
+
+    assert title_phrase_in_query(title, query)
+    assert matching_document_ids(query, (intended, other), reference_text=acronym) == ("doc-a",)
+
+
+def test_computed_acronym_remains_case_sensitive_and_ambiguity_preserving():
+    first = _document("doc-a", "opaque-a.pdf", "Portable Device Protection Agreement")
+    second = _document("doc-b", "opaque-b.pdf", "Public Data Processing Authority", run_id="run-2")
+
+    assert matching_document_ids("Apply PDPA article 3", (first, second)) == ("doc-a", "doc-b")
+    assert matching_document_ids("Apply pdpa article 3", (first, second)) == ()
+
+
 # Independent safety/ventilation manuals, unrelated to evaluation documents.
 _THAI_BOUNDARY_TITLES = (
     "แนวทางการรักษาความปลอดภัยของข้อมูลองค์กร",

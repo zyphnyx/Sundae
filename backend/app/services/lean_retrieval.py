@@ -21,7 +21,13 @@ from app.services.locator_navigation import StructuralNavigationStatus
 from app.services.lean_source_spans import incomplete_fragment_reason, has_incomplete_enumeration_tail
 from app.services.query_transformer import fallback_transformed_query
 from app.services.rag_pipeline import RerankedResult, retrieve_and_rerank
-from app.services.title_identity import title_phrase_in_query, matching_document_ids, source_title_lines
+from app.services.title_identity import (
+    is_page_furniture_title,
+    is_title_preamble,
+    matching_document_ids,
+    source_title_lines,
+    title_phrase_in_query,
+)
 from app.services.vector_search import (
     RetrievedParentChunk,
     fetch_active_parent_page,
@@ -44,6 +50,16 @@ _OVERVIEW_HEADING_PREFIX_RE = re.compile(
     r"^(?:#{1,6}\s*|(?:\d+(?:\.\d+)*|[A-Z]|[IVXLCDM]+)[.)\-:]?\s+)",
     re.IGNORECASE,
 )
+
+
+def _active_document_titles(document: Any) -> tuple[str, ...]:
+    return tuple(
+        title
+        for identity in (getattr(document, "active_title_identities", ()) or ())
+        if (title := str(getattr(identity, "title", "") or "").strip())
+        and not is_page_furniture_title(title)
+        and not is_title_preamble(title)
+    )
 
 
 def _retrieval_metadata(parent: Any) -> dict[str, Any]:
@@ -147,11 +163,7 @@ def _ownership_proofs_for_parents(
 
     scope = _scope(plan)
     verified_titles = {
-        str(document.id): tuple(
-            str(identity.title)
-            for identity in (getattr(document, "active_title_identities", ()) or ())
-            if str(getattr(identity, "title", "")).strip()
-        )
+        str(document.id): _active_document_titles(document)
         for document in getattr(plan, "resolved_documents", ())
     }
     verified_document_ids = tuple(
@@ -306,7 +318,10 @@ def _opening_document_titles(parent: RetrievedParentChunk) -> tuple[str, ...]:
         r'(?:เรียกว่า|\b(?:called|named|titled))\s*["“]([^"”\n]{8,240})["”]',
         parent.text, re.IGNORECASE,
     ))
-    return tuple(title for title in titles if 8 <= len(title) <= 240)
+    titles.extend(match.group(1).strip() for match in re.finditer(
+        r'\(([^()\n]{8,240})\)', "\n".join(lines[:8])
+    ) if len(re.findall(r'(?<![A-Za-z0-9])[A-Z][A-Za-z0-9\'-]*', match.group(1))) >= 2)
+    return tuple(dict.fromkeys(title for title in titles if 8 <= len(title) <= 240))
 
 
 async def _narrow_locator_by_ownership(
@@ -356,8 +371,7 @@ async def _narrow_locator_by_ownership(
             document = documents.get(anchor.document_id)
             if document is not None and anchor.ingestion_run_id != document.active_ingestion_run_id:
                 continue
-            titles = tuple(str(identity.title)
-                           for identity in (getattr(document, "active_title_identities", ()) or ()))
+            titles = _active_document_titles(document)
             decision = assess_evidence_ownership(
                 scope=scope, document_id=anchor.document_id, document_name=anchor.document_name,
                 verified_document_titles=titles,
@@ -374,7 +388,7 @@ async def _narrow_locator_by_ownership(
                     and document is not None
                     and anchor.document_id in authorized_document_ids):
                 context_title = next((title for title in titles
-                                      if title_phrase_in_query(context, title)), None)
+                                      if title_phrase_in_query(title, context)), None)
                 if not titles:
                     pair = (anchor.document_id, anchor.ingestion_run_id)
                     if pair not in opening_pages:
@@ -394,7 +408,7 @@ async def _narrow_locator_by_ownership(
                                 or parent.ingestion_run_id != anchor.ingestion_run_id):
                             return None
                         context_title = next((title for title in _opening_document_titles(parent)
-                                              if title_phrase_in_query(context, title)), None)
+                                              if title_phrase_in_query(title, context)), None)
                         if context_title:
                             opening_parent_id = parent.id
                             break
@@ -683,11 +697,7 @@ def _inventory_document_proof(
             scope=document_scope,
             document_id=str(document.id),
             document_name=str(getattr(document, "name", "") or ""),
-            verified_document_titles=tuple(
-                str(identity.title)
-                for identity in (getattr(document, "active_title_identities", ()) or ())
-                if str(getattr(identity, "title", "")).strip()
-            ),
+            verified_document_titles=_active_document_titles(document),
             query_text=plan.standalone_query,
             resolved_document_ids=authorized_document_ids,
             require_document=require_document and not document_scope,

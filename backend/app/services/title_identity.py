@@ -23,6 +23,11 @@ TITLE_IDENTITY_VERSION = "source-title-v2"
 MAX_TITLE_CANDIDATES = 12
 _THAI_SPACE_RE = re.compile(r"(?<=[\u0e00-\u0e7f])\s+(?=[\u0e00-\u0e7f])")
 _IDENTITY_CHARACTER_RE = re.compile(r"[a-z0-9\u0e00-\u0e7f]")
+_LATIN_TITLE_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])[A-Z][A-Za-z0-9'-]*(?![A-Za-z0-9])")
+_UPPER_ACRONYM_RE = re.compile(r"^[A-Z]{2,8}$")
+_ACRONYM_STOP_WORDS = frozenset({
+    "a", "an", "and", "at", "by", "for", "from", "in", "of", "on", "or", "the", "to", "with",
+})
 # Thai functional words can introduce a title without a separating space:
 # ตาม/จาก/ใน express reference, source or location; เกี่ยวกับ/เรื่อง introduce
 # a topic; ฉบับ introduces an edition/document. These are grammar, not aliases.
@@ -202,6 +207,25 @@ def _distinctive(value: str) -> bool:
     return bool(normalized) and (len(normalized.split()) >= 2 or len(compact) >= 8)
 
 
+def _computed_title_acronyms(value: str) -> tuple[str, ...]:
+    """Derive bounded acronyms from printed, capitalized title words."""
+    tokens = [token for token in _LATIN_TITLE_TOKEN_RE.findall(str(value or ""))
+              if token.casefold() not in _ACRONYM_STOP_WORDS]
+    acronym = "".join(token[0] for token in tokens)
+    return (acronym,) if _UPPER_ACRONYM_RE.fullmatch(acronym) else ()
+
+
+def _title_acronym_in_query(title: str, query: str) -> bool:
+    return any(re.search(rf"(?<![A-Za-z0-9]){re.escape(acronym)}(?![A-Za-z0-9])", query)
+               for acronym in _computed_title_acronyms(title))
+
+
+def _reference_names_title(reference: str, title: str) -> bool:
+    written = str(reference or "").strip()
+    return (_UPPER_ACRONYM_RE.fullmatch(written) is not None
+            and written in _computed_title_acronyms(title))
+
+
 def title_phrase_in_query(title: str, query: str) -> bool:
     return _phrase_in_query(title, query, require_distinctive=True)
 
@@ -219,6 +243,8 @@ def _phrase_in_query(title: str, query: str, *, require_distinctive: bool) -> bo
     available = _presentation_phrase(query)
     if not wanted or not available or (require_distinctive and not _distinctive(title)):
         return False
+    if require_distinctive and _title_acronym_in_query(title, str(query or "")):
+        return True
     escaped = "".join(
         (r"\s+" if char == " " else re.escape(char))
         + (r"\s*" if "\u0e00" <= char <= "\u0e7f" and index + 1 < len(wanted)
@@ -308,7 +334,10 @@ def matching_document_ids(query: str, documents: Sequence[Any], *, reference_tex
         for surface in surfaces:
             base, _ = split_title_period(surface)
             reference_base, requested = split_title_period(reference_text) if reference_text else (base, ())
-            if not base or normalize_title_identity(base) != normalize_title_identity(reference_base):
+            if not base or (
+                normalize_title_identity(base) != normalize_title_identity(reference_base)
+                and not _reference_names_title(reference_base, base)
+            ):
                 continue
             # An unsegmented Thai suffix can adjoin the base title. The full
             # typed reference supplies the boundary, never an arbitrary suffix.
