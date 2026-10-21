@@ -826,6 +826,9 @@ def resolve_evidence_spans(
     ]
     expanded = draft.model_copy(update={"evidence": evidence, "claims": claims})
     if parents:
+        expanded, resolved_indexes = align_unique_literal_unit_citations(
+            expanded, spans, sources, resolved_indexes, trace=trace,
+        )
         expanded, resolved_indexes = _pair_boundary_spans(expanded, resolved_indexes, spans, parents, trace=trace)
         evidence, claims = expanded.evidence, expanded.claims
     if len(evidence) > EVIDENCE_CAPACITY:
@@ -851,15 +854,27 @@ def resolve_evidence_spans(
 
 
 _LEADING_LIST_ORDINAL = re.compile(r"^(?:\([0-9๐-๙]+\)|[0-9๐-๙]+[.)])\s*")
+_GOVERNING_NEGATIVE_PREFIX = re.compile(
+    r"^(?:(?:กฎหมาย|พระราชบัญญัติ(?:นี้)?|ระเบียบ(?:นี้)?|ประกาศ(?:นี้)?)\s*)?"
+    r"(?:ไม่ใช้บังคับแก่|ไม่บังคับแก่|ยกเว้นแก่)\s*"
+    r"|^(?:(?:the\s+)?(?:act|regulation|law|policy)\s+)?"
+    r"(?:does\s+not\s+apply\s+to|shall\s+not\s+apply\s+to|is\s+not\s+applicable\s+to)\s*",
+    re.IGNORECASE,
+)
+_THAI_SPACE_RE = re.compile(r"(?<=[\u0e00-\u0e7f])\s+(?=[\u0e00-\u0e7f])")
 
 
 def _literal_list_item_key(value: str, *, source_unit: bool = False) -> str:
-    """Return an exact comparison key, ignoring layout-only list numbering."""
+    """Return an exact comparison key, ignoring layout-only list numbering and governing negative clauses."""
 
-    key = " ".join(unicodedata.normalize("NFKC", value).casefold().split())
+    normalized = unicodedata.normalize("NFKC", value).casefold()
     if source_unit:
-        key = _LEADING_LIST_ORDINAL.sub("", key)
-    return key
+        normalized = _LEADING_LIST_ORDINAL.sub("", normalized)
+    else:
+        normalized = _LEADING_LIST_ORDINAL.sub("", normalized)
+        normalized = _GOVERNING_NEGATIVE_PREFIX.sub("", normalized)
+    normalized = _THAI_SPACE_RE.sub("", normalized)
+    return " ".join(normalized.split())
 
 
 def align_unique_literal_unit_citations(
@@ -873,10 +888,11 @@ def align_unique_literal_unit_citations(
     """Realign an exact list item to its unique sibling source unit.
 
     This is deliberately narrower than semantic address repair. It applies only
-    to a single direct-unit citation with no derivation, stays inside the same
+    to direct-unit citations with no derivation, stays inside the same
     retrieved parent and structural role, and requires equality after removing
-    only an explicit leading list ordinal from the source unit. Paraphrases,
-    multi-span claims, duplicate matches and cross-role matches are unchanged.
+    only an explicit leading list ordinal and governing negative clause. Paraphrases,
+    intentional multi-item citations, duplicate matches and cross-role matches
+    remain unchanged.
     """
 
     evidence = list(draft.evidence)
@@ -888,30 +904,59 @@ def align_unique_literal_unit_citations(
     }
 
     for claim_index, claim in enumerate(claims, 1):
-        if claim.derivation is not None or len(claim.evidence) != 1:
+        if claim.derivation is not None:
             continue
-        evidence_index = claim.evidence[0]
-        if evidence_index not in resolved or not 1 <= evidence_index <= len(evidence):
-            continue
-        current_quote = evidence[evidence_index - 1]
-        if not current_quote._unit_citation or current_quote.span_id is None:
-            continue
-        current_span = span_by_identity.get((current_quote.source, current_quote.span_id))
-        source_text = sources.get(current_quote.source)
-        if current_span is None or source_text is None:
+        if len(claim.evidence) == 1:
+            evidence_index = claim.evidence[0]
+            if evidence_index not in resolved or not 1 <= evidence_index <= len(evidence):
+                continue
+            current_quote = evidence[evidence_index - 1]
+            if not current_quote._unit_citation or current_quote.span_id is None:
+                continue
+            current_span = span_by_identity.get((current_quote.source, current_quote.span_id))
+            source_text = sources.get(current_quote.source)
+            if current_span is None or source_text is None:
+                continue
+            source_id = current_quote.source
+            current_role = current_span.get("role")
+        elif len(claim.evidence) > 1:
+            if not all(1 <= e <= len(evidence) for e in claim.evidence):
+                continue
+            sources_in_claim = {evidence[e - 1].source for e in claim.evidence}
+            if len(sources_in_claim) != 1:
+                continue
+            source_id = next(iter(sources_in_claim))
+            source_text = sources.get(source_id)
+            if source_text is None:
+                continue
+            has_list_ordinal = False
+            for e in claim.evidence:
+                q = evidence[e - 1]
+                q_span = span_by_identity.get((q.source, q.span_id))
+                if q_span:
+                    q_text = source_text[q_span["start"]:q_span["end"]]
+                    if _LEADING_LIST_ORDINAL.match(unicodedata.normalize("NFKC", q_text).strip()):
+                        has_list_ordinal = True
+                        break
+            if has_list_ordinal:
+                continue
+            current_quote = evidence[claim.evidence[0] - 1]
+            first_span = span_by_identity.get((current_quote.source, current_quote.span_id))
+            current_role = first_span.get("role") if first_span else None
+        else:
             continue
 
         claim_key = _literal_list_item_key(_CITATION_WITH_SPACE.sub("", claim.text).strip())
         if not claim_key:
             continue
-        current_key = _literal_list_item_key(current_quote.quote or "", source_unit=True)
-        if current_key == claim_key:
-            continue
+        if len(claim.evidence) == 1:
+            current_key = _literal_list_item_key(current_quote.quote or "", source_unit=True)
+            if current_key == claim_key:
+                continue
 
-        current_role = current_span.get("role")
         matches: list[Mapping[str, Any]] = []
         for candidate in spans:
-            if int(candidate["source"]) != current_quote.source:
+            if int(candidate["source"]) != source_id:
                 continue
             if candidate.get("role") != current_role:
                 continue
@@ -931,11 +976,11 @@ def align_unique_literal_unit_citations(
 
         target = matches[0]
         target_span_id = str(target["span_id"])
-        if target_span_id == current_quote.span_id:
+        if len(claim.evidence) == 1 and target_span_id == current_quote.span_id:
             continue
         target_index = next((
             index for index, quote in enumerate(evidence, 1)
-            if quote._unit_citation and quote.source == current_quote.source
+            if quote._unit_citation and quote.source == source_id
             and quote.span_id == target_span_id
         ), None)
         if target_index is None:
@@ -943,7 +988,7 @@ def align_unique_literal_unit_citations(
                 continue
             start, end = int(target["start"]), int(target["end"])
             target_quote = LeanQuote(
-                source=current_quote.source,
+                source=source_id,
                 span_id=target_span_id,
                 quote=source_text[start:end],
             )

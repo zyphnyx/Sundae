@@ -114,3 +114,72 @@ def test_cross_role_literal_match_is_not_realigned():
     quote = draft.evidence[draft.claims[0].evidence[0] - 1]
     assert quote.span_id == "s1.b1"
     assert "_lean_private_citation_alignment" not in trace
+
+
+def test_negative_governing_prefix_stripped_in_unit_alignment():
+    source = (
+        "Laboratory Safety Regulations\n\n"
+        "This regulation does not apply to:\n\n"
+        "(1) Cleanroom calibration of optical sensors.\n\n"
+        "(2) Cryogenic transport within building B."
+    )
+
+    draft, valid, trace = _resolved(
+        source, "s1.b2", "The regulation does not apply to cryogenic transport within building B.",
+    )
+
+    quote = draft.evidence[draft.claims[0].evidence[0] - 1]
+    assert quote.span_id == "s1.b4"
+    assert draft.claims[0].evidence[0] in valid
+    assert trace["_lean_private_citation_alignment"] == [{
+        "claim_index": 1,
+        "original_span_id": "s1.b2",
+        "resolved_span_id": "s1.b4",
+        "method": "unique_exact_list_item_same_source_role",
+    }]
+
+
+def test_thai_negative_governing_prefix_and_presentation_spacing_in_unit_alignment():
+    source = (
+        "ระเบียบความปลอดภัยห้องปฏิบัติการ\n\n"
+        "(๑) การสอบเทียบอุปกรณ์ในห้องสะอาด\n\n"
+        "(๒) การขนส่ง สารเคมี เหลวภายใน อาคารวิจัย"
+    )
+
+    draft, valid, trace = _resolved(
+        source, "s1.b2", "กฎหมายไม่ใช้บังคับแก่การขนส่งสารเคมีเหลวภายในอาคารวิจัย",
+    )
+
+    quote = draft.evidence[draft.claims[0].evidence[0] - 1]
+    assert quote.span_id == "s1.b3"
+    assert draft.claims[0].evidence[0] in valid
+    assert trace["_lean_private_citation_alignment"] == [{
+        "claim_index": 1,
+        "original_span_id": "s1.b2",
+        "resolved_span_id": "s1.b3",
+        "method": "unique_exact_list_item_same_source_role",
+    }]
+
+
+def test_multi_span_non_ordinal_furniture_spans_in_same_parent_are_realigned():
+    source = (
+        "Doc Header Page 1\n\n"
+        "2026-05-10\n\n"
+        "(1) Inspect high-pressure valves weekly.\n\n"
+        "(2) Replace HEPA filters monthly."
+    )
+    evidence = [LeanQuote(source=1, span_id="s1.b1"), LeanQuote(source=1, span_id="s1.b2")]
+
+    draft, valid, trace = _resolved(
+        source, "s1.b1", "Replace HEPA filters monthly.", evidence=evidence,
+    )
+
+    quote = draft.evidence[draft.claims[0].evidence[0] - 1]
+    assert quote.span_id == "s1.b4"
+    assert draft.claims[0].evidence[0] in valid
+    assert trace["_lean_private_citation_alignment"] == [{
+        "claim_index": 1,
+        "original_span_id": "s1.b1",
+        "resolved_span_id": "s1.b4",
+        "method": "unique_exact_list_item_same_source_role",
+    }]
