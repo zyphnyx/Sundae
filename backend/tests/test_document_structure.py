@@ -120,6 +120,23 @@ def test_shared_heading_parser_requires_marker_first_structure() -> None:
     ]
 
 
+@pytest.mark.parametrize(("wrapped", "valid", "expected"), [
+    ("Article 42; and", "Article 43 Independent duties", ("article", "43")),
+    ("Section 8,", "Section 9 Oversight", ("section", "9")),
+    ("Article 17, or", "Article 18 Final rule", ("article", "18")),
+])
+def test_wrapped_citation_continuations_are_not_structural_headings(wrapped, valid, expected):
+    headings = extract_heading_locators(f"{wrapped}\n{valid}")
+
+    assert [(item.kind, item.ordinal) for item in headings] == [expected]
+
+
+def test_heading_with_internal_conjunction_remains_structural():
+    headings = extract_heading_locators("Article 6 Rights and obligations")
+
+    assert [(item.kind, item.ordinal) for item in headings] == [("article", "6")]
+
+
 def _parent(
     parent_id: str,
     text: str,

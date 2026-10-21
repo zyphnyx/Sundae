@@ -571,6 +571,11 @@ def _marker_first_lines(text: str) -> list[tuple[LocatorMention, str]]:
         line = _LEADING_HEADING_DECORATION_RE.sub("", line, count=1)
         if not line:
             continue
+        # A wrapped citation remains part of its running sentence. Commas,
+        # semicolons, or a dangling conjunction cannot terminate a structural
+        # heading even when the next visual line starts with a locator marker.
+        if re.search(r"(?:[,;]\s*(?:(?:and|or|และ|หรือ)\s*)?|\b(?:and|or)\s*)$", line, re.IGNORECASE):
+            continue
         leading_ordinal = _leading_ordinal_heading(line)
         if leading_ordinal is not None:
             key = (leading_ordinal.kind or "", leading_ordinal.ordinal or "")
