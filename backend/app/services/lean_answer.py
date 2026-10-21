@@ -1157,6 +1157,17 @@ def _review_schema(claim_count: int, *, unit_citations: bool = False,
     return schema
 
 
+_ENTITY_MENTION_BOUNDARY_GUIDANCE = (
+    ' Identify the exact boundaries of each proper name or acronym in the claim. '
+    'Surrounding document-type, draft/final qualifiers, role and relationship descriptions are '
+    'ordinary prose unless they belong to the official name. An adjacent description and '
+    'acronym are not one combined name. Preserve the entire official multiword name, '
+    'including descriptive-looking words that actually belong to it. Never shorten or split '
+    'an official name merely to obtain an evidence match. Excluding surrounding prose from '
+    'the name inventory does not remove its factual assertions from the claim.'
+)
+
+
 async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str, Any] | None = None,
                            excluded_claims: tuple[tuple[str, str], ...] = ()) -> SupportReview:
     started = time.perf_counter()
@@ -1292,6 +1303,9 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
                    'altered names supported=false; token presence alone never establishes full meaning. '
                    'Server-resolved quotes are individual units, not model transcriptions. Verify every condition, '
                    'exception, negation, row/role relationship and factual scope from that claim\'s bound units.')
+        prompt += _ENTITY_MENTION_BOUNDARY_GUIDANCE
+        prompt += (' Draft/final qualifiers, issuer and authority assertions still require cited support; '
+                   'mark supported=false when these descriptions are unsupported.')
     if derived_counts:
         prompt += ('\nReturn items_supported: one array per claim, in claim order. For a count claim, '
                    'return one boolean for EACH derivation.items entry in order; for other claims return []. '
@@ -1443,7 +1457,8 @@ async def _sanitize_entity_mentions(draft: LeanDraft, mentions: list[list[str]],
               'complete names without splitting them into component tokens, never whole sentences, '
               'action/purpose clauses, dates, durations, units, span IDs or '
               'generic nouns. Return [] for a claim with no names. Do not invent names, resolve pronouns, '
-              'change claims or judge support. A name embedded in prose must still be listed.')
+              'change claims or judge support. A name embedded in prose must still be listed.'
+              + _ENTITY_MENTION_BOUNDARY_GUIDANCE)
     messages = [{'role': 'system', 'content': prompt},
                 {'role': 'user', 'content': json.dumps({'claims': texts}, ensure_ascii=False)}]
     schema = _review_schema(len(pending), unit_citations=True)
