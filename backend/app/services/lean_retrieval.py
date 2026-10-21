@@ -320,11 +320,15 @@ async def _narrow_locator_by_ownership(
         owned_documents: set[str] = set()
         for anchor in all_candidates:
             anchor_verified_ids = tuple(verified_ids)
+            anchor_scopes = [item for item in (*getattr(resolution, 'candidate_scopes', ()),
+                                               *getattr(resolution, 'selected_scopes', ()))
+                             if item.anchor.anchor_id == anchor.anchor_id]
             matching_parents = [
                 parent for parent in parents
                 if parent.document_id == anchor.document_id
                 and parent.ingestion_run_id == anchor.ingestion_run_id
-                and parent.id in {anchor.parent_id, *anchor.continuation_parent_ids}
+                and (parent.id in {anchor.parent_id, *anchor.continuation_parent_ids}
+                     or any(_parent_in_complete_scope(parent, item) for item in anchor_scopes))
             ]
             document = documents.get(anchor.document_id)
             if document is not None and anchor.ingestion_run_id != document.active_ingestion_run_id:
@@ -484,15 +488,31 @@ async def _narrow_locator_by_ownership(
     return locator.with_resolutions(narrowed)
 
 
+def _parent_in_complete_scope(parent: RetrievedParentChunk, scope: Any) -> bool:
+    """Accept only the exact canonical slice, not a same-document neighbour."""
+    return bool(scope.boundary_complete and parent.structurally_required
+        and parent.structural_scope_id == scope.scope_id
+        and parent.document_id == scope.anchor.document_id
+        and parent.ingestion_run_id == scope.anchor.ingestion_run_id
+        and any(parent.id == item.parent_id and parent.structural_slice_id == item.slice_id
+                and parent.chunk_index == item.chunk_index and parent.text == item.text
+                and parent.source_start_offset == item.start_offset
+                and parent.source_end_offset == item.end_offset for item in scope.evidence_slices))
+
+
 def _locator_owned_parents(locator: Any, parents: Sequence[RetrievedParentChunk]) -> list[RetrievedParentChunk]:
     selected = [anchor for resolution in locator.resolutions for anchor in resolution.selected]
+    scopes = [scope for resolution in locator.resolutions for scope in getattr(resolution, 'selected_scopes', ())
+              if any(scope.anchor.anchor_id == anchor.anchor_id for anchor in resolution.selected)]
     return [
         parent
         for parent in parents
         if any(
             parent.document_id == anchor.document_id
             and parent.ingestion_run_id == anchor.ingestion_run_id
-            and parent.id in {anchor.parent_id, *anchor.continuation_parent_ids}
+            and (parent.id in {anchor.parent_id, *anchor.continuation_parent_ids}
+                 or any(scope.anchor.anchor_id == anchor.anchor_id and _parent_in_complete_scope(parent, scope)
+                        for scope in scopes))
             for anchor in selected
         )
     ]

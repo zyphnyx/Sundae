@@ -966,7 +966,49 @@ def align_unique_literal_unit_citations(
     return draft.model_copy(update={"evidence": evidence, "claims": claims}), resolved
 
 
-def _negative_header_for_item(unit: dict, spans: list[dict], parent_text: str):
+def _negative_header_for_item(unit: dict, spans: list[dict], parent_text: str, parents=None):
+    local = _local_negative_header_for_item(unit, spans, parent_text)
+    if local or parents is None:
+        return local
+    anchor_parent = parents[unit['source'] - 1]
+    if not (anchor_parent.structurally_required and anchor_parent.structural_scope_id
+            and anchor_parent.structural_slice_id and anchor_parent.document_id and anchor_parent.ingestion_run_id):
+        return None
+    group = [(source, p) for source, p in enumerate(parents, 1)
+             if p.structurally_required and p.structural_slice_id
+             and p.structural_scope_id == anchor_parent.structural_scope_id
+             and p.document_id == anchor_parent.document_id
+             and p.ingestion_run_id == anchor_parent.ingestion_run_id]
+    group.sort(key=lambda row: row[1].chunk_index)
+    if any(b.chunk_index != a.chunk_index + 1 for (_, a), (_, b) in zip(group, group[1:])):
+        return None
+    rows = [(s, p.text[s['start']:s['end']]) for source, p in group
+            for s in spans if s['source'] == source]
+    marker = r'^\s*(?:\(([0-9๐-๙]+)\)|([0-9๐-๙]+)[.)])\s*'
+    header = None
+    ordinal = 0
+    for span, text in rows:
+        if span.get('role'):
+            header, ordinal = None, 0
+        elif re.search(r'(?:[:：]|\bto|\bfor|แก่|ต่อ|สำหรับ)\s*$', text, re.IGNORECASE) and has_negative_proposition(text):
+            header, ordinal = (span, text), 0
+        else:
+            item = re.match(marker, text)
+            if item and header:
+                number = int(item[1] or item[2])
+                if number != ordinal + 1:
+                    header = None
+                ordinal = number
+            elif starts_new_plain_block(text):
+                header, ordinal = None, 0
+            if span['span_id'] == unit['span_id']:
+                if header and ordinal:
+                    return *header, re.sub(marker, '', text)
+                return None
+    return None
+
+
+def _local_negative_header_for_item(unit: dict, spans: list[dict], parent_text: str):
     """Only an open negative clause governing a consecutive numbered list."""
     marker = r'^\s*(?:\([0-9๐-๙]+\)|[0-9๐-๙]+[.)])\s*'
     siblings = [s for s in spans if s['source'] == unit['source']]
@@ -1082,7 +1124,7 @@ def _pair_boundary_spans(draft: LeanDraft, valid: set[int], spans: list[dict],
             for link in list(links):
                 quote = evidence[link - 1]
                 unit = next((s for s in spans if s['source'] == quote.source and s['span_id'] == quote.span_id), None)
-                governed = (_negative_header_for_item(unit, spans, parents[quote.source - 1].text)
+                governed = (_negative_header_for_item(unit, spans, parents[quote.source - 1].text, parents)
                             if unit and quote._unit_citation else None)
                 if not governed:
                     continue
@@ -1193,6 +1235,25 @@ def _causal_clauses_supported(text: str, quotes: Sequence[str]) -> bool:
                     for premise, explanation, explicit in support):
                 return False
     return True
+
+
+def _governed_negative_fragment_supported(fragment: str, header: str, body: str) -> bool:
+    """Necessary lexical support within a proven governing clause, not a verdict.
+
+    Only a matching open negative predicate may introduce the target. Grammatical
+    case classifiers are ignored; all substantive target terms must be in the
+    cited child. The reviewer still checks every restriction and exception.
+    """
+    from app.utils.text_normalization import semantic_terms
+    for prefix in negative_proposition_fragments(quote_key(header.rstrip(':： '))):
+        if not fragment.startswith(prefix):
+            continue
+        suffix = fragment[len(prefix):].strip()
+        terms = set(semantic_terms(suffix)) - {'กรณี', 'case', 'cases', 'of', 'the', 'a', 'an'}
+        if terms and (_is_entity_in_text(suffix, body)
+                      or len(terms) >= 2 and terms.issubset(set(semantic_terms(body)))):
+            return True
+    return False
 
 
 def check_claim(
@@ -1352,18 +1413,20 @@ def check_claim(
     # supply numbers, identifiers or entities or bypass semantic relation review.
     negative_support = [fragment for quote in quotes
                         for fragment in negative_proposition_fragments(quote_key(quote))]
+    governed_support = []
     if unit_citation:
         catalog = catalog_source_spans(parents)
         for index in links:
             quote = draft.evidence[index - 1]
             unit = next((s for s in catalog if s['source'] == quote.source and s['span_id'] == quote.span_id), None)
-            governed = (_negative_header_for_item(unit, catalog, parents[quote.source - 1].text) if unit else None)
+            governed = (_negative_header_for_item(unit, catalog, parents[quote.source - 1].text, parents) if unit else None)
             if governed:
                 header, header_text, body = governed
                 if any(draft.evidence[i - 1].span_id == header['span_id']
                        and draft.evidence[i - 1].source == header['source'] for i in links):
                     negative_support.extend(negative_proposition_fragments(
                         quote_key(header_text.rstrip(':： ') + ' ' + body)))
+                    governed_support.append((header_text, body))
     normalized_claim = quote_key(text)
     for index in links:
         evidence = draft.evidence[index - 1]
@@ -1375,8 +1438,10 @@ def check_claim(
             and not is_pure_refusal(text, query_text=planned_question)
             and not any(is_quote_in_block(text, quote) for quote in quotes)
             and not all(
-                any(_is_entity_in_text(proposition, supported)
-                    for supported in negative_support)
+                (any(_is_entity_in_text(proposition, supported)
+                     for supported in negative_support)
+                 or any(_governed_negative_fragment_supported(proposition, header, body)
+                        for header, body in governed_support))
                 for proposition in negative_proposition_fragments(normalized_claim)
             )):
         return None, 'unsupported_negative_assertion'
