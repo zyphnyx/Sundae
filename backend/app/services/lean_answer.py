@@ -1968,19 +1968,32 @@ async def finalize_lean_response(
                 return LeanAnswerResult(None, rejection_reason='lean_support_review_failed', dropped=tuple(dropped))
             entity_coverage = []
             audit = []
+            # Question topics are user-supplied identity context, not evidence.
+            # Only an affirmative semantic verdict can exempt their echoed names.
+            request_context = [getattr(planned.plan, 'original_query', '') or '',
+                               getattr(planned.plan, 'standalone_query', '') or '']
+            if spec and spec.scope:
+                request_context.extend(spec.scope.get(key) or ''
+                                       for key in ('subject', 'organization', 'entity'))
+            request_keys = [_quote_match_key(value) for value in request_context
+                            if isinstance(value, str) and value]
             from app.services.lean_verification import is_entity_supported_by_quotes
             for claim_index, (claim, mentions) in enumerate(zip(kept, entity_mentions)):
                 quotes = [reviewed.evidence[index - 1] for index in claim.evidence]
                 checked_mentions = list(dict.fromkeys([*claim.entities, *mentions]))
-                unsupported = [mention for mention in checked_mentions
+                ungrounded = [mention for mention in checked_mentions
                     if _quote_match_key(mention) in _quote_match_key(claim.text)
                     and not is_entity_supported_by_quotes(
                         mention, [quote.quote for quote in quotes]
                     )]
-                # Sanitization establishes claim locality. Only cited units can
-                # establish entity support; global context cannot repair names.
+                question_echoes = [mention for mention in ungrounded
+                    if review.supported[claim_index] and _quote_match_key(mention)
+                    and any(_quote_match_key(mention) in context for context in request_keys)]
+                unsupported = [mention for mention in ungrounded if mention not in question_echoes]
                 entity_coverage.append(not unsupported)
                 finding = {'mentions': mentions, 'unsupported': unsupported, 'not_in_claim': []}
+                if question_echoes:
+                    finding['question_echo_mentions'] = question_echoes
                 if ignored_mentions[claim_index]:
                     finding['ignored_mentions'] = ignored_mentions[claim_index]
                 audit.append(finding)

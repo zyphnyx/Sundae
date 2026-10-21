@@ -41,12 +41,15 @@ async def test_supported_anaphoric_claim_survives_context_echo(monkeypatch, name
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('name', NAMES)
-async def test_actual_unsupported_name_cannot_borrow_query_context(name):
+async def test_question_topic_echo_defers_to_affirmative_semantic_verdict(name):
     claim = f'{name} opens at noon.'
+    trace = {}
     result = await lean.finalize_lean_response(response(claim),
         planned('The other company opens at noon.', query=f'When does {name} open?'),
+        trace=trace,
         review_fn=AsyncMock(return_value=lean.SupportReview(supported=[True], entity_mentions=[[name]])))
-    assert not result.answer and result.rejection_reason == 'lean_claim_unsupported'
+    assert result.answer
+    assert trace['lean_entity_audit'][0]['question_echo_mentions'] == [name]
 
 
 @pytest.mark.asyncio
