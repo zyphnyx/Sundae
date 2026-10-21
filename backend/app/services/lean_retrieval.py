@@ -261,13 +261,29 @@ def _locator_document_context(query: str) -> str:
     English names end at a comma; a Thai unspaced name ends at whitespace.
     These grammatical cues never supply aliases or shorten source words.
     """
-    if re.match(
-        r"^\s*(?:(?:according to|under|in|from)\s+(?:the\s+)?|(?:ตาม|ใน|จาก)\s*)"
-        + rf"(?:{_EXPLICIT_LOCATOR_PATTERN.pattern})",
-        query,
+    source = str(query or "")
+    lead = re.match(
+        r"^\s*(?:(?:according to|under|in|from)\s+(?:the\s+)?|(?:ตาม|ใน|จาก)\s*)?",
+        source,
         re.IGNORECASE,
-    ):
-        return ""
+    )
+    locator = _EXPLICIT_LOCATOR_PATTERN.match(source, lead.end()) if lead else None
+    if locator is not None:
+        position = locator.end()
+        # Subsection qualifiers belong to the locator, not the document title.
+        while subsection := re.match(r"\s*\([^()\n]{1,40}\)", source[position:]):
+            position += subsection.end()
+        postposition = re.match(
+            r"\s*(?:(?P<english>of|in|from)\s+(?:the\s+)?|(?P<thai>แห่ง|ของ)\s*)",
+            source[position:],
+            re.IGNORECASE,
+        )
+        if postposition is None:
+            return ""
+        tail = source[position + postposition.end():].lstrip()
+        if postposition.group("english"):
+            return re.split(r"[,;:?!()\n]|\.(?=\s|$)", tail, maxsplit=1)[0].strip()
+        return re.split(r"[\s,;:?!()\n]", tail, maxsplit=1)[0].strip()
     match = re.match(
         r"^\s*(?:(?:according to|under|in|from)\s+(?:the\s+)?(?P<latin>[^,\n]+),"
         r"|(?:ตาม|ใน|จาก)\s*(?P<thai>[^\s,\n]+))", query, re.IGNORECASE,

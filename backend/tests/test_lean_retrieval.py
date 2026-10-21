@@ -7,7 +7,7 @@ import pytest
 from app.services.answer_spec import AnswerShape, AnswerSpecification, RequestedField
 from app.services.evidence_ownership import assess_evidence_ownership
 from app.services.evidence_slots import EvidenceSlot, EvidenceSlotPlan, SlotRequirement
-from app.services.lean_retrieval import _ownership_proofs_for_parents
+from app.services.lean_retrieval import _locator_document_context, _ownership_proofs_for_parents
 from app.services.query_orchestrator import build_query_plan, plan_and_retrieve
 from app.services.query_transformer import TransformedQuery
 from app.services.rag_pipeline import RerankedResult, retrieve_and_rerank
@@ -34,6 +34,28 @@ def _ready_document(document_id: str, name: str) -> AuthorizedDocument:
         status="ready",
         active_ingestion_run_id="active",
     )
+
+
+@pytest.mark.parametrize(("query", "expected"), [
+    (
+        "Under Article 6(1) of the Personal Data Protection Act, what safeguards apply?",
+        "Personal Data Protection Act",
+    ),
+    (
+        "According to Section 4 from the California Consumer Privacy Act; list the duties.",
+        "California Consumer Privacy Act",
+    ),
+    (
+        "ตามมาตรา ๔ แห่งพระราชบัญญัติการดูแลคลังสินค้า มีข้อยกเว้นใด",
+        "พระราชบัญญัติการดูแลคลังสินค้า",
+    ),
+    (
+        "ในกฎ 12 ของระเบียบการขนส่งสินค้า ข้อใดใช้บังคับ",
+        "ระเบียบการขนส่งสินค้า",
+    ),
+])
+def test_locator_document_context_keeps_post_locator_document_reference(query, expected):
+    assert _locator_document_context(query) == expected
 
 
 @pytest.mark.asyncio
