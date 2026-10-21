@@ -306,6 +306,7 @@ _EXPLICIT_LOCATOR_PATTERN = re.compile(
     r"(?:"
     r"(?P<thai_section>(?:หมวด|ทมวด)\s*ที่)|(?P<thai_chapter>บท\s*ที่)|"
     r"(?P<thai_part>ส่วน\s*ที่)|(?P<thai_article>ข้อ(?:\s*ที่)?)|"
+    r"(?P<thai_statutory_section>มาตรา(?:\s*ที่)?)|(?P<thai_statutory_rule>กฎ(?:\s*ที่)?)|"
     r"(?P<english_section>\bsection)|(?P<english_part>\bpart)|"
     r"(?P<english_chapter>\bchapter)|"
     r"(?P<english_article>\barticle)"
