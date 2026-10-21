@@ -965,6 +965,17 @@ def _pair_boundary_spans(draft: LeanDraft, valid: set[int], spans: list[dict],
     units = {source: [s for s in spans if s['source'] == source] for source in range(1, len(parents) + 1)}
     pairs = []
     for source, parent in enumerate(parents, 1):
+        # A literal sentence can span blank-line units without ending in an
+        # obvious dangling connector. Join only adjacent non-structural prose;
+        # each claim below must itself cross this exact boundary verbatim.
+        for head, tail in zip(units[source], units[source][1:]):
+            head_text = parent.text[head['start']:head['end']]
+            tail_text = parent.text[tail['start']:tail['end']]
+            if (not head.get('role') and not tail.get('role')
+                    and not re.search(r'[.!?。;:]\s*$', head_text)
+                    and not starts_new_plain_block(tail_text)
+                    and not re.search(r'\[/?Table\b', head_text + tail_text)):
+                pairs.append((head, head_text, tail, tail_text))
         if not units[source] or not parent.document_id or not parent.ingestion_run_id:
             continue
         head = units[source][-1]
@@ -989,6 +1000,12 @@ def _pair_boundary_spans(draft: LeanDraft, valid: set[int], spans: list[dict],
         links = list(claim.evidence)
         claim_terms = set(semantic_terms(claim.text)) if pairs else set()
         for head, head_text, tail, tail_text in pairs:
+            if head['source'] == tail['source']:
+                combined = quote_key(head_text + ' ' + tail_text)
+                boundary = len(quote_key(head_text))
+                if not any(m.start() < boundary - 12 and m.end() > boundary + 12
+                           for m in quote_occurrences(claim.text, combined)):
+                    continue
             addresses = {evidence[i - 1].span_id for i in links if i in valid and evidence[i - 1]._unit_citation}
             if not addresses.intersection((head['span_id'], tail['span_id'])):
                 continue
