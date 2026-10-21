@@ -442,6 +442,16 @@ def prepare_lean_context(planned: Any, system_prompt: str | None = None) -> Any:
                 and sibling.ingestion_run_id == anchor.ingestion_run_id
                 and sibling.chunk_index == anchor.chunk_index + 1):
             boundary_siblings[anchor.id] = sibling
+    chunks_by_pos = {
+        (p.document_id, p.ingestion_run_id, p.chunk_index): p
+        for p in selection_order
+        if p.document_id and p.ingestion_run_id
+    }
+    for anchor in selection_order:
+        if anchor.id not in boundary_siblings and anchor.document_id and anchor.ingestion_run_id:
+            sibling = chunks_by_pos.get((anchor.document_id, anchor.ingestion_run_id, anchor.chunk_index + 1))
+            if sibling is not None and sibling.id != anchor.id:
+                boundary_siblings[anchor.id] = sibling
 
     def with_continuations(parents):
         # Budget acquired physical siblings with their anchors before secondary
@@ -1417,6 +1427,12 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
             )
 
 
+_MATH_OPERATORS_AND_FUNCTIONS = re.compile(
+    r"\b(?:softmax|sqrt|exp|log|ln|sin|cos|tan|tanh|max|min|argmax|argmin|det|dim|sigmoid|relu)\b",
+    re.IGNORECASE,
+)
+
+
 def _is_formula_mention(value: str) -> bool:
     """Recognize symbolic values, preserving ordinary names and technical labels."""
     value = value.strip()
@@ -1425,9 +1441,10 @@ def _is_formula_mention(value: str) -> bool:
     # A symbolic body needs operators or single-letter arguments, not prose.
     if not re.fullmatch(r'[A-Za-z0-9\s_,.()+*/=^{}\\√−-]+', body):
         return False
-    words = re.findall(r'[A-Za-z]+', body.replace(r'\sqrt', '√'))
+    stripped = _MATH_OPERATORS_AND_FUNCTIONS.sub('', body.replace(r'\sqrt', '√'))
+    words = re.findall(r'[A-Za-z]+', stripped)
     return bool(words) and all(len(word) <= 3 for word in words) and bool(
-        re.search(r'[=^√*/]|\\sqrt', body) or function and re.search(r',', body))
+        re.search(r'[=^√*/]|\\sqrt', body) or (function and re.search(r',', body)))
 
 
 async def _sanitize_entity_mentions(draft: LeanDraft, mentions: list[list[str]], *,

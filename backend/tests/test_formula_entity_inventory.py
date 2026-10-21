@@ -6,7 +6,13 @@ from app.services.lean_verification import LeanClaim, LeanDraft, LeanQuote
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('formula', ['Blend(A, B)', 'ratio(X^T / √n)', r'gain(Z / \sqrt{m})'])
+@pytest.mark.parametrize('formula', [
+    'Blend(A, B)',
+    'ratio(X^T / √n)',
+    r'gain(Z / \sqrt{m})',
+    'softmax(A^T / sqrt(d)) * B',
+    'exp(W * x) / C',
+])
 async def test_symbolic_values_are_excluded_without_extraction(formula, monkeypatch):
     claim = LeanClaim(text='Measured relation: ' + formula, evidence=[1])
     draft = LeanDraft(claims=[claim], evidence=[LeanQuote(source=1, quote='Recorded relation.')], status='answered', missing_fields=[])
