@@ -29,7 +29,7 @@ from app.services.vector_search import (
     search_parent_chunks,
     search_parent_chunks_hybrid,
 )
-from app.utils.document_structure import LocatorResolutionStatus
+from app.utils.document_structure import LocatorResolutionStatus, _EXPLICIT_LOCATOR_PATTERN
 from app.utils.query_intent import QueryIntent, is_full_document_summary
 
 
@@ -261,6 +261,13 @@ def _locator_document_context(query: str) -> str:
     English names end at a comma; a Thai unspaced name ends at whitespace.
     These grammatical cues never supply aliases or shorten source words.
     """
+    if re.match(
+        r"^\s*(?:(?:according to|under|in|from)\s+(?:the\s+)?|(?:ตาม|ใน|จาก)\s*)"
+        + rf"(?:{_EXPLICIT_LOCATOR_PATTERN.pattern})",
+        query,
+        re.IGNORECASE,
+    ):
+        return ""
     match = re.match(
         r"^\s*(?:(?:according to|under|in|from)\s+(?:the\s+)?(?P<latin>[^,\n]+),"
         r"|(?:ตาม|ใน|จาก)\s*(?P<thai>[^\s,\n]+))", query, re.IGNORECASE,
