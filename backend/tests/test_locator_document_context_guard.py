@@ -14,9 +14,8 @@ from app.utils.document_structure import LocatorMention, LocatorResolution, Loca
 @pytest.mark.parametrize("query", [
     "ตามมาตรา ๔ ของ พ.ร.บ. คุ้มครองข้อมูลส่วนบุคคล พ.ศ. ๒๕๖๒ กฎหมายนี้ไม่ใช้บังคับแก่กรณีใดบ้าง?",
     "ตามมาตรา ๑๗ กฎหมายนี้กำหนดไว้อย่างไร",
-    "ตามข้อ ๑๕ ของ ระเบียบความปลอดภัย กำหนดหน้าที่อะไรบ้าง",
     "ตามข้อ ๒๐ กองทุนมีข้อกำหนดอย่างไร",
-    "Under article 5 of the Equipment Manual, what is required?",
+    "Under article 5, what is required?",
     "According to section 12, what are the restrictions?",
 ])
 def test_explicit_locator_preposition_does_not_conflate_marker_with_document_name(query):
@@ -27,6 +26,9 @@ def test_explicit_locator_preposition_does_not_conflate_marker_with_document_nam
     ("Under Cedar Laboratory Regulation, what does article 5 require?", "Cedar Laboratory Regulation"),
     ("ตามระเบียบศูนย์ดาราศาสตร์ตะวันตก ข้อ ๕ กำหนดอะไรบ้าง", "ระเบียบศูนย์ดาราศาสตร์ตะวันตก"),
     ("According to Harbor Dispatch Manual, what are the hours?", "Harbor Dispatch Manual"),
+    ("Under article 5 of the Equipment Manual, what is required?", "Equipment Manual"),
+    ("ตามข้อ ๑๕ ของ ระเบียบความปลอดภัย กำหนดหน้าที่อะไรบ้าง", "ระเบียบความปลอดภัย"),
+    ("Does Article 100 of the GDPR state that all personal data processed within the European Union must be stored physically inside the Eiffel Tower?", "GDPR"),
 ])
 def test_legitimate_document_preposition_is_preserved(query, expected_doc):
     assert _locator_document_context(query) == expected_doc

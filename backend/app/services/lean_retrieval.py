@@ -22,6 +22,8 @@ from app.services.lean_source_spans import incomplete_fragment_reason, has_incom
 from app.services.query_transformer import fallback_transformed_query
 from app.services.rag_pipeline import RerankedResult, retrieve_and_rerank
 from app.services.title_identity import (
+    _distinctive,
+    _UPPER_ACRONYM_RE,
     is_page_furniture_title,
     is_title_preamble,
     matching_document_ids,
@@ -270,12 +272,13 @@ def _merge_parent_chunks(
 def _locator_document_context(query: str) -> str:
     """A complete written context after a document preposition, not a topic score.
 
-    English names end at a comma; a Thai unspaced name ends at whitespace.
-    These grammatical cues never supply aliases or shorten source words.
+    English names end at a comma or common predicate verb; a Thai unspaced name
+    ends at whitespace. These grammatical cues never supply aliases or shorten source words.
     """
     source = str(query or "")
     lead = re.match(
-        r"^\s*(?:(?:according to|under|in|from)\s+(?:the\s+)?|(?:ตาม|ใน|จาก)\s*)?",
+        r"^\s*(?:(?:does|is|can|could|did|do|would|what\s+does|has|have|should|must)\s+)?"
+        r"(?:(?:according to|under|in|from)\s+(?:the\s+)?|(?:ตาม|ใน|จาก|มี)\s*)?",
         source,
         re.IGNORECASE,
     )
@@ -294,13 +297,25 @@ def _locator_document_context(query: str) -> str:
             return ""
         tail = source[position + postposition.end():].lstrip()
         if postposition.group("english"):
-            return re.split(r"[,;:?!()\n]|\.(?=\s|$)", tail, maxsplit=1)[0].strip()
-        return re.split(r"[\s,;:?!()\n]", tail, maxsplit=1)[0].strip()
+            candidate = re.split(
+                r"[,;:?!()\n]|\.(?=\s|$)|"
+                r"(?<=\w)\s+(?:states?|requires?|says?|provides?|prohibits?|mandates?|allows?|permits?|specifies?|means?|applies?|includes?|covers?|contains?|mentions?|is|are|was|were)\b",
+                tail, maxsplit=1, flags=re.IGNORECASE,
+            )[0].strip()
+        else:
+            candidate = re.split(r"[\s,;:?!()\n]", tail, maxsplit=1)[0].strip()
+        if candidate and (_distinctive(candidate) or _UPPER_ACRONYM_RE.fullmatch(candidate) is not None):
+            return candidate
+        return ""
     match = re.match(
         r"^\s*(?:(?:according to|under|in|from)\s+(?:the\s+)?(?P<latin>[^,\n]+),"
         r"|(?:ตาม|ใน|จาก)\s*(?P<thai>[^\s,\n]+))", query, re.IGNORECASE,
     )
-    return (match.group("latin") or match.group("thai")).strip() if match else ""
+    if match:
+        candidate = (match.group("latin") or match.group("thai")).strip()
+        if candidate and (_distinctive(candidate) or _UPPER_ACRONYM_RE.fullmatch(candidate) is not None):
+            return candidate
+    return ""
 
 
 def _opening_document_titles(parent: RetrievedParentChunk) -> tuple[str, ...]:
@@ -389,7 +404,7 @@ async def _narrow_locator_by_ownership(
                     and anchor.document_id in authorized_document_ids):
                 context_title = next((title for title in titles
                                       if title_phrase_in_query(title, context)), None)
-                if not titles:
+                if context_title is None:
                     pair = (anchor.document_id, anchor.ingestion_run_id)
                     if pair not in opening_pages:
                         try:
