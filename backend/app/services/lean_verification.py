@@ -236,6 +236,13 @@ _ABBREVIATED_YEAR = re.compile(
     r"ปี|พ\.?\s*ศ\.?|\byear\b|\bb\.\s*e\.)"
     r"\s*(\d{2})(?!\d)", re.IGNORECASE,
 )
+_QUESTION_LOCATOR_SUBDIVISION = re.compile(
+    r"(?:\b(?:article|section|rule|clause|item)|(?:มาตรา|ข้อ|กฎ))\s*"
+    r"(?P<parent_ordinal>\d+|[ivxlcdm]+|[๐-๙]+)\s*"
+    r"(?:\(\s*(?P<sub_ordinal>\d+|[ivxlcdm]+|[๐-๙]+)\s*\)|"
+    r"(?:วรรค|paragraph|sub-section|subsection|subclause|sub-clause)\s*(?P<sub_ordinal_alt>\d+|[ivxlcdm]+|[๐-๙]+))",
+    re.IGNORECASE,
+)
 
 
 def english_word_numbers(text: str) -> set[str]:
@@ -1323,6 +1330,14 @@ def _governed_negative_fragment_supported(fragment: str, header: str, body: str)
     return False
 
 
+def _normalize_ordinal_token(token: str) -> str:
+    cleaned = token.strip()
+    try:
+        return str(Decimal(cleaned).normalize())
+    except Exception:
+        return cleaned.lower()
+
+
 def check_claim(
     claim: LeanClaim,
     draft: LeanDraft,
@@ -1411,6 +1426,33 @@ def check_claim(
         if (requested_year in cited_numbers or requested_year in cited_doc_years
                 or short_year in (allowed_numbers & short_years)):
             allowed_numbers.add(requested_year)
+
+    # A requested structural subdivision (e.g. Article 83(5), Section 12(3),
+    # มาตรา 15 วรรค 2) is a locator context qualifier naming a clause within
+    # a verified heading anchor. It permits echoing the qualified locator
+    # only when the parent ordinal is already admitted in evidence and the
+    # subdivision ordinal is confirmed in the cited parent context.
+    for match in _QUESTION_LOCATOR_SUBDIVISION.finditer(planned_question.translate(_THAI_DIGITS)):
+        parent_raw = match.group("parent_ordinal")
+        sub_raw = match.group("sub_ordinal") or match.group("sub_ordinal_alt")
+        if not parent_raw or not sub_raw:
+            continue
+        norm_parent = _normalize_ordinal_token(parent_raw)
+        norm_sub = _normalize_ordinal_token(sub_raw)
+        if norm_parent not in allowed_numbers:
+            continue
+        if norm_sub not in question_numbers or norm_sub not in cited_numbers:
+            continue
+        claim_sub_matches = {
+            (
+                _normalize_ordinal_token(m.group("parent_ordinal")),
+                _normalize_ordinal_token(m.group("sub_ordinal") or m.group("sub_ordinal_alt")),
+            )
+            for m in _QUESTION_LOCATOR_SUBDIVISION.finditer(text.translate(_THAI_DIGITS))
+            if m.group("parent_ordinal") and (m.group("sub_ordinal") or m.group("sub_ordinal_alt"))
+        }
+        if (norm_parent, norm_sub) in claim_sub_matches:
+            allowed_numbers.add(norm_sub)
 
     if claim.derivation is not None:
         if not (
