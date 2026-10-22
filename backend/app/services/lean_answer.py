@@ -1370,6 +1370,15 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
                     and all(quote._unit_citation for quote in draft.evidence
                             if quote.source == source['source'])):
                 removed_readings += int(source.pop('ocr_normalized_text', None) is not None)
+        if claim_evidence is not None and sum(len(c.evidence) for c in draft.claims) > len(draft.evidence):
+            for ev in draft_view.get('evidence', []):
+                if 'quote' in ev:
+                    ev.pop('quote', None)
+                    removed_readings += 1
+                ev.pop('ocr_normalized_quote', None)
+            for item in claim_evidence:
+                for ev in item.get('evidence', []):
+                    removed_readings += int(ev.pop('ocr_normalized_quote', None) is not None)
         if removed_readings:
             messages[-1]['content'] = json.dumps(review_payload, ensure_ascii=False)
         available = get_settings().ollama_num_ctx - _estimated_prompt_tokens(messages)
