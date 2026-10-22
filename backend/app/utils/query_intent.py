@@ -537,6 +537,10 @@ _THAI_ENTITY_OVERVIEW_RE = re.compile(
     r"(?:\s*ใช้ทำอะไร)?[?.!]*$",
     re.IGNORECASE,
 )
+_THAI_ATTRIBUTE_PREAMBLE_RE = re.compile(
+    r"^(?:วัตถุประสงค์|เป้าหมาย|บทบาท|หน้าที่|ประโยชน์|นิยาม|ความหมาย|ข้อกำหนด|เงื่อนไข|หลักการ|ผลประโยชน์|รายได้|กำไร|ยอดขาย|นโยบาย|ผลการดำเนินงาน|ขอบเขต|ขั้นตอน|วิธีการ)(?:หลัก|สำคัญ)?(?:ของ|แห่ง|ใน)",
+    re.IGNORECASE,
+)
 _ENGLISH_ENTITY_OVERVIEW_RE = re.compile(
     r"^(?:please\s+)?(?:tell\s+me\s+)?(?:what|who)\s+is\s+"
     r"(?P<subject>.{2,180}?)[?.!]*$",
@@ -1002,6 +1006,9 @@ def _is_follow_up(text: str, previous_query: str | None) -> bool:
 
 
 def _is_entity_list(text: str) -> bool:
+    # Definitional questions asking what a term means/covers are fact/definition QA, not directory lists.
+    if re.search(r"หมายความ(?:ถึง|ว่า)|หมายถึง|มีความหมายว่า|\bmeans?\b|\brefers?\s+to\b|\bdefinition\s+of\b", text, re.IGNORECASE):
+        return False
     return _matches_any(text, _THAI_ENTITY_LIST_PATTERNS) or _matches_any(
         text,
         _ENGLISH_ENTITY_LIST_PATTERNS,
@@ -1013,6 +1020,13 @@ def _extract_entity_overview_subject(text: str) -> str | None:
 
     cleaned = _THAI_ENTITY_OVERVIEW_PREFIX_RE.sub("", text, count=1).strip()
     match = _THAI_ENTITY_OVERVIEW_RE.fullmatch(cleaned)
+    if match is not None:
+        thai_subject = match.group("subject").strip()
+        # Thai attribute questions such as "วัตถุประสงค์ของ..." or "เป้าหมายของ..."
+        # ask for an attribute of a named source item, not an overview of the
+        # whole item. Keep the direct scalar contract so the bounded property gate can run.
+        if _THAI_ATTRIBUTE_PREAMBLE_RE.search(thai_subject):
+            match = None
     if match is None:
         match = _ENGLISH_ENTITY_OVERVIEW_RE.fullmatch(cleaned)
         if match is not None:

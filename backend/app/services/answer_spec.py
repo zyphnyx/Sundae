@@ -1261,16 +1261,20 @@ _SCOPE_STOPS = (
     "\u0e21\u0e35",          # มี
     "\u0e17\u0e35\u0e48",      # ที่
     "\u0e0b\u0e36\u0e48\u0e07",    # ซึ่ง
+    "\u0e2b\u0e21\u0e32\u0e22\u0e04\u0e27\u0e32\u0e21\u0e16\u0e36\u0e07",  # หมายความถึง
+    "\u0e2b\u0e21\u0e32\u0e22\u0e16\u0e36\u0e07",      # หมายถึง
+    "\u0e04\u0e37\u0e2d",          # คือ
     "with",
     "and",
+    "means",
 )
 _SEMANTIC_SCOPE_RE = re.compile(
     r"(?:"
     + "|".join(re.escape(item) for item in _SCOPE_PREFIXES)
-    + r")\s*(?P<scope>[^?;,]+?)"
+    + r")\s*(?P<scope>[^?;,\x27\x22\u201c\u201d\u2018\u2019\u00bb)]+?)"
     + r"(?=\s*(?:"
     + "|".join(re.escape(item) for item in _SCOPE_STOPS)
-    + r")|[?;,]|$)",
+    + r")|[?;,\x27\x22\u201c\u201d\u2018\u2019\u00bb)]|$)",
     re.IGNORECASE,
 )
 
@@ -1317,12 +1321,17 @@ def _is_deictic_scope(value: str) -> bool:
 
 def _extract_scope(text: str) -> dict[str, str]:
     scopes: dict[str, str] = {}
+    # Quoted terms are verbatim mentions, not query scope containers.
+    unquoted = re.sub(r"['\"\u201c\u201d\u2018\u2019][^'\"\u201c\u201d\u2018\u2019]*['\"\u201c\u201d\u2018\u2019]", " ", text)
     # Accept both ``จาก X`` and Thai text without a space, such as ``จากX``.
-    for match in _SEMANTIC_SCOPE_RE.finditer(text):
-        value = " ".join(match.group("scope").split()).strip(" -–—")
-        if value and len(value) <= 120 and not _is_deictic_scope(value):
-            scopes["organization"] = value
-            break
+    for match in _SEMANTIC_SCOPE_RE.finditer(unquoted):
+        value = " ".join(match.group("scope").split()).strip(" -–—\'\"\u201c\u201d\u2018\u2019\u00bb)")
+        if not value or len(value) > 120 or _is_deictic_scope(value):
+            continue
+        if re.search(r"หมายความถึง|หมายถึง|ผู้ใด|ใคร|อะไร|ใด|บ้าง|who|what|which|where|how", value, re.IGNORECASE):
+            continue
+        scopes["organization"] = value
+        break
     if not scopes:
         match = _ENGLISH_REGION_SCOPE_RE.search(text)
         if match:
@@ -1460,6 +1469,16 @@ def _is_generic_record_question(text: str, classification: QueryClassification) 
     if _TEMPORAL_RECORD_SCOPE_RE.search(text) and not re.search(
         r"\b(?:list|show|return|give|provide|specify|enumerate)\b|"
         r"แจกแจง|รายชื่อ|รายการ(?:ทั้งหมด|ใด)?|"
+        r"\bwhich\s+(?:record|item|entry|row)s?\b",
+        text,
+        re.IGNORECASE,
+    ):
+        return False
+    # Definitional and statutory meaning questions such as "what does X mean"
+    # or "X หมายความถึงผู้ใด" ask for meaning and scope, not a tabular record projection.
+    if re.search(r"(?:หมายความ(?:ถึง|ว่า)|หมายถึง|คืออะไร|แปลว่า|มีความหมายว่า|\bmeans?\b|\brefers?\s+to\b|\bdefinition\s+of\b)", text, re.IGNORECASE) and not re.search(
+        r"\b(?:list|show|return|give|provide|specify|enumerate)\b|"
+        r"แจกแจง|รายชื่อ|ตาราง|ระเบียน|รายการ(?:ทั้งหมด|ใด)?|"
         r"\bwhich\s+(?:record|item|entry|row)s?\b",
         text,
         re.IGNORECASE,

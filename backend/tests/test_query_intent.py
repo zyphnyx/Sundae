@@ -350,3 +350,17 @@ def test_empty_query_has_low_confidence_fact_fallback():
     assert result.intent is QueryIntent.FACT_QA
     assert result.confidence < 0.5
     assert result.reason == "empty_query_default"
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "วัตถุประสงค์ของโครงการพลังงานสะอาดคืออะไร",
+        "เป้าหมายหลักของแผนพัฒนาดิจิทัลคืออะไร",
+        "หน้าที่ของคณะกรรมการตรวจสอบคืออะไร",
+    ],
+)
+def test_thai_attribute_questions_stay_on_direct_contract(query: str):
+    result = classify_query(query)
+    assert result.intent is QueryIntent.FACT_QA
+    assert result.answer_contract is AnswerContract.DIRECT
+    assert result.answer_subject is None

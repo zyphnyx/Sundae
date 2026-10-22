@@ -677,3 +677,23 @@ def test_answer_operation_is_independent_from_structural_locator(
 
     assert spec.operation == expected_operation
     assert spec.answer_shape is expected_shape
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "ตามระเบียบคณะกรรมการ 'ผู้มีอำนาจสั่งการ' หมายความถึงผู้ใดบ้าง",
+        "คำว่า 'ตัวแทนจำหน่าย' ในสัญญานี้หมายถึงใคร",
+        "What does the term 'Authorized Personnel' refer to under policy 4?",
+    ],
+)
+def test_definitional_meaning_questions_remain_scalar_qa(query: str):
+    spec = _spec(query)
+    assert spec.answer_shape is AnswerShape.SCALAR
+    assert spec.record_type is None
+    assert "organization" not in spec.scope
+
+
+def test_scope_extraction_does_not_bleed_across_quotes_or_verbs():
+    spec = _spec("ตามข้อบังคับ 'สมาชิกของสมาคม' ในเขต กทม. หมายความถึงใครบ้าง")
+    assert "organization" not in spec.scope
+    assert spec.answer_shape is AnswerShape.SCALAR
