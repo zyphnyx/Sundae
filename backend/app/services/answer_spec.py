@@ -552,7 +552,10 @@ _FIELD_FAMILIES: tuple[tuple[str, tuple[str, ...]], ...] = (
         ("ระยะเวลาเก็บรักษา", "อายุการเก็บ", "retention period", "retention"),
     ),
     ("effective_date", ("วันที่มีผล", "effective date")),
-    ("revision", ("ฉบับ", "เวอร์ชัน", "revision", "revisions", "version", "versions")),
+    (
+        "revision",
+        ("ฉบับที่", "ฉบับปรับปรุง", "เวอร์ชัน", "revision", "revisions", "version", "versions"),
+    ),
     ("condition", ("เงื่อนไข", "condition", "เงื่อนไขที่มีผล", "effective condition")),
     ("duration", ("ระยะเวลา", "duration", "term")),
     ("approval", ("การอนุมัติ", "approval", "approved", "ผู้อนุมัติ")),
@@ -1089,7 +1092,15 @@ def _identity_field(text: str) -> RequestedField | None:
 
 def _extract_known_fields(text: str) -> list[RequestedField]:
     found: list[tuple[int, int, RequestedField]] = []
-    normalized = " ".join(text.split())
+    # Deictic document classifier phrases such as "ในรายงานฉบับนี้", "ตามเอกสารฉบับนี้", "ฉบับนี้"
+    # refer to the document context, not a requested revision or document field.
+    cleaned_text = re.sub(
+        r"(?:รายงาน|เอกสาร|หนังสือ|ประกาศ|ระเบียบ|ข้อบังคับ|สัญญา)?\s*ฉบับ(?:นี้|ดังกล่าว|นั้น)",
+        " ",
+        text,
+        flags=re.IGNORECASE,
+    )
+    normalized = " ".join(cleaned_text.split())
     for family, aliases in _FIELD_FAMILIES:
         best: tuple[int, str] | None = None
         for alias in aliases:

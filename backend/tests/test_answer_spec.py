@@ -12,6 +12,7 @@ from app.services.answer_spec import (
     AnswerShape,
     AnswerSpecification,
     RequestedField,
+    _extract_known_fields,
     build_answer_spec,
     parse_and_validate_records,
     render_structured_records,
@@ -697,3 +698,32 @@ def test_scope_extraction_does_not_bleed_across_quotes_or_verbs():
     spec = _spec("ตามข้อบังคับ 'สมาชิกของสมาคม' ในเขต กทม. หมายความถึงใครบ้าง")
     assert "organization" not in spec.scope
     assert spec.answer_shape is AnswerShape.SCALAR
+
+
+@pytest.mark.parametrize(
+    ("query", "expected_keys"),
+    [
+        (
+            "คณะกรรมการชุดที่ปรากฏในรายงานฉบับนี้ มีใครดำรงตำแหน่งประธานและรองประธาน",
+            {"name", "role"},
+        ),
+        (
+            "รายชื่อผู้บริหารตามเอกสารฉบับนี้ มีใครบ้างและมีตำแหน่งใด",
+            {"name", "role"},
+        ),
+        (
+            "ตามหนังสือฉบับดังกล่าว มีโครงการใดบ้างและใครเป็นผู้รับผิดชอบ",
+            {"project", "owner"},
+        ),
+    ],
+)
+def test_deictic_document_classifiers_do_not_extract_revision_field(query: str, expected_keys: set[str]):
+    spec = _spec(query)
+    extracted_keys = {f.key for f in spec.requested_fields}
+    assert "revision" not in extracted_keys
+    assert expected_keys.issubset(extracted_keys)
+
+
+def test_explicit_revision_markers_extract_revision_field():
+    fields = _extract_known_fields("ตามระเบียบฉบับที่ 2 มีวันที่มีผลเมื่อใด")
+    assert any(f.key == "revision" for f in fields)

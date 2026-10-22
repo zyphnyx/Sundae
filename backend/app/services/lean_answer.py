@@ -48,6 +48,7 @@ from app.services.lean_verification import (
     normalize_ocr_acronym_lookalikes,
     is_entity_clause_echo,
     is_span_address_mention,
+    is_generic_noun_entity,
     _thai_word_numbers,
     review_reference_mapping,
 )
@@ -1463,7 +1464,7 @@ async def _sanitize_entity_mentions(draft: LeanDraft, mentions: list[list[str]],
     from app.services.lean_verification import is_entity_supported_by_quotes
     clean, ignored, pending = [], [], []
     for index, (claim, entries) in enumerate(zip(draft.claims, mentions)):
-        addresses = [entry for entry in entries if is_span_address_mention(entry) or _is_formula_mention(entry)]
+        addresses = [entry for entry in entries if is_span_address_mention(entry) or _is_formula_mention(entry) or is_generic_noun_entity(entry)]
         echoes = [entry for entry in entries if is_entity_clause_echo(entry, claim.text)]
         outside = [entry for entry in entries if entry not in addresses
                    and _quote_match_key(entry) not in _quote_match_key(claim.text)]

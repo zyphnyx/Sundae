@@ -549,6 +549,18 @@ def is_span_address_mention(value: str) -> bool:
     return bool(re.fullmatch(r's\d+\.b\d+', value))
 
 
+_GENERIC_NOUN_ENTITY_RE = re.compile(
+    r"^(?:การประชุม|การสัมมนา|การจัดทำ|การดำเนินงาน|รายงาน|เอกสาร|หนังสือ|ประกาศ|ระเบียบ|ข้อบังคับ|นโยบาย|มาตรการ|โครงการ|แผนงาน|ข้อมูล|ผลการดำเนินงาน|อัตราดอกเบี้ย|"
+    r"meeting|conference|report|document|policy|measure|regulation|guideline|procedure|session)s?$",
+    re.IGNORECASE,
+)
+
+
+def is_generic_noun_entity(value: str) -> bool:
+    """Identify ordinary common nouns or general categories that are not proper entities."""
+    return bool(_GENERIC_NOUN_ENTITY_RE.fullmatch((value or "").strip()))
+
+
 def is_entity_clause_echo(mention: str, claim_text: str) -> bool:
     """Identify malformed prose entries, never declare a claim entity-free.
 
@@ -1445,6 +1457,8 @@ def check_claim(
     if unit_citation:
         for entity in claim.entities:
             if not _is_entity_in_text(entity, text):
+                continue
+            if is_generic_noun_entity(entity):
                 continue
             supported = (
                 is_entity_supported_by_quotes(entity, quotes)
