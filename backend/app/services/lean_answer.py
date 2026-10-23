@@ -1526,12 +1526,14 @@ async def _sanitize_entity_mentions(draft: LeanDraft, mentions: list[list[str]],
             if extracted is None or len(extracted) != len(pending):
                 raise ValueError('invalid_entity_extraction')
             extracted = [
-                [name for name in names if not (name.lower() in _ENTITY_TYPE_LABELS and _quote_match_key(name) not in _quote_match_key(claim.text))]
+                [name for name in names
+                 if not is_span_address_mention(name)
+                 and not is_entity_clause_echo(name, claim.text)
+                 and not (name.lower() in _ENTITY_TYPE_LABELS and _quote_match_key(name) not in _quote_match_key(claim.text))]
                 for names, (_, claim, _) in zip(extracted, pending)
             ]
             if any(
-                    is_span_address_mention(name) or is_entity_clause_echo(name, claim.text)
-                    or _quote_match_key(name) not in _quote_match_key(claim.text)
+                    _quote_match_key(name) not in _quote_match_key(claim.text)
                     for names, (_, claim, _) in zip(extracted, pending) for name in names):
                 raise ValueError('invalid_entity_extraction')
             merged = [list(dict.fromkeys([entry for entry in clean[index] if entry not in echoes] + names))
