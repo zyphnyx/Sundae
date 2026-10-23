@@ -126,3 +126,93 @@ def test_question_date_day_number_admitted():
     )
     assert reason is None
     assert checked is not None
+
+
+def test_multisource_list_item_alignment():
+    from app.services.lean_verification import align_unique_literal_unit_citations, catalog_source_spans
+
+    parent1 = SimpleNamespace(
+        id="p-1",
+        text="มาตรา ๑\n\nกฎหมายนี้ไม่ใช้บังคับแก่\n\n(๑) กรณีทั่วไป",
+        document_id="doc-1",
+        chunk_index=0,
+    )
+    parent2 = SimpleNamespace(
+        id="p-2",
+        text="(๒) การปฏิบัติหน้าที่ของเจ้าหน้าที่รัฐ\n\n(๓) องค์กรระหว่างประเทศ",
+        document_id="doc-1",
+        chunk_index=1,
+    )
+    parents = [parent1, parent2]
+
+    # Quotes: quote 1 is header from source 1, quote 2 is misaligned item from source 2
+    q_header = LeanQuote(source=1, span_id="s1.b2", quote="กฎหมายนี้ไม่ใช้บังคับแก่")
+    q_header._unit_citation = True
+    q_wrong = LeanQuote(source=2, span_id="s2.b2", quote="(๓) องค์กรระหว่างประเทศ")
+    q_wrong._unit_citation = True
+
+    claim = LeanClaim(
+        text="กฎหมายนี้ไม่ใช้บังคับแก่การปฏิบัติหน้าที่ของเจ้าหน้าที่รัฐ",
+        evidence=[1, 2],
+        entities=[],
+    )
+    draft = LeanDraft(status="answered", missing_fields=[], evidence=[q_header, q_wrong], claims=[claim])
+    spans = catalog_source_spans(parents)
+    sources = {1: parent1.text, 2: parent2.text}
+    resolved_indexes = {1, 2}
+
+    aligned, resolved = align_unique_literal_unit_citations(draft, spans, sources, resolved_indexes)
+    # The claim should now cite the header AND the correctly aligned item (2)
+    new_evidence = aligned.claims[0].evidence
+    assert len(new_evidence) == 2
+    # Header retained
+    assert aligned.evidence[new_evidence[0] - 1].span_id == "s1.b2"
+    # Misaligned item replaced with s2.b1
+    assert aligned.evidence[new_evidence[1] - 1].span_id == "s2.b1"
+
+
+def test_sibling_compound_heading_linking_with_font_artifact():
+    from app.services.lean_answer import _link_sibling_heading_units
+    from app.services.lean_verification import catalog_source_spans
+
+    parent_text = (
+        "ส่วนที่ ๑ บทนำ\n\n"
+        "1.1 ธุรกิจกำรค้ำระหว่ำงประเทศ\n\n"
+        "รายละเอียดการค้า\n\n"
+        "1.2 ธุรกิจปิโตรเคมีและการกลั่น และธุรกิจน้ำมันและค้าปลีก"
+    )
+    parent = SimpleNamespace(
+        id="p-1",
+        text=parent_text,
+        document_id="doc-1",
+        chunk_index=0,
+    )
+    parents = [parent]
+    spans = catalog_source_spans(parents)
+
+    # Initial draft only cited the introduction
+    q_intro = LeanQuote(source=1, span_id="s1.b1", quote="ส่วนที่ ๑ บทนำ")
+    q_intro._unit_citation = True
+
+    claim1 = LeanClaim(
+        text="ขอบเขตธุรกิจครอบคลุมธุรกิจการค้าระหว่างประเทศ",
+        evidence=[1],
+        entities=[],
+    )
+    claim2 = LeanClaim(
+        text="ขอบเขตธุรกิจครอบคลุมธุรกิจปิโตรเคมีและการกลั่น",
+        evidence=[1],
+        entities=[],
+    )
+    draft = LeanDraft(status="answered", missing_fields=[], evidence=[q_intro], claims=[claim1, claim2])
+    valid_quotes = {1}
+
+    linked = _link_sibling_heading_units(draft, parents, spans, valid_quotes)
+    # Both claims should have their sibling heading units linked
+    assert len(linked.claims[0].evidence) == 2
+    assert len(linked.claims[1].evidence) == 2
+    # Claim 1 linked s1.b2 (1.1 ธุรกิจกำรค้ำระหว่ำงประเทศ)
+    assert linked.evidence[linked.claims[0].evidence[1] - 1].span_id == "s1.b2"
+    # Claim 2 linked s1.b4 (1.2 ธุรกิจปิโตรเคมีและการกลั่น...)
+    assert linked.evidence[linked.claims[1].evidence[1] - 1].span_id == "s1.b4"
+

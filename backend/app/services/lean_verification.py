@@ -945,64 +945,37 @@ def align_unique_literal_unit_citations(
     for claim_index, claim in enumerate(claims, 1):
         if claim.derivation is not None:
             continue
-        if len(claim.evidence) == 1:
-            evidence_index = claim.evidence[0]
-            if evidence_index not in resolved or not 1 <= evidence_index <= len(evidence):
-                continue
-            current_quote = evidence[evidence_index - 1]
-            if not current_quote._unit_citation or current_quote.span_id is None:
-                continue
-            current_span = span_by_identity.get((current_quote.source, current_quote.span_id))
-            source_text = sources.get(current_quote.source)
-            if current_span is None or source_text is None:
-                continue
-            source_id = current_quote.source
-            current_role = current_span.get("role")
-        elif len(claim.evidence) > 1:
-            if not all(1 <= e <= len(evidence) for e in claim.evidence):
-                continue
-            sources_in_claim = {evidence[e - 1].source for e in claim.evidence}
-            if len(sources_in_claim) != 1:
-                continue
-            source_id = next(iter(sources_in_claim))
-            source_text = sources.get(source_id)
-            if source_text is None:
-                continue
-            has_list_ordinal = False
-            for e in claim.evidence:
-                q = evidence[e - 1]
-                q_span = span_by_identity.get((q.source, q.span_id))
-                if q_span:
-                    q_text = source_text[q_span["start"]:q_span["end"]]
-                    if _LEADING_LIST_ORDINAL.match(unicodedata.normalize("NFKC", q_text).strip()):
-                        has_list_ordinal = True
-                        break
-            if has_list_ordinal:
-                continue
-            current_quote = evidence[claim.evidence[0] - 1]
-            first_span = span_by_identity.get((current_quote.source, current_quote.span_id))
-            current_role = first_span.get("role") if first_span else None
-        else:
-            continue
-
         claim_key = _literal_list_item_key(_CITATION_WITH_SPACE.sub("", claim.text).strip())
         if not claim_key:
             continue
-        if len(claim.evidence) == 1:
-            current_key = _literal_list_item_key(current_quote.quote or "", source_unit=True)
-            if current_key == claim_key:
+
+        already_cites_target = False
+        item_indices = []
+        for e in claim.evidence:
+            if not (1 <= e <= len(evidence)):
                 continue
+            q = evidence[e - 1]
+            q_src = sources.get(q.source, "")
+            q_span = span_by_identity.get((q.source, q.span_id))
+            q_text = q_src[q_span["start"]:q_span["end"]] if q_span else (q.quote or "")
+            if _literal_list_item_key(q_text, source_unit=True) == claim_key:
+                already_cites_target = True
+                break
+            if _LEADING_LIST_ORDINAL.match(unicodedata.normalize("NFKC", q_text).strip()):
+                item_indices.append(e)
+        if already_cites_target:
+            continue
 
         matches: list[Mapping[str, Any]] = []
         for candidate in spans:
-            if int(candidate["source"]) != source_id:
-                continue
-            if candidate.get("role") != current_role:
+            cand_src = int(candidate["source"])
+            cand_text_src = sources.get(cand_src)
+            if cand_text_src is None:
                 continue
             start, end = int(candidate["start"]), int(candidate["end"])
-            if not 0 <= start < end <= len(source_text):
+            if not 0 <= start < end <= len(cand_text_src):
                 continue
-            candidate_text = source_text[start:end]
+            candidate_text = cand_text_src[start:end]
             candidate_key = " ".join(
                 unicodedata.normalize("NFKC", candidate_text).casefold().split()
             )
@@ -1014,22 +987,23 @@ def align_unique_literal_unit_citations(
             continue
 
         target = matches[0]
+        target_source_id = int(target["source"])
         target_span_id = str(target["span_id"])
-        if len(claim.evidence) == 1 and target_span_id == current_quote.span_id:
-            continue
+        target_source_text = sources[target_source_id]
+        start, end = int(target["start"]), int(target["end"])
+
         target_index = next((
             index for index, quote in enumerate(evidence, 1)
-            if quote._unit_citation and quote.source == source_id
+            if quote._unit_citation and quote.source == target_source_id
             and quote.span_id == target_span_id
         ), None)
         if target_index is None:
             if len(evidence) >= EVIDENCE_CAPACITY:
                 continue
-            start, end = int(target["start"]), int(target["end"])
             target_quote = LeanQuote(
-                source=source_id,
+                source=target_source_id,
                 span_id=target_span_id,
-                quote=source_text[start:end],
+                quote=target_source_text[start:end],
             )
             target_quote._unit_citation = True
             evidence.append(target_quote)
@@ -1038,11 +1012,23 @@ def align_unique_literal_unit_citations(
         elif target_index not in resolved:
             continue
 
-        claims[claim_index - 1] = claim.model_copy(update={"evidence": [target_index]})
+        new_links = []
+        if len(claim.evidence) == 1:
+            new_links = [target_index]
+        else:
+            for e in claim.evidence:
+                if e in item_indices:
+                    if target_index not in new_links:
+                        new_links.append(target_index)
+                else:
+                    new_links.append(e)
+            if target_index not in new_links:
+                new_links.append(target_index)
+
+        claims[claim_index - 1] = claim.model_copy(update={"evidence": new_links})
         if trace is not None:
             trace.setdefault("_lean_private_citation_alignment", []).append({
                 "claim_index": claim_index,
-                "original_span_id": current_quote.span_id,
                 "resolved_span_id": target_span_id,
                 "method": "unique_exact_list_item_same_source_role",
             })

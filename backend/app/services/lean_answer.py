@@ -1637,6 +1637,16 @@ def _link_locator_heading_units(draft: LeanDraft, planned: Any, spans: list[dict
     return draft.model_copy(update={"evidence": evidence, "claims": claims})
 
 
+def _heading_in_claim(title: str, claim_text: str) -> bool:
+    if _is_entity_in_text(title, claim_text):
+        return True
+    if "\u0e33" in title:
+        pattern = re.escape(title).replace("\u0e33", "[\u0e32\u0e33]")
+        if re.search(pattern, claim_text):
+            return True
+    return False
+
+
 def _link_sibling_heading_units(
     draft: LeanDraft,
     parents: Sequence[RetrievedParentChunk],
@@ -1666,7 +1676,8 @@ def _link_sibling_heading_units(
             for s in spans_by_source.get(src, []):
                 stext = p.text[s["start"]:s["end"]]
                 title = re.sub(r"^(?:[0-9๐-๙]+(?:\.[0-9๐-๙]+)*|[0-9๐-๙]+[.)])\s*", "", stext).strip()
-                if len(title) >= 5 and _is_entity_in_text(title, claim.text):
+                sub_titles = [title] + [p_part.strip() for p_part in re.split(r"\s+และ\s*|\s*/\s*", title) if p_part.strip()]
+                if any(len(p_part) >= 5 and _heading_in_claim(p_part, claim.text) for p_part in sub_titles):
                     ref = next(
                         (i for i, q in enumerate(evidence, 1)
                          if q.source == src and q.span_id == s["span_id"] and q._unit_citation and i in valid_quotes),
