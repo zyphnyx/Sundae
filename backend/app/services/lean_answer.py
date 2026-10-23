@@ -1189,8 +1189,12 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
     item_counts = tuple(len(claim.derivation.items) if claim.derivation else 0 for claim in draft.claims)
     spec = planned.plan.answer_spec
     required_fields = tuple(field.key for field in spec.requested_fields if field.required) if spec else ()
+    is_single_record = bool(
+        spec and getattr(getattr(spec, 'answer_shape', None), 'value', getattr(spec, 'answer_shape', None)) == 'record'
+    )
     collection = bool(spec and (spec.cardinality.casefold() in {'many', 'all'}
-        or spec.cardinality.casefold().startswith('exact:')) and not derived_counts)
+        or spec.cardinality.casefold().startswith('exact:')) and not derived_counts
+        and not is_single_record)
     request = json.loads(_user_payload(planned, planned.rag_result.parent_chunks))
     used_sources = {quote.source for quote in draft.evidence}
     request["sources"] = [source for source in request["sources"] if source["source"] in used_sources]
@@ -2192,9 +2196,15 @@ async def finalize_lean_response(
         if not query_satisfied:
             return LeanAnswerResult(None, rejection_reason="lean_query_unsatisfied")
         verified_query_satisfied = True
+        is_single_record = bool(
+            spec and getattr(getattr(spec, 'answer_shape', None), 'value', getattr(spec, 'answer_shape', None)) == 'record'
+        )
+        collection = bool(spec and (spec.cardinality.casefold() in {'many', 'all'}
+            or spec.cardinality.casefold().startswith('exact:'))
+            and not is_single_record)
         scope_complete = ((bool(review.scope_complete) if legacy_review else review.scope_complete is not False)
                           and getattr(review, 'status', None) != 'partial'
-                          and collection_complete is not False)
+                          and (not collection or collection_complete is not False))
         scope_complete = (scope_complete
                           and retained_fields_complete)
         # The existing count contract requires a verified derivation. An
@@ -2202,8 +2212,6 @@ async def finalize_lean_response(
         scope_complete = scope_complete and (
             not required_count or any(claim.derivation is not None for claim in kept)
         )
-        collection = bool(spec and (spec.cardinality.casefold() in {'many', 'all'}
-            or spec.cardinality.casefold().startswith('exact:')))
         # Coverage is independent of the obsolete aggregate query verdict.
         # Old field-only captures remain unknown, never silently complete.
         coverage_attestation = (collection_complete if collection_complete is not None

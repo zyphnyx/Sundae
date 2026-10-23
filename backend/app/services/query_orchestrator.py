@@ -1655,7 +1655,6 @@ async def build_semantic_query_plan(
     elif (
         decision.intent == "clarify"
         and decision.clarification_reason == "multiple_documents"
-        and decision.document_reference_kind != 'deictic'
         and not _is_unresolved_deictic_reference(user_query)
     ):
         decision = replace(
