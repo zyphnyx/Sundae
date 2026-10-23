@@ -1460,6 +1460,9 @@ def _is_formula_mention(value: str) -> bool:
         re.search(r'[=^√*/]|\\sqrt', body) or (function and re.search(r',', body)))
 
 
+_ENTITY_TYPE_LABELS = frozenset({'organization', 'person', 'location', 'place', 'product', 'gpe', 'date', 'entity', 'name'})
+
+
 async def _sanitize_entity_mentions(draft: LeanDraft, mentions: list[list[str]], *,
                                     trace: dict[str, Any] | None = None) -> tuple[list[list[str]], list[list[str]]]:
     """Remove protocol/prose artifacts without treating names inside them as safe.
@@ -1500,9 +1503,10 @@ async def _sanitize_entity_mentions(draft: LeanDraft, mentions: list[list[str]],
     prompt = ('Extract EVERY literal named person, organization, product, place, technical name and acronym '
               'from each claim. Return only entity_mentions, one array per claim in order. Copy short exact '
               'complete names without splitting them into component tokens, never whole sentences, '
-              'action/purpose clauses, dates, durations, units, span IDs or '
-              'generic nouns. Return [] for a claim with no names. Do not invent names, resolve pronouns, '
-              'change claims or judge support. A name embedded in prose must still be listed.'
+              'action/purpose clauses, dates, durations, units, span IDs, generic nouns, or entity category/type '
+              'labels (such as organization, person, location). Return [] for a claim with no names. '
+              'Do not invent names, resolve pronouns, change claims or judge support. '
+              'A name embedded in prose must still be listed.'
               + _ENTITY_MENTION_BOUNDARY_GUIDANCE)
     messages = [{'role': 'system', 'content': prompt},
                 {'role': 'user', 'content': json.dumps({'claims': texts}, ensure_ascii=False)}]
@@ -1519,7 +1523,13 @@ async def _sanitize_entity_mentions(draft: LeanDraft, mentions: list[list[str]],
             if not isinstance(parsed, dict) or set(parsed) != {'entity_mentions'}:
                 raise ValueError('invalid_entity_extraction')
             extracted = SupportReview(supported=[False] * len(pending), entity_mentions=parsed['entity_mentions']).entity_mentions
-            if extracted is None or len(extracted) != len(pending) or any(
+            if extracted is None or len(extracted) != len(pending):
+                raise ValueError('invalid_entity_extraction')
+            extracted = [
+                [name for name in names if not (name.lower() in _ENTITY_TYPE_LABELS and _quote_match_key(name) not in _quote_match_key(claim.text))]
+                for names, (_, claim, _) in zip(extracted, pending)
+            ]
+            if any(
                     is_span_address_mention(name) or is_entity_clause_echo(name, claim.text)
                     or _quote_match_key(name) not in _quote_match_key(claim.text)
                     for names, (_, claim, _) in zip(extracted, pending) for name in names):

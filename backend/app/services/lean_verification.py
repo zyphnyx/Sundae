@@ -307,6 +307,8 @@ def quote_key(text: str) -> str:
     value = unicodedata.normalize("NFC", text or "")
     value = _TABLE_LOCATOR.sub("", value)
     value = _ZERO_WIDTH.sub(" ", value)
+    value = re.sub(r'([\u0e48-\u0e4b])\u0e4d\u0e32', r'\g<1>ำ', value)
+    value = re.sub(r'\u0e4d([\u0e48-\u0e4b])\u0e32', r'\g<1>ำ', value)
     value = value.replace("เเ", "แ").replace("ํา", "ำ")
     value = value.translate(_THAI_DIGITS).translate(_QUOTE_AND_DASH)
     value = _THOUSANDS_GROUP.sub(lambda match: match.group().replace(",", ""), value)
@@ -381,6 +383,8 @@ _PUNCT_OR_SPACE_RE = re.compile(r"[_\-/–—\.,:;|]+")
 def _normalize_entity_phrase(value: str, *, casefold: bool = True) -> str:
     val = unicodedata.normalize("NFKC", normalize_known_ocr_artifacts(str(value or "")))
     val = _ZERO_WIDTH.sub(" ", val)
+    val = re.sub(r'([\u0e48-\u0e4b])\u0e4d\u0e32', r'\g<1>ำ', val)
+    val = re.sub(r'\u0e4d([\u0e48-\u0e4b])\u0e32', r'\g<1>ำ', val)
     val = val.replace("เเ", "แ").replace("ํา", "ำ")
     val = val.translate(_THAI_DIGITS).translate(_QUOTE_AND_DASH)
     val = val.replace("|", " ")
@@ -458,7 +462,8 @@ def _is_thai_token_bounded(token: str, source: str) -> bool:
     if not token or not source:
         return False
     from pythainlp.tokenize import word_tokenize
-    raw = word_tokenize(source, engine="newmm", keep_whitespace=False)
+    norm_source = _normalize_entity_phrase(source)
+    raw = word_tokenize(norm_source, engine="newmm", keep_whitespace=False)
     tokens = set(raw)
     for i in range(len(raw) - 1):
         tokens.add(raw[i] + raw[i + 1])
@@ -479,11 +484,11 @@ def _is_entity_in_text(entity: str, source: str) -> bool:
     core_e = _ENTITY_PREFIX_RE.sub("", norm_e)
     core_e = _ENTITY_SUFFIX_RE.sub("", core_e).strip()
     is_thai_core = bool(re.search(r"[\u0e00-\u0e7f]", core_e or norm_e))
-    is_short_thai = is_thai_core and len(core_e) < 3
+    is_short_thai = is_thai_core and 0 < len(core_e) < 3
     if is_short_thai:
         return (
-            _is_thai_token_bounded(norm_e, source)
-            or (bool(core_e) and _is_thai_token_bounded(core_e, source))
+            _is_thai_token_bounded(norm_e, norm_s)
+            or _is_thai_token_bounded(core_e, norm_s)
         )
     if is_quote_in_block(entity, source):
         return True

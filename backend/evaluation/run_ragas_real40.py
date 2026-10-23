@@ -87,7 +87,7 @@ async def evaluate_with_retry(fn, rotater: RotatedAsyncClient, max_attempts: int
         except Exception as exc:
             last_exc = exc
             err_msg = str(exc).lower()
-            if any(term in err_msg for term in ("429", "resource_exhausted", "quota", "rate limit", "503")):
+            if any(term in err_msg for term in ("429", "resource_exhausted", "quota", "rate limit", "503", "incompleteoutput")):
                 rotater.rotate()
                 backoff = 10.0 if attempt >= len(rotater.keys) else 3.0
                 await asyncio.sleep(backoff)
@@ -106,7 +106,7 @@ async def build_metrics(judge_model):
     from ragas.metrics.collections import Faithfulness, AnswerRelevancy, ContextPrecisionWithReference, ContextRecall
     load_dotenv(BACKEND_DIR / ".env")
     rotater = RotatedAsyncClient(load_gemini_api_keys())
-    llm = llm_factory(judge_model, client=rotater.client)
+    llm = llm_factory(judge_model, client=rotater.client, max_tokens=4096)
     embeddings = HuggingFaceEmbeddings(model=str(BGE_M3_SNAPSHOT), device="cpu",
                                        local_files_only=True, normalize_embeddings=True)
 
