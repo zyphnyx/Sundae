@@ -226,9 +226,25 @@ _COUNT_REQUEST = re.compile(
     r"\b(?:how\s+many|count|number\s+of)\b|กี่(?:คน|รายการ|อย่าง|ข้อ|แห่ง|ตัว|ชิ้น|ประเภท)|จำนวน(?:ทั้งหมด|รวม)",
     re.IGNORECASE,
 )
+_THAI_MONTHS_NAMES = (
+    r"มกราคม|กุมภาพันธ์|มีนาคม|เมษายน|พฤษภาคม|มิถุนายน|"
+    r"กรกฎาคม|สิงหาคม|กันยายน|ตุลาคม|พฤศจิกายน|ธันวาคม|"
+    r"ม\.ค\.|ก\.พ\.|มี\.ค\.|เม\.ย\.|พ\.ค\.|มิ\.ย\.|ก\.ค\.|ส\.ค\.|ก\.ย\.|ต\.ค\.|พ\.ย\.|ธ\.ค\."
+)
+_ENGLISH_MONTHS_NAMES = (
+    r"january|february|march|april|may|june|july|august|september|october|november|december|"
+    r"jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec"
+)
 _QUESTION_YEAR = re.compile(
     r"(?:ปี|พ\.?\s*ศ\.?|\byear\b|\bb\.\s*e\.|\bq[1-4]\s*/|"
-    r"\bquarter\s*[1-4]\s*/|ไตรมาส\s*[1-4]\s*/)\s*(\d{4})(?!\d|\.\d)",
+    r"\bquarter\s*[1-4]\s*/|ไตรมาส\s*[1-4]\s*/|"
+    r"(?:" + _THAI_MONTHS_NAMES + r"|" + _ENGLISH_MONTHS_NAMES + r")\s*)\s*(\d{4})(?!\d|\.\d)",
+    re.IGNORECASE,
+)
+_QUESTION_DAY = re.compile(
+    r"(?:วันที่|\bon\b)\s*([0-9]{1,2})\s*(?:" + _THAI_MONTHS_NAMES + r"|" + _ENGLISH_MONTHS_NAMES + r")|"
+    r"(?:(?:the\s+)?([0-9]{1,2})(?:st|nd|rd|th)?\s+(?:of\s+)?(?:" + _ENGLISH_MONTHS_NAMES + r"))|"
+    r"([0-9]{1,2})\s*(?:" + _THAI_MONTHS_NAMES + r")",
     re.IGNORECASE,
 )
 _ABBREVIATED_YEAR = re.compile(
@@ -434,7 +450,7 @@ def _ocr_glyph_entity_in_source(entity: str, source: str) -> bool:
         for match in re.finditer(pattern, text):
             candidate = match.group()
             if ('\u0e01\u0e33\u0e23' in candidate
-                    and sum(a != b for a, b in zip(phrase, candidate)) <= 2
+                    and all(a == b or (a == '\u0e32' and b == '\u0e33') for a, b in zip(phrase, candidate))
                     and _has_word_boundaries(match.start(), match.end(), phrase, text)):
                 return True
     glyphs = {'I': 'l1', 'l': 'I1', '1': 'IlL', 'L': '1'}
@@ -879,10 +895,9 @@ def resolve_evidence_spans(
 
 _LEADING_LIST_ORDINAL = re.compile(r"^(?:\([0-9๐-๙]+\)|[0-9๐-๙]+[.)])\s*")
 _GOVERNING_NEGATIVE_PREFIX = re.compile(
-    r"^(?:(?:กฎหมาย|พระราชบัญญัติ(?:นี้)?|ระเบียบ(?:นี้)?|ประกาศ(?:นี้)?)\s*)?"
-    r"(?:ไม่ใช้บังคับแก่|ไม่บังคับแก่|ยกเว้นแก่)\s*"
-    r"|^(?:(?:the\s+)?(?:act|regulation|law|policy)\s+)?"
-    r"(?:does\s+not\s+apply\s+to|shall\s+not\s+apply\s+to|is\s+not\s+applicable\s+to)\s*",
+    r"^(?:(?:ตาม)?\s*(?:มาตรา|ข้อ|หมวด|section|article)\s*[0-9๐-๙a-z]+(?:\s+วรรค\s*[0-9๐-๙a-z]+)?\s*(?:ของ|แห่ง)?\s*)?"
+    r"(?:(?:พระราชบัญญัติ|พ\.?\s*ร\.?\s*บ\.?|กฎหมาย|ระเบียบ|ประกาศ)[^,:]*?)?\s*"
+    r"(?:ไม่ใช้บังคับแก่|ไม่บังคับแก่|ยกเว้นแก่|does\s+not\s+apply\s+to|shall\s+not\s+apply\s+to|is\s+not\s+applicable\s+to)\s*",
     re.IGNORECASE,
 )
 _THAI_SPACE_RE = re.compile(r"(?<=[\u0e00-\u0e7f])\s+(?=[\u0e00-\u0e7f])")
@@ -1040,8 +1055,8 @@ def _negative_header_for_item(unit: dict, spans: list[dict], parent_text: str, p
     if local or parents is None:
         return local
     anchor_parent = parents[unit['source'] - 1]
-    if not (anchor_parent.structurally_required and anchor_parent.structural_scope_id
-            and anchor_parent.structural_slice_id and anchor_parent.document_id and anchor_parent.ingestion_run_id):
+    if not (getattr(anchor_parent, 'structurally_required', False) and getattr(anchor_parent, 'structural_scope_id', None)
+            and getattr(anchor_parent, 'structural_slice_id', None) and getattr(anchor_parent, 'document_id', None) and getattr(anchor_parent, 'ingestion_run_id', None)):
         return None
     group = [(source, p) for source, p in enumerate(parents, 1)
              if p.structurally_required and p.structural_slice_id
@@ -1431,6 +1446,13 @@ def check_claim(
         if (requested_year in cited_numbers or requested_year in cited_doc_years
                 or short_year in (allowed_numbers & short_years)):
             allowed_numbers.add(requested_year)
+
+    for match in _QUESTION_DAY.finditer(planned_question.translate(_THAI_DIGITS)):
+        day_raw = next((g for g in match.groups() if g is not None), None)
+        if day_raw and 1 <= int(day_raw) <= 31:
+            req_day = str(Decimal(int(day_raw)).normalize())
+            if req_day in question_numbers and req_day in cited_numbers:
+                allowed_numbers.add(req_day)
 
     # A requested structural subdivision (e.g. Article 83(5), Section 12(3),
     # มาตรา 15 วรรค 2) is a locator context qualifier naming a clause within

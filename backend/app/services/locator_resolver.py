@@ -200,6 +200,23 @@ def _statutory_marker(raw_text: str) -> str | None:
     return match.group(1) if match else None
 
 
+def _is_penalty_or_cross_reference_anchor(anchor: StructuralAnchor) -> bool:
+    """Identify cross-reference enumerations or penalty clauses mentioning sections."""
+    text = " ".join(v for v in (anchor.raw_heading, anchor.title) if v)
+    thai_articles = len(re.findall(r"มาตรา\s*[0-9๐-๙]+", text))
+    eng_articles = len(re.findall(r"\b(?:article|section)\s*\d+", text, re.IGNORECASE))
+    if thai_articles > 1 or eng_articles > 1:
+        return True
+    if re.search(
+        r"ต้องระวางโทษ|ระวางโทษจำคุก|ระวางโทษปรับ|โทษทางอาญา|โทษทางปกครอง|"
+        r"\b(?:shall be punished|subject to a penalty|liable to a fine)\b",
+        text,
+        re.IGNORECASE,
+    ):
+        return True
+    return False
+
+
 def _resolve_one(
     mention: LocatorMention,
     anchors: Sequence[StructuralAnchor],
@@ -255,6 +272,16 @@ def _resolve_one(
         )
         reason = "exact_kind_and_ordinal"
         confidence = 1.0
+        if len(candidates) > 1:
+            primary_candidates = tuple(
+                anchor
+                for anchor in candidates
+                if not _is_penalty_or_cross_reference_anchor(anchor)
+            )
+            if len(primary_candidates) == 1:
+                candidates = primary_candidates
+                confidence = 0.95
+                reason = "exact_kind_and_ordinal_primary_disambiguated"
         if not candidates and mention.kind == "section":
             # Native/OCR headings such as ``12. Governance section 12`` are
             # indexed as ordinal headings even though their visible surface

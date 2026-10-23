@@ -26,6 +26,7 @@ from app.services.evidence_ownership import OwnershipDecision, assess_evidence_o
 from app.services.lean_source_spans import catalog_source_spans, quote_owned_by_role
 from app.services.lean_verification import (
     EVIDENCE_CAPACITY,
+    _is_entity_in_text,
     CountDerivation,
     LeanClaim,
     LeanDraft,
@@ -1636,6 +1637,59 @@ def _link_locator_heading_units(draft: LeanDraft, planned: Any, spans: list[dict
     return draft.model_copy(update={"evidence": evidence, "claims": claims})
 
 
+def _link_sibling_heading_units(
+    draft: LeanDraft,
+    parents: Sequence[RetrievedParentChunk],
+    spans: list[dict],
+    valid_quotes: set[int],
+    *,
+    trace: dict[str, Any] | None = None,
+) -> LeanDraft:
+    """Recover omitted sibling section heading units within cited parents.
+
+    Only server-owned headings in the exact same parent chunk whose heading title
+    is already asserted verbatim in the claim may be linked.
+    """
+    spans_by_source: dict[int, list[dict]] = {}
+    for s in spans:
+        spans_by_source.setdefault(s["source"], []).append(s)
+
+    evidence = list(draft.evidence)
+    claims = []
+    for claim in draft.claims:
+        links = list(claim.evidence)
+        cited_sources = {evidence[i - 1].source for i in links if 1 <= i <= len(evidence)}
+        for src in cited_sources:
+            if src > len(parents):
+                continue
+            p = parents[src - 1]
+            for s in spans_by_source.get(src, []):
+                stext = p.text[s["start"]:s["end"]]
+                title = re.sub(r"^(?:[0-9๐-๙]+(?:\.[0-9๐-๙]+)*|[0-9๐-๙]+[.)])\s*", "", stext).strip()
+                if len(title) >= 5 and _is_entity_in_text(title, claim.text):
+                    ref = next(
+                        (i for i, q in enumerate(evidence, 1)
+                         if q.source == src and q.span_id == s["span_id"] and q._unit_citation and i in valid_quotes),
+                        None,
+                    )
+                    if ref is None:
+                        if len(evidence) >= EVIDENCE_CAPACITY or len(links) >= EVIDENCE_CAPACITY:
+                            continue
+                        q = LeanQuote(source=src, span_id=s["span_id"], quote=stext)
+                        q._unit_citation = True
+                        evidence.append(q)
+                        ref = len(evidence)
+                        valid_quotes.add(ref)
+                    if ref not in links and len(links) < EVIDENCE_CAPACITY:
+                        links.append(ref)
+                        if trace is not None:
+                            trace.setdefault("lean_sibling_heading_links", []).append({
+                                "claim": len(claims) + 1, "source": src, "span_id": s["span_id"],
+                            })
+        claims.append(claim.model_copy(update={"evidence": links}))
+    return draft.model_copy(update={"evidence": evidence, "claims": claims})
+
+
 def _recover_count_derivations(
     draft: LeanDraft, valid_quotes: set[int], question: str, *, trace: dict[str, Any] | None = None,
 ) -> LeanDraft:
@@ -1890,6 +1944,7 @@ async def finalize_lean_response(
         )
     }
     draft = _link_locator_heading_units(draft, planned, spans, valid_quotes, trace=trace)
+    draft = _link_sibling_heading_units(draft, parents, spans, valid_quotes, trace=trace)
     draft = _recover_count_derivations(draft, valid_quotes, planned.plan.standalone_query, trace=trace)
     required_count = any(claim.derivation is not None for claim in draft.claims)
     if required_count and not get_settings().rag_lean_semantic_review:
