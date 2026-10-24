@@ -16,7 +16,7 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from app.core.config import get_settings
 from app.services.ai_models import get_reranker_service
-from app.services.evidence_ownership import assess_evidence_ownership, _full_phrase_in
+from app.services.evidence_ownership import assess_evidence_ownership, _full_phrase_in, _document_stem
 from app.services.locator_navigation import StructuralNavigationStatus
 from app.services.lean_source_spans import incomplete_fragment_reason, has_incomplete_enumeration_tail
 from app.services.query_transformer import fallback_transformed_query
@@ -423,7 +423,8 @@ async def _narrow_locator_by_ownership(
                                 or parent.ingestion_run_id != anchor.ingestion_run_id):
                             return None
                         context_title = next((title for title in _opening_document_titles(parent)
-                                              if title_phrase_in_query(title, context)), None)
+                                              if title_phrase_in_query(title, context)
+                                              or title_phrase_in_query(context, title)), None)
                         if context_title:
                             opening_parent_id = parent.id
                             break
@@ -1058,6 +1059,25 @@ async def _include_boundary_continuations(
     return result
 
 
+def _parent_matches_document_context(parent: RetrievedParentChunk, context: str, plan: Any) -> bool:
+    if not context:
+        return False
+    documents = {str(d.id): d for d in getattr(plan, "resolved_documents", ())}
+    doc = documents.get(parent.document_id)
+    if doc is not None:
+        titles = _active_document_titles(doc)
+        if any(title_phrase_in_query(t, context) or title_phrase_in_query(context, t) for t in titles):
+            return True
+        stem = _document_stem(doc.name)
+        if stem and (title_phrase_in_query(stem, context) or title_phrase_in_query(context, stem)):
+            return True
+    if parent.document_name:
+        stem = _document_stem(parent.document_name)
+        if stem and (title_phrase_in_query(stem, context) or title_phrase_in_query(context, stem)):
+            return True
+    return False
+
+
 async def plan_lean_retrieval(
     *,
     plan: Any,
@@ -1211,7 +1231,9 @@ async def plan_lean_retrieval(
             trace["owned_document_ids"] = sorted({parent.document_id for parent in owned_parents})
             return result(owned_parents, "lean_structural_candidates", retrieved=len(structural_parents))
         if navigation.status not in {
-            StructuralNavigationStatus.AMBIGUOUS, StructuralNavigationStatus.NOT_FOUND,
+            StructuralNavigationStatus.AMBIGUOUS,
+            StructuralNavigationStatus.NOT_FOUND,
+            StructuralNavigationStatus.BOUNDARY_NOT_FOUND,
         }:
             return result([], f"lean_locator_{navigation.status.value}")
 
@@ -1260,17 +1282,47 @@ async def plan_lean_retrieval(
             organization_id=organization_id, bot_id=bot_id, supabase=supabase,
         )
         if narrowed is None:
-            return result([], "lean_locator_ownership_unproven", retrieved=retrieved, embedding=embedding)
-        locator = narrowed
-        navigation = await navigation_fn(
-            locator, organization_id=organization_id, bot_id=bot_id,
-            context_budget_chars=context_budget_chars, supabase=supabase,
-        )
-        if navigation.status is not StructuralNavigationStatus.SUFFICIENT:
-            return result([], "lean_locator_boundary_unproven", retrieved=retrieved, embedding=embedding)
-        owned_parents = _locator_owned_parents(locator, list(navigation.parent_chunks))
-        trace["owned_document_ids"] = sorted({parent.document_id for parent in owned_parents})
-        return result(owned_parents, "lean_hybrid_locator_recovery", retrieved=retrieved, embedding=embedding)
+            context = _locator_document_context(plan.standalone_query)
+            context_candidates = [
+                parent for parent in parents
+                if _parent_matches_document_context(parent, context, plan)
+            ]
+            if not context_candidates:
+                return result([], "lean_locator_ownership_unproven", retrieved=retrieved, embedding=embedding)
+            trace["locator_recovery_status"] = "lean_locator_ownership_unproven"
+            trace["locator_fallback"] = "semantic_candidates"
+            parents = context_candidates
+        else:
+            locator = narrowed
+            navigation = await navigation_fn(
+                locator, organization_id=organization_id, bot_id=bot_id,
+                context_budget_chars=context_budget_chars, supabase=supabase,
+            )
+            if navigation.status is StructuralNavigationStatus.SUFFICIENT:
+                owned_parents = _locator_owned_parents(locator, list(navigation.parent_chunks))
+                trace["owned_document_ids"] = sorted({parent.document_id for parent in owned_parents})
+                return result(owned_parents, "lean_hybrid_locator_recovery", retrieved=retrieved, embedding=embedding)
+
+            # Locator Boundary Soft-Fallback:
+            # Ownership of the locator to a target document is proven, but the exact
+            # structural boundary could not be resolved cleanly (e.g. BOUNDARY_NOT_FOUND).
+            # Retain candidate chunks belonging to the narrowed locator's proven document(s).
+            narrowed_doc_ids = {
+                anchor.document_id
+                for resolution in locator.resolutions
+                for anchor in (resolution.selected or resolution.candidates or ())
+                if anchor.document_id
+            }
+            fallback_candidates = [
+                parent for parent in parents
+                if parent.document_id in narrowed_doc_ids
+            ]
+            if not fallback_candidates:
+                return result([], "lean_locator_boundary_unproven", retrieved=retrieved, embedding=embedding)
+
+            trace["locator_recovery_status"] = "lean_locator_boundary_unproven"
+            trace["locator_fallback"] = "semantic_candidates"
+            parents = fallback_candidates
 
     owned_document_ids = set(inventory_owned_ids)
     semantic_proofs = _ownership_proofs_for_parents(
