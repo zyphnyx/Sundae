@@ -91,6 +91,16 @@ function StopIcon() {
     );
 }
 
+function StaffIcon() {
+    return (
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" className="w-4 h-4" aria-hidden="true">
+            <path d="M4 10a6 6 0 0 1 12 0v4.25A2.75 2.75 0 0 1 13.25 17H11" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" />
+            <path d="M4 10H3.5A1.5 1.5 0 0 0 2 11.5v1A1.5 1.5 0 0 0 3.5 14H4v-4ZM16 10h.5a1.5 1.5 0 0 1 1.5 1.5v1a1.5 1.5 0 0 1-1.5 1.5H16v-4Z" stroke="currentColor" strokeWidth="1.7" strokeLinejoin="round" />
+            <path d="M11 17a1 1 0 1 1-2 0 1 1 0 0 1 2 0Z" fill="currentColor" />
+        </svg>
+    );
+}
+
 function SourceIcon() {
     return (
         <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor" className="w-3 h-3">
@@ -143,7 +153,6 @@ export default function WebChatPage() {
     // Auth store
     const user = useAuthStore((s) => s.user);
     const activeOrgId = useOrgStore((s) => s.activeOrgId);
-    const activeOrgRole = useOrgStore((s) => s.activeOrgRole);
     const activeOrgLogo = useOrgStore((s) => s.orgs.find((o) => o.id === s.activeOrgId)?.logo_url);
     const activeOrgName = useOrgStore((s) => s.orgs.find((o) => o.id === s.activeOrgId)?.name);
     const userAvatarUrl = user?.avatar_url;
@@ -159,6 +168,7 @@ export default function WebChatPage() {
     // Human handoff
     const [sessionStatus, setSessionStatus] = useState<SessionStatus>("active");
     const [handoffRequesting, setHandoffRequesting] = useState(false);
+    const [handoffFailed, setHandoffFailed] = useState(false);
     const lastPollTimestampRef = useRef<string | null>(null);
 
     // Chat history sidebar
@@ -504,6 +514,7 @@ export default function WebChatPage() {
     // Request human handoff
     const handleRequestHuman = async () => {
         if (!selectedBotId || !orgId || handoffRequesting) return;
+        setHandoffFailed(false);
         setHandoffRequesting(true);
         try {
             await chatApi.requestHuman(sessionId, orgId, selectedBotId);
@@ -519,12 +530,14 @@ export default function WebChatPage() {
                     timestamp: new Date(),
                 },
             ]);
+            setHandoffFailed(true);
             setHandoffRequesting(false);
             return;
         }
 
         // Success — update state
         setSessionStatus("human_takeover");
+        setHandoffFailed(false);
         lastPollTimestampRef.current = new Date().toISOString();
         setHandoffRequesting(false);
 
@@ -568,6 +581,7 @@ export default function WebChatPage() {
         setSessionId(newId);
         setMessages([]);
         setSessionStatus("active");
+        setHandoffFailed(false);
         setInput("");
         lastPollTimestampRef.current = null;
         inputRef.current?.focus();
@@ -582,6 +596,7 @@ export default function WebChatPage() {
         setSessionId(hist.id);
         setMessages([]);
         setSessionStatus((hist.status || "active") as SessionStatus);
+        setHandoffFailed(false);
         lastPollTimestampRef.current = null;
     };
 
@@ -778,6 +793,12 @@ export default function WebChatPage() {
             abortControllerRef.current?.abort();
         };
     }, []);
+
+    const handoffButtonLabel = handoffRequesting
+        ? t("chat.requestingHuman")
+        : handoffFailed
+            ? t("chat.handoffFailed")
+            : t("chat.contactStaff");
 
     return (
         <div className="chat-workspace -m-6 lg:-m-8">
@@ -1150,24 +1171,10 @@ export default function WebChatPage() {
                     </div>
                 )}
 
-                {/* ── Input Area (yellow border per Figma) ─────────────── */}
+                {/* ── Composer and contextual actions ──────────────────── */}
                 {sessionStatus !== "resolved" && (
                     <div className="chat-composer-shell bg-white/80 border-t border-steel-100">
                         <div className="chat-composer-wrap max-w-3xl mx-auto px-4 sm:px-6 py-4">
-                            {/* Request Human button — only when session has messages & still active & not requesting */}
-                            {messages.length > 0 && (sessionStatus === "active" || sessionStatus === "helped") && !isLoading && !handoffRequesting && activeOrgRole !== "admin" && (
-                                <div className="flex justify-center mb-3">
-                                    <button
-                                        onClick={handleRequestHuman}
-                                        disabled={handoffRequesting}
-                                        className="flex items-center gap-2 px-4 py-2 text-xs font-medium text-amber-700 bg-amber-50 border border-amber-200 rounded-full hover:bg-amber-100 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
-                                    >
-                                        <span>🙋</span>
-                                        {handoffRequesting ? t("chat.requestingHuman") : t("chat.requestHuman")}
-                                    </button>
-                                </div>
-                            )}
-
                             <div className="chat-composer flex items-end gap-3 bg-white rounded-2xl border-2 border-brand-400 transition-colors duration-200 px-4 py-2.5">
                                 <textarea
                                     ref={inputRef}
@@ -1200,9 +1207,29 @@ export default function WebChatPage() {
                                     </button>
                                 )}
                             </div>
-                            <p className="text-center text-[11px] text-steel-400 mt-2.5">
-                                {t("chat.footer")}
-                            </p>
+                            <div className="chat-composer-meta">
+                                {messages.length > 0 && (sessionStatus === "active" || sessionStatus === "helped") && !isLoading && (
+                                    <button
+                                        type="button"
+                                        onClick={handleRequestHuman}
+                                        disabled={handoffRequesting}
+                                        className="chat-human-button"
+                                        data-state={handoffRequesting ? "loading" : handoffFailed ? "error" : "idle"}
+                                        aria-label={handoffButtonLabel}
+                                        aria-busy={handoffRequesting}
+                                    >
+                                        <span className="chat-human-button__icon">
+                                            {handoffRequesting ? <span className="chat-human-button__spinner" aria-hidden="true" /> : <StaffIcon />}
+                                        </span>
+                                        <span className="chat-human-button__label" aria-live="polite">
+                                            {handoffButtonLabel}
+                                        </span>
+                                    </button>
+                                )}
+                                <p className="chat-composer-note">
+                                    {t("chat.footer")}
+                                </p>
+                            </div>
                         </div>
                     </div>
                 )}

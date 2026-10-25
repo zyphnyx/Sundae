@@ -643,6 +643,7 @@
   "chat.callStaff": "Talk to staff",
   "chat.cancelCallStaff": "Cancel staff request",
   "chat.requestHuman": "Request staff assistance",
+  "chat.contactStaff": "Contact staff",
   "chat.requestingHuman": "Requesting staff...",
   "chat.cancelHuman": "Cancel request",
   "chat.cancelRequest": "Cancel request",
