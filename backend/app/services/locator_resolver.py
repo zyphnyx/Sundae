@@ -282,25 +282,30 @@ def _resolve_one(
                 candidates = primary_candidates
                 confidence = 0.95
                 reason = "exact_kind_and_ordinal_primary_disambiguated"
-        if not candidates and mention.kind == "section":
-            # Native/OCR headings such as ``12. Governance section 12`` are
-            # indexed as ordinal headings even though their visible surface
-            # explicitly proves section identity.  Apply the same bounded
-            # relaxation already used by the evidence binder.  Duplicate
-            # ordinals remain ambiguous below; no arbitrary document wins.
+        if not candidates and mention.kind in {"section", "article"}:
+            # Native/OCR headings such as ``12. Governance section 12`` or
+            # hierarchical dotted headings such as ``5.3 Optimizer`` / ``3.4.1 ...``
+            # are indexed as ordinal headings. Apply the same bounded relaxation
+            # used by the evidence binder. Duplicate ordinals remain ambiguous.
             candidates = tuple(
                 anchor
                 for anchor in anchors
                 if anchor.kind == "ordinal"
                 and anchor.ordinal == mention.ordinal
-                and re.search(
-                    r"\b(?:section|chapter|part)\b|หมวด|บท|ส่วน",
-                    " ".join(
-                        value
-                        for value in (anchor.raw_heading, anchor.title)
-                        if value
-                    ),
-                    re.IGNORECASE,
+                and (
+                    "." in (mention.ordinal or "")
+                    or (
+                        mention.kind == "section"
+                        and re.search(
+                            r"\b(?:section|chapter|part)\b|หมวด|บท|ส่วน",
+                            " ".join(
+                                value
+                                for value in (anchor.raw_heading, anchor.title)
+                                if value
+                            ),
+                            re.IGNORECASE,
+                        )
+                    )
                 )
             )
             if candidates:

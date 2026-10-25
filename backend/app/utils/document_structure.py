@@ -297,7 +297,7 @@ class LocatorPlan:
 
 
 _THAI_DIGIT_TRANSLATION = str.maketrans("๐๑๒๓๔๕๖๗๘๙", "0123456789")
-_ORDINAL_VALUE = r"[0-9๐-๙]{1,4}|[ivxlcdm]{1,8}"
+_ORDINAL_VALUE = r"[0-9๐-๙]{1,4}(?:\.[0-9๐-๙]{1,4})*|[ivxlcdm]{1,8}"
 
 # Keep exact marker kinds shared by classification, planning and navigation.
 # Thai article references use both "ข้อ 18" and "ข้อที่ 18"; the optional
@@ -383,7 +383,18 @@ _LEADING_HEADING_DECORATION_RE = re.compile(
 _MARKER_PREFIX_STRIP = " \t:;,.-–—|#*•·●▪◦()[]"
 _MARKDOWN_HEADING_RE = re.compile(r"^\s*#{1,6}\s+(?P<title>\S.*)$")
 _ORDINAL_LEADING_HEADING_RE = re.compile(
-    r"^\s*(?P<ordinal>[0-9๐-๙]{1,4})[.)]\s+(?P<title>\S.{1,180})$"
+    r"^\s*(?P<ordinal>[0-9๐-๙]{1,4}(?:\.[0-9๐-๙]{1,4})+|[0-9๐-๙]{1,4}(?=[.)]))[.)]?\s+(?P<title>\S.{1,180})$"
+)
+_NUMERIC_UNIT_PREFIX_RE = re.compile(
+    r"^(?:ล้าน|พัน|แสน|หมื่น|ร้อย|บาท|ตัน|คน|ราย|แห่ง|เรื่อง|ฉบับ|ครั้ง|ปี|เดือน|วัน|"
+    r"ชั่วโมง|นาที|วินาที|กิโลกรัม|กรัม|ลิตร|เมตร|ตาราง|องศา|เปอร์เซ็นต์|ร้อยละ|เท่า|"
+    r"million|billion|trillion|thousand|percent|baht|usd|tons?|kg|km|hours?|days?|years?|months?)\b",
+    re.IGNORECASE,
+)
+_RUNNING_CITATION_TAIL_RE = re.compile(
+    r"^\s*(?:\([^()\n]{1,40}\)|[,]|"
+    r"วรรค\s*(?:ที่\s*)?(?:[0-9๐-๙]+|หนึ่ง|สอง|สาม|สี่|ห้า|หก|เจ็ด|แปด|เก้า|สิบ|แรก|ท้าย)|"
+    r"อนุมาตรา\s*[0-9๐-๙]+)"
 )
 _GENERIC_ORDINAL_LEADING_HEADING_RE = re.compile(
     r"^\s*(?P<label>หัวข้อ|requirement|item)\s*"
@@ -419,6 +430,8 @@ def _leading_ordinal_heading(line: str) -> LocatorMention | None:
         return None
     title = " ".join(match.group("title").split()).strip()
     if len(title) < 3 or not any(character.isalpha() for character in title):
+        return None
+    if "." in match.group("ordinal") and _NUMERIC_UNIT_PREFIX_RE.match(title):
         return None
     ordinal = _normalise_ordinal(match.group("ordinal"))
     return LocatorMention(
@@ -595,7 +608,7 @@ def _marker_first_lines(text: str) -> list[tuple[LocatorMention, str]]:
             # A subsection qualifier or comma immediately following the locator
             # denotes a running-sentence citation, not a structural heading.
             tail = line[index + len(mention.raw_text):]
-            if re.match(r"^\s*(?:\([^()\n]{1,40}\)|[,])", tail):
+            if _RUNNING_CITATION_TAIL_RE.match(tail):
                 continue
             key = (mention.kind or "", mention.ordinal or "")
             if key not in seen:
@@ -635,11 +648,17 @@ def locator_constraints_match_headings(locators: Sequence[Any], text: str) -> bo
         # safe structural evidence only when the heading text itself names a
         # section/chapter/part; this is not a general kind relaxation.
         if (
-            locator.kind == "section"
+            locator.kind in {"section", "article"}
             and mention.kind == "ordinal"
             and locator.ordinal
             and locator.ordinal == mention.ordinal
-            and re.search(r"\b(?:section|chapter|part)\b|หมวด|บท|ส่วน", mention.raw_text, re.IGNORECASE)
+            and (
+                "." in locator.ordinal
+                or (
+                    locator.kind == "section"
+                    and re.search(r"\b(?:section|chapter|part)\b|หมวด|บท|ส่วน", mention.raw_text, re.IGNORECASE)
+                )
+            )
         ):
             return name_matches
         return False
@@ -901,7 +920,7 @@ def _line_anchor_occurrences(
                 # A subsection qualifier or comma immediately following the locator
                 # denotes a running-sentence citation, not a structural heading.
                 tail = compact_line[marker_index + len(mention.raw_text):]
-                if re.match(r"^\s*(?:\([^()\n]{1,40}\)|[,])", tail):
+                if _RUNNING_CITATION_TAIL_RE.match(tail):
                     continue
                 raw_marker_index = raw_line.casefold().find(
                     mention.raw_text.casefold()

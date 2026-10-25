@@ -285,8 +285,13 @@ def _locator_document_context(query: str) -> str:
     locator = _EXPLICIT_LOCATOR_PATTERN.match(source, lead.end()) if lead else None
     if locator is not None:
         position = locator.end()
-        # Subsection qualifiers belong to the locator, not the document title.
-        while subsection := re.match(r"\s*\([^()\n]{1,40}\)", source[position:]):
+        # Subsection qualifiers and coordinated sibling subsections belong to
+        # the locator, not the document title.
+        while subsection := re.match(
+            r"\s*(?:\([^()\n]{1,40}\)|(?:and|or|และ|หรือ)\s+(?:[0-9๐-๙]+(?:\.[0-9๐-๙]+)*(?:\s*\([^()\n]{1,40}\))?|\([^()\n]{1,40}\)))",
+            source[position:],
+            re.IGNORECASE,
+        ):
             position += subsection.end()
         postposition = re.match(
             r"\s*(?:(?P<english>of|in|from)\s+(?:the\s+)?|(?P<thai>แห่ง|ของ)\s*)",
@@ -318,6 +323,25 @@ def _locator_document_context(query: str) -> str:
     return ""
 
 
+def _matches_context(title: str, context: str) -> bool:
+    if not title or not context:
+        return False
+    if title_phrase_in_query(title, context) or title_phrase_in_query(context, title):
+        return True
+    clean_ctx = re.sub(r'[\sฯ]+$', '', context)
+    if clean_ctx and (title_phrase_in_query(title, clean_ctx) or title_phrase_in_query(clean_ctx, title)):
+        return True
+    c_nosp = re.sub(r'\s+', '', clean_ctx)
+    t_nosp = re.sub(r'\s+', '', title)
+    if len(c_nosp) >= 12 and (c_nosp in t_nosp or t_nosp.startswith(c_nosp)):
+        return True
+    if clean_ctx.startswith('ระเบียบ') and t_nosp.startswith('ระเบียบ'):
+        core = clean_ctx.replace('ระเบียบ', '')
+        if len(core) >= 8 and core in t_nosp:
+            return True
+    return False
+
+
 def _opening_document_titles(parent: RetrievedParentChunk) -> tuple[str, ...]:
     """Only opening/marked headings or an explicit quoted self-designation."""
     if parent.chunk_index != 0 or parent.page_start != 1:
@@ -325,8 +349,19 @@ def _opening_document_titles(parent: RetrievedParentChunk) -> tuple[str, ...]:
     lines = source_title_lines(parent.text)
     if not lines:
         return ()
-    titles = ([lines[0]] if lines and not lines[0].endswith((".", "?", "!", "。"))
-              and not re.search('["“”]', lines[0]) else [])
+    titles = [
+        line for line in lines[:8]
+        if 8 <= len(line) <= 240
+        and not line.endswith((".", "?", "!", "。"))
+        and not re.search('["“”]', line)
+    ]
+    for i in range(min(4, len(lines) - 1)):
+        combined = f"{lines[i]} {lines[i+1]}".strip()
+        if 15 <= len(combined) <= 240:
+            titles.append(combined)
+        combined_nospace = f"{lines[i]}{lines[i+1]}".strip()
+        if 15 <= len(combined_nospace) <= 240:
+            titles.append(combined_nospace)
     titles.extend(re.sub(r"^#{1,6}\s+", "", line)
                   for line in lines if re.match(r"^#{1,6}\s+", line))
     titles.extend(match.group(1) for match in re.finditer(
@@ -403,7 +438,7 @@ async def _narrow_locator_by_ownership(
                     and document is not None
                     and anchor.document_id in authorized_document_ids):
                 context_title = next((title for title in titles
-                                      if title_phrase_in_query(title, context)), None)
+                                      if _matches_context(title, context)), None)
                 if context_title is None:
                     pair = (anchor.document_id, anchor.ingestion_run_id)
                     if pair not in opening_pages:
@@ -423,8 +458,7 @@ async def _narrow_locator_by_ownership(
                                 or parent.ingestion_run_id != anchor.ingestion_run_id):
                             return None
                         context_title = next((title for title in _opening_document_titles(parent)
-                                              if title_phrase_in_query(title, context)
-                                              or title_phrase_in_query(context, title)), None)
+                                              if _matches_context(title, context)), None)
                         if context_title:
                             opening_parent_id = parent.id
                             break
@@ -1066,14 +1100,18 @@ def _parent_matches_document_context(parent: RetrievedParentChunk, context: str,
     doc = documents.get(parent.document_id)
     if doc is not None:
         titles = _active_document_titles(doc)
-        if any(title_phrase_in_query(t, context) or title_phrase_in_query(context, t) for t in titles):
+        if any(_matches_context(t, context) for t in titles):
             return True
         stem = _document_stem(doc.name)
-        if stem and (title_phrase_in_query(stem, context) or title_phrase_in_query(context, stem)):
+        if stem and _matches_context(stem, context):
             return True
     if parent.document_name:
         stem = _document_stem(parent.document_name)
-        if stem and (title_phrase_in_query(stem, context) or title_phrase_in_query(context, stem)):
+        if stem and _matches_context(stem, context):
+            return True
+    if parent.text:
+        preview = parent.text[:500]
+        if _matches_context(preview, context):
             return True
     return False
 
@@ -1224,13 +1262,14 @@ async def plan_lean_retrieval(
                 proof_context=proof_context,
                 organization_id=organization_id, bot_id=bot_id, supabase=supabase,
             )
-            if narrowed is None:
+            if narrowed is not None:
+                locator = narrowed
+                owned_parents = _locator_owned_parents(locator, structural_parents)
+                trace["owned_document_ids"] = sorted({parent.document_id for parent in owned_parents})
+                return result(owned_parents, "lean_structural_candidates", retrieved=len(structural_parents))
+            if not inventory_owned_ids and plan.effective_intent is QueryIntent.SECTION_LOOKUP:
                 return result([], "lean_locator_ownership_unproven", retrieved=len(structural_parents))
-            locator = narrowed
-            owned_parents = _locator_owned_parents(locator, structural_parents)
-            trace["owned_document_ids"] = sorted({parent.document_id for parent in owned_parents})
-            return result(owned_parents, "lean_structural_candidates", retrieved=len(structural_parents))
-        if navigation.status not in {
+        elif navigation.status not in {
             StructuralNavigationStatus.AMBIGUOUS,
             StructuralNavigationStatus.NOT_FOUND,
             StructuralNavigationStatus.BOUNDARY_NOT_FOUND,
@@ -1281,17 +1320,58 @@ async def plan_lean_retrieval(
             proof_context=proof_context,
             organization_id=organization_id, bot_id=bot_id, supabase=supabase,
         )
+        all_candidates = tuple(
+            anchor for resolution in locator.resolutions
+            for anchor in (resolution.candidates or resolution.selected or ())
+        )
         if narrowed is None:
             context = _locator_document_context(plan.standalone_query)
-            context_candidates = [
-                parent for parent in parents
-                if _parent_matches_document_context(parent, context, plan)
-            ]
-            if not context_candidates:
+            if inventory_owned_ids:
+                owned_candidates = [
+                    parent for parent in parents
+                    if parent.document_id in inventory_owned_ids
+                ]
+                if not owned_candidates:
+                    return result([], "lean_locator_ownership_unproven", retrieved=retrieved, embedding=embedding)
+                parents = owned_candidates
+                navigation = None
+            elif context:
+                context_candidates = [
+                    parent for parent in parents
+                    if _parent_matches_document_context(parent, context, plan)
+                ]
+                if not context_candidates:
+                    return result([], "lean_locator_ownership_unproven", retrieved=retrieved, embedding=embedding)
+                parents = context_candidates
+            elif not _scope(plan) and len({a.document_id for a in all_candidates}) > 1:
                 return result([], "lean_locator_ownership_unproven", retrieved=retrieved, embedding=embedding)
+            elif navigation is not None and navigation.status is StructuralNavigationStatus.SUFFICIENT:
+                anchor_doc_ids = {a.document_id for a in all_candidates if a.document_id}
+                inline_candidates = [
+                    parent for parent in parents
+                    if parent.document_id not in anchor_doc_ids
+                    and any((m.raw_text or "") in (parent.text or "") for m in locator.mentions if m.raw_text)
+                ]
+                if not inline_candidates:
+                    return result([], "lean_locator_ownership_unproven", retrieved=retrieved, embedding=embedding)
+                parents = inline_candidates
+                navigation = None
+            else:
+                active_runs_by_doc: dict[str, set[str]] = {}
+                for a in all_candidates:
+                    if a.document_id and a.ingestion_run_id:
+                        active_runs_by_doc.setdefault(a.document_id, set()).add(a.ingestion_run_id)
+                parents = [
+                    p for p in parents
+                    if p.document_id not in active_runs_by_doc
+                    or not p.ingestion_run_id
+                    or p.ingestion_run_id in active_runs_by_doc[p.document_id]
+                ]
+                if not parents:
+                    return result([], "lean_locator_ownership_unproven", retrieved=retrieved, embedding=embedding)
+
             trace["locator_recovery_status"] = "lean_locator_ownership_unproven"
             trace["locator_fallback"] = "semantic_candidates"
-            parents = context_candidates
         else:
             locator = narrowed
             navigation = await navigation_fn(

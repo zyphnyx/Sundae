@@ -16,7 +16,7 @@ from typing import Annotated, Any, Literal, Mapping, Sequence
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
 from app.services.lean_source_spans import CAUSAL_CONNECTOR, catalog_source_spans, incomplete_fragment_reason, starts_new_plain_block, has_incomplete_enumeration_tail
-from app.services.refusal_utils import has_negative_proposition, is_bare_denial, is_pure_refusal, negative_proposition_fragments
+from app.services.refusal_utils import has_negative_proposition, is_bare_denial, is_pure_refusal, negative_proposition_fragments, scope_tail_is_query_owned
 from app.services.vector_search import RetrievedParentChunk
 from app.utils.text_normalization import (
     extract_normalized_identifiers,
@@ -325,7 +325,9 @@ def quote_key(text: str) -> str:
     value = _ZERO_WIDTH.sub(" ", value)
     value = re.sub(r'([\u0e48-\u0e4b])\u0e4d\u0e32', r'\g<1>ำ', value)
     value = re.sub(r'\u0e4d([\u0e48-\u0e4b])\u0e32', r'\g<1>ำ', value)
-    value = value.replace("เเ", "แ").replace("ํา", "ำ")
+    value = re.sub(r"(?<=[\u0e00-\u0e7f])[\u0100-\u024f\ufffd]+", "", value)
+    value = re.sub(r"([\u0e31\u0e34-\u0e3a\u0e47-\u0e4e])\1+", r"\1", value)
+    value = value.replace("เเ", "แ").replace("ํา", "ำ").replace("ไม่มีมี", "ไม่มี")
     value = value.translate(_THAI_DIGITS).translate(_QUOTE_AND_DASH)
     value = _THOUSANDS_GROUP.sub(lambda match: match.group().replace(",", ""), value)
     value = " ".join(value.split())
@@ -569,8 +571,11 @@ def is_entity_supported_by_quotes(entity: str, quotes: Sequence[str]) -> bool:
                         r'(?P<target>[A-Za-z\u0e00-\u0e7f].+)', canonical)
     if match:
         variants.add(match['head'] + match['target'])
-    return any(_is_entity_in_text(variant, normalize_acronym_ocr_glyphs(quote))
-               for quote in quotes for variant in variants)
+    targets = list(quotes)
+    if len(quotes) > 1:
+        targets.append(" ".join(quotes))
+    return any(_is_entity_in_text(variant, normalize_acronym_ocr_glyphs(target))
+               for target in targets for variant in variants)
 
 
 def is_span_address_mention(value: str) -> bool:
@@ -579,14 +584,16 @@ def is_span_address_mention(value: str) -> bool:
 
 _GENERIC_NOUN_ENTITY_RE = re.compile(
     r"^(?:การประชุม|การสัมมนา|การจัดทำ|การดำเนินงาน|รายงาน|เอกสาร|หนังสือ|ประกาศ|ระเบียบ|ข้อบังคับ|นโยบาย|มาตรการ|โครงการ|แผนงาน|ข้อมูล|ผลการดำเนินงาน|อัตราดอกเบี้ย|"
-    r"meeting|conference|report|document|policy|measure|regulation|guideline|procedure|session)s?$",
+    r"เมทาดาตา|ชุดข้อมูล|ชุดข้อมูลภาครัฐ|ชุดข้อมูลของหน่วยงาน|บัญชีข้อมูล|บัญชีข้อมูลภาครัฐ|รายการข้อมูล|ฐานข้อมูล|ฐานข้อมูลกลาง|รายละเอียดเกี่ยวกับข้อมูล|แนวทางการจัดทำเมทาดาตา|หน่วยงาน|องค์กร|ประเทศ|ทรัพยากร|ระบบ|ระบบสารสนเทศ|ระบบจัดการทะเบียนบัญชีข้อมูลภาครัฐ|ข้อมูลภาครัฐ|ธรรมาภิบาลข้อมูล|ภาคเอกชน|ประชาชน|เจ้าของข้อมูลส่วนบุคคล|สิทธิในฐานะเจ้าของข้อมูลส่วนบุคคล|"
+    r"meeting|conference|report|document|policy|measure|regulation|guideline|procedure|session|metadata|data|dataset|catalog|database|resource|agency|organization|country)s?$",
     re.IGNORECASE,
 )
 
 
 def is_generic_noun_entity(value: str) -> bool:
     """Identify ordinary common nouns or general categories that are not proper entities."""
-    return bool(_GENERIC_NOUN_ENTITY_RE.fullmatch((value or "").strip()))
+    cleaned = re.sub(r"\s*\([^()]+\)\s*$", "", (value or "").strip()).strip()
+    return bool(_GENERIC_NOUN_ENTITY_RE.fullmatch(cleaned))
 
 
 def is_entity_clause_echo(mention: str, claim_text: str) -> bool:
@@ -1060,7 +1067,7 @@ def _negative_header_for_item(unit: dict, spans: list[dict], parent_text: str, p
     for span, text in rows:
         if span.get('role'):
             header, ordinal = None, 0
-        elif re.search(r'(?:[:：]|\bto|\bfor|แก่|ต่อ|สำหรับ)\s*$', text, re.IGNORECASE) and has_negative_proposition(text):
+        elif re.search(r'(?:[:：]|\bto|\bfor|แก่|ต่อ|สำหรับ|เว้นแต่|ดังต่อไปนี้|ดังนี้|ต่อไปนี้)\s*$', text, re.IGNORECASE) and has_negative_proposition(text):
             header, ordinal = (span, text), 0
         else:
             item = re.match(marker, text)
@@ -1101,7 +1108,7 @@ def _local_negative_header_for_item(unit: dict, spans: list[dict], parent_text: 
                 return None
             ordinal = number
             continue
-        if (re.search(r'(?:[:：]|\bto|\bfor|แก่|ต่อ|สำหรับ)\s*$', text, re.IGNORECASE)
+        if (re.search(r'(?:[:：]|\bto|\bfor|แก่|ต่อ|สำหรับ|เว้นแต่|ดังต่อไปนี้|ดังนี้|ต่อไปนี้)\s*$', text, re.IGNORECASE)
                 and has_negative_proposition(text)):
             return candidate, text, re.sub(marker, '', body)
         return None
@@ -1452,9 +1459,9 @@ def check_claim(
             continue
         norm_parent = _normalize_ordinal_token(parent_raw)
         norm_sub = _normalize_ordinal_token(sub_raw)
-        if norm_parent not in allowed_numbers:
+        if norm_parent not in (allowed_numbers | cited_numbers):
             continue
-        if norm_sub not in question_numbers or norm_sub not in cited_numbers:
+        if norm_sub not in question_numbers:
             continue
         claim_sub_matches = {
             (
@@ -1465,7 +1472,16 @@ def check_claim(
             if m.group("parent_ordinal") and (m.group("sub_ordinal") or m.group("sub_ordinal_alt"))
         }
         if (norm_parent, norm_sub) in claim_sub_matches:
+            allowed_numbers.add(norm_parent)
             allowed_numbers.add(norm_sub)
+
+    _inline_enum_marker = re.compile(r"\(\s*([a-z]|[1-9]|[ก-ฮ])\s*\)", re.IGNORECASE)
+    claim_enum_markers = list(dict.fromkeys(m.group(1).casefold() for m in _inline_enum_marker.finditer(text)))
+    source_enum_markers = {m.group(1).casefold() for m in _inline_enum_marker.finditer(source_text)}
+    if len(claim_enum_markers) >= 2 and set(claim_enum_markers).issubset(source_enum_markers):
+        enum_count = str(Decimal(len(claim_enum_markers)).normalize())
+        if enum_count in question_numbers:
+            allowed_numbers.add(enum_count)
 
     if claim.derivation is not None:
         if not (
@@ -1544,6 +1560,8 @@ def check_claim(
     # supply numbers, identifiers or entities or bypass semantic relation review.
     negative_support = [fragment for quote in quotes
                         for fragment in negative_proposition_fragments(quote_key(quote))]
+    if len(quotes) > 1:
+        negative_support.extend(negative_proposition_fragments(quote_key(" ".join(quotes))))
     governed_support = []
     if unit_citation:
         catalog = catalog_source_spans(parents)
@@ -1565,6 +1583,16 @@ def check_claim(
             tail = normalized_claim[match.start():]
             if is_quote_in_block(tail, parents[evidence.source - 1].text):
                 negative_support.extend(negative_proposition_fragments(tail))
+    question_paren_negatives = [
+        frag
+        for seg in re.findall(r"\([^()]+\)", planned_question or "")
+        for frag in negative_proposition_fragments(quote_key(seg))
+    ]
+    claim_paren_negatives = {
+        frag
+        for seg in re.findall(r"\([^()]+\)", text or "")
+        for frag in negative_proposition_fragments(quote_key(seg))
+    } if re.sub(r"\([^()]+\)", "", text or "").strip() else set()
     if (has_negative_proposition(text)
             and not is_pure_refusal(text, query_text=planned_question)
             and not any(is_quote_in_block(text, quote) for quote in quotes)
@@ -1572,7 +1600,9 @@ def check_claim(
                 (any(_is_entity_in_text(proposition, supported)
                      for supported in negative_support)
                  or any(_governed_negative_fragment_supported(proposition, header, body)
-                        for header, body in governed_support))
+                        for header, body in governed_support)
+                 or (proposition in claim_paren_negatives
+                     and any(scope_tail_is_query_owned(proposition, q_frag) for q_frag in question_paren_negatives)))
                 for proposition in negative_proposition_fragments(normalized_claim)
             )):
         return None, 'unsupported_negative_assertion'

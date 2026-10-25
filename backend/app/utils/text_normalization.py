@@ -138,6 +138,8 @@ def normalize_known_ocr_artifacts(text: str) -> str:
     # so remove them before the bounded OCR/token checks below.  Ordinary
     # hyphens remain untouched and continue to carry identifier meaning.
     normalized = text.replace("\u00ad", "")
+    normalized = re.sub(r"(?<=[\u0E00-\u0E7F])[\u0100-\u024F\ufffd]+", "", normalized)
+    normalized = re.sub(r"([\u0E31\u0E34-\u0E3A\u0E47-\u0E4E])\1+", r"\1", normalized)
 
     def replace_mixed_token(match: re.Match[str]) -> str:
         token = match.group(0)
@@ -165,6 +167,8 @@ def normalize_known_ocr_artifacts(text: str) -> str:
         normalized
         .replace("ทีระบุวันที", "ที่ระบุวันที่")
         .replace("เงือนไข", "เงื่อนไข")
+        .replace("โรความดัน", "โรคความดัน")
+        .replace("ไม่มีมี", "ไม่มี")
     )
 
 

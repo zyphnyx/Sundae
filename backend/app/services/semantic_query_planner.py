@@ -185,7 +185,7 @@ must be an array, even when it contains only one domain. Example:
 requested_fields=[{"key":"revenue","description":"Q3 revenue","required":true}],
 qualifiers=[{"kind":"period","key":"quarter","value":"Q3",
 "description":"Q3","excluded":false}].
-Keep standalone_query and subject in the user's language. Preserve named
+Keep standalone_query, retrieval_query and subject in the user's language. Preserve named
 entity spans exactly as written in the user query; do not translate or add
 generic nouns to them. A relative clause such as "ที่เปิดใช้งานอยู่ก่อน..."
 is a condition, not part of subject. If the user asks for "A or B" as one
@@ -435,6 +435,27 @@ def validate_selected_document_ids(values: Sequence[str], documents: Sequence[Au
     return selected
 
 
+_INTERNAL_STRUCTURE_REF_RE = re.compile(
+    r"^(?:ตาราง(?:\s*ที่)?|รูป(?:\s*ที่)?|ภาพ(?:\s*ที่)?|แผนภูมิ(?:\s*ที่)?|"
+    r"มาตรา(?:\s*ที่)?|ข้อ(?:\s*ที่)?|หมวด(?:\s*ที่)?|ส่วน(?:\s*ที่)?|บท(?:\s*ที่)?|หัวข้อ(?:\s*ที่)?|"
+    r"table|figure|fig\.?|chart|diagram|section|article|clause|chapter|part|item)\s*"
+    r"[0-9๐-๙]+(?:\.[0-9๐-๙]+)*(?:\s*\([^()\n]{1,20}\))?$",
+    re.IGNORECASE,
+)
+
+
+def _is_internal_structure_reference(
+    value: str | None,
+    *,
+    user_query: str,
+    authorized_documents: Sequence[AuthorizedDocument],
+) -> bool:
+    if not value or not _INTERNAL_STRUCTURE_REF_RE.fullmatch(value.strip()):
+        return False
+    from app.services.title_identity import matching_document_ids
+    return not bool(matching_document_ids(user_query, authorized_documents, reference_text=value))
+
+
 def reconcile_document_selection(decision: SemanticDecision, *, user_query: str,
         authorized_documents: Sequence[AuthorizedDocument], selected_document_ids: Sequence[str] = ()) -> SemanticDecision:
     """Apply the same request-anchor policy across intents and direct callers."""
@@ -442,9 +463,12 @@ def reconcile_document_selection(decision: SemanticDecision, *, user_query: str,
     if not set(decision.document_ids).issubset({document.id for document in authorized_documents}):
         raise SemanticPlannerError('unauthorized_document_id')
     named_scope = any(key.casefold() in {'document', 'document_name', 'file', 'file_name'}
-        and literal_reference_in_query(value, user_query) for key, value in decision.scope.items())
+        and literal_reference_in_query(value, user_query)
+        and not _is_internal_structure_reference(value, user_query=user_query, authorized_documents=authorized_documents)
+        for key, value in decision.scope.items())
     named = (decision.document_reference_kind == 'named' and decision.document_reference_text
-             and literal_reference_in_query(decision.document_reference_text, user_query))
+             and literal_reference_in_query(decision.document_reference_text, user_query)
+             and not _is_internal_structure_reference(decision.document_reference_text, user_query=user_query, authorized_documents=authorized_documents))
     if named or named_scope:
         return decision
     deictic = _has_deictic_reference_in_query(user_query) and (
@@ -543,6 +567,8 @@ def parse_semantic_decision(
         field="retrieval_query",
         allow_empty=intent in {"clarify", "refuse", "document_metadata"},
     )
+    if retrieval and re.search(r"[\u0e00-\u0e7f]", user_query) and not re.search(r"[\u0e00-\u0e7f]", retrieval):
+        retrieval = standalone
     subject_raw = payload.get("subject")
     subject = _bounded_text(subject_raw, field="subject") if subject_raw else None
 
@@ -556,7 +582,12 @@ def parse_semantic_decision(
             allowed={"named", "deictic", "topical", "none"})
         if reference_kind == "named":
             reference_text = _bounded_text(raw_reference.get("text"), field="document_reference_text")
-            if not literal_reference_in_query(reference_text, user_query):
+            if (
+                not literal_reference_in_query(reference_text, user_query)
+                or _is_internal_structure_reference(
+                    reference_text, user_query=user_query, authorized_documents=authorized_documents
+                )
+            ):
                 # A model-proposed name is not proof that the user identified
                 # a document. Preserve the content question and let authorized
                 # retrieval resolve it instead of failing before retrieval.
@@ -595,10 +626,23 @@ def parse_semantic_decision(
         for key, value in raw_scope.items()
         if value is not None and str(value).strip()
     }
+    scope = {
+        key: value
+        for key, value in scope.items()
+        if key.casefold() not in {"document", "document_name", "file", "file_name"}
+        or not _is_internal_structure_reference(
+            value, user_query=user_query, authorized_documents=authorized_documents
+        )
+    }
     if inferred_reference is not None:
         scope = {key: value for key, value in scope.items()
                  if key.casefold() not in {"document", "document_name", "file", "file_name"}
-                 or literal_reference_in_query(value, user_query)}
+                 or (
+                     literal_reference_in_query(value, user_query)
+                     and not _is_internal_structure_reference(
+                         value, user_query=user_query, authorized_documents=authorized_documents
+                     )
+                 )}
         inferred_key = normalize_title_identity(inferred_reference)
         if subject and normalize_title_identity(subject) == inferred_key:
             subject = None
@@ -656,6 +700,14 @@ def parse_semantic_decision(
         else:
             filters.append(_bounded_text(value, field="filter"))
 
+    scope = {
+        key: value
+        for key, value in scope.items()
+        if key.casefold() not in {"document", "document_name", "file", "file_name"}
+        or not _is_internal_structure_reference(
+            value, user_query=user_query, authorized_documents=authorized_documents
+        )
+    }
     if inferred_reference is not None:
         # Validate proposals before discarding them; an inferred name must
         # never conceal an attempted access outside the authorized inventory.

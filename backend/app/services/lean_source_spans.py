@@ -130,6 +130,8 @@ def incomplete_fragment_reason(text: str) -> str | None:
         return 'incomplete_syllable'
     if _unfinished_coactor_clause(value):
         return 'dangling_complement'
+    if re.search(r';\s*(?:or|and)[\s.!?…]*$', value, re.IGNORECASE):
+        return None
     ending = _DANGLING_END.search(value)
     if ending and ending.group('modifier'):
         # Match a modifier token, not an arbitrary suffix of a complete noun

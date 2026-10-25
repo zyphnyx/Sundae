@@ -898,7 +898,11 @@ async def finalize_response_for_path(
                if outcome is AnswerOutcome.SYSTEM_ERROR else
                answer_message("refused" if result.refused else "insufficient", planned.plan.standalone_query))
     if not generation_trace.get("lean_error"):
-        structural_failure = _proven_structure_failure(planned, require_document_identity=True)
+        structural_failure = (
+            _proven_structure_failure(planned, require_document_identity=True)
+            if not result.refused and result.rejection_reason != "lean_unsupported_negative_assertion"
+            else None
+        )
         if structural_failure is not None:
             message, reason = structural_failure
             message = answer_message("structure_incomplete" if reason == StructuralReasonCode.STRUCTURE_BOUNDARY_INCOMPLETE.value else "structure_generation", planned.plan.standalone_query)

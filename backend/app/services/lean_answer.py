@@ -252,8 +252,8 @@ def _count_derivation_allowed(planned: Any) -> bool:
 
 def _partial_allowed(planned: Any) -> bool:
     spec = planned.plan.answer_spec
-    if planned.locator_plan.mentions:
-        return False
+    retrieval_trace = getattr(planned.rag_result, "retrieval_trace", None) or {}
+    locator_fallback = retrieval_trace.get("locator_fallback") == "semantic_candidates"
     question = planned.plan.standalone_query
     if _QUOTATION_REQUEST.search(question) or _COUNT_REQUEST.search(question):
         return False
@@ -267,6 +267,8 @@ def _partial_allowed(planned: Any) -> bool:
         or cardinality.startswith("exact:")
     ):
         return False
+    if planned.locator_plan.mentions and not locator_fallback:
+        return spec.allow_partial or cardinality in {"many", "one"}
     return spec.allow_partial or spec.answer_shape.value in {"scalar", "summary"}
 
 
@@ -1468,8 +1470,13 @@ def _is_formula_mention(value: str) -> bool:
 _ENTITY_TYPE_LABELS = frozenset({'organization', 'person', 'location', 'place', 'product', 'gpe', 'date', 'entity', 'name'})
 
 
-async def _sanitize_entity_mentions(draft: LeanDraft, mentions: list[list[str]], *,
-                                    trace: dict[str, Any] | None = None) -> tuple[list[list[str]], list[list[str]]]:
+async def _sanitize_entity_mentions(
+    draft: LeanDraft,
+    mentions: list[list[str]],
+    *,
+    trace: dict[str, Any] | None = None,
+    supported: Sequence[bool] | None = None,
+) -> tuple[list[list[str]], list[list[str]]]:
     """Remove protocol/prose artifacts without treating names inside them as safe.
 
     A verbatim claim already proves its names in cited text. Otherwise one
@@ -1481,6 +1488,10 @@ async def _sanitize_entity_mentions(draft: LeanDraft, mentions: list[list[str]],
     from app.services.lean_verification import is_entity_supported_by_quotes
     clean, ignored, pending = [], [], []
     for index, (claim, entries) in enumerate(zip(draft.claims, mentions)):
+        if supported is not None and index < len(supported) and not supported[index]:
+            clean.append([])
+            ignored.append(list(entries))
+            continue
         addresses = [entry for entry in entries if is_span_address_mention(entry) or _is_formula_mention(entry) or is_generic_noun_entity(entry)]
         echoes = [entry for entry in entries if is_entity_clause_echo(entry, claim.text)]
         outside = [entry for entry in entries if entry not in addresses
@@ -1533,12 +1544,14 @@ async def _sanitize_entity_mentions(draft: LeanDraft, mentions: list[list[str]],
             extracted = [
                 [name for name in names
                  if not is_span_address_mention(name)
-                 and not is_entity_clause_echo(name, claim.text)
+                 and not _is_formula_mention(name)
+                 and not is_generic_noun_entity(name)
                  and not (name.lower() in _ENTITY_TYPE_LABELS and _quote_match_key(name) not in _quote_match_key(claim.text))]
                 for names, (_, claim, _) in zip(extracted, pending)
             ]
             if any(
-                    _quote_match_key(name) not in _quote_match_key(claim.text)
+                    is_entity_clause_echo(name, claim.text)
+                    or _quote_match_key(name) not in _quote_match_key(claim.text)
                     for names, (_, claim, _) in zip(extracted, pending) for name in names):
                 raise ValueError('invalid_entity_extraction')
             merged = [list(dict.fromkeys([entry for entry in clean[index] if entry not in echoes] + names))
@@ -1961,6 +1974,16 @@ async def finalize_lean_response(
     draft = _link_locator_heading_units(draft, planned, spans, valid_quotes, trace=trace)
     draft = _link_sibling_heading_units(draft, parents, spans, valid_quotes, trace=trace)
     draft = _recover_count_derivations(draft, valid_quotes, planned.plan.standalone_query, trace=trace)
+    seen_texts: set[str] = set()
+    unique_claims: list[LeanClaim] = []
+    for claim in draft.claims:
+        norm_text = " ".join(claim.text.split())
+        if norm_text in seen_texts:
+            continue
+        seen_texts.add(norm_text)
+        unique_claims.append(claim)
+    if len(unique_claims) != len(draft.claims):
+        draft = draft.model_copy(update={"claims": unique_claims})
     required_count = any(claim.derivation is not None for claim in draft.claims)
     if required_count and not get_settings().rag_lean_semantic_review:
         return LeanAnswerResult(None, rejection_reason="lean_count_review_required")
@@ -2084,7 +2107,9 @@ async def finalize_lean_response(
             return LeanAnswerResult(None, refused=True)
         if unit_citations and entity_mentions is not None:
             try:
-                entity_mentions, ignored_mentions = await _sanitize_entity_mentions(reviewed, entity_mentions, trace=trace)
+                entity_mentions, ignored_mentions = await _sanitize_entity_mentions(
+                    reviewed, entity_mentions, trace=trace, supported=review.supported,
+                )
             except (httpx.HTTPError, ValueError) as exc:
                 code = (str(exc) if isinstance(exc, ValueError) and str(exc).startswith('lean_')
                         else 'lean_review_timeout' if isinstance(exc, httpx.TimeoutException)
@@ -2184,7 +2209,14 @@ async def finalize_lean_response(
             return LeanAnswerResult(None, refused=True)
         # Field references and the aggregate verdict share one model authority.
         # They cannot independently justify overriding an unsatisfied verdict.
-        query_satisfied = bool(review.query_satisfied) if legacy_review else retained_fields_complete
+        any_field_supported = (
+            any(retained_indices.intersection(field_support[key]) for key in required_fields)
+            if field_support and required_fields
+            else bool(retained_indices)
+        )
+        query_satisfied = bool(review.query_satisfied) if legacy_review else (
+            retained_fields_complete or (not strict_scope and any_field_supported)
+        )
         if not legacy_review and strict_scope and not retained_fields_complete:
             return LeanAnswerResult(None, rejection_reason='lean_required_scope_incomplete', dropped=tuple(dropped))
         if field_support is not None and required_fields and not any(
@@ -2195,6 +2227,10 @@ async def finalize_lean_response(
                 "lean_required_scope_incomplete" if strict_scope else "lean_query_unsatisfied"))
         if not query_satisfied:
             return LeanAnswerResult(None, rejection_reason="lean_query_unsatisfied")
+        if not retained_fields_complete and field_support and required_fields:
+            missing_keys = [k for k in required_fields if not retained_indices.intersection(field_support.get(k, ()))]
+            if missing_keys:
+                draft = draft.model_copy(update={'missing_fields': list(dict.fromkeys(draft.missing_fields + missing_keys))})
         verified_query_satisfied = True
         is_single_record = bool(
             spec and getattr(getattr(spec, 'answer_shape', None), 'value', getattr(spec, 'answer_shape', None)) == 'record'
@@ -2262,8 +2298,12 @@ async def finalize_lean_response(
     # Closed collections, operations, quotations and structural lookups retain
     # their strict delivery contract, as do missing required fields.
     spec = planned.plan.answer_spec
+    retrieval_trace = getattr(planned.rag_result, "retrieval_trace", None) or {}
+    locator_fallback = retrieval_trace.get("locator_fallback") == "semantic_candidates"
+    has_structural_locator = bool(planned.locator_plan.mentions and not locator_fallback)
+    is_closed_set = bool(spec and (spec.cardinality.casefold() in {'all'} or spec.cardinality.casefold().startswith('exact:')))
     non_strict_request = bool(spec and spec.operation.casefold() not in _STRICT_OPERATIONS
-        and spec.answer_shape.value != 'comparison' and not planned.locator_plan.mentions
+        and spec.answer_shape.value != 'comparison' and not (has_structural_locator and is_closed_set)
         and not _QUOTATION_REQUEST.search(planned.plan.standalone_query)
         and not _COUNT_REQUEST.search(planned.plan.standalone_query) and not required_count)
     open_collection = bool(spec and spec.cardinality.casefold() == 'many')

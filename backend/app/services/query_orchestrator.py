@@ -1655,6 +1655,7 @@ async def build_semantic_query_plan(
     elif (
         decision.intent == "clarify"
         and decision.clarification_reason == "multiple_documents"
+        and decision.document_reference_kind != "deictic"
         and not _is_unresolved_deictic_reference(user_query)
     ):
         decision = replace(
@@ -1708,7 +1709,8 @@ async def build_semantic_query_plan(
     # their identity checks. No inferred title grants ownership.
     if (decision.intent == "document_overview"
             and decision.document_reference_kind in {"named", "none", "topical"}
-            and not _is_unresolved_deictic_reference(user_query)):
+            and decision.document_reference_kind != "deictic"
+        and not _is_unresolved_deictic_reference(user_query)):
         identity_values = [decision.document_reference_text, *(str(value)
             for key, value in decision.scope.items()
             if str(key).casefold() in {"document", "document_name", "file", "file_name"})]

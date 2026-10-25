@@ -125,14 +125,23 @@ def _candidate_line(value: str) -> str | None:
     return text
 
 
+_STANDALONE_PAGE_COUNTER_RE = re.compile(
+    r"^\s*(?:#{1,6}\s*)?(?:page|หน้า)\s+[0-9๐-๙ivxlcdm]+\s*$",
+    re.IGNORECASE,
+)
+
+
 def is_page_furniture_title(value: str) -> bool:
     """Recognize page counters through the shared document-artifact rule."""
 
     text = " ".join(str(value or "").split())
     undecorated = re.sub(r"^#{1,6}\s*", "", text)
     return bool(
-        _PAGE_FURNITURE_CUE_RE.match(text)
-        and _DOCUMENT_ARTIFACT_RE.search(undecorated)
+        _STANDALONE_PAGE_COUNTER_RE.match(text)
+        or (
+            _PAGE_FURNITURE_CUE_RE.match(text)
+            and _DOCUMENT_ARTIFACT_RE.search(undecorated)
+        )
     )
 
 

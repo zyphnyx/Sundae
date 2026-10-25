@@ -70,7 +70,7 @@ def negative_proposition_fragments(text: str) -> tuple[str, ...]:
     fragments = []
     # These are grammatical clause introducers, not exceptions to grounding.
     # Tokenization prevents matching a connector inside an unrelated Thai word.
-    clause_links = {'และ', 'แต่', 'ซึ่ง', 'โดย', 'เพื่อ', 'รวมถึง', 'รวมทั้ง', 'เมื่อ', 'หาก', 'ถ้า'}
+    clause_links = {'และ', 'แต่', 'เว้นแต่', 'ซึ่ง', 'โดย', 'เพื่อ', 'รวมถึง', 'รวมทั้ง', 'เมื่อ', 'หาก', 'ถ้า'}
     for block in blocks:
         normalized = ' '.join(block.split())
         for clause in re.split(r"(?<=[.!?])\s+|[:,()\[\]]", normalized):
