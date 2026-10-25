@@ -8,6 +8,7 @@ from app.services.lean_verification import (
     LeanQuote,
     check_claim,
     is_generic_noun_entity,
+    numbers,
 )
 from app.services.vector_search import RetrievedParentChunk
 
@@ -27,6 +28,11 @@ from app.services.vector_search import RetrievedParentChunk
         "report",
         "document",
         "policy",
+        "addition",
+        "operation",
+        "42 million units",
+        "1,500 ล้านหน่วยเทียบเท่า",
+        "ปี 2568",
     ],
 )
 def test_generic_common_nouns_are_recognized(noun: str):
@@ -79,3 +85,61 @@ async def test_generic_nouns_are_ignored_in_entity_mentions_sanitation(monkeypat
     assert clean == [[]]
     assert ignored == [["การประชุม"]]
     chat.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "claim_text,quote_text,q_nums,planned_q",
+    [
+        (
+            "(1) การจัดฝึกอบรมพัฒนาศักยภาพบุคลากรประจำปี",
+            "(9) การจัดฝึกอบรมพัฒนาศักยภาพบุคลากรประจำปี",
+            set(),
+            "มีแนวทางพัฒนาบุคลากรอย่างไร",
+        ),
+        (
+            "ปัจจัยเสี่ยงต่อประมาณการในปี 2569 และ 2570 ได้แก่ ต้นทุนขนส่งเพิ่มขึ้น",
+            "ปัจจัยเสี่ยงต่อประมาณการ ได้แก่ ต้นทุนขนส่งเพิ่มขึ้น",
+            {"2569", "2570"},
+            "ปัจจัยเสี่ยงต่อประมาณการในปี 2569 และ 2570 มีอะไรบ้าง",
+        ),
+    ],
+)
+def test_leading_ordinal_and_coordinated_years_do_not_drop_supported_claims(
+    claim_text: str, quote_text: str, q_nums: set[str], planned_q: str
+):
+    quote = LeanQuote(source=1, span_id="s1.b1", quote=quote_text)
+    quote._unit_citation = True
+    claim = LeanClaim(text=claim_text, evidence=[1])
+    draft = LeanDraft(claims=[claim], evidence=[quote], status="answered", missing_fields=[])
+    parent = RetrievedParentChunk(
+        id="c-1",
+        document_id="doc-1",
+        document_name="report_2569_2570.pdf",
+        chunk_index=0,
+        text=f"แนวโน้มปี 2569 และปี 2570\n\n{quote_text}",
+    )
+    checked, reason = check_claim(
+        claim,
+        draft,
+        valid_quotes={1},
+        parents=[parent],
+        question_numbers=q_nums | numbers(planned_q),
+        planned_question=planned_q,
+    )
+    assert checked is not None
+    assert reason is None
+
+
+@pytest.mark.parametrize(
+    "query,expected",
+    [
+        ("ตามข้อ ๑๒ ของระเบียบฯ ต้องดำเนินการอย่างไร", ""),
+        ("ในกรณีที่องค์กรต้องส่งข้อมูลข้ามแดนตามข้อ 8 มีเกณฑ์อย่างไร", ""),
+        ("Under Article 9 of the GDPR, what is required?", "GDPR"),
+    ],
+)
+def test_locator_document_context_ignores_anaphoric_and_condition_clauses(query: str, expected: str):
+    from app.services.lean_retrieval import _locator_document_context
+
+    assert _locator_document_context(query) == expected
+

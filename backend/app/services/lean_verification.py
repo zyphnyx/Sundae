@@ -241,6 +241,14 @@ _QUESTION_YEAR = re.compile(
     r"(?:" + _THAI_MONTHS_NAMES + r"|" + _ENGLISH_MONTHS_NAMES + r")\s*)\s*(\d{4})(?!\d|\.\d)",
     re.IGNORECASE,
 )
+_COORDINATED_QUESTION_YEAR = re.compile(
+    r"(?:ปี|พ\.?\s*ศ\.?|\byear\b|\bb\.\s*e\.)\s*\d{4}\s*(?:และ|ถึง|หรือ|and|to|or|[-–—,/])\s*(\d{4})(?!\d|\.\d)",
+    re.IGNORECASE,
+)
+_QUESTION_VERSION = re.compile(
+    r"(?:เวอร์ชัน|version|ver\.?|v\.?)\s*(\d+(?:\.\d+)?)",
+    re.IGNORECASE,
+)
 _QUESTION_DAY = re.compile(
     r"(?:วันที่|\bon\b)\s*([0-9]{1,2})\s*(?:" + _THAI_MONTHS_NAMES + r"|" + _ENGLISH_MONTHS_NAMES + r")|"
     r"(?:(?:the\s+)?([0-9]{1,2})(?:st|nd|rd|th)?\s+(?:of\s+)?(?:" + _ENGLISH_MONTHS_NAMES + r"))|"
@@ -585,7 +593,8 @@ def is_span_address_mention(value: str) -> bool:
 _GENERIC_NOUN_ENTITY_RE = re.compile(
     r"^(?:การประชุม|การสัมมนา|การจัดทำ|การดำเนินงาน|รายงาน|เอกสาร|หนังสือ|ประกาศ|ระเบียบ|ข้อบังคับ|นโยบาย|มาตรการ|โครงการ|แผนงาน|ข้อมูล|ผลการดำเนินงาน|อัตราดอกเบี้ย|"
     r"เมทาดาตา|ชุดข้อมูล|ชุดข้อมูลภาครัฐ|ชุดข้อมูลของหน่วยงาน|บัญชีข้อมูล|บัญชีข้อมูลภาครัฐ|รายการข้อมูล|ฐานข้อมูล|ฐานข้อมูลกลาง|รายละเอียดเกี่ยวกับข้อมูล|แนวทางการจัดทำเมทาดาตา|หน่วยงาน|องค์กร|ประเทศ|ทรัพยากร|ระบบ|ระบบสารสนเทศ|ระบบจัดการทะเบียนบัญชีข้อมูลภาครัฐ|ข้อมูลภาครัฐ|ธรรมาภิบาลข้อมูล|ภาคเอกชน|ประชาชน|เจ้าของข้อมูลส่วนบุคคล|สิทธิในฐานะเจ้าของข้อมูลส่วนบุคคล|"
-    r"meeting|conference|report|document|policy|measure|regulation|guideline|procedure|session|metadata|data|dataset|catalog|database|resource|agency|organization|country)s?$",
+    r"meeting|conference|report|document|policy|measure|regulation|guideline|procedure|session|metadata|data|dataset|catalog|database|resource|agency|organization|country|"
+    r"addition|subtraction|multiplication|division|operation|calculation|parameter|layer|sublayer|sub-layer|connection|normalization|function|equation|formula)s?$",
     re.IGNORECASE,
 )
 
@@ -593,7 +602,13 @@ _GENERIC_NOUN_ENTITY_RE = re.compile(
 def is_generic_noun_entity(value: str) -> bool:
     """Identify ordinary common nouns or general categories that are not proper entities."""
     cleaned = re.sub(r"\s*\([^()]+\)\s*$", "", (value or "").strip()).strip()
-    return bool(_GENERIC_NOUN_ENTITY_RE.fullmatch(cleaned))
+    if _GENERIC_NOUN_ENTITY_RE.fullmatch(cleaned):
+        return True
+    norm_digits = cleaned.translate(_THAI_DIGITS)
+    if re.match(r"^(?:(?:ปี|พ\.?\s*ศ\.?)\s*)?[-+]?\d+(?:,\d{3})*(?:\.\d+)?(?:\s+|$)", norm_digits):
+        if not re.search(r"[A-Z]{2,}|[A-Z][a-z]+", cleaned):
+            return True
+    return False
 
 
 def is_entity_clause_echo(mention: str, claim_text: str) -> bool:
@@ -1374,7 +1389,15 @@ def check_claim(
     if not links:
         return None, "quote_not_in_source"
 
-    claim_nums = numbers(text) | thai_word_numbers(text) | english_word_numbers(text)
+    text_without_ordinal = _LEADING_LIST_ORDINAL.sub("", text).strip()
+    num_check_text = (
+        text_without_ordinal
+        if claim.derivation is None
+        and len(text_without_ordinal) >= 8
+        and not re.match(r"^(?:ข้อ|มาตรา|section|article|rule|clause|item)\b", text_without_ordinal, re.IGNORECASE)
+        else text
+    )
+    claim_nums = numbers(num_check_text) | thai_word_numbers(num_check_text) | english_word_numbers(num_check_text)
     quotes = [draft.evidence[index - 1].quote for index in links]
     for first, second in zip(links, links[1:]):
         left, right = draft.evidence[first - 1], draft.evidence[second - 1]
@@ -1420,17 +1443,36 @@ def check_claim(
     }
     claim_years = {
         str(Decimal(match[1]).normalize())
-        for match in _QUESTION_YEAR.finditer(text.translate(_THAI_DIGITS))
+        for match in (
+            *list(_QUESTION_YEAR.finditer(text.translate(_THAI_DIGITS))),
+            *list(_COORDINATED_QUESTION_YEAR.finditer(text.translate(_THAI_DIGITS))),
+        )
     }
     cited_doc_ids = {p.document_id for p in cited_parents if p.document_id}
-    cited_doc_years = set().union(*(
-        set(re.findall(r"(?<!\d)\d{4}(?!\d)", (p.document_name or "").translate(_THAI_DIGITS)))
-        | {match[1] for match in _QUESTION_YEAR.finditer(p.text.translate(_THAI_DIGITS))}
+    cited_doc_years = {
+        str(Decimal(int(y)).normalize())
         for p in parents
         if (p.document_id and p.document_id in cited_doc_ids) or p in cited_parents
-    ))
-    for match in _QUESTION_YEAR.finditer(planned_question.translate(_THAI_DIGITS)):
-        year = int(match[1])
+        for y in (
+            *re.findall(r"(?<!\d)\d{4}(?!\d)", (p.document_name or "").translate(_THAI_DIGITS)),
+            *(match[1] for match in _QUESTION_YEAR.finditer(p.text.translate(_THAI_DIGITS))),
+            *(match[1] for match in _COORDINATED_QUESTION_YEAR.finditer(p.text.translate(_THAI_DIGITS))),
+        )
+    }
+    norm_q_digits = planned_question.translate(_THAI_DIGITS)
+    year_candidates = {
+        match[1]
+        for match in (
+            *list(_QUESTION_YEAR.finditer(norm_q_digits)),
+            *list(_COORDINATED_QUESTION_YEAR.finditer(norm_q_digits)),
+        )
+    } | {
+        y
+        for y in re.findall(r"(?<!\d)\d{4}(?!\d|\.\d)", norm_q_digits)
+        if str(Decimal(int(y)).normalize()) in (claim_years | cited_doc_years)
+    }
+    for year_str in year_candidates:
+        year = int(year_str)
         requested_year = str(Decimal(year).normalize())
         if (requested_year not in question_numbers or requested_year not in claim_years
                 or not (1900 <= year <= 2100 or 2400 <= year <= 2600)):
@@ -1439,6 +1481,18 @@ def check_claim(
         if (requested_year in cited_numbers or requested_year in cited_doc_years
                 or short_year in (allowed_numbers & short_years)):
             allowed_numbers.add(requested_year)
+
+    q_versions = {
+        str(Decimal(match[1]).normalize())
+        for match in _QUESTION_VERSION.finditer(norm_q_digits)
+    }
+    claim_versions = {
+        str(Decimal(match[1]).normalize())
+        for match in _QUESTION_VERSION.finditer(text.translate(_THAI_DIGITS))
+    }
+    for req_ver in q_versions & claim_versions:
+        if req_ver in question_numbers and req_ver in cited_numbers:
+            allowed_numbers.add(req_ver)
 
     for match in _QUESTION_DAY.finditer(planned_question.translate(_THAI_DIGITS)):
         day_raw = next((g for g in match.groups() if g is not None), None)
@@ -1476,11 +1530,15 @@ def check_claim(
             allowed_numbers.add(norm_sub)
 
     _inline_enum_marker = re.compile(r"\(\s*([a-z]|[1-9]|[ก-ฮ])\s*\)", re.IGNORECASE)
-    claim_enum_markers = list(dict.fromkeys(m.group(1).casefold() for m in _inline_enum_marker.finditer(text)))
-    source_enum_markers = {m.group(1).casefold() for m in _inline_enum_marker.finditer(source_text)}
+    claim_enum_markers = list(
+        dict.fromkeys(m.group(1).casefold() for m in _inline_enum_marker.finditer(text.translate(_THAI_DIGITS)))
+    )
+    source_enum_markers = {
+        m.group(1).casefold() for m in _inline_enum_marker.finditer(source_text.translate(_THAI_DIGITS))
+    }
     if len(claim_enum_markers) >= 2 and set(claim_enum_markers).issubset(source_enum_markers):
         enum_count = str(Decimal(len(claim_enum_markers)).normalize())
-        if enum_count in question_numbers:
+        if enum_count in question_numbers or _COUNT_REQUEST.search(planned_question):
             allowed_numbers.add(enum_count)
 
     if claim.derivation is not None:
@@ -1593,16 +1651,33 @@ def check_claim(
         for seg in re.findall(r"\([^()]+\)", text or "")
         for frag in negative_proposition_fragments(quote_key(seg))
     } if re.sub(r"\([^()]+\)", "", text or "").strip() else set()
+    question_cond_negatives = [
+        frag
+        for m in re.finditer(r"(?:หาก|ในกรณีที่|กรณีที่)\s*([^,;\n?]+)", quote_key(planned_question or ""))
+        for frag in negative_proposition_fragments(m.group(1))
+    ]
+    claim_cond_negatives = {
+        frag
+        for m in re.finditer(r"(?:หาก|ในกรณีที่|กรณีที่)\s*([^,;\n?]+)", normalized_claim)
+        for frag in negative_proposition_fragments(m.group(1))
+    } if negative_support else set()
     if (has_negative_proposition(text)
             and not is_pure_refusal(text, query_text=planned_question)
             and not any(is_quote_in_block(text, quote) for quote in quotes)
             and not all(
                 (any(_is_entity_in_text(proposition, supported)
+                     or _is_entity_in_text(proposition, re.sub(r"ที่(?:ได้|จะ)", "ที่", supported))
                      for supported in negative_support)
                  or any(_governed_negative_fragment_supported(proposition, header, body)
                         for header, body in governed_support)
                  or (proposition in claim_paren_negatives
-                     and any(scope_tail_is_query_owned(proposition, q_frag) for q_frag in question_paren_negatives)))
+                     and any(scope_tail_is_query_owned(proposition, q_frag) for q_frag in question_paren_negatives))
+                 or (proposition in claim_cond_negatives
+                     and any(
+                         scope_tail_is_query_owned(proposition, q_frag)
+                         or _is_entity_in_text(re.sub(r"คำขอ", "", proposition), q_frag)
+                         for q_frag in question_cond_negatives
+                     )))
                 for proposition in negative_proposition_fragments(normalized_claim)
             )):
         return None, 'unsupported_negative_assertion'

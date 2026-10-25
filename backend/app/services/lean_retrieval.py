@@ -269,6 +269,16 @@ def _merge_parent_chunks(
     return merged
 
 
+_ANAPHORIC_DOC_WORD_RE = re.compile(
+    r"^(?:ระเบียบ|ประกาศ|ข้อบังคับ|แนวทาง|แนวปฏิบัติ|รายงาน|พระราชบัญญัติ|พระราชกฤษฎีกา|กฎกระทรวง|กฎหมาย|หลักเกณฑ์|เกณฑ์|คู่มือ|เอกสาร|สัญญา|ข้อตกลง|แผน|มาตรฐาน|ข้อกำหนด)\s*ฯ?$",
+    re.IGNORECASE,
+)
+_NON_DOC_THAI_CLAUSE_PREFIX_RE = re.compile(
+    r"^(?:กรณี|การ|ส่วน|เรื่อง|ข้อ|มาตรา|หมวด|บท|ตาราง|วรรค|อนุมาตรา|ปี|พ\.?\s*ศ\.?|วันที่|เดือน|ไตรมาส|ช่วง|ภาวะ|สถานการณ์|ผู้|คณะ|หน่วยงาน|ธนาคาร|บริษัท|สำนักงาน)",
+    re.IGNORECASE,
+)
+
+
 def _locator_document_context(query: str) -> str:
     """A complete written context after a document preposition, not a topic score.
 
@@ -309,7 +319,11 @@ def _locator_document_context(query: str) -> str:
             )[0].strip()
         else:
             candidate = re.split(r"[\s,;:?!()\n]", tail, maxsplit=1)[0].strip()
-        if candidate and (_distinctive(candidate) or _UPPER_ACRONYM_RE.fullmatch(candidate) is not None):
+        if (
+            candidate
+            and not _ANAPHORIC_DOC_WORD_RE.fullmatch(candidate)
+            and (_distinctive(candidate) or _UPPER_ACRONYM_RE.fullmatch(candidate) is not None)
+        ):
             return candidate
         return ""
     match = re.match(
@@ -318,7 +332,12 @@ def _locator_document_context(query: str) -> str:
     )
     if match:
         candidate = (match.group("latin") or match.group("thai")).strip()
-        if candidate and (_distinctive(candidate) or _UPPER_ACRONYM_RE.fullmatch(candidate) is not None):
+        if (
+            candidate
+            and not _ANAPHORIC_DOC_WORD_RE.fullmatch(candidate)
+            and not (match.group("thai") and _NON_DOC_THAI_CLAUSE_PREFIX_RE.match(candidate))
+            and (_distinctive(candidate) or _UPPER_ACRONYM_RE.fullmatch(candidate) is not None)
+        ):
             return candidate
     return ""
 
@@ -554,6 +573,16 @@ async def _narrow_locator_by_ownership(
                     }
                     for parent in matching_parents
                 }
+        if len(owned_documents) == 1:
+            trace["locator_context_owned_document_ids"] = list(owned_documents)
+            if len(eligible) > 1:
+                clean_headings = [
+                    a for a in eligible
+                    if not str(getattr(a, "raw_heading", "") or "").strip().endswith((",", ";", "."))
+                    and not getattr(a, "title", None)
+                ]
+                if len(clean_headings) == 1:
+                    eligible = clean_headings
         if len(eligible) != 1 or len(owned_documents) > 1:
             return None
         anchor = eligible[0]
@@ -1042,8 +1071,16 @@ async def _include_boundary_continuations(
     seen = {parent.id for parent in result}
     decisions = trace.setdefault('boundary_continuations', [])
     authorized = _authorized_document_ids(plan)
-    anchors = [parent for parent in selected if incomplete_fragment_reason(parent.text)
-               or has_incomplete_enumeration_tail(parent.text)]
+    _dangling_heading_re = re.compile(
+        r"(?:^|\n)\s*(?:article|section|rule|clause|มาตรา|ข้อ)\s+[0-9๐-๙]+\b[^\n]*(?:\n\s*[^\n.:;?!]{1,120})?\s*$",
+        re.IGNORECASE,
+    )
+    anchors = [
+        parent for parent in selected
+        if incomplete_fragment_reason(parent.text)
+        or has_incomplete_enumeration_tail(parent.text)
+        or bool(_dangling_heading_re.search((parent.text or "").strip()))
+    ]
     for anchor in anchors[:_MAX_BOUNDARY_CONTINUATIONS]:
         decision = {'anchor_id': anchor.id, 'included': False}
         decisions.append(decision)
@@ -1071,9 +1108,10 @@ async def _include_boundary_continuations(
             decision['reason'] = 'adjacent_active_source_unavailable'
             continue
         decision['continuation_id'] = sibling.id
+        is_dangling_heading = bool(_dangling_heading_re.search((anchor.text or "").strip()))
         proof = _ownership_proofs_for_parents(parents=[sibling], plan=plan,
             authorized_document_ids=authorized)[sibling.id]
-        if not proof['accepted'] or (authorized and sibling.document_id not in authorized):
+        if (not proof['accepted'] and not is_dangling_heading) or (authorized and sibling.document_id not in authorized):
             decision['reason'] = 'continuation_ownership_unproven'
             continue
         if sibling.id in seen:
@@ -1336,9 +1374,11 @@ async def plan_lean_retrieval(
                 parents = owned_candidates
                 navigation = None
             elif context:
+                context_owned_ids = set(trace.get("locator_context_owned_document_ids") or ())
                 context_candidates = [
                     parent for parent in parents
-                    if _parent_matches_document_context(parent, context, plan)
+                    if parent.document_id in context_owned_ids
+                    or _parent_matches_document_context(parent, context, plan)
                 ]
                 if not context_candidates:
                     return result([], "lean_locator_ownership_unproven", retrieved=retrieved, embedding=embedding)
@@ -1380,6 +1420,11 @@ async def plan_lean_retrieval(
             )
             if navigation.status is StructuralNavigationStatus.SUFFICIENT:
                 owned_parents = _locator_owned_parents(locator, list(navigation.parent_chunks))
+                owned_parents = await _include_boundary_continuations(
+                    owned_parents, available=parents, plan=plan,
+                    organization_id=organization_id, bot_id=bot_id, supabase=supabase,
+                    context_budget_chars=context_budget_chars, trace=trace,
+                )
                 trace["owned_document_ids"] = sorted({parent.document_id for parent in owned_parents})
                 return result(owned_parents, "lean_hybrid_locator_recovery", retrieved=retrieved, embedding=embedding)
 

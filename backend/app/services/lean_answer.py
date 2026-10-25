@@ -1670,45 +1670,127 @@ def _link_sibling_heading_units(
     spans: list[dict],
     valid_quotes: set[int],
     *,
+    question: str = "",
     trace: dict[str, Any] | None = None,
 ) -> LeanDraft:
-    """Recover omitted sibling section heading units within cited parents.
+    """Recover omitted sibling section heading and intra-parent spans within cited parents.
 
-    Only server-owned headings in the exact same parent chunk whose heading title
-    is already asserted verbatim in the claim may be linked.
+    Only server-owned spans in the exact same parent chunk whose heading/item text,
+    missing scalar/identifier, or shared bullet-list intro is already asserted in
+    the claim may be linked.
     """
+    from app.utils.text_normalization import semantic_terms
+
+    if not any(q._unit_citation for q in draft.evidence):
+        return draft
+
     spans_by_source: dict[int, list[dict]] = {}
     for s in spans:
         spans_by_source.setdefault(s["source"], []).append(s)
 
+    is_quote_req = bool(_QUOTATION_REQUEST.search(question))
     evidence = list(draft.evidence)
+
+    def _ensure_span_ref(src: int, span_id: str, stext: str, links: list[int]) -> int | None:
+        ref = next(
+            (i for i, q in enumerate(evidence, 1)
+             if q.source == src and q.span_id == span_id and q._unit_citation and i in valid_quotes),
+            None,
+        )
+        if ref is None:
+            if len(evidence) >= EVIDENCE_CAPACITY or len(links) >= EVIDENCE_CAPACITY:
+                return None
+            q = LeanQuote(source=src, span_id=span_id, quote=stext)
+            q._unit_citation = True
+            evidence.append(q)
+            ref = len(evidence)
+            valid_quotes.add(ref)
+        return ref
+
+    # Identify shared context links across sibling bullet claims in the same parent.
+    bullet_sources_shared_refs: dict[int, list[int]] = {}
+    if not is_quote_req and len(draft.claims) >= 2:
+        by_bullet_src: dict[int, list[set[int]]] = {}
+        for c in draft.claims:
+            if c.derivation is not None:
+                continue
+            c_valid = [i for i in c.evidence if 1 <= i <= len(evidence) and i in valid_quotes and evidence[i - 1]._unit_citation]
+            for i in c_valid:
+                q = evidence[i - 1]
+                if re.match(r"^\s*[-•▪]\s+", (q.quote or "")):
+                    other_refs = {j for j in c_valid if evidence[j - 1].source != q.source}
+                    by_bullet_src.setdefault(q.source, []).append(other_refs)
+        for b_src, ref_sets in by_bullet_src.items():
+            non_empty = [rset for rset in ref_sets if rset]
+            if non_empty and len(non_empty) < len(ref_sets):
+                common = set.intersection(*non_empty)
+                if common:
+                    bullet_sources_shared_refs[b_src] = sorted(common)
+
     claims = []
     for claim in draft.claims:
         links = list(claim.evidence)
         cited_sources = {evidence[i - 1].source for i in links if 1 <= i <= len(evidence)}
-        for src in cited_sources:
+        cited_quotes_text = "\n".join(
+            evidence[i - 1].quote or "" for i in links if 1 <= i <= len(evidence) and i in valid_quotes
+        )
+        claim_nums = _numbers(claim.text) | _thai_word_numbers(claim.text) | _english_word_numbers(claim.text)
+        cited_nums = _numbers(cited_quotes_text) | _thai_word_numbers(cited_quotes_text) | _english_word_numbers(cited_quotes_text)
+        missing_nums = claim_nums - cited_nums
+        claim_latin_tokens = {
+            m.group(0)
+            for m in re.finditer(r"[A-Za-z][A-Za-z0-9._-]{2,}", claim.text)
+            if not _is_entity_in_text(m.group(0), cited_quotes_text)
+        }
+        claim_terms = {t for t in semantic_terms(claim.text) if len(t) >= 3 and not t.isdigit()}
+
+        for src in list(cited_sources):
             if src > len(parents):
                 continue
             p = parents[src - 1]
-            for s in spans_by_source.get(src, []):
+            src_spans = spans_by_source.get(src, [])
+            cites_bullet_in_src = any(
+                evidence[i - 1].source == src and re.match(r"^\s*[-•▪]\s+", (evidence[i - 1].quote or ""))
+                for i in links if 1 <= i <= len(evidence) and i in valid_quotes
+            )
+            if cites_bullet_in_src and not is_quote_req and claim.derivation is None:
+                for shared_ref in bullet_sources_shared_refs.get(src, ()):
+                    if shared_ref not in links and len(links) < EVIDENCE_CAPACITY:
+                        links.append(shared_ref)
+                if src_spans:
+                    first_s = src_spans[0]
+                    first_text = p.text[first_s["start"]:first_s["end"]]
+                    if not re.match(r"^\s*[-•▪]\s+", first_text):
+                        ref = _ensure_span_ref(src, first_s["span_id"], first_text, links)
+                        if ref is not None and ref not in links and len(links) < EVIDENCE_CAPACITY:
+                            links.append(ref)
+
+            for s in src_spans:
                 stext = p.text[s["start"]:s["end"]]
-                title = re.sub(r"^(?:[0-9๐-๙]+(?:\.[0-9๐-๙]+)*|[0-9๐-๙]+[.)])\s*", "", stext).strip()
-                sub_titles = [title] + [p_part.strip() for p_part in re.split(r"\s+และ\s*|\s*/\s*", title) if p_part.strip()]
-                if any(len(p_part) >= 5 and _heading_in_claim(p_part, claim.text) for p_part in sub_titles):
-                    ref = next(
-                        (i for i, q in enumerate(evidence, 1)
-                         if q.source == src and q.span_id == s["span_id"] and q._unit_citation and i in valid_quotes),
-                        None,
-                    )
-                    if ref is None:
-                        if len(evidence) >= EVIDENCE_CAPACITY or len(links) >= EVIDENCE_CAPACITY:
-                            continue
-                        q = LeanQuote(source=src, span_id=s["span_id"], quote=stext)
-                        q._unit_citation = True
-                        evidence.append(q)
-                        ref = len(evidence)
-                        valid_quotes.add(ref)
-                    if ref not in links and len(links) < EVIDENCE_CAPACITY:
+                title = re.sub(
+                    r"^(?:\([0-9๐-๙a-zA-Zก-ฮ]+\)|[0-9๐-๙]+(?:\.[0-9๐-๙]+)*|[0-9๐-๙a-zA-Zก-ฮ]+[.)]|[-•▪])\s*",
+                    "",
+                    stext,
+                ).strip().rstrip(";:, ")
+                sub_titles = [title] + [
+                    p_part.strip() for p_part in re.split(r"\s+และ\s*|\s*/\s*|\n+", title) if p_part.strip()
+                ]
+                unit_match = re.match(r"^\s*(?:หน่วย|unit)\s*[:：]\s*(.+)$", stext.strip(), re.IGNORECASE)
+                if unit_match:
+                    sub_titles.append(unit_match.group(1).strip())
+
+                should_link = any(len(p_part) >= 5 and _heading_in_claim(p_part, claim.text) for p_part in sub_titles)
+                if not should_link and not is_quote_req and claim.derivation is None and not s.get("role"):
+                    s_nums = _numbers(stext) | _thai_word_numbers(stext) | _english_word_numbers(stext)
+                    s_terms = {t for t in semantic_terms(stext) if len(t) >= 3 and not t.isdigit()}
+                    if missing_nums and (missing_nums & s_nums) and (claim_terms & s_terms):
+                        should_link = True
+                    elif claim_latin_tokens and any(_is_entity_in_text(tok, stext) for tok in claim_latin_tokens) and (claim_terms & s_terms):
+                        should_link = True
+
+                if should_link:
+                    ref = _ensure_span_ref(src, s["span_id"], stext, links)
+                    if ref is not None and ref not in links and len(links) < EVIDENCE_CAPACITY:
                         links.append(ref)
                         if trace is not None:
                             trace.setdefault("lean_sibling_heading_links", []).append({
@@ -1972,7 +2054,9 @@ async def finalize_lean_response(
         )
     }
     draft = _link_locator_heading_units(draft, planned, spans, valid_quotes, trace=trace)
-    draft = _link_sibling_heading_units(draft, parents, spans, valid_quotes, trace=trace)
+    draft = _link_sibling_heading_units(
+        draft, parents, spans, valid_quotes, question=planned.plan.standalone_query, trace=trace,
+    )
     draft = _recover_count_derivations(draft, valid_quotes, planned.plan.standalone_query, trace=trace)
     seen_texts: set[str] = set()
     unique_claims: list[LeanClaim] = []
@@ -2302,13 +2386,13 @@ async def finalize_lean_response(
     locator_fallback = retrieval_trace.get("locator_fallback") == "semantic_candidates"
     has_structural_locator = bool(planned.locator_plan.mentions and not locator_fallback)
     is_closed_set = bool(spec and (spec.cardinality.casefold() in {'all'} or spec.cardinality.casefold().startswith('exact:')))
+    open_collection = bool(spec and spec.cardinality.casefold() == 'many')
     non_strict_request = bool(spec and spec.operation.casefold() not in _STRICT_OPERATIONS
         and spec.answer_shape.value != 'comparison' and not (has_structural_locator and is_closed_set)
         and not _QUOTATION_REQUEST.search(planned.plan.standalone_query)
-        and not _COUNT_REQUEST.search(planned.plan.standalone_query) and not required_count)
-    open_collection = bool(spec and spec.cardinality.casefold() == 'many')
+        and (open_collection or not _COUNT_REQUEST.search(planned.plan.standalone_query)) and not required_count)
     retained_single_record = bool(spec and spec.cardinality.casefold() == 'one'
-        and spec.answer_shape.value == 'record' and required_fields
+        and spec.answer_shape.value in {'record', 'scalar'} and required_fields
         and substantive_drop_count > 0 and draft.status != 'partial' and not draft.missing_fields)
     deliver_retained_partial = (non_strict_request and (open_collection or retained_single_record)
         and semantic_reviewed
