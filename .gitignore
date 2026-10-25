@@ -118,6 +118,7 @@ backend/uvicorn.log
 
 # ── Local scratch / helper ไม่ใช่ส่วนหนึ่งของโปรเจกต์ ───────────
 scratch_out/
+scratch/
 scratch/rag-audit/
 scratch/plan5-implementation-*/
 frontend/render_svg.mjs

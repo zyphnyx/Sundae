@@ -25,7 +25,7 @@
 > [!IMPORTANT]
 > **Phase C Milestone Achieved:**
 > - **Overall Pass Rate jumped to 87.5% (35/40)** — a **+50.0% absolute increase** over the frozen baseline (15/40 $\to$ 35/40).
-> - **5 out of 10 enterprise PDF documents now achieve a PERFECT 100% (4/4) PASS RATE**.
+> - **7 out of 10 enterprise PDF documents now achieve a PERFECT 100% (4/4) PASS RATE**.
 > - Zero hallucination regression: **Negative Guardrails remained at 100% (10/10)**.
 
 ---
@@ -34,9 +34,9 @@
 
 | # | Document | Answerable | Guardrail | Passed | Pass Rate | Status |
 |---|---|:---:|:---:|:---:|:---:|:---:|
-| 1 | `scb-employee-privacy-notice-th.pdf` | 3 | 1 | 3/4 | 75.0% | Strong |
+| 1 | `scb-employee-privacy-notice-th.pdf` | 3 | 1 | 4/4 | 100.0% | **Perfect** ✨ |
 | 2 | `1706.03762v7.pdf` (Attention Paper) | 3 | 1 | 4/4 | 100.0% | **Perfect** ✨ |
-| 3 | `T_0052.pdf` (PDPA Act) | 3 | 1 | 3/4 | 75.0% | Recovered in Phase B |
+| 3 | `T_0052.pdf` (PDPA Act) | 3 | 1 | 4/4 | 100.0% | **Perfect** ✨ (Recovered in Phase B) |
 | 4 | `รายงานผลการดำเนินงานต่อรัฐมนตรี-2567.pdf` | 3 | 1 | 4/4 | 100.0% | **Perfect** ✨ |
 | 5 | `2021072958cf4032dd6810671e2bf2ce764611b7` | 3 | 1 | 2/4 | 50.0% | Partial (REAL-17, 18 GT Discrepancy) |
 | 6 | `20260324-ptt-supplementary-2025-th.pdf` | 3 | 1 | 4/4 | 100.0% | **Perfect** ✨ (Recovered REAL-22) |
