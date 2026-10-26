@@ -37,7 +37,25 @@ from app.services.vector_search import (
     search_parent_chunks,
     search_parent_chunks_hybrid,
 )
-from app.utils.document_structure import LocatorResolutionStatus, _EXPLICIT_LOCATOR_PATTERN
+from app.utils.document_structure import (
+    LocatorResolutionStatus,
+    _EXPLICIT_LOCATOR_PATTERN,
+    is_navigational_toc_chunk,
+)
+
+_is_navigational_toc_chunk = is_navigational_toc_chunk
+
+
+def _is_explicit_toc_query(query_text: str | None, mention_text: str | None = None) -> bool:
+    target = f"{query_text or ''} {mention_text or ''}".lower()
+    return bool(
+        re.search(
+            r"\b(?:สารบั+ญ|สารบรรณ|ตารางสารบัญ|table\s+of\s+contents|contents|toc|หน้าไหน|อยู่หน้า|page\s+number)\b",
+            target,
+            re.IGNORECASE,
+        )
+    )
+
 from app.utils.query_intent import QueryIntent, is_full_document_summary
 
 
@@ -1303,22 +1321,41 @@ async def plan_lean_retrieval(
         if navigation.status is StructuralNavigationStatus.SUFFICIENT:
             structural_parents = list(navigation.parent_chunks)
             trace["preselection_parent_ids"] = [parent.id for parent in structural_parents]
-            narrowed = await _narrow_locator_by_ownership(
-                locator=locator,
-                parents=structural_parents,
-                plan=plan,
-                authorized_document_ids=authorized_document_ids,
-                trace=trace,
-                proof_context=proof_context,
-                organization_id=organization_id, bot_id=bot_id, supabase=supabase,
+            is_toc_query = (
+                plan.effective_intent is QueryIntent.DOCUMENT_OUTLINE
+                or _is_explicit_toc_query(plan.standalone_query)
             )
-            if narrowed is not None:
-                locator = narrowed
-                owned_parents = _locator_owned_parents(locator, structural_parents)
-                trace["owned_document_ids"] = sorted({parent.document_id for parent in owned_parents})
-                return result(owned_parents, "lean_structural_candidates", retrieved=len(structural_parents))
-            if not inventory_owned_ids and plan.effective_intent is QueryIntent.SECTION_LOOKUP:
-                return result([], "lean_locator_ownership_unproven", retrieved=len(structural_parents))
+            has_only_toc_evidence = (
+                bool(structural_parents)
+                and (
+                    all(_is_navigational_toc_chunk(p.text) for p in structural_parents)
+                    or any(
+                        getattr(g.anchor, "detection_source", None) == "toc_entry"
+                        for g in getattr(navigation, "groups", ())
+                    )
+                )
+            )
+            if has_only_toc_evidence and not is_toc_query:
+                # Navigational text cannot fulfill a substantive request.
+                # Fall through to hybrid search so substantive body evidence can be acquired.
+                trace["toc_navigational_bypassed"] = True
+            else:
+                narrowed = await _narrow_locator_by_ownership(
+                    locator=locator,
+                    parents=structural_parents,
+                    plan=plan,
+                    authorized_document_ids=authorized_document_ids,
+                    trace=trace,
+                    proof_context=proof_context,
+                    organization_id=organization_id, bot_id=bot_id, supabase=supabase,
+                )
+                if narrowed is not None:
+                    locator = narrowed
+                    owned_parents = _locator_owned_parents(locator, structural_parents)
+                    trace["owned_document_ids"] = sorted({parent.document_id for parent in owned_parents})
+                    return result(owned_parents, "lean_structural_candidates", retrieved=len(structural_parents))
+                if not inventory_owned_ids and plan.effective_intent is QueryIntent.SECTION_LOOKUP:
+                    return result([], "lean_locator_ownership_unproven", retrieved=len(structural_parents))
         elif navigation.status not in {
             StructuralNavigationStatus.AMBIGUOUS,
             StructuralNavigationStatus.NOT_FOUND,
@@ -1443,7 +1480,17 @@ async def plan_lean_retrieval(
                 locator, organization_id=organization_id, bot_id=bot_id,
                 context_budget_chars=context_budget_chars, supabase=supabase,
             )
-            if navigation.status is StructuralNavigationStatus.SUFFICIENT:
+            has_only_toc_recovery = (
+                bool(navigation.parent_chunks)
+                and (
+                    all(_is_navigational_toc_chunk(p.text) for p in navigation.parent_chunks)
+                    or any(
+                        getattr(g.anchor, "detection_source", None) == "toc_entry"
+                        for g in getattr(navigation, "groups", ())
+                    )
+                )
+            )
+            if navigation.status is StructuralNavigationStatus.SUFFICIENT and not (has_only_toc_recovery and not is_toc_query):
                 owned_parents = _locator_owned_parents(locator, list(navigation.parent_chunks))
                 owned_parents = await _include_boundary_continuations(
                     owned_parents, available=parents, plan=plan,
@@ -1632,6 +1679,16 @@ async def plan_lean_retrieval(
         proof_context=proof_context,
     )
     retrieved += slot_observations
+
+    is_toc_query = (
+        plan.effective_intent is QueryIntent.DOCUMENT_OUTLINE
+        or _is_explicit_toc_query(plan.standalone_query)
+    )
+    if not is_toc_query and parents:
+        body_parents = [p for p in parents if not _is_navigational_toc_chunk(p.text)]
+        toc_parents = [p for p in parents if _is_navigational_toc_chunk(p.text)]
+        if body_parents:
+            parents = body_parents + toc_parents
 
     await _status(status_callback, "reranking")
     required_slots = tuple(getattr(plan.evidence_slot_plan, "required_slots", ()))

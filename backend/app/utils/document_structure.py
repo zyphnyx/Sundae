@@ -242,6 +242,7 @@ class LocatorPlan:
     shadow_mode: bool = True
     error: str | None = None
     index_metrics: tuple[dict[str, Any], ...] = ()
+    query_text: str | None = None
 
     def with_resolutions(
         self,
@@ -428,6 +429,29 @@ _STRUCTURAL_LEVELS = {
     "ordinal": None,
 }
 
+_TOC_HEADING_KEYWORD_RE = re.compile(
+    r"^\s*(?:สารบั+ญ|สารบรรณ|ตารางสารบัญ|table\s+of\s+contents|contents)\b",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+_TOC_LINE_ENTRY_RE = re.compile(
+    r"^\s*(?:(?:(?:หมวด|ส่วน|บท|ข้อ|มาตรา|หัวข้อ|section|chapter|part|article)\s*(?:ที่\s*)?)?[0-9๐-๙]+(?:\.[0-9๐-๙]+)*|[ivxlcdm]+|[•·●▪◦\-])[.)]?\s+"
+    r"(?P<title>.+?)(?:\.{2,}|…|·{2,}|\s{2,})\s*(?P<page>[0-9๐-๙]{1,4})\s*$",
+    re.IGNORECASE,
+)
+
+_MARKDOWN_TABLE_INDICATOR_RE = re.compile(
+    r"(?:\|[^\n]+\|\n\s*\|(?:\s*:?-+:?\s*\|)+\n|^\s*\|[^\n]+\|\s*$)",
+    re.MULTILINE,
+)
+
+_CURRENCY_OR_MEASUREMENT_UNIT_RE = re.compile(
+    r"\b(?:บาท|thb|usd|eur|gbp|jpy|aud|cad|chf|cny|hkd|sgd|\$|€|£|¥|บ\.|สต\.|"
+    r"เปอร์เซ็นต์|ร้อยละ|%|ชิ้น|กล่อง|ตัน|กิโลกรัม|กก\.|กรัม|ลิตร|เมตร|ตร\.ม\.|ตร\.กม\.|"
+    r"คน|ราย|แห่ง|เครื่อง|ตัว|อัน|เล่ม|ฉบับ|เดือน|วัน|ปี|ชม\.|ชั่วโมง|นาที|ครั้ง|เท่า)\s*$",
+    re.IGNORECASE,
+)
+
 
 def _normalise_ordinal(value: str) -> str:
     return value.translate(_THAI_DIGIT_TRANSLATION).upper()
@@ -459,6 +483,63 @@ def _leading_ordinal_heading(line: str) -> LocatorMention | None:
         ordinal=ordinal,
         specificity=LocatorSpecificity.EXACT,
     )
+
+
+def is_navigational_toc_chunk(text: str) -> bool:
+    """Identify if a chunk is predominantly a Table of Contents (navigational index).
+
+    Uses multiple structural signals:
+    1. Rejects tables (markdown pipes, currency/measurement units).
+    2. Rejects long continuous narrative prose (>60% of lines are full sentences).
+    3. Requires explicit TOC headers or high density of numbered lines ending in page numbers.
+    """
+    if not text or len(text.strip()) < 10:
+        return False
+
+    raw_text = text.strip()
+
+    # Tables with markdown borders or separators are data tables, never a TOC.
+    if _MARKDOWN_TABLE_INDICATOR_RE.search(raw_text):
+        return False
+
+    lines = [line.strip() for line in raw_text.splitlines() if line.strip()]
+    if not lines:
+        return False
+
+    # Check for price/fee or measurement units at end of lines
+    unit_line_count = sum(1 for line in lines if _CURRENCY_OR_MEASUREMENT_UNIT_RE.search(line))
+    if unit_line_count >= len(lines) * 0.3:
+        return False
+
+    has_toc_header = bool(_TOC_HEADING_KEYWORD_RE.search(raw_text))
+
+    toc_entry_count = 0
+    ordinal_heading_count = 0
+    prose_sentence_count = 0
+
+    for line in lines:
+        undecorated = _LEADING_HEADING_DECORATION_RE.sub("", line, count=1).strip()
+        if _leading_ordinal_heading(undecorated) is not None:
+            ordinal_heading_count += 1
+        if _TOC_LINE_ENTRY_RE.match(undecorated):
+            toc_entry_count += 1
+        elif len(line) > 80 and not re.search(r"\.{2,}|…|·{2,}", line):
+            prose_sentence_count += 1
+
+    if prose_sentence_count >= 3 and prose_sentence_count > (toc_entry_count + ordinal_heading_count):
+        return False
+
+    if has_toc_header and (toc_entry_count >= 2 or ordinal_heading_count >= 3 or len(lines) <= 5):
+        return True
+
+    if toc_entry_count >= 3 and toc_entry_count >= len(lines) * 0.4:
+        return True
+
+    if ordinal_heading_count >= 5 and prose_sentence_count == 0 and len(lines) <= 60:
+        return True
+
+    return False
+
 
 
 def _leading_generic_ordinal_heading(line: str) -> LocatorMention | None:
@@ -623,6 +704,7 @@ def build_locator_plan(text: str) -> LocatorPlan:
     mentions = extract_locator_mentions(text)
     return LocatorPlan(
         mentions=mentions,
+        query_text=text,
         status=(
             LocatorResolutionStatus.UNRESOLVED
             if mentions
@@ -944,6 +1026,7 @@ def _line_anchor_occurrences(
 
     anchors: list[StructuralAnchor] = []
     line_start = 0
+    is_toc_source = is_navigational_toc_chunk(source.text)
     for raw_with_ending in source.text.splitlines(keepends=True):
         raw_line = raw_with_ending.rstrip("\r\n")
         undecorated = _LEADING_HEADING_DECORATION_RE.sub(
@@ -983,6 +1066,13 @@ def _line_anchor_occurrences(
                 if raw_marker_index < 0:
                     raw_marker_index = max(0, len(raw_line) - len(undecorated))
                 title = _title_after_marker(compact_line, mention)
+                detection_source = "text_heading"
+                toc_line_match = _TOC_LINE_ENTRY_RE.match(compact_line)
+                if is_toc_source or toc_line_match is not None:
+                    trailing_page_match = re.search(r"(?:\.{2,}|…|·{2,}|\s{2,})\s*([0-9๐-๙]{1,4})\s*$", title)
+                    if trailing_page_match:
+                        title = title[:trailing_page_match.start()].strip(" \t:;,.-–—·. …")
+                    detection_source = "toc_entry"
                 anchors.append(
                     StructuralAnchor(
                         document_id=source.document_id,
@@ -997,6 +1087,7 @@ def _line_anchor_occurrences(
                         page_start=source.page_start,
                         page_end=source.page_end,
                         structural_level=structural_level_for_kind(mention.kind),
+                        detection_source=detection_source,
                         char_offset=line_start + raw_marker_index,
                         line_end_offset=line_start + len(raw_line),
                         parent_order=parent_order,

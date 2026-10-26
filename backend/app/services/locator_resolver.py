@@ -217,10 +217,22 @@ def _is_penalty_or_cross_reference_anchor(anchor: StructuralAnchor) -> bool:
     return False
 
 
+def _is_explicit_toc_query(query_text: str | None, mention_text: str | None = None) -> bool:
+    target = f"{query_text or ''} {mention_text or ''}".lower()
+    return bool(
+        re.search(
+            r"\b(?:สารบั+ญ|สารบรรณ|ตารางสารบัญ|table\s+of\s+contents|contents|toc|หน้าไหน|อยู่หน้า|page\s+number)\b",
+            target,
+            re.IGNORECASE,
+        )
+    )
+
+
 def _resolve_one(
     mention: LocatorMention,
     anchors: Sequence[StructuralAnchor],
     scopes_by_anchor_id: dict[str, StructuralScope] | None = None,
+    query_text: str | None = None,
 ) -> LocatorResolution:
     # Structural depth is shared, but an explicit statutory marker is an
     # identity constraint. Ordinal equality alone cannot prove that identity.
@@ -327,6 +339,28 @@ def _resolve_one(
     else:
         candidates = ()
         reason = "unsupported_locator_mention"
+
+    if len(candidates) > 1:
+        if _is_explicit_toc_query(query_text, mention.raw_text):
+            toc_candidates = tuple(
+                anchor for anchor in candidates if getattr(anchor, "detection_source", "text_heading") == "toc_entry"
+            )
+            if len(toc_candidates) == 1:
+                candidates = toc_candidates
+                confidence = 0.95
+                reason = "toc_entry_preferred_for_navigation_request"
+            elif len(toc_candidates) > 1:
+                candidates = toc_candidates
+        else:
+            body_candidates = tuple(
+                anchor for anchor in candidates if getattr(anchor, "detection_source", "text_heading") != "toc_entry"
+            )
+            if len(body_candidates) == 1:
+                candidates = body_candidates
+                confidence = 0.95
+                reason = "body_preferred_over_toc_entry"
+            elif len(body_candidates) > 1:
+                candidates = body_candidates
 
     candidate_scopes = tuple(
         scope
@@ -435,8 +469,9 @@ def resolve_locator_plan_against_indexes(
         return plan
     anchors = tuple(anchor for index in indexes for anchor in index.anchors)
     scopes_by_anchor_id = _scope_by_anchor_id(indexes)
+    query_text = getattr(plan, "query_text", None)
     return plan.with_resolutions(
-        _resolve_one(mention, anchors, scopes_by_anchor_id)
+        _resolve_one(mention, anchors, scopes_by_anchor_id, query_text=query_text)
         for mention in plan.mentions
     )
 
