@@ -2221,6 +2221,15 @@ async def finalize_lean_response(
                 trace["lean_error_code"] = "lean_review_malformed_response"
             _record_final_error(trace, stage="review", code="lean_review_malformed_response")
             return LeanAnswerResult(None, rejection_reason="lean_review_malformed_response")
+        if field_support is not None and spec and spec.requested_fields:
+            from app.services.lean_verification import verify_field_support
+            field_support = verify_field_support(
+                field_support=field_support,
+                requested_fields=spec.requested_fields,
+                claims=kept,
+                evidence=reviewed.evidence,
+                parents=parents,
+            )
         if legacy_review and getattr(review, "status", None) == "not_found":
             if trace is not None:
                 trace["lean_status"] = "not_found"

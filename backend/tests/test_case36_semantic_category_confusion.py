@@ -1,0 +1,197 @@
+import pytest
+from app.services.vector_search import RetrievedParentChunk
+from app.services.lean_answer import finalize_lean_response
+from app.services.lean_verification import LeanClaim, LeanDraft, LeanQuote, SupportReview, verify_field_support
+from app.services.query_orchestrator import build_query_plan
+from app.services.answer_spec import AnswerShape, AnswerSpecification, RequestedField
+from app.utils.query_intent import AnswerContract, QueryClassification, QueryIntent
+
+
+def test_device_family_versus_hazard_class():
+    """Evidence stating only 'device family' cannot substantiate 'hazard_class' field.
+
+    When genuine hazard class (Class II) is present, it is accepted.
+    """
+    req_field = RequestedField(
+        key="hazard_class",
+        description="Medical device hazard classification level",
+        required=True,
+    )
+    claims = [
+        LeanClaim(text="CardioPulse hazard class is cardiology device family. [1]", evidence=[1]),
+    ]
+    # Incompatible dimension: family without any hazard/class/level
+    evidence_family_only = [
+        LeanQuote(source=1, quote="CardioPulse belongs to the cardiology device family."),
+    ]
+    field_support = {"hazard_class": [1]}
+
+    filtered = verify_field_support(
+        field_support=field_support,
+        requested_fields=[req_field],
+        claims=claims,
+        evidence=evidence_family_only,
+    )
+    # The claim must be pruned because device family cannot substitute for hazard class
+    assert filtered["hazard_class"] == []
+
+    # Compatible dimension: genuine hazard class
+    claims_valid = [
+        LeanClaim(text="CardioPulse is rated Class II under medical device hazard regulations. [1]", evidence=[1]),
+    ]
+    evidence_valid = [
+        LeanQuote(source=1, quote="CardioPulse is rated Class II under medical device hazard regulations."),
+    ]
+    filtered_valid = verify_field_support(
+        field_support={"hazard_class": [1]},
+        requested_fields=[req_field],
+        claims=claims_valid,
+        evidence=evidence_valid,
+    )
+    assert filtered_valid["hazard_class"] == [1]
+
+
+def test_ticket_category_versus_escalation_severity():
+    """Evidence stating only 'ticket category' cannot substantiate 'escalation_severity'.
+
+    When genuine severity level (Critical) is present, it is accepted.
+    """
+    req_field = RequestedField(
+        key="escalation_severity",
+        description="Escalation severity level for support tickets",
+        required=True,
+    )
+    claims = [
+        LeanClaim(text="The escalation severity for Ticket 402 is billing inquiries. [1]", evidence=[1]),
+    ]
+    evidence_category_only = [
+        LeanQuote(source=1, quote="Ticket 402 was filed under the billing inquiries category."),
+    ]
+    field_support = {"escalation_severity": [1]}
+
+    filtered = verify_field_support(
+        field_support=field_support,
+        requested_fields=[req_field],
+        claims=claims,
+        evidence=evidence_category_only,
+    )
+    # Incompatible dimension: category cannot substitute for escalation severity
+    assert filtered["escalation_severity"] == []
+
+    # Compatible dimension: genuine escalation severity
+    claims_valid = [
+        LeanClaim(text="The escalation severity for Ticket 402 is Critical. [1]", evidence=[1]),
+    ]
+    evidence_valid = [
+        LeanQuote(source=1, quote="Ticket 402 escalation severity was determined as Critical."),
+    ]
+    filtered_valid = verify_field_support(
+        field_support={"escalation_severity": [1]},
+        requested_fields=[req_field],
+        claims=claims_valid,
+        evidence=evidence_valid,
+    )
+    assert filtered_valid["escalation_severity"] == [1]
+
+
+def test_data_category_versus_confidentiality_level():
+    """Data categories (หมวดหมู่ข้อมูล) cannot substitute for confidentiality levels (ระดับความลับ)."""
+    req_field = RequestedField(
+        key="ระดับความลับ",
+        description="ระดับความลับของข้อมูลตามที่กำหนดในคู่มือ",
+        required=True,
+    )
+    claims = [
+        LeanClaim(
+            text="การจำแนกประเภทข้อมูลตามระดับความลับของข้อมูลแบ่งออกเป็น 4 หมวดหมู่ ได้แก่ ข้อมูลสาธารณะ ข้อมูลส่วนบุคคล [1]",
+            evidence=[1],
+        ),
+    ]
+    evidence_category_only = [
+        LeanQuote(
+            source=1,
+            quote="บรรดารายการชุดข้อมูลที่องค์กรจัดทำแบ่งออกเป็น 4 หมวดหมู่ตามหมวดหมู่ธรรมาภิบาลข้อมูลภาครัฐ คือ ข้อมูลสาธารณะ ข้อมูลส่วนบุคคล",
+        ),
+    ]
+    field_support = {"ระดับความลับ": [1]}
+
+    filtered = verify_field_support(
+        field_support=field_support,
+        requested_fields=[req_field],
+        claims=claims,
+        evidence=evidence_category_only,
+    )
+    assert filtered["ระดับความลับ"] == []
+
+
+@pytest.mark.asyncio
+async def test_finalize_lean_response_rejects_dimension_substitution_on_strict_scope():
+    """When a required field has dimension substitution in strict scope,
+
+    finalize_lean_response rejects with lean_required_scope_incomplete instead of accepting it.
+    """
+    plan = build_query_plan("What is the hazard class of CardioPulse?")
+    plan = type("QP", (object,), {
+        "standalone_query": "What is the hazard class of CardioPulse?",
+        "effective_intent": QueryIntent.FACT_QA,
+        "answer_spec": AnswerSpecification(
+            answer_shape=AnswerShape.RECORD,
+            operation="extract",
+            cardinality="one",
+            allow_partial=False,
+            requested_fields=[
+                RequestedField(key="hazard_class", description="Hazard classification level", required=True),
+            ],
+        ),
+        "classification": QueryClassification(
+            intent=QueryIntent.FACT_QA,
+            confidence=0.95,
+            reason="test",
+            answer_contract=AnswerContract.DIRECT,
+        ),
+        "resolved_documents": [type("D", (), {"id": "doc1", "ready": True, "active_ingestion_run_id": "run1"})()],
+    })()
+    draft = LeanDraft(
+        claims=[
+            LeanClaim(text="CardioPulse hazard class is cardiology device family. [1]", evidence=[1]),
+        ],
+        evidence=[
+            LeanQuote(source=1, quote="CardioPulse belongs to the cardiology device family."),
+        ],
+        status="answered",
+        missing_fields=[],
+    )
+    review = SupportReview(
+        supported=[True],
+        field_support={"hazard_class": [1]},
+        collection_complete=True,
+    )
+    parents = [
+        RetrievedParentChunk(
+            id="p1",
+            document_id="doc1",
+            ingestion_run_id="run1",
+            text="CardioPulse belongs to the cardiology device family.",
+            chunk_index=0,
+            page_start=1,
+            page_end=1,
+        ),
+    ]
+    rag_result = type("RR", (), {"parent_chunks": parents, "retrieval_trace": {}})()
+    planned = type("Planned", (), {
+        "plan": plan,
+        "locator_plan": type("LP", (), {"mentions": [], "resolutions": []})(),
+        "rag_result": rag_result,
+    })()
+
+    raw_answer = draft.model_dump_json()
+    from unittest.mock import AsyncMock
+    result = await finalize_lean_response(
+        raw_answer,
+        planned,
+        review_fn=AsyncMock(return_value=review),
+    )
+
+    # In strict scope, because hazard_class was not genuinely supported, it must be rejected!
+    assert result.rejection_reason == "lean_required_scope_incomplete"
+    assert result.answer is None

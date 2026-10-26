@@ -83,6 +83,78 @@ class SupportReview(BaseModel):
     auxiliary_drops: list[Annotated[int, Field(ge=1, le=20)]] = Field(default_factory=list, max_length=20)
 
 
+_DIMENSION_AXIS_TIER = {
+    "level", "tier", "class", "severity", "criticality", "rank", "rating",
+    "ระดับ", "ชั้น", "ระดับชั้น", "ความลับ", "ความรุนแรง", "ความเร่งด่วน",
+}
+
+_DIMENSION_AXIS_CATEGORY = {
+    "category", "family", "type", "group", "domain", "cluster",
+    "หมวดหมู่", "กลุ่ม", "ประเภท", "ตระกูล", "สาย",
+}
+
+
+def verify_field_support(
+    *,
+    field_support: dict[str, list[int]] | None,
+    requested_fields: Sequence[Any],
+    claims: Sequence[LeanClaim],
+    evidence: Sequence[LeanQuote],
+    parents: Sequence[Any] = (),
+) -> dict[str, list[int]]:
+    """Validate that evidence cited for a required field supports its classification dimension.
+
+    When evidence for one classification dimension (e.g. category/family) is offered
+    for another (e.g. tier/level/class/severity), prune that claim from field_support.
+    """
+    if not field_support:
+        return {}
+    verified: dict[str, list[int]] = {}
+    field_map = {getattr(f, "key", ""): f for f in requested_fields}
+
+    for key, claim_indices in field_support.items():
+        field = field_map.get(key)
+        if not field:
+            verified[key] = list(claim_indices)
+            continue
+
+        desc = (getattr(field, "description", "") or "").lower()
+        key_lower = key.lower()
+        field_surface = f"{key_lower} {desc}"
+        is_tier_field = any(t in field_surface for t in _DIMENSION_AXIS_TIER) and not any(c in field_surface for c in _DIMENSION_AXIS_CATEGORY)
+        is_category_field = any(c in field_surface for c in _DIMENSION_AXIS_CATEGORY) and not any(t in field_surface for t in _DIMENSION_AXIS_TIER)
+
+        valid_indices: list[int] = []
+        for idx in claim_indices:
+            if not (1 <= idx <= len(claims)):
+                continue
+            claim = claims[idx - 1]
+            quotes = [evidence[e - 1].quote for e in claim.evidence if 1 <= e <= len(evidence)]
+            quote_text = " ".join(quotes).lower()
+
+            if is_tier_field:
+                has_tier_evidence = any(t in quote_text for t in _DIMENSION_AXIS_TIER) or any(
+                    cls_pat in quote_text for cls_pat in ("class i", "class ii", "class iii", "critical", "high", "medium", "low")
+                )
+                has_category_only = any(c in quote_text for c in _DIMENSION_AXIS_CATEGORY) and not has_tier_evidence
+                if has_category_only:
+                    # Incompatible dimension substitution: category/family cited for tier/level/class
+                    continue
+
+            elif is_category_field:
+                has_category_evidence = any(c in quote_text for c in _DIMENSION_AXIS_CATEGORY)
+                has_tier_only = any(t in quote_text for t in _DIMENSION_AXIS_TIER) and not has_category_evidence
+                if has_tier_only:
+                    # Incompatible dimension substitution: tier/level cited for category/family
+                    continue
+
+            valid_indices.append(idx)
+
+        verified[key] = valid_indices
+
+    return verified
+
+
 def normalize_span_payload(payload: dict, spans: Sequence[Mapping[str, Any]]) -> dict:
     """Convert direct model references to the unchanged internal quote protocol.
 
