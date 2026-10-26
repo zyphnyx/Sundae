@@ -587,7 +587,7 @@ def is_entity_supported_by_quotes(entity: str, quotes: Sequence[str]) -> bool:
 
 
 def is_span_address_mention(value: str) -> bool:
-    return bool(re.fullmatch(r's\d+\.b\d+', value))
+    return bool(re.fullmatch(r'[sSส]\d+\.[bB]\d+', value))
 
 
 _GENERIC_NOUN_ENTITY_RE = re.compile(
@@ -628,7 +628,7 @@ def is_entity_clause_echo(mention: str, claim_text: str) -> bool:
         if re.search(r'[\u0e00-\u0e7f]', value):
             from app.utils.text_normalization import semantic_terms
             return bool(set(semantic_terms(value)).intersection({
-                'คือ', 'เป็น', 'มี', 'ต้อง', 'เพื่อ', 'เกี่ยวกับ', 'ครอบคลุม', 'เริ่มต้น', 'สิ้นสุด'}))
+                'คือ', 'เป็น', 'มี', 'ต้อง', 'เกี่ยวกับ', 'ครอบคลุม', 'เริ่มต้น', 'สิ้นสุด'}))
         return False
     return has_predicate(text) and (value == text or len(value) >= 0.6 * len(text)
         or text.startswith(value) and len(value) >= 96 or len(value) >= 24 and has_predicate(value))
@@ -1641,6 +1641,7 @@ def check_claim(
             tail = normalized_claim[match.start():]
             if is_quote_in_block(tail, parents[evidence.source - 1].text):
                 negative_support.extend(negative_proposition_fragments(tail))
+    question_all_negatives = list(negative_proposition_fragments(quote_key(planned_question or "")))
     question_paren_negatives = [
         frag
         for seg in re.findall(r"\([^()]+\)", planned_question or "")
@@ -1677,7 +1678,13 @@ def check_claim(
                          scope_tail_is_query_owned(proposition, q_frag)
                          or _is_entity_in_text(re.sub(r"คำขอ", "", proposition), q_frag)
                          for q_frag in question_cond_negatives
-                     )))
+                     ))
+                 or any(
+                     scope_tail_is_query_owned(proposition, q_frag)
+                     or proposition in q_frag
+                     or q_frag in proposition
+                     for q_frag in question_all_negatives
+                 ))
                 for proposition in negative_proposition_fragments(normalized_claim)
             )):
         return None, 'unsupported_negative_assertion'

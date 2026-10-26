@@ -237,6 +237,13 @@ def main():
         args.output.write_text(json.dumps(full_report, indent=2, ensure_ascii=False), encoding="utf-8")
 
     summary = summarize_report(rows)
+    full_report = {
+        "evaluator": "DeepEval v4.2.8 (Rotated Gemini 3.5 Flash Lite)",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "summary": summary,
+        "cases": rows,
+    }
+    args.output.write_text(json.dumps(full_report, indent=2, ensure_ascii=False), encoding="utf-8")
     print("\n" + "="*60)
     print("DEEPEVAL EVALUATION COMPLETE")
     print("="*60)

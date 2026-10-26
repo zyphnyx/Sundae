@@ -274,8 +274,9 @@ def _phrase_in_query(title: str, query: str, *, require_distinctive: bool) -> bo
 
 
 _PERIOD_TOKEN = re.compile(
-    r'(?<![a-z0-9])(?:(?:q|quarter|ไตรมาส(?:\s*ที่)?)\s*(?P<quarter>[1-4])(?!\d)|'
-    r'(?:year\s*|ปี\s*|พ\.?\s*ศ\.?\s*)?(?P<year>[12]\d{3})(?!\d)|'
+    r'(?<![a-z0-9])(?:(?:q|quarter|ไตรมาส(?:\s*ที่)?)\s*(?P<quarter>[1-4])(?:\s*(?P<q_year>[12]\d{3}|\d{2}))?(?!\d)|'
+    r'(?:(?:year|ปี|พ\.?\s*ศ\.?|fy)\s*)(?P<year_labeled>[12]\d{3}|\d{2})(?!\d)|'
+    r'(?P<year_standalone>[12]\d{3})(?!\d)|'
     r'(?P<label>edition|issue|volume|ฉบับ(?:ที่)?|รุ่น)\s*(?P<edition>\d+)(?!\d))', re.IGNORECASE,
 )
 
@@ -285,14 +286,18 @@ def _period_surface(value: str) -> str:
     return ' '.join(re.sub(r'[-_/(),]+', ' ', value).split()).strip()
 
 
-def _period_value(match: Any) -> tuple[str, str]:
+def _period_values(match: Any) -> list[tuple[str, str]]:
+    results = []
     if match['quarter']:
-        return 'quarter', match['quarter']
-    if match['year']:
-        return 'year', match['year']
-    label = match['label'].casefold()
-    kind = 'issue' if label == 'issue' else 'volume' if label == 'volume' else 'edition'
-    return kind, str(int(match['edition']))
+        results.append(('quarter', match['quarter']))
+    year = match['q_year'] or match['year_labeled'] or match['year_standalone']
+    if year:
+        results.append(('year', year))
+    if match['label'] and match['edition']:
+        label = match['label'].casefold()
+        kind = 'issue' if label == 'issue' else 'volume' if label == 'volume' else 'edition'
+        results.append((kind, str(int(match['edition']))))
+    return results
 
 
 def split_title_period(value: str) -> tuple[str, tuple[tuple[str, str], ...]]:
@@ -303,7 +308,7 @@ def split_title_period(value: str) -> tuple[str, tuple[tuple[str, str], ...]]:
     for match in reversed(list(_PERIOD_TOKEN.finditer(text))):
         if text[match.end():end].strip():
             break
-        qualifiers.append(_period_value(match))
+        qualifiers.extend(reversed(_period_values(match)))
         end = match.start()
     return text[:end].strip(), tuple(reversed(qualifiers))
 
@@ -357,7 +362,15 @@ def matching_document_ids(query: str, documents: Sequence[Any], *, reference_tex
             if reference_text and not literal_reference_in_query(reference_text, query):
                 continue
             requested = requested or _period_after_title(query, base)
-            if all(observed.get(key) == {value} for key, value in requested):
+            def _period_match(k: str, v: str) -> bool:
+                obs_set = observed.get(k, set())
+                if obs_set == {v}:
+                    return True
+                if k == 'year' and len(v) == 2 and any(obs.endswith(v) for obs in obs_set):
+                    return True
+                return False
+
+            if all(_period_match(key, value) for key, value in requested):
                 matches.append(str(document.id))
                 break
     return tuple(dict.fromkeys(matches))

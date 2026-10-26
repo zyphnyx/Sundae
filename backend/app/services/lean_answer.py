@@ -1765,6 +1765,15 @@ def _link_sibling_heading_units(
                         if ref is not None and ref not in links and len(links) < EVIDENCE_CAPACITY:
                             links.append(ref)
 
+            if src_spans and not is_quote_req and claim.derivation is None:
+                first_s = src_spans[0]
+                first_text = p.text[first_s["start"]:first_s["end"]]
+                from app.services.lean_verification import has_negative_proposition
+                if has_negative_proposition(claim.text) and has_negative_proposition(first_text):
+                    ref = _ensure_span_ref(src, first_s["span_id"], first_text, links)
+                    if ref is not None and ref not in links and len(links) < EVIDENCE_CAPACITY:
+                        links.append(ref)
+
             for s in src_spans:
                 stext = p.text[s["start"]:s["end"]]
                 title = re.sub(

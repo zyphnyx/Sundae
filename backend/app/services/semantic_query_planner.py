@@ -439,7 +439,8 @@ _INTERNAL_STRUCTURE_REF_RE = re.compile(
     r"^(?:ตาราง(?:\s*ที่)?|รูป(?:\s*ที่)?|ภาพ(?:\s*ที่)?|แผนภูมิ(?:\s*ที่)?|"
     r"มาตรา(?:\s*ที่)?|ข้อ(?:\s*ที่)?|หมวด(?:\s*ที่)?|ส่วน(?:\s*ที่)?|บท(?:\s*ที่)?|หัวข้อ(?:\s*ที่)?|"
     r"table|figure|fig\.?|chart|diagram|section|article|clause|chapter|part|item)\s*"
-    r"[0-9๐-๙]+(?:\.[0-9๐-๙]+)*(?:\s*\([^()\n]{1,20}\))?$",
+    r"[0-9๐-๙]+(?:\.[0-9๐-๙]+)*(?:\s*.*)?|"
+    r"[0-9๐-๙]+(?:\.[0-9๐-๙]+)+\s+\S.*$",
     re.IGNORECASE,
 )
 
@@ -489,9 +490,27 @@ def reconcile_document_selection(decision: SemanticDecision, *, user_query: str,
         # A sole inventory file cannot exclude another authorized candidate.
         # Explicit server selection also anchors non-deictic content requests.
         targets = selected or (decision.document_ids if len(authorized_documents) == 1 else ())
-        return replace(decision, document_ids=targets, scope=clean_scope,
+        has_internal_ref = any(
+            _is_internal_structure_reference(value, user_query=user_query, authorized_documents=authorized_documents)
+            for key, value in decision.scope.items()
+            if key.casefold() in {'document', 'document_name', 'file', 'file_name'}
+        ) or _is_internal_structure_reference(decision.document_reference_text, user_query=user_query, authorized_documents=authorized_documents)
+        restored_standalone = decision.standalone_query
+        restored_retrieval = decision.retrieval_query
+        if has_internal_ref:
+            from app.utils.query_intent import extract_query_locators
+            if extract_query_locators(user_query) and not extract_query_locators(decision.standalone_query):
+                restored_standalone = user_query
+                restored_retrieval = user_query
+        return replace(
+            decision,
+            document_ids=targets,
+            scope=clean_scope,
             document_reference_kind=('none' if decision.document_reference_kind == 'deictic'
-                                     else decision.document_reference_kind))
+                                     else decision.document_reference_kind),
+            standalone_query=restored_standalone,
+            retrieval_query=restored_retrieval,
+        )
     return decision
 
 

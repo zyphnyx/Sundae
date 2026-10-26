@@ -342,6 +342,9 @@ def _locator_document_context(query: str) -> str:
     return ""
 
 
+_DOC_TYPE_PREFIXES = ('ระเบียบ', 'ประกาศ', 'ข้อบังคับ', 'แนวทาง', 'คู่มือ', 'รายงาน', 'มาตรฐาน', 'นโยบาย', 'พระราชบัญญัติ')
+
+
 def _matches_context(title: str, context: str) -> bool:
     if not title or not context:
         return False
@@ -354,10 +357,12 @@ def _matches_context(title: str, context: str) -> bool:
     t_nosp = re.sub(r'\s+', '', title)
     if len(c_nosp) >= 12 and (c_nosp in t_nosp or t_nosp.startswith(c_nosp)):
         return True
-    if clean_ctx.startswith('ระเบียบ') and t_nosp.startswith('ระเบียบ'):
-        core = clean_ctx.replace('ระเบียบ', '')
-        if len(core) >= 8 and core in t_nosp:
-            return True
+    for prefix in _DOC_TYPE_PREFIXES:
+        if clean_ctx.startswith(prefix) and t_nosp.startswith(prefix):
+            core = clean_ctx.replace(prefix, '').strip()
+            core_nosp = re.sub(r'\s+', '', core)
+            if len(core_nosp) >= 6 and (core_nosp in t_nosp or any(term in t_nosp for term in core.split() if len(term) >= 6)):
+                return True
     return False
 
 
@@ -374,13 +379,20 @@ def _opening_document_titles(parent: RetrievedParentChunk) -> tuple[str, ...]:
         and not line.endswith((".", "?", "!", "。"))
         and not re.search('["“”]', line)
     ]
-    for i in range(min(4, len(lines) - 1)):
+    for i in range(min(7, len(lines) - 1)):
         combined = f"{lines[i]} {lines[i+1]}".strip()
         if 15 <= len(combined) <= 240:
             titles.append(combined)
         combined_nospace = f"{lines[i]}{lines[i+1]}".strip()
         if 15 <= len(combined_nospace) <= 240:
             titles.append(combined_nospace)
+    for i in range(min(6, len(lines) - 2)):
+        combined3 = f"{lines[i]} {lines[i+1]} {lines[i+2]}".strip()
+        if 18 <= len(combined3) <= 240:
+            titles.append(combined3)
+        combined3_nospace = f"{lines[i]}{lines[i+1]}{lines[i+2]}".strip()
+        if 18 <= len(combined3_nospace) <= 240:
+            titles.append(combined3_nospace)
     titles.extend(re.sub(r"^#{1,6}\s+", "", line)
                   for line in lines if re.match(r"^#{1,6}\s+", line))
     titles.extend(match.group(1) for match in re.finditer(
@@ -1329,9 +1341,14 @@ async def plan_lean_retrieval(
         raw_parents = list(candidates.parent_chunks)
     else:
         effective_retrieval_top_k = max(1, retrieval_top_k, settings.vector_search_top_k)
+        effective_lexical_query = (
+            transformed.canonical_query
+            if locator.mentions and transformed.lexical_query != transformed.canonical_query
+            else transformed.lexical_query
+        )
         try:
             raw_parents = await search_parent_chunks_hybrid(
-                query_embedding=embedding, query_text=transformed.lexical_query,
+                query_embedding=embedding, query_text=effective_lexical_query,
                 organization_id=organization_id, bot_id=bot_id,
                 top_k=effective_retrieval_top_k, supabase=supabase,
             )
@@ -1375,10 +1392,18 @@ async def plan_lean_retrieval(
                 navigation = None
             elif context:
                 context_owned_ids = set(trace.get("locator_context_owned_document_ids") or ())
+                matched_doc_ids = set(context_owned_ids)
+                for parent in parents:
+                    if parent.document_id in matched_doc_ids:
+                        continue
+                    if _parent_matches_document_context(parent, context, plan):
+                        matched_doc_ids.add(parent.document_id)
+                if matched_doc_ids:
+                    context_owned_ids.update(matched_doc_ids)
+                    trace["locator_context_owned_document_ids"] = sorted(context_owned_ids)
                 context_candidates = [
                     parent for parent in parents
                     if parent.document_id in context_owned_ids
-                    or _parent_matches_document_context(parent, context, plan)
                 ]
                 if not context_candidates:
                     return result([], "lean_locator_ownership_unproven", retrieved=retrieved, embedding=embedding)

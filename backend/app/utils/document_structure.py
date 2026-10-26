@@ -330,7 +330,7 @@ _UNDERSPECIFIED_ORDINAL_PATTERN = re.compile(
 # ``หัวข้อ 2`` is not promoted into a structural title.
 _THAI_ORDINAL_NAMED_HEADING_PATTERN = re.compile(
     r"หัวข้อ\s*(?:ที่\s*)?(?P<value>" + _ORDINAL_VALUE + r")\s+"
-    r"(?P<name>[^\n]{2,160}?)(?=\s+(?:ใน|จาก|ของ|ตาม)|[?.!]*\s*$)",
+    r"(?P<name>[^\n]{2,160}?)(?=\s+(?:ใน|จาก|ของ|ตาม))",
     re.IGNORECASE,
 )
 
