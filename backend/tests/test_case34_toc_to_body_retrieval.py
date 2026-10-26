@@ -1,0 +1,482 @@
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from app.services.lean_retrieval import plan_lean_retrieval
+from app.services.locator_navigation import StructuralNavigationStatus
+from app.services.locator_resolver import (
+    LocatorMention,
+    LocatorPlan,
+    LocatorResolution,
+    LocatorResolutionStatus,
+    StructuralAnchor,
+)
+from app.services.query_orchestrator import QueryPlan
+from app.services.vector_search import RetrievedParentChunk
+from app.utils.document_structure import StructuralReasonCode
+from app.utils.query_intent import AnswerContract, QueryClassification, QueryIntent
+
+
+def _make_plan(query: str, resolved_docs=()) -> QueryPlan:
+    qc = QueryClassification(
+        intent=QueryIntent.FACT_QA,
+        confidence=0.95,
+        reason="test",
+        answer_contract=AnswerContract.DIRECT,
+    )
+    return QueryPlan(
+        original_query=query,
+        standalone_query=query,
+        classification=qc,
+        effective_classification=qc,
+        resolved_documents=tuple(resolved_docs),
+    )
+
+
+def _make_anchor(
+    document_id: str,
+    parent_id: str,
+    ordinal: str = "6.4",
+    title: str = "การรักษาความดัน",
+    ingestion_run_id: str = "run_a",
+    detection_source: str = "toc_entry",
+    anchor_id: str = "toc-anchor",
+) -> StructuralAnchor:
+    return StructuralAnchor(
+        document_id=document_id,
+        document_name=f"{document_id}.pdf",
+        ingestion_run_id=ingestion_run_id,
+        parent_id=parent_id,
+        chunk_index=0,
+        raw_heading=f"หัวข้อ {ordinal} {title} .... 57",
+        kind="section",
+        ordinal=ordinal,
+        title=title,
+        detection_source=detection_source,
+        anchor_id=anchor_id,
+    )
+
+
+async def _run_retrieval(monkeypatch, plan, locator, retrieve_fn, navigation_fn):
+    import app.services.lean_retrieval as lr
+    monkeypatch.setattr(lr, "get_reranker_service", lambda: SimpleNamespace(rerank=AsyncMock(return_value=[])))
+    plan_with_locator = replace(plan, locator_plan=locator)
+    return await plan_lean_retrieval(
+        plan=plan_with_locator,
+        organization_id="org1",
+        bot_id="bot1",
+        supabase=None,
+        context_budget_chars=8000,
+        retrieval_top_k=10,
+        rerank_top_k=5,
+        transform_fn=None,
+        retrieve_fn=retrieve_fn,
+        embedding_factory=lambda: SimpleNamespace(embed_query=AsyncMock(return_value=[0.1])),
+        locator_resolver_fn=AsyncMock(return_value=locator),
+        navigation_fn=navigation_fn,
+    )
+
+
+@pytest.mark.asyncio
+async def test_toc_to_body_retrieval_retains_matching_section_body(monkeypatch):
+    """Two unrelated manuals: Manual A has TOC anchor for Section 6.4.
+
+    Body candidates from Manual A containing Section 6.4 evidence must reach generation,
+    while Manual B is excluded.
+    """
+    plan = _make_plan(
+        "ตามหัวข้อ 6.4 แนวทางรักษาความดันโลหิต",
+        resolved_docs=[
+            type("Doc", (), {"id": "doc_manual_a", "active_ingestion_run_id": "run_a", "ready": True})(),
+            type("Doc", (), {"id": "doc_manual_b", "active_ingestion_run_id": "run_b", "ready": True})(),
+        ],
+    )
+
+    mention = LocatorMention(raw_text="หัวข้อ 6.4", span=(3, 13), ordinal="6.4")
+    toc_anchor = _make_anchor(
+        document_id="doc_manual_a",
+        parent_id="chunk_toc_a",
+        ordinal="6.4",
+        title="การรักษาความดัน",
+        ingestion_run_id="run_a",
+        detection_source="toc_entry",
+        anchor_id="anchor_toc_a",
+    )
+    locator = LocatorPlan(
+        mentions=[mention],
+        resolutions=[LocatorResolution(
+            mention=mention,
+            status=LocatorResolutionStatus.RESOLVED,
+            selected=[toc_anchor],
+        )],
+    )
+
+    # Hybrid candidates contains body chunk for 6.4 from Manual A, and a chunk from Manual B
+    body_chunk_a = RetrievedParentChunk(
+        id="chunk_body_6_4",
+        document_id="doc_manual_a",
+        document_name="Manual A",
+        ingestion_run_id="run_a",
+        text="หัวข้อ 6.4 การรักษาความดันโลหิตสูงในผู้ป่วยหลอดเลือดสมอง ให้ควบคุมระดับความดัน...",
+        chunk_index=50,
+        page_start=57,
+        page_end=57,
+    )
+    chunk_b = RetrievedParentChunk(
+        id="chunk_b_unrelated",
+        document_id="doc_manual_b",
+        document_name="Manual B",
+        ingestion_run_id="run_b",
+        text="Manual B Section 6.4 completely unrelated text...",
+        chunk_index=10,
+        page_start=15,
+        page_end=15,
+    )
+
+    nav_toc = type("NavResult", (), {
+        "status": StructuralNavigationStatus.SUFFICIENT,
+        "reason_code": StructuralReasonCode.STRUCTURE_FOUND,
+        "parent_chunks": [RetrievedParentChunk(
+            id="chunk_toc_a",
+            document_id="doc_manual_a",
+            document_name="Manual A",
+            ingestion_run_id="run_a",
+            text="สารบัญ\n6.4 การรักษาความดันโลหิต..... หน้า 57",
+            chunk_index=2,
+            page_start=5,
+            page_end=5,
+        )],
+        "groups": [type("Group", (), {"anchor": toc_anchor})()],
+    })()
+    nav_body = type("NavResult", (), {
+        "status": StructuralNavigationStatus.SUFFICIENT,
+        "reason_code": StructuralReasonCode.STRUCTURE_FOUND,
+        "parent_chunks": [body_chunk_a],
+        "groups": [],
+    })()
+
+    mock_retrieve = AsyncMock(return_value=type("Cands", (), {
+        "parent_chunks": [body_chunk_a, chunk_b],
+    })())
+    mock_nav = AsyncMock(side_effect=[nav_toc, nav_body])
+
+    result = await _run_retrieval(
+        monkeypatch=monkeypatch,
+        plan=plan,
+        locator=locator,
+        retrieve_fn=mock_retrieve,
+        navigation_fn=mock_nav,
+    )
+
+    delivered_ids = {p.id for p in result.rag_result.parent_chunks}
+    assert "chunk_body_6_4" in delivered_ids
+    assert "chunk_b_unrelated" not in delivered_ids
+    assert result.rag_result.retrieval_trace.get("toc_body_recovery") == "resolved"
+
+
+@pytest.mark.asyncio
+async def test_toc_to_body_excludes_neighboring_sections(monkeypatch):
+    """A neighboring section (e.g. 6.3) in the same manual that does not contain evidence
+    for Section 6.4 must be excluded.
+    """
+    plan = _make_plan(
+        "ตามหัวข้อ 6.4 แนวทางรักษาความดัน",
+        resolved_docs=[
+            type("Doc", (), {"id": "doc_manual_a", "active_ingestion_run_id": "run_a", "ready": True})(),
+        ],
+    )
+
+    mention = LocatorMention(raw_text="หัวข้อ 6.4", span=(3, 13), ordinal="6.4")
+    toc_anchor = _make_anchor(
+        document_id="doc_manual_a",
+        parent_id="chunk_toc_a",
+        ordinal="6.4",
+        title="การรักษา",
+        ingestion_run_id="run_a",
+        detection_source="toc_entry",
+        anchor_id="anchor_toc_a",
+    )
+    locator = LocatorPlan(
+        mentions=[mention],
+        resolutions=[LocatorResolution(
+            mention=mention,
+            status=LocatorResolutionStatus.RESOLVED,
+            selected=[toc_anchor],
+        )],
+    )
+
+    body_6_4 = RetrievedParentChunk(
+        id="chunk_6_4",
+        document_id="doc_manual_a",
+        document_name="Manual A",
+        ingestion_run_id="run_a",
+        text="หัวข้อ 6.4 แนวทางการรักษาความดันโลหิต...",
+        chunk_index=50,
+        page_start=57,
+        page_end=57,
+    )
+    neighbor_6_3 = RetrievedParentChunk(
+        id="chunk_6_3",
+        document_id="doc_manual_a",
+        document_name="Manual A",
+        ingestion_run_id="run_a",
+        text="หัวข้อ 6.3 การประเมินความเสี่ยงโรคไตเรื้อรัง ไม่ได้กล่าวถึง 6.4...",
+        chunk_index=45,
+        page_start=52,
+        page_end=53,
+    )
+
+    nav_toc = type("NavResult", (), {
+        "status": StructuralNavigationStatus.SUFFICIENT,
+        "reason_code": StructuralReasonCode.STRUCTURE_FOUND,
+        "parent_chunks": [RetrievedParentChunk(
+            id="chunk_toc_a",
+            document_id="doc_manual_a",
+            document_name="Manual A",
+            ingestion_run_id="run_a",
+            text="สารบัญ 6.4 ..... หน้า 57",
+            chunk_index=2,
+            page_start=5,
+            page_end=5,
+        )],
+        "groups": [type("Group", (), {"anchor": toc_anchor})()],
+    })()
+    nav_body = type("NavResult", (), {
+        "status": StructuralNavigationStatus.SUFFICIENT,
+        "reason_code": StructuralReasonCode.STRUCTURE_FOUND,
+        "parent_chunks": [body_6_4],
+        "groups": [],
+    })()
+
+    mock_retrieve = AsyncMock(return_value=type("Cands", (), {
+        "parent_chunks": [body_6_4, neighbor_6_3],
+    })())
+    mock_nav = AsyncMock(side_effect=[nav_toc, nav_body])
+
+    result = await _run_retrieval(
+        monkeypatch=monkeypatch,
+        plan=plan,
+        locator=locator,
+        retrieve_fn=mock_retrieve,
+        navigation_fn=mock_nav,
+    )
+
+    delivered_ids = {p.id for p in result.rag_result.parent_chunks}
+    assert "chunk_6_4" in delivered_ids
+    assert "chunk_6_3" not in delivered_ids
+
+
+@pytest.mark.asyncio
+async def test_toc_to_body_excludes_stale_ingestion(monkeypatch):
+    """Candidates from an older or inactive ingestion run must be excluded."""
+    plan = _make_plan(
+        "ตามหัวข้อ 6.4 แนวทางรักษาความดัน",
+        resolved_docs=[
+            type("Doc", (), {"id": "doc_manual_a", "active_ingestion_run_id": "run_current", "ready": True})(),
+        ],
+    )
+
+    mention = LocatorMention(raw_text="หัวข้อ 6.4", span=(3, 13), ordinal="6.4")
+    toc_anchor = _make_anchor(
+        document_id="doc_manual_a",
+        parent_id="chunk_toc_a",
+        ordinal="6.4",
+        title="6.4",
+        ingestion_run_id="run_current",
+        detection_source="toc_entry",
+        anchor_id="anchor_toc_a",
+    )
+    locator = LocatorPlan(
+        mentions=[mention],
+        resolutions=[LocatorResolution(
+            mention=mention,
+            status=LocatorResolutionStatus.RESOLVED,
+            selected=[toc_anchor],
+        )],
+    )
+
+    stale_body = RetrievedParentChunk(
+        id="chunk_stale_6_4",
+        document_id="doc_manual_a",
+        document_name="Manual A",
+        ingestion_run_id="run_stale_old",
+        text="หัวข้อ 6.4 ข้อมูลเก่า...",
+        chunk_index=50,
+        page_start=57,
+        page_end=57,
+    )
+
+    nav_toc = type("NavResult", (), {
+        "status": StructuralNavigationStatus.SUFFICIENT,
+        "reason_code": StructuralReasonCode.STRUCTURE_FOUND,
+        "parent_chunks": [RetrievedParentChunk(
+            id="chunk_toc_a",
+            document_id="doc_manual_a",
+            document_name="Manual A",
+            ingestion_run_id="run_current",
+            text="สารบัญ 6.4",
+            chunk_index=2,
+            page_start=5,
+            page_end=5,
+        )],
+        "groups": [type("Group", (), {"anchor": toc_anchor})()],
+    })()
+
+    mock_retrieve = AsyncMock(return_value=type("Cands", (), {
+        "parent_chunks": [stale_body],
+    })())
+    mock_nav = AsyncMock(return_value=nav_toc)
+
+    result = await _run_retrieval(
+        monkeypatch=monkeypatch,
+        plan=plan,
+        locator=locator,
+        retrieve_fn=mock_retrieve,
+        navigation_fn=mock_nav,
+    )
+
+    delivered_ids = {p.id for p in result.rag_result.parent_chunks}
+    assert "chunk_stale_6_4" not in delivered_ids
+
+
+@pytest.mark.asyncio
+async def test_toc_to_body_duplicate_sections_across_docs_returns_unproven(monkeypatch):
+    """Duplicate section numbers across documents without disambiguation must return ownership unproven."""
+    plan = _make_plan(
+        "ตามหัวข้อ 6.4 ข้อกำหนด",
+        resolved_docs=[
+            type("Doc", (), {"id": "doc_manual_a", "active_ingestion_run_id": "run_a", "ready": True})(),
+            type("Doc", (), {"id": "doc_manual_b", "active_ingestion_run_id": "run_b", "ready": True})(),
+        ],
+    )
+
+    mention = LocatorMention(raw_text="หัวข้อ 6.4", span=(3, 13), ordinal="6.4")
+    anchor_a = _make_anchor(
+        document_id="doc_manual_a",
+        parent_id="chunk_toc_a",
+        ordinal="6.4",
+        ingestion_run_id="run_a",
+        detection_source="toc_entry",
+        anchor_id="anchor_toc_a",
+    )
+    anchor_b = _make_anchor(
+        document_id="doc_manual_b",
+        parent_id="chunk_toc_b",
+        ordinal="6.4",
+        ingestion_run_id="run_b",
+        detection_source="toc_entry",
+        anchor_id="anchor_toc_b",
+    )
+    locator = LocatorPlan(
+        mentions=[mention],
+        resolutions=[LocatorResolution(
+            mention=mention,
+            status=LocatorResolutionStatus.AMBIGUOUS,
+            candidates=[anchor_a, anchor_b],
+        )],
+    )
+
+    chunk_a = RetrievedParentChunk(
+        id="chunk_a_6_4",
+        document_id="doc_manual_a",
+        document_name="Manual A",
+        ingestion_run_id="run_a",
+        text="หัวข้อ 6.4 ใน Manual A",
+        chunk_index=10,
+        page_start=12,
+        page_end=12,
+    )
+    chunk_b = RetrievedParentChunk(
+        id="chunk_b_6_4",
+        document_id="doc_manual_b",
+        document_name="Manual B",
+        ingestion_run_id="run_b",
+        text="หัวข้อ 6.4 ใน Manual B",
+        chunk_index=10,
+        page_start=12,
+        page_end=12,
+    )
+
+    mock_retrieve = AsyncMock(return_value=type("Cands", (), {
+        "parent_chunks": [chunk_a, chunk_b],
+    })())
+    mock_nav = AsyncMock(return_value=type("NavResult", (), {
+        "status": StructuralNavigationStatus.AMBIGUOUS,
+        "reason_code": StructuralReasonCode.LOCATOR_AMBIGUOUS,
+        "parent_chunks": [],
+        "groups": [],
+    })())
+
+    result = await _run_retrieval(
+        monkeypatch=monkeypatch,
+        plan=plan,
+        locator=locator,
+        retrieve_fn=mock_retrieve,
+        navigation_fn=mock_nav,
+    )
+
+    assert len(result.rag_result.parent_chunks) == 0
+    assert result.rag_result.decision == "lean_locator_ownership_unproven"
+
+
+@pytest.mark.asyncio
+async def test_explicit_toc_request_delivers_toc_evidence_directly(monkeypatch):
+    """When query explicitly requests TOC/สารบัญ, TOC chunks are delivered directly."""
+    plan = _make_plan(
+        "ขอสารบัญหัวข้อ 6.4",
+        resolved_docs=[
+            type("Doc", (), {"id": "doc_manual_a", "active_ingestion_run_id": "run_a", "ready": True})(),
+        ],
+    )
+
+    mention = LocatorMention(raw_text="หัวข้อ 6.4", span=(3, 13), ordinal="6.4")
+    toc_anchor = _make_anchor(
+        document_id="doc_manual_a",
+        parent_id="chunk_toc_a",
+        ordinal="6.4",
+        title="การรักษา",
+        ingestion_run_id="run_a",
+        detection_source="toc_entry",
+        anchor_id="anchor_toc_a",
+    )
+    locator = LocatorPlan(
+        mentions=[mention],
+        resolutions=[LocatorResolution(
+            mention=mention,
+            status=LocatorResolutionStatus.RESOLVED,
+            selected=[toc_anchor],
+        )],
+    )
+
+    toc_chunk = RetrievedParentChunk(
+        id="chunk_toc_a",
+        document_id="doc_manual_a",
+        document_name="Manual A",
+        ingestion_run_id="run_a",
+        text="สารบัญ\n6.4 การรักษาความดันโลหิต..... หน้า 57",
+        chunk_index=2,
+        page_start=5,
+        page_end=5,
+    )
+
+    mock_retrieve = AsyncMock()
+    mock_nav = AsyncMock(return_value=type("NavResult", (), {
+        "status": StructuralNavigationStatus.SUFFICIENT,
+        "reason_code": StructuralReasonCode.STRUCTURE_FOUND,
+        "parent_chunks": [toc_chunk],
+        "groups": [type("Group", (), {"anchor": toc_anchor})()],
+    })())
+
+    result = await _run_retrieval(
+        monkeypatch=monkeypatch,
+        plan=plan,
+        locator=locator,
+        retrieve_fn=mock_retrieve,
+        navigation_fn=mock_nav,
+    )
+
+    # For explicit TOC query, TOC chunk is delivered
+    assert len(result.rag_result.parent_chunks) == 1
+    assert result.rag_result.parent_chunks[0].id == "chunk_toc_a"

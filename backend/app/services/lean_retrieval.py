@@ -50,7 +50,7 @@ def _is_explicit_toc_query(query_text: str | None, mention_text: str | None = No
     target = f"{query_text or ''} {mention_text or ''}".lower()
     return bool(
         re.search(
-            r"\b(?:สารบั+ญ|สารบรรณ|ตารางสารบัญ|table\s+of\s+contents|contents|toc|หน้าไหน|อยู่หน้า|page\s+number)\b",
+            r"(?:สารบั+ญ|สารบรรณ|ตารางสารบัญ|หน้าไหน|อยู่หน้า|\b(?:table\s+of\s+contents|contents|toc|page\s+number)\b)",
             target,
             re.IGNORECASE,
         )
@@ -128,6 +128,27 @@ def _parent_surfaces(parent: Any) -> tuple[str, ...]:
         )
         if value.strip()
     )
+
+
+def _parent_has_section_evidence(parent: Any, mentions: Sequence[Any]) -> bool:
+    """Return True if parent chunk contains substantive evidence for the requested section mentions."""
+    text = getattr(parent, "text", "") or ""
+    if not text:
+        return False
+    text_lower = text.lower()
+    for m in mentions:
+        raw = getattr(m, "raw_text", None)
+        if raw and raw.lower() in text_lower:
+            return True
+        ordinal = getattr(m, "ordinal", None)
+        if ordinal:
+            pat = rf"(?:^|\n|\s|[#*_])(?:หัวข้อ|section|clause|article|ข้อ|มาตรา)?\s*{re.escape(str(ordinal))}(?:\b|\s|[.:)\]\n])"
+            if re.search(pat, text, re.IGNORECASE):
+                return True
+        name = getattr(m, "name", None) or getattr(m, "heading_name", None)
+        if name and len(name.strip()) >= 5 and name.strip().lower() in text_lower:
+            return True
+    return False
 
 
 def _candidate_trace(
@@ -1213,6 +1234,7 @@ async def plan_lean_retrieval(
 
     if not organization_id.strip() or not bot_id.strip():
         raise ValueError("lean retrieval requires an organization and bot")
+    documents = {str(d.id): d for d in getattr(plan, "resolved_documents", ())}
     settings = get_settings()
     rerank_top_k = settings.rag_lean_top_k
     relevance_floor = settings.rag_lean_min_rerank_score
@@ -1456,17 +1478,47 @@ async def plan_lean_retrieval(
                 parents = context_candidates
             elif not _scope(plan) and len({a.document_id for a in all_candidates}) > 1:
                 return result([], "lean_locator_ownership_unproven", retrieved=retrieved, embedding=embedding)
-            elif navigation is not None and navigation.status is StructuralNavigationStatus.SUFFICIENT:
+            elif (
+                navigation is not None
+                and (navigation.status is StructuralNavigationStatus.SUFFICIENT or trace.get("toc_navigational_bypassed"))
+            ):
                 anchor_doc_ids = {a.document_id for a in all_candidates if a.document_id}
-                inline_candidates = [
-                    parent for parent in parents
-                    if parent.document_id not in anchor_doc_ids
-                    and any((m.raw_text or "") in (parent.text or "") for m in locator.mentions if m.raw_text)
-                ]
-                if not inline_candidates:
+                if len(anchor_doc_ids) > 1 and not _scope(plan):
                     return result([], "lean_locator_ownership_unproven", retrieved=retrieved, embedding=embedding)
-                parents = inline_candidates
-                navigation = None
+                target_doc_id = next(iter(anchor_doc_ids)) if anchor_doc_ids else None
+                doc_obj = documents.get(target_doc_id) if target_doc_id else None
+                active_run_id = getattr(doc_obj, "active_ingestion_run_id", None)
+                section_candidates = [
+                    parent for parent in parents
+                    if target_doc_id is not None
+                    and parent.document_id == target_doc_id
+                    and parent.document_id in authorized_document_id_set
+                    and (not active_run_id or not parent.ingestion_run_id or parent.ingestion_run_id == active_run_id)
+                    and not _is_navigational_toc_chunk(parent.text)
+                    and _parent_has_section_evidence(parent, locator.mentions)
+                ]
+                if not section_candidates:
+                    return result([], "lean_locator_ownership_unproven", retrieved=retrieved, embedding=embedding)
+                parents = section_candidates
+                trace["toc_body_recovery"] = "resolved"
+                trace["locator_recovery_status"] = "lean_toc_body_transition"
+                from app.services.locator_resolver import resolve_locator_plan_against_parents
+                body_locator = resolve_locator_plan_against_parents(locator, section_candidates)
+                if any(r.status is LocatorResolutionStatus.RESOLVED for r in getattr(body_locator, "resolutions", ())):
+                    body_nav = await navigation_fn(
+                        body_locator,
+                        organization_id=organization_id,
+                        bot_id=bot_id,
+                        context_budget_chars=context_budget_chars,
+                        supabase=supabase,
+                    )
+                    if body_nav.status is StructuralNavigationStatus.SUFFICIENT and body_nav.parent_chunks:
+                        parents = list(body_nav.parent_chunks)
+                        navigation = body_nav
+                    else:
+                        navigation = None
+                else:
+                    navigation = None
             else:
                 active_runs_by_doc: dict[str, set[str]] = {}
                 for a in all_candidates:
