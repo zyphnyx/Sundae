@@ -541,12 +541,6 @@ def _is_entity_in_text(entity: str, source: str) -> bool:
         core_nodots = core_e.replace(".", "")
         if core_nodots and _phrase_in_source(core_nodots, s_nodots):
             return True
-    words = norm_e.split()
-    if len(words) >= 2 and len(words[0]) >= 3 and len(words[-1]) >= 3:
-        head = re.escape(words[0])
-        tail = re.escape(words[-1])
-        if re.search(rf"\b{head}\b\s*(?:และ|หรือ|and|or|/|,)\s*(?:[\w\u0e00-\u0e7f-]+\s*)*?\b{tail}\b", norm_s, re.IGNORECASE):
-            return True
     return _ocr_glyph_entity_in_source(entity, source)
 
 

@@ -996,12 +996,18 @@ def _select_with_required_slot_coverage(
     per_slot_candidates: Mapping[str, Sequence[str]] | None = None,
     context_budget_chars: int = 0,
     fits_fn: Callable[[Sequence[RetrievedParentChunk]], bool] | None = None,
+    is_toc_query: bool = False,
 ) -> list[RetrievedParentChunk]:
     """Reserve each property, balance secondary candidates, then fill by rank."""
 
     if limit <= 0:
         return []
     ordered = _merge_parent_chunks(ranked, parents)
+    if not is_toc_query and ordered:
+        body_ord = [p for p in ordered if not _is_navigational_toc_chunk(p.text)]
+        toc_ord = [p for p in ordered if _is_navigational_toc_chunk(p.text)]
+        if body_ord:
+            ordered = body_ord + toc_ord
     if len(required_slots) > 1:
         by_id = {parent.id: parent for parent in ordered}
         def fits(ids):
@@ -1018,6 +1024,8 @@ def _select_with_required_slot_coverage(
                                             if key in by_id))
             if not preferences:
                 preferences = [parent.id for parent in ordered if slot.slot_id in _parent_slot_ids(parent)]
+            if not is_toc_query and preferences:
+                preferences.sort(key=lambda key: 1 if _is_navigational_toc_chunk(by_id[key].text) else 0)
             slot_preferences[slot.slot_id] = preferences
             choices = preferences[:_MAX_SLOT_CANDIDATES]
             if preferences:
@@ -1054,7 +1062,13 @@ def _select_with_required_slot_coverage(
                 key = preferences[rank_index]
                 if key not in ids and fits((*ids, key)):
                     ids = (*ids, key)
-        for parent in ranked if ranked else parents:
+        fill_order = ranked if ranked else parents
+        if not is_toc_query and fill_order:
+            body_fill = [p for p in fill_order if not _is_navigational_toc_chunk(p.text)]
+            toc_fill = [p for p in fill_order if _is_navigational_toc_chunk(p.text)]
+            if body_fill:
+                fill_order = body_fill + toc_fill
+        for parent in fill_order:
             if parent.id not in ids and fits((*ids, parent.id)):
                 ids = (*ids, parent.id)
         return [by_id[key] for key in ids]
@@ -1073,6 +1087,11 @@ def _select_with_required_slot_coverage(
         if len(selected) >= limit:
             return selected
     fill_order = ranked if ranked else parents
+    if not is_toc_query and fill_order:
+        body_fill = [p for p in fill_order if not _is_navigational_toc_chunk(p.text)]
+        toc_fill = [p for p in fill_order if _is_navigational_toc_chunk(p.text)]
+        if body_fill:
+            fill_order = body_fill + toc_fill
     for parent in fill_order:
         if parent.id in selected_ids:
             continue
@@ -1238,6 +1257,10 @@ async def plan_lean_retrieval(
         "ownership_proofs_by_parent_id": {},
     }
     proof_context: dict[str, dict[str, Any]] = {}
+    is_toc_query = (
+        plan.effective_intent is QueryIntent.DOCUMENT_OUTLINE
+        or _is_explicit_toc_query(plan.standalone_query)
+    )
 
     def result(
         parents: list[RetrievedParentChunk],
@@ -1321,10 +1344,6 @@ async def plan_lean_retrieval(
         if navigation.status is StructuralNavigationStatus.SUFFICIENT:
             structural_parents = list(navigation.parent_chunks)
             trace["preselection_parent_ids"] = [parent.id for parent in structural_parents]
-            is_toc_query = (
-                plan.effective_intent is QueryIntent.DOCUMENT_OUTLINE
-                or _is_explicit_toc_query(plan.standalone_query)
-            )
             has_only_toc_evidence = (
                 bool(structural_parents)
                 and (
@@ -1680,10 +1699,6 @@ async def plan_lean_retrieval(
     )
     retrieved += slot_observations
 
-    is_toc_query = (
-        plan.effective_intent is QueryIntent.DOCUMENT_OUTLINE
-        or _is_explicit_toc_query(plan.standalone_query)
-    )
     if not is_toc_query and parents:
         body_parents = [p for p in parents if not _is_navigational_toc_chunk(p.text)]
         toc_parents = [p for p in parents if _is_navigational_toc_chunk(p.text)]
@@ -1723,6 +1738,11 @@ async def plan_lean_retrieval(
         if isinstance(index, int) and not isinstance(index, bool) and 0 <= index < len(parents) and index not in seen:
             ranked.append(replace(parents[index], reranker_score=score if valid_score else None))
             seen.add(index)
+    if not is_toc_query and ranked:
+        body_ranked = [p for p in ranked if not _is_navigational_toc_chunk(p.text)]
+        toc_ranked = [p for p in ranked if _is_navigational_toc_chunk(p.text)]
+        if body_ranked:
+            ranked = body_ranked + toc_ranked
     selected = _select_with_required_slot_coverage(
         parents=parents,
         ranked=ranked,
@@ -1730,6 +1750,7 @@ async def plan_lean_retrieval(
         limit=max(1, rerank_top_k),
         per_slot_candidates=trace['per_slot_candidate_ids'],
         context_budget_chars=context_budget_chars,
+        is_toc_query=is_toc_query,
     )
     trace["per_slot_selected_parent_ids"] = {
         slot.slot_id: [

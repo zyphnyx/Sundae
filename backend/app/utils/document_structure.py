@@ -458,6 +458,22 @@ _CURRENCY_OR_MEASUREMENT_UNIT_RE = re.compile(
     re.IGNORECASE,
 )
 
+_PRICE_OR_FEE_TABLE_INDICATOR_RE = re.compile(
+    r"\b(?:fees?|prices?|costs?|rates?|pricing|charges?|fares?|tuition|salary|salaries|ค่าบริการ|ค่าธรรมเนียม|ราคา|อัตราค่า|เบี้ย|ค่ารักษาพยาบาล)\b"
+    r"|(?:\b(?:usd|thb|eur|gbp|jpy|aud|cad|chf|cny|hkd|sgd)\b|[฿$€£¥])",
+    re.IGNORECASE,
+)
+
+_HAS_DOT_LEADER_OR_PAGE_RE = re.compile(
+    r"(?:\.{2,}|…|·{2,}|\b(?:page|p\.|หน้า)\s*[0-9๐-๙]+)",
+    re.IGNORECASE,
+)
+
+_STRUCTURAL_PREFIX_RE = re.compile(
+    r"^\s*(?:หมวด|ส่วน|บท|ข้อ|มาตรา|หัวข้อ|section|chapter|part|article)\b",
+    re.IGNORECASE,
+)
+
 
 def _normalise_ordinal(value: str) -> str:
     return value.translate(_THAI_DIGIT_TRANSLATION).upper()
@@ -518,6 +534,8 @@ def is_navigational_toc_chunk(text: str) -> bool:
         return False
 
     has_toc_header = bool(_TOC_HEADING_KEYWORD_RE.search(raw_text))
+    if not has_toc_header and _PRICE_OR_FEE_TABLE_INDICATOR_RE.search(raw_text):
+        return False
 
     toc_entry_count = 0
     ordinal_heading_count = 0
@@ -527,8 +545,13 @@ def is_navigational_toc_chunk(text: str) -> bool:
         undecorated = _LEADING_HEADING_DECORATION_RE.sub("", line, count=1).strip()
         if _leading_ordinal_heading(undecorated) is not None:
             ordinal_heading_count += 1
-        if _TOC_LINE_ENTRY_RE.match(undecorated):
-            toc_entry_count += 1
+        m = _TOC_LINE_ENTRY_RE.match(undecorated)
+        if m:
+            if has_toc_header:
+                toc_entry_count += 1
+            else:
+                if _HAS_DOT_LEADER_OR_PAGE_RE.search(undecorated) or _STRUCTURAL_PREFIX_RE.match(undecorated):
+                    toc_entry_count += 1
         elif len(line) > 80 and not re.search(r"\.{2,}|…|·{2,}", line):
             prose_sentence_count += 1
 
@@ -1075,7 +1098,10 @@ def _line_anchor_occurrences(
                 title = _title_after_marker(compact_line, mention)
                 detection_source = "text_heading"
                 toc_line_match = _TOC_LINE_ENTRY_RE.match(compact_line)
-                if is_toc_source or toc_line_match is not None:
+                if is_toc_source or (
+                    toc_line_match is not None
+                    and (_HAS_DOT_LEADER_OR_PAGE_RE.search(compact_line) or _STRUCTURAL_PREFIX_RE.match(compact_line))
+                ):
                     trailing_page_match = re.search(r"(?:\.{2,}|…|·{2,}|\s{2,})\s*([0-9๐-๙]{1,4})\s*$", title)
                     if trailing_page_match:
                         title = title[:trailing_page_match.start()].strip(" \t:;,.-–—·. …")

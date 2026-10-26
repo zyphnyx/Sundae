@@ -168,74 +168,188 @@ def test_substantive_chunk_with_toc_mention_is_not_falsely_suppressed():
     assert _is_navigational_toc_chunk(body_text) is False
 
 
-def test_distributed_conjunction_reduction_entity_verification():
-    """Verify that head-conjunction-tail right-node-raising supports distributed entities with negative controls."""
+def test_entity_verification_rejects_conjunction_hallucinations():
+    """Astra review P1: Conjunction handling must not accept fabricated names crossing unrelated words."""
     from app.services.lean_verification import is_entity_supported_by_quotes
 
-    quote = "ความดันโลหิตสูงเป็นปัจจัยเสี่ยงสำคัญต่อการเกิดทั้ง ischemic และ hemorrhagic stroke ในผู้ป่วย"
-    # Positive: ischemic stroke is distributed across the conjunction
-    assert is_entity_supported_by_quotes("ischemic stroke", [quote]) is True
-    assert is_entity_supported_by_quotes("hemorrhagic stroke", [quote]) is True
-
-    # Negative controls: unrelated entity head or tail must be rejected
-    assert is_entity_supported_by_quotes("cardiac stroke", [quote]) is False
-    assert is_entity_supported_by_quotes("ischemic cancer", [quote]) is False
-    assert is_entity_supported_by_quotes("renal disease", [quote]) is False
+    assert is_entity_supported_by_quotes("Cedar Research Institute", ["Cedar and Maple Institute"]) is False
+    assert is_entity_supported_by_quotes("Alice Smith", ["Alice and Bob visited Charlie Smith"]) is False
 
 
-def test_toc_locator_recovery_bypasses_early_exit_for_substantive_query():
-    """Verify that when only a TOC anchor is resolved, substantive requests bypass early-exit."""
+def test_price_list_plain_text_not_classified_as_toc():
+    """Astra review P2: Ordinary plain-text price/fee lists must not be classified as TOC."""
     from app.utils.document_structure import is_navigational_toc_chunk
-    from app.services.locator_navigation import StructuralNavigationResult, StructuralNavigationStatus, StructuralEvidenceGroup
-    from app.utils.document_structure import StructuralAnchor
+
+    price_list = (
+        "Service fees (USD)\n"
+        "1. Inspection  500\n"
+        "2. Tuning  1200\n"
+        "3. Overhaul  3500\n"
+    )
+    assert is_navigational_toc_chunk(price_list) is False
+
+
+def test_body_preference_intra_document_preserves_cross_document_ambiguity():
+    """Astra review P1: Body preference within a document must not discard candidate anchors in other documents."""
+    plan = build_locator_plan("In Pump Guide, what does Section 7.2 say?")
+    anchor_pump_toc = StructuralAnchor(
+        document_id="doc-pump",
+        ingestion_run_id="run-1",
+        parent_id="p-pump-toc",
+        chunk_index=0,
+        raw_heading="7.2 Calibration",
+        kind="ordinal",
+        ordinal="7.2",
+        title="Calibration",
+        document_name="Pump Guide.pdf",
+        detection_source="toc_entry",
+        anchor_id="a-pump-toc",
+        scope_id="s-pump-toc",
+    )
+    anchor_filter_body = StructuralAnchor(
+        document_id="doc-filter",
+        ingestion_run_id="run-1",
+        parent_id="p-filter-body",
+        chunk_index=5,
+        raw_heading="7.2 Calibration",
+        kind="ordinal",
+        ordinal="7.2",
+        title="Calibration",
+        document_name="Filter Guide.pdf",
+        detection_source="text_heading",
+        anchor_id="a-filter-body",
+        scope_id="s-filter-body",
+    )
+    idx_pump = DocumentStructureIndex(
+        document_id="doc-pump",
+        ingestion_run_id="run-1",
+        document_name="Pump Guide.pdf",
+        anchors=(anchor_pump_toc,),
+        scopes=(),
+    )
+    idx_filter = DocumentStructureIndex(
+        document_id="doc-filter",
+        ingestion_run_id="run-1",
+        document_name="Filter Guide.pdf",
+        anchors=(anchor_filter_body,),
+        scopes=(),
+    )
+    resolved = resolve_locator_plan_against_indexes(plan, (idx_pump, idx_filter))
+    assert len(resolved.resolutions) == 1
+    res = resolved.resolutions[0]
+    # Cross-document ambiguity must be preserved so document ownership checks can resolve Pump Guide!
+    assert res.status.value == "ambiguous"
+    candidate_doc_ids = {a.document_id for a in res.candidates}
+    assert "doc-pump" in candidate_doc_ids
+    assert "doc-filter" in candidate_doc_ids
+
+
+def test_reranker_body_preference_not_displaced_by_higher_scoring_toc():
+    """Astra review P2: When reranker scores TOC higher than body, body chunk must still be preferred when top_k=1."""
+    from app.services.lean_retrieval import _select_with_required_slot_coverage
     from app.services.vector_search import RetrievedParentChunk
 
-    toc_anchor = StructuralAnchor(
-        document_id="doc-guide",
-        ingestion_run_id="run-1",
-        parent_id="p-toc",
-        chunk_index=1,
-        raw_heading="6.4 การรักษาในผู้ป่วยโรคหลอดเลือดสมอง 57",
-        kind="ordinal",
-        ordinal="6.4",
-        title="การรักษาในผู้ป่วยโรคหลอดเลือดสมอง 57",
-        document_name="guideline.pdf",
-        detection_source="toc_entry",
-        anchor_id="a-toc-64",
-        scope_id="s-toc-64",
+    toc_chunk = RetrievedParentChunk(
+        id="p-toc",
+        document_id="doc-manual",
+        chunk_index=0,
+        text="สารบัญ\n1. Overview ... 1\n2. Calibration ... 10\n",
+        reranker_score=0.95,
     )
-    group = StructuralEvidenceGroup(
-        group_id="g1",
-        resolution=None,
-        anchor=toc_anchor,
-        parent_chunks=(
-            RetrievedParentChunk(
-                id="p-toc",
-                document_id="doc-guide",
-                chunk_index=1,
-                text="6.4 การรักษาในผู้ป่วยโรคหลอดเลือดสมอง 57",
+    body_chunk = RetrievedParentChunk(
+        id="p-body",
+        document_id="doc-manual",
+        chunk_index=5,
+        text="Section 2. Calibration\nTo calibrate the sensor, turn the screw clockwise until the LED turns green.",
+        reranker_score=0.85,
+    )
+    ranked = [toc_chunk, body_chunk]
+    parents = [body_chunk, toc_chunk]
+
+    selected = _select_with_required_slot_coverage(
+        parents=parents,
+        ranked=ranked,
+        required_slots=(),
+        limit=1,
+        is_toc_query=False,
+    )
+    assert len(selected) == 1
+    assert selected[0].id == "p-body"
+
+
+@pytest.mark.asyncio
+async def test_toc_recovery_does_not_crash_unbound_local_error():
+    """Astra review P1: When initial navigation is ambiguous and hybrid recovery runs, is_toc_query must be defined."""
+    from unittest.mock import AsyncMock, patch, MagicMock
+    from dataclasses import dataclass
+    from app.services.lean_retrieval import plan_lean_retrieval
+    from app.services.locator_navigation import StructuralNavigationResult, StructuralNavigationStatus
+    from app.utils.query_intent import QueryIntent
+
+    @dataclass
+    class MockPlan:
+        standalone_query: str = "How to calibrate the pressure valve?"
+        retrieval_query: str = "How to calibrate the pressure valve?"
+        fallback_transformed_query: str = "pressure valve calibration"
+        effective_intent: Any = QueryIntent.FACT_QA
+        is_lean_eligible: bool = True
+        locator_plan: Any = None
+        evidence_slot_plan: Any = None
+        resolved_documents: tuple = ()
+        classification: Any = None
+        answer_spec: Any = None
+
+    locator = build_locator_plan("Section 3.1")
+    plan = MockPlan(
+        locator_plan=locator,
+        evidence_slot_plan=MagicMock(required_slots=()),
+        classification=MagicMock(intent=QueryIntent.FACT_QA),
+    )
+
+    mock_locator_resolver = AsyncMock()
+    mock_locator_resolver.return_value = locator
+
+    mock_nav = AsyncMock()
+    mock_nav.side_effect = [
+        StructuralNavigationResult(status=StructuralNavigationStatus.AMBIGUOUS),
+        StructuralNavigationResult(
+            status=StructuralNavigationStatus.SUFFICIENT,
+            parent_chunks=(
+                RetrievedParentChunk(
+                    id="p-recovery-body",
+                    document_id="doc-1",
+                    chunk_index=3,
+                    text="3.1 Calibration instructions for pressure valve.",
+                ),
             ),
         ),
-        status=StructuralNavigationStatus.SUFFICIENT,
-        sufficient=True,
-    )
-    nav = StructuralNavigationResult(
-        status=StructuralNavigationStatus.SUFFICIENT,
-        groups=(group,),
-        parent_chunks=group.parent_chunks,
-    )
-    # Check that has_only_toc_evidence correctly detects this as TOC-only
-    has_only_toc_evidence = (
-        bool(nav.parent_chunks)
-        and (
-            all(is_navigational_toc_chunk(p.text) for p in nav.parent_chunks)
-            or any(
-                getattr(g.anchor, "detection_source", None) == "toc_entry"
-                for g in getattr(nav, "groups", ())
-            )
+    ]
+
+    async def mock_retrieve(**kwargs):
+        res = MagicMock()
+        res.parent_chunks = [RetrievedParentChunk(id="p-hybrid", document_id="doc-1", chunk_index=1, text="hybrid text")]
+        return res
+
+    mock_embed = MagicMock()
+    mock_embed.embed_query = AsyncMock(return_value=[0.1] * 10)
+
+    with patch("app.services.lean_retrieval._narrow_locator_by_ownership", AsyncMock(return_value=locator)):
+        res = await plan_lean_retrieval(
+            plan=plan,
+            organization_id="org-1",
+            bot_id="bot-1",
+            supabase=None,
+            context_budget_chars=4000,
+            retrieval_top_k=5,
+            rerank_top_k=3,
+            transform_fn=None,
+            embedding_factory=lambda: mock_embed,
+            retrieve_fn=mock_retrieve,
+            locator_resolver_fn=mock_locator_resolver,
+            navigation_fn=mock_nav,
         )
-    )
-    assert has_only_toc_evidence is True
+        assert res is not None
+        assert res.rag_result.decision in ("lean_hybrid_locator_recovery", "lean_complete")
 
 
 def test_ordinary_maintenance_instructions_not_classified_as_toc():

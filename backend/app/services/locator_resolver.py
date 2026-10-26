@@ -342,26 +342,38 @@ def _resolve_one(
         reason = "unsupported_locator_mention"
 
     if len(candidates) > 1:
-        if _is_explicit_toc_query(query_text, mention.raw_text):
-            toc_candidates = tuple(
-                anchor for anchor in candidates if getattr(anchor, "detection_source", "text_heading") == "toc_entry"
-            )
-            if len(toc_candidates) == 1:
-                candidates = toc_candidates
-                confidence = 0.95
+        is_toc = _is_explicit_toc_query(query_text, mention.raw_text)
+        from collections import defaultdict
+        grouped: dict[tuple[str, str], list[StructuralAnchor]] = defaultdict(list)
+        for anchor in candidates:
+            grouped[(anchor.document_id, anchor.ingestion_run_id)].append(anchor)
+
+        filtered_candidates: list[StructuralAnchor] = []
+        applied_preference = False
+        for group_anchors in grouped.values():
+            if len(group_anchors) > 1:
+                if is_toc:
+                    toc_in_group = [a for a in group_anchors if getattr(a, "detection_source", "text_heading") == "toc_entry"]
+                    if toc_in_group:
+                        filtered_candidates.extend(toc_in_group)
+                        applied_preference = True
+                        continue
+                else:
+                    body_in_group = [a for a in group_anchors if getattr(a, "detection_source", "text_heading") != "toc_entry"]
+                    if body_in_group:
+                        filtered_candidates.extend(body_in_group)
+                        applied_preference = True
+                        continue
+            filtered_candidates.extend(group_anchors)
+
+        candidates = tuple(filtered_candidates)
+        if applied_preference:
+            if is_toc:
                 reason = "toc_entry_preferred_for_navigation_request"
-            elif len(toc_candidates) > 1:
-                candidates = toc_candidates
-        else:
-            body_candidates = tuple(
-                anchor for anchor in candidates if getattr(anchor, "detection_source", "text_heading") != "toc_entry"
-            )
-            if len(body_candidates) == 1:
-                candidates = body_candidates
-                confidence = 0.95
+            else:
                 reason = "body_preferred_over_toc_entry"
-            elif len(body_candidates) > 1:
-                candidates = body_candidates
+            if len(candidates) == 1:
+                confidence = 0.95
 
     candidate_scopes = tuple(
         scope
