@@ -56,7 +56,7 @@ from app.services.lean_verification import (
 from app.services.vector_search import RetrievedParentChunk
 from app.services.refusal_utils import is_pure_refusal
 from app.utils.document_structure import build_locator_plan
-from app.utils.query_intent import QueryIntent
+from app.utils.query_intent import AnswerContract, QueryIntent
 
 
 @dataclass(frozen=True)
@@ -82,6 +82,9 @@ _GENERATION_PROMPT = (
     "state only the legible fact. If required content is unreadable, use partial/missing_fields or not_found. "
     "Focus each claim on the requested subject/category in the question/requested_fields; "
     "separate contrasting categories and omit unrequested ones. "
+    "When the question asks for a specific property, attribute, role, title, limit, or condition, "
+    "state ONLY that requested factual answer directly. Omit unrequested biographical background, "
+    "installation/operating procedures, or peripheral details even if mentioned in the evidence. "
     "Chart captions do not establish prose facts. "
     "In claims[].spans, cite exact server-issued span_id values for the whole claim. Cite every unit necessary "
     "for names, numbers, identifiers, conditions and units; a title alone cannot prove body facts. "
@@ -169,6 +172,10 @@ _SUMMARY_GENERATION_PROMPT = (
     "source spelling; do not include translated common nouns or generic descriptions of a topic. "
     "Ordinary descriptive prose may be translated in the claim itself. An explicitly exhaustive "
     "request still requires complete supported coverage."
+)
+_ENTITY_OVERVIEW_GUIDANCE = (
+    "\nFor an entity overview, state only the entity's identity, origin, nature, or core defining purpose. "
+    "Do NOT include procedural instructions, operation steps, installation procedures, or maintenance checklists."
 )
 _REVIEW_PROMPT = (
     "Independently verify each proposed claim using only its supplied evidence boundary. "
@@ -403,17 +410,25 @@ def _base_generation_prompt(planned: Any) -> str:
         QueryIntent.SECTION_LOOKUP, QueryIntent.FACT_QA,
     }
     if spec and spec.answer_shape.value == "summary" and not scoped_lookup:
-        return _SUMMARY_GENERATION_PROMPT
-    if any("[Table row " in parent.text or "[Table column " in parent.text or "|---" in parent.text
+        prompt = _SUMMARY_GENERATION_PROMPT
+    elif any("[Table row " in parent.text or "[Table column " in parent.text or "|---" in parent.text
            for parent in planned.rag_result.parent_chunks):
         # Table values still require row and measurement-heading support.
         prompt = _TABLE_GENERATION_PROMPT
         if scoped_lookup:
             prompt += "\nWhen naming a structural reference, cite its heading unit and the body units proving the requested facts."
-        return prompt
-    if planned.locator_plan.mentions:
-        return _LOCATOR_GENERATION_PROMPT
-    return _GENERATION_PROMPT
+    elif planned.locator_plan.mentions:
+        prompt = _LOCATOR_GENERATION_PROMPT
+    else:
+        prompt = _GENERATION_PROMPT
+
+    is_entity_overview = (
+        getattr(getattr(planned.plan, 'classification', None), 'answer_contract', None) is AnswerContract.ENTITY_OVERVIEW
+        or bool(spec and spec.scope.get('entity'))
+    )
+    if is_entity_overview:
+        prompt += _ENTITY_OVERVIEW_GUIDANCE
+    return prompt
 
 
 def _generation_prompt(planned: Any) -> str:
@@ -1161,13 +1176,20 @@ def _review_schema(claim_count: int, *, unit_citations: bool = False,
         schema['required'].append('field_support')
     else:
         schema['properties'].pop('field_support', None)
-    for key, count in (('auxiliary_claims', claim_count), ('auxiliary_drops', excluded_count)):
-        if required_fields or excluded_count:
-            schema['properties'][key] = {'type': 'array', 'uniqueItems': True, 'maxItems': count,
-                'items': {'type': 'integer', 'minimum': 1, 'maximum': max(1, count)}}
-            schema['required'].append(key)
-        else:
-            schema['properties'].pop(key, None)
+    schema['properties']['auxiliary_claims'] = {
+        'type': 'array', 'uniqueItems': True, 'maxItems': claim_count,
+        'items': {'type': 'integer', 'minimum': 1, 'maximum': max(1, claim_count)},
+    }
+    if required_fields:
+        schema['required'].append('auxiliary_claims')
+    if excluded_count:
+        schema['properties']['auxiliary_drops'] = {
+            'type': 'array', 'uniqueItems': True, 'maxItems': excluded_count,
+            'items': {'type': 'integer', 'minimum': 1, 'maximum': max(1, excluded_count)},
+        }
+        schema['required'].append('auxiliary_drops')
+    else:
+        schema['properties'].pop('auxiliary_drops', None)
     return schema
 
 
@@ -1259,10 +1281,14 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
                    'total is unmet, the source boundary is incomplete, or coverage cannot be established. '
                    'A populated field alone never proves a complete list. This finding cannot override '
                    'unsupported claims or missing required fields.')
-    if required_fields or excluded_claims:
-        prompt += ('\nReport 1-based auxiliary_claims and auxiliary_drops (indices into excluded_claims) '
-                   'only for wholly UNREQUESTED topics. Rejected requested facts, missing items, values, '
-                   'conditions and units are substantive, never auxiliary. Use [] when unsure. '
+    prompt += ('\nReport 1-based auxiliary_claims for claims that, while factually supported by cited text, '
+               'do NOT directly answer the specific question or requested property asked by the user '
+               '(such as background biography, installation/operating procedures, or peripheral details '
+               'when only a specific title, temperature limit, date, or status was asked). '
+               'Rejected requested facts, missing items, values, conditions and units are substantive, never auxiliary. '
+               'Use [] when all supported claims directly answer the request.')
+    if excluded_claims:
+        prompt += ('\nReport 1-based auxiliary_drops (indices into excluded_claims) only for wholly UNREQUESTED topics. '
                    'Excluded claims remain rejected; do not restore or use them as evidence.')
     if target_subject:
         prompt += (f'\nThe requested subject/entity is: "{target_subject}". '
@@ -2259,17 +2285,24 @@ async def finalize_lean_response(
         if trace is not None:
             trace['lean_dropped_claims'] = list(dropped)
         selected = list(verdicts)
+        pruned_auxiliary = []
         if (required_fields and retained_fields_complete and field_support is not None
                 and spec.answer_shape.value != 'summary'):
             field_mapped_indices = set().union(*(field_support[key] for key in required_fields))
-            pruned_auxiliary = []
             for index, (claim, ok) in enumerate(zip(kept, verdicts), 1):
                 if ok and index not in field_mapped_indices and claim.derivation is None:
                     selected[index - 1] = False
                     pruned_auxiliary.append({'claim_index': index, 'text': claim.text,
                                              'reason': 'unrequested_auxiliary'})
-            if trace is not None and pruned_auxiliary:
-                trace['lean_pruned_auxiliary_claims'] = pruned_auxiliary
+        elif (not (spec and spec.answer_shape.value == 'summary')
+              and auxiliary_claims and any(ok and index not in auxiliary_claims for index, ok in enumerate(verdicts, 1))):
+            for index in auxiliary_claims:
+                if 1 <= index <= len(selected) and selected[index - 1] and kept[index - 1].derivation is None:
+                    selected[index - 1] = False
+                    pruned_auxiliary.append({'claim_index': index, 'text': kept[index - 1].text,
+                                             'reason': 'unrequested_auxiliary'})
+        if trace is not None and pruned_auxiliary:
+            trace['lean_pruned_auxiliary_claims'] = pruned_auxiliary
         kept = [claim for claim, ok in zip(kept, selected) if ok]
         if not kept:
             if trace is not None:
