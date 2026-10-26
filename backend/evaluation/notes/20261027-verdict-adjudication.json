@@ -1,0 +1,76 @@
+{
+  "schema_version": 1,
+  "split": "development",
+  "review_method": "Offline source-to-visible-answer comparison by implementing agent; no new model calls. Independent curator sign-off remains pending.",
+  "dataset_mutated": false,
+  "scores_mutated": false,
+  "qualification": "pending",
+  "cases": [
+    {
+      "case_id": "REAL-HOLD3-22",
+      "failure_class": "INVALID_ANSWERABLE_LABEL_FALSE_PREMISE",
+      "decision": "refusal is justified for the stated premise; the requested clause was present in delivered context",
+      "evidence": {
+        "raw_pointer": "/3/retrieved_contexts/3",
+        "source_excerpt": "ข้อ ๓๔ ให้เจ้าหน้าที่จัดทําเอกสารซื้อหรือจ้างด้วยวิธีตลาดอิเล็กทรอนิกส์พร้อมประกาศเชิญชวน\n\nตามแบบที่คณะกรรมการนโยบายกําหนด\n\nการจัดทําเอกสารซื้อหรือจ้างและประกาศเชิญชวนตามวรรคหนึ่ง ถ้าจําเป็นต้องมีข้อความ\n\nหรือรายการแตกต่างไปจากแบบที่คณะกรรมการนโยบายกําหนด โดยมีสาระสําคัญตามที่กําหนดไว้ในแบบ และไม่ทําให้หน่วยงานของรัฐเสียเปรียบก็ให้กระทําได้ เว้นแต่หัวหน้าหน่วยงานของรัฐเห็นว่าจะมีปัญหา ในทางเสียเปรียบหรือไม่รัดกุมพอ ก็ให้ส่งร่างเอกสารซื้อหรือจ้างและประกาศเชิญชวนดังกล่าวไปให้สํานักงาน อัยการสูงสุดตรวจพิจารณาก่อน",
+        "requested_clause": "34 paragraph 1",
+        "mismatch": "The clause concerns preparation of electronic-market procurement documents; it does not establish the specific procurement method and monetary cap asserted by the question and expected answer."
+      },
+      "evaluation_treatment": "Preserve original question/expected answer/score. Propose a versioned false-premise negative control after independent curator approval. Any corrected positive question receives a new development ID and independent source verification. No numeric answer is inferred from another clause.",
+      "product_change": "none for this label dispute",
+      "original_result": {
+        "outcome": "REFUSED",
+        "passed": false,
+        "faithfulness_score": 0.0,
+        "relevancy_score": 0.0,
+        "faithfulness_reason": "The score is 0.00 because the actual output incorrectly claims that no information was found, whereas the retrieval context actually provides specific rules and monetary limits for government procurement methods.",
+        "relevancy_reason": "The score is 0.00 because the actual output failed to provide the requested monetary limit and only stated that no information was found in the document, completely missing the answer to the input."
+      },
+      "source_raw_sha256": "5b4cf5a1be262b217cf66c3e2bab3c20bfc8b2099a1798b4f568f9225374862c"
+    },
+    {
+      "case_id": "REAL-HOLD3-48",
+      "failure_class": "FROZEN_EVALUATOR_MISMATCH_PROVEN",
+      "decision": "visible answer contains the four requested supported criteria; relevance rejection contradicts the source and existing expected answer",
+      "evidence": {
+        "raw_pointer": "/5/retrieved_contexts/1",
+        "source_excerpt": "monitoring of compliance with a code of conduct pursuant to Article 40 may be carried out by a body which has an appropriate level of expertise in relation to the subject-matter of the code and is accredited for that purpose by the competent supervisory authority.\n\nA body as referred to in paragraph 1 may be accredited to monitor compliance with a code of conduct where that\n\nbody has:\n\n(a) demonstrated its independence and expertise in relation to the subject-matter of the code to the satisfaction of the competent supervisory authority;\n\n(b) established procedures which allow it to assess the eligibility of controllers and processors concerned to apply the code, to monitor their compliance with its provisions and to periodically review its operation;\n\n(c) established procedures and structures to handle complaints about infringements of the code or the manner in which the code has been, or is being, implemented by a controller or processor, and to make those procedures and structures transparent to data subjects and the public; and\n\n(d) demonstrated to the satisfaction of the competent supervisory authority that its tasks and duties do not result in a conflict of interests.\n\nThe competent supervisory authority shall submit the draft criteria for accreditation of a body as referred to in\n\nparagraph 1 of this Article to the Board pursuant to the consistency mechanism referred to in Article 63.\n\nWithout prejudice to the tasks and powers of the competent supervisory authority and the provisions of",
+        "claim_mapping": [
+          {
+            "delivered_claim": 1,
+            "source_item": "a"
+          },
+          {
+            "delivered_claim": 2,
+            "source_item": "b"
+          },
+          {
+            "delivered_claim": 3,
+            "source_item": "c"
+          },
+          {
+            "delivered_claim": 4,
+            "source_item": "d"
+          }
+        ],
+        "criteria": [
+          "independence and expertise",
+          "eligibility/compliance/review procedures",
+          "complaint handling and transparency",
+          "absence of conflict of interests"
+        ]
+      },
+      "evaluation_treatment": "Preserve automated F=1 and R=0.25 and failed flag. Record a separate source-adjudicated supported/complete/relevant decision. Do not rewrite the benchmark score or tune a case-specific judge exception. Freeze a generic rubric and validate it independently before comparing baseline and candidate.",
+      "product_change": "none; preserve all four criteria",
+      "original_result": {
+        "outcome": "ANSWERED",
+        "passed": false,
+        "faithfulness_score": 1.0,
+        "relevancy_score": 0.25,
+        "faithfulness_reason": "The score is 1.00 because the actual output is completely faithful to the retrieval context with no contradictions found. Great job!",
+        "relevancy_reason": "The score is 0.25 because the output includes multiple statements discussing operational procedures, ongoing tasks, and complaint transparency obligations rather than focusing strictly on the specific accreditation criteria required under Article 41(2) of the GDPR."
+      },
+      "source_raw_sha256": "5b4cf5a1be262b217cf66c3e2bab3c20bfc8b2099a1798b4f568f9225374862c"
+    }
+  ]
+}
