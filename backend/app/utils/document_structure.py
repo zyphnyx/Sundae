@@ -318,6 +318,12 @@ _PAIRED_LOCATOR_NAMED_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+_CONVERSATIONAL_PAREN_RE = re.compile(
+    r"^\s*(?:in\s+plain\s+english|plain\s+english|in\s+english|in\s+thai|concise(?:ly)?|brief(?:ly)?|"
+    r"summary|summarize|detailed?|overview|in\s+detail|อย่างย่อ|ฉบับย่อ|สรุป|แบบย่อ|ภาษาไทย|ภาษาอังกฤษ|สั้น\s*ๆ|สั้นๆ|ละเอียด|คำอธิบาย)\s*$",
+    re.IGNORECASE,
+)
+
 # Keep exact marker kinds shared by classification, planning and navigation.
 # Thai article references use both "ข้อ 18" and "ข้อที่ 18"; the optional
 # particle does not change the requested article or its ordinal.
@@ -535,9 +541,6 @@ def is_navigational_toc_chunk(text: str) -> bool:
     if toc_entry_count >= 3 and toc_entry_count >= len(lines) * 0.4:
         return True
 
-    if ordinal_heading_count >= 5 and prose_sentence_count == 0 and len(lines) <= 60:
-        return True
-
     return False
 
 
@@ -601,7 +604,11 @@ def extract_locator_mentions(text: str) -> tuple[LocatorMention, ...]:
     """Extract exact and provisional locations without inferring anchor kind."""
 
     source = text or ""
-    paired_matches = list(_PAIRED_LOCATOR_NAMED_PATTERN.finditer(source))
+    paired_matches = [
+        match
+        for match in _PAIRED_LOCATOR_NAMED_PATTERN.finditer(source)
+        if not (match.group("paren_name") and _CONVERSATIONAL_PAREN_RE.match(match.group("paren_name")))
+    ]
     paired_spans = [match.span() for match in paired_matches]
     named_ordinal_matches = list(_THAI_ORDINAL_NAMED_HEADING_PATTERN.finditer(source))
     provisional_matches = list(_UNDERSPECIFIED_ORDINAL_PATTERN.finditer(source))
@@ -668,7 +675,7 @@ def extract_locator_mentions(text: str) -> tuple[LocatorMention, ...]:
     # For example, the existing ``ข้อ 2`` parser sees that substring inside
     # ``หัวข้อ 2``; the locator layer must still leave the anchor kind unknown.
     for match in provisional_matches:
-        if _overlaps(match.span(), named_ordinal_spans):
+        if _overlaps(match.span(), named_ordinal_spans) or _overlaps(match.span(), occupied):
             continue
         mentions.append(
             LocatorMention(

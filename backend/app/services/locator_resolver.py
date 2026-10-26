@@ -244,9 +244,17 @@ def _resolve_one(
         )
     confidence = 0.0
     if mention.ordinal is not None and mention.name:
-        ordinal_candidates = tuple(
-            anchor for anchor in anchors if anchor.ordinal == mention.ordinal
-        )
+        if mention.kind is not None:
+            ordinal_candidates = tuple(
+                anchor
+                for anchor in anchors
+                if anchor.ordinal == mention.ordinal
+                and (anchor.kind == mention.kind or anchor.kind == "ordinal")
+            )
+        else:
+            ordinal_candidates = tuple(
+                anchor for anchor in anchors if anchor.ordinal == mention.ordinal
+            )
         named_candidates, named_reason, confidence = _named_candidates(
             mention, anchors
         )
@@ -305,14 +313,7 @@ def _resolve_one(
                 if anchor.kind == "ordinal"
                 and anchor.ordinal == mention.ordinal
                 and (
-                    (
-                        "." in (mention.ordinal or "")
-                        and not (
-                            mention.kind == "section"
-                            and mention.raw_text.lower().startswith("section")
-                            and not any("a" <= c <= "z" or "A" <= c <= "Z" for c in (anchor.raw_heading or ""))
-                        )
-                    )
+                    "." in (mention.ordinal or "")
                     or (
                         mention.kind == "section"
                         and re.search(

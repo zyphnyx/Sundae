@@ -237,3 +237,18 @@ def test_toc_locator_recovery_bypasses_early_exit_for_substantive_query():
     )
     assert has_only_toc_evidence is True
 
+
+def test_ordinary_maintenance_instructions_not_classified_as_toc():
+    """Five ordinary numbered steps without TOC header or page numbers must NOT be classified as TOC."""
+    from app.utils.document_structure import is_navigational_toc_chunk
+
+    instruction_text = (
+        "1. Disconnect power supply.\n"
+        "2. Release system pressure.\n"
+        "3. Remove front access cover.\n"
+        "4. Replace worn filter element.\n"
+        "5. Refit cover and restore power."
+    )
+    assert is_navigational_toc_chunk(instruction_text) is False
+
+

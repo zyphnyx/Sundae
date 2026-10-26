@@ -155,3 +155,52 @@ def test_two_manuals_both_contain_section_7_2_retrieve_from_requested_manual():
     assert res_filter.resolutions[0].selected[0].document_id == "doc-filter"
     assert res_filter.resolutions[0].selected[0].title == "Filter Maintenance"
 
+
+def test_conversational_parenthetical_does_not_hijack_section_name():
+    """Conversational parentheticals like '(in plain English)' must not become a heading name."""
+    text = "Explain Section 7.2 (in plain English)"
+    mentions = extract_locator_mentions(text)
+    assert len(mentions) == 1
+    m = mentions[0]
+    assert m.kind == "section"
+    assert m.ordinal == "7.2"
+    assert m.name is None
+
+
+def test_no_overlapping_mentions_in_paired_heading():
+    """Paired heading locator must suppress overlapping provisional matches."""
+    text = "ตรวจสอบหัวข้อ 7.2 (Calibration) สำหรับการตั้งค่า"
+    mentions = extract_locator_mentions(text)
+    assert len(mentions) == 1
+    m = mentions[0]
+    assert m.ordinal == "7.2"
+    assert m.name == "Calibration"
+
+
+def test_paired_locator_preserves_requested_structural_kind_mismatch():
+    """Section 7.2 (Calibration) must not resolve to Article 7.2 Calibration."""
+    plan = build_locator_plan("Check Section 7.2 (Calibration) for sensor settings")
+    anchor_art = StructuralAnchor(
+        document_id="doc-art",
+        ingestion_run_id="run-1",
+        parent_id="p-1",
+        chunk_index=0,
+        raw_heading="Article 7.2 Calibration",
+        kind="article",
+        ordinal="7.2",
+        title="Calibration",
+        document_name="treaty.pdf",
+        anchor_id="a-art",
+        scope_id="s-art",
+    )
+    idx = DocumentStructureIndex(
+        document_id="doc-art",
+        ingestion_run_id="run-1",
+        document_name="treaty.pdf",
+        anchors=(anchor_art,),
+        scopes=(),
+    )
+    resolved = resolve_locator_plan_against_indexes(plan, (idx,))
+    assert resolved.resolutions[0].status.value in {"not_found", "ambiguous"}
+
+
