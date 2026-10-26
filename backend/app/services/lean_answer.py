@@ -72,6 +72,8 @@ class LeanAnswerResult:
     semantic_reviewed: bool = False
     grounded: bool = False
     citation_valid: bool = False
+    substantive_answer: str | None = None
+    limitation_notice: str | None = None
 
 
 _GENERATION_PROMPT = (
@@ -2454,36 +2456,46 @@ async def finalize_lean_response(
                     if _is_quote_in_parent(item, draft.evidence[index-1].quote)}
                 lines.append('  - ' + ' '.join(item.split()) + ' ' + ' '.join(
                     f'[{index}]' for index in sorted(item_sources)))
+    substantive_answer = "\n".join(lines)
     thai = _is_thai(planned.plan.standalone_query)
+    limitation_notice = None
     if partial:
         labels = [field_labels[key] for key in dict.fromkeys(draft.missing_fields)]
         if labels:
-            lines.append(
-                "\nข้อจำกัดของข้อมูล: ยังยืนยันข้อมูลเกี่ยวกับ " + ", ".join(labels) + " ไม่ได้"
-                if thai else "\nLimitation: the documents do not confirm " + ", ".join(labels) + "."
+            limitation_notice = (
+                "ข้อจำกัดของข้อมูล: ยังยืนยันข้อมูลเกี่ยวกับ " + ", ".join(labels) + " ไม่ได้"
+                if thai else "Limitation: the documents do not confirm " + ", ".join(labels) + "."
             )
         elif dropped:
-            lines.append(
-                "\nข้อจำกัดของข้อมูล: บางส่วนของคำตอบยืนยันจากเอกสารไม่ได้ จึงไม่แสดง"
-                if thai else "\nLimitation: part of the answer could not be verified in the documents and is omitted."
+            limitation_notice = (
+                "ข้อจำกัดของข้อมูล: บางส่วนของคำตอบยืนยันจากเอกสารไม่ได้ จึงไม่แสดง"
+                if thai else "Limitation: part of the answer could not be verified in the documents and is omitted."
             )
         else:
-            lines.append(
-                "\nข้อจำกัดของข้อมูล: คำตอบครอบคลุมเฉพาะหลักฐานในส่วนของเอกสารที่ค้นได้"
-                if thai else "\nLimitation: the answer covers only the retrieved parts of the documents."
+            limitation_notice = (
+                "ข้อจำกัดของข้อมูล: คำตอบครอบคลุมเฉพาะหลักฐานในส่วนของเอกสารที่ค้นได้"
+                if thai else "Limitation: the answer covers only the retrieved parts of the documents."
             )
+    full_answer_lines = list(lines)
+    if limitation_notice:
+        full_answer_lines.append("\n" + limitation_notice)
+    full_answer = "\n".join(full_answer_lines)
     if trace is not None:
         trace["lean_claim_count"] = len(kept)
         trace["lean_partial"] = partial
         trace["lean_dropped_claims"] = dropped
+        if limitation_notice:
+            trace["lean_limitation_notice"] = limitation_notice
     _clear_final_error(trace)
     return LeanAnswerResult(
-        "\n".join(lines), tuple(parents[source - 1] for source in used),
+        full_answer, tuple(parents[source - 1] for source in used),
         partial=partial, dropped=tuple(dropped),
         query_satisfied=verified_query_satisfied,
         scope_complete=verified_scope_complete,
         semantic_reviewed=semantic_reviewed,
         grounded=True,
         citation_valid=True,
+        substantive_answer=substantive_answer,
+        limitation_notice=limitation_notice,
     )
 

@@ -871,12 +871,14 @@ async def finalize_response_for_path(
                 parent_chunks=(), strategy=GroundedAnswerStrategy.SOURCE_QUALITY_DEGRADED if acceptance.source_quality is SourceQuality.UNUSABLE else GroundedAnswerStrategy.INSUFFICIENT_EVIDENCE,
                 acceptance=acceptance, rejection_reason=acceptance.failure_reason,
             )
-        delivered = result.answer
-        notices = ()
+        delivered = result.substantive_answer if result.substantive_answer is not None else result.answer
+        notices: list[SystemNotice] = []
+        if result.limitation_notice:
+            notices.append(SystemNotice("partial_answer_limitation", result.limitation_notice))
         if acceptance.source_quality is SourceQuality.DEGRADED:
-            notices = (SystemNotice("source_quality_degraded", answer_message("degraded", planned.plan.standalone_query)),)
+            notices.append(SystemNotice("source_quality_degraded", answer_message("degraded", planned.plan.standalone_query)))
         return FinalizedGeneratedAnswer(
-            answer=delivered, parent_chunks=result.parents, system_notices=notices,
+            answer=delivered, parent_chunks=result.parents, system_notices=tuple(notices),
             strategy=GroundedAnswerStrategy.LEAN_VALIDATED,
             acceptance=acceptance,
         )
