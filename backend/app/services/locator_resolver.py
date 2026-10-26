@@ -293,7 +293,14 @@ def _resolve_one(
                 if anchor.kind == "ordinal"
                 and anchor.ordinal == mention.ordinal
                 and (
-                    "." in (mention.ordinal or "")
+                    (
+                        "." in (mention.ordinal or "")
+                        and not (
+                            mention.kind == "section"
+                            and mention.raw_text.lower().startswith("section")
+                            and not any("a" <= c <= "z" or "A" <= c <= "Z" for c in (anchor.raw_heading or ""))
+                        )
+                    )
                     or (
                         mention.kind == "section"
                         and re.search(

@@ -299,6 +299,24 @@ class LocatorPlan:
 _THAI_DIGIT_TRANSLATION = str.maketrans("๐๑๒๓๔๕๖๗๘๙", "0123456789")
 _ORDINAL_VALUE = r"[0-9๐-๙]{1,4}(?:\.[0-9๐-๙]{1,4})*|[ivxlcdm]{1,8}"
 
+# Match paired locator references supplying both an ordinal and an explicit parenthesized
+# or quoted heading name, e.g. "Section 5.3 (Optimizer)" or "ข้อ ๓๔ (วิธีตลาดอิเล็กทรอนิกส์)".
+_PAIRED_LOCATOR_NAMED_PATTERN = re.compile(
+    r"(?:"
+    r"(?P<thai_section>(?:หมวด|ทมวด)\s*ที่)|(?P<thai_chapter>บท\s*ที่)|"
+    r"(?P<thai_part>ส่วน\s*ที่)|(?P<thai_article>ข้อ(?:\s*ที่)?)|"
+    r"(?P<thai_statutory_section>มาตรา(?:\s*ที่)?)|(?P<thai_statutory_rule>กฎ(?:\s*ที่)?)|"
+    r"(?P<thai_generic>หัวข้อ\s*(?:ที่)?)|"
+    r"(?P<english_section>\bsection)|(?P<english_part>\bpart)|"
+    r"(?P<english_chapter>\bchapter)|"
+    r"(?P<english_article>\barticle)|"
+    r"(?P<english_generic>\bheading)"
+    r")"
+    rf"\s*(?P<value>{_ORDINAL_VALUE})"
+    r"\s*(?:\((?P<paren_name>[^()\n]{2,120})\)|[\"“](?P<quote_name>[^\"“”\n]{2,120})[\"”])",
+    re.IGNORECASE,
+)
+
 # Keep exact marker kinds shared by classification, planning and navigation.
 # Thai article references use both "ข้อ 18" and "ข้อที่ 18"; the optional
 # particle does not change the requested article or its ordinal.
@@ -502,6 +520,8 @@ def extract_locator_mentions(text: str) -> tuple[LocatorMention, ...]:
     """Extract exact and provisional locations without inferring anchor kind."""
 
     source = text or ""
+    paired_matches = list(_PAIRED_LOCATOR_NAMED_PATTERN.finditer(source))
+    paired_spans = [match.span() for match in paired_matches]
     named_ordinal_matches = list(_THAI_ORDINAL_NAMED_HEADING_PATTERN.finditer(source))
     provisional_matches = list(_UNDERSPECIFIED_ORDINAL_PATTERN.finditer(source))
     named_ordinal_spans = [match.span() for match in named_ordinal_matches]
@@ -510,8 +530,43 @@ def extract_locator_mentions(text: str) -> tuple[LocatorMention, ...]:
         mention
         for mention in extract_explicit_locator_mentions(source)
         if not _overlaps(mention.span, provisional_spans)
+        and not _overlaps(mention.span, paired_spans)
     ]
     occupied = [item.span for item in mentions]
+
+    for match in paired_matches:
+        name = " ".join((match.group("paren_name") or match.group("quote_name") or "").split()).strip()
+        if not name:
+            continue
+        if (
+            match.group("thai_section")
+            or match.group("thai_part")
+            or match.group("english_section")
+            or match.group("english_part")
+        ):
+            kind = "section"
+        elif match.group("thai_chapter") or match.group("english_chapter"):
+            kind = "chapter"
+        elif (
+            match.group("thai_article")
+            or match.group("thai_statutory_section")
+            or match.group("thai_statutory_rule")
+            or match.group("english_article")
+        ):
+            kind = "article"
+        else:
+            kind = None
+        mentions.append(
+            LocatorMention(
+                raw_text=match.group(0).strip(),
+                span=match.span(),
+                kind=kind,
+                ordinal=_normalise_ordinal(match.group("value")),
+                name=name,
+                specificity=LocatorSpecificity.EXACT if kind else LocatorSpecificity.UNDERSPECIFIED,
+            )
+        )
+        occupied.append(match.span())
 
     for match in named_ordinal_matches:
         name = " ".join(match.group("name").split()).strip()
