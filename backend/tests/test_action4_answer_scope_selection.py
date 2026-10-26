@@ -156,6 +156,36 @@ def test_entity_overview_prompt_excludes_procedural_instructions():
     assert "procedural" in prompt.lower()
 
 
+def test_procedural_entity_question_does_not_forbid_procedures():
+    """Astra synthetic check (P1): Asking how to install/troubleshoot an entity identifies an entity scope,
+
+    but must NOT activate overview instructions forbidding procedural steps.
+    """
+    p = planned("Pump R installation requires mounting bracket A and 4 bolts.", query="How do I install Pump R?")
+    classification = QueryClassification(
+        intent=QueryIntent.FACT_QA,
+        confidence=0.95,
+        reason="procedural_query",
+        answer_contract=AnswerContract.DIRECT,
+    )
+    p = replace(
+        p,
+        plan=replace(
+            p.plan,
+            classification=classification,
+            answer_spec=AnswerSpecification(
+                answer_shape=AnswerShape.RECORDS,
+                operation="extract",
+                cardinality="many",
+                scope={"entity": "Pump R"},
+            ),
+        ),
+    )
+    prompt = lean._generation_prompt(p)
+    assert "entity overview" not in prompt.lower()
+    assert "do not include procedural instructions" not in prompt.lower()
+
+
 def test_review_schema_includes_auxiliary_claims():
     """Verify that review schema always includes auxiliary_claims in properties."""
     schema = lean._review_schema(3)

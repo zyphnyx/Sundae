@@ -425,8 +425,8 @@ def _base_generation_prompt(planned: Any) -> str:
         prompt = _GENERATION_PROMPT
 
     is_entity_overview = (
-        getattr(getattr(planned.plan, 'classification', None), 'answer_contract', None) is AnswerContract.ENTITY_OVERVIEW
-        or bool(spec and spec.scope.get('entity'))
+        getattr(planned.plan, 'answer_contract', None) is AnswerContract.ENTITY_OVERVIEW
+        or getattr(getattr(planned.plan, 'classification', None), 'answer_contract', None) is AnswerContract.ENTITY_OVERVIEW
     )
     if is_entity_overview:
         prompt += _ENTITY_OVERVIEW_GUIDANCE

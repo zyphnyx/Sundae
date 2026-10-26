@@ -366,3 +366,121 @@ def test_ordinary_maintenance_instructions_not_classified_as_toc():
     assert is_navigational_toc_chunk(instruction_text) is False
 
 
+def test_truncated_reranker_preserves_body_over_toc():
+    """Astra synthetic check (P2): When reranker returns only a TOC entry,
+
+    body evidence in the candidate pool is still preferred over TOC when not is_toc_query.
+    """
+    from app.services.lean_retrieval import _select_with_required_slot_coverage
+
+    body_parent = RetrievedParentChunk(
+        id="p-body-1",
+        document_id="doc-1",
+        chunk_index=5,
+        text="Section 4.1 Calibration Procedure\nAdjust screw B until LED glows green.",
+    )
+    toc_parent = RetrievedParentChunk(
+        id="p-toc-1",
+        document_id="doc-1",
+        chunk_index=1,
+        text="TABLE OF CONTENTS\nSection 4.1 Calibration ................... page 15",
+    )
+
+    # 1. Non-TOC query: body selected despite ranked having only [toc_parent]
+    selected = _select_with_required_slot_coverage(
+        parents=[body_parent, toc_parent],
+        ranked=[toc_parent],
+        required_slots=(),
+        limit=1,
+        is_toc_query=False,
+    )
+    assert len(selected) == 1
+    assert selected[0].id == "p-body-1"
+    assert "Calibration Procedure" in selected[0].text
+
+    # 2. Explicit TOC query: TOC candidate preserved
+    selected_toc = _select_with_required_slot_coverage(
+        parents=[body_parent, toc_parent],
+        ranked=[toc_parent],
+        required_slots=(),
+        limit=1,
+        is_toc_query=True,
+    )
+    assert len(selected_toc) == 1
+    assert selected_toc[0].id == "p-toc-1"
+
+
+@pytest.mark.asyncio
+async def test_plan_lean_retrieval_reranks_full_candidate_pool():
+    """Astra synthetic check (P2): Reranking receives the entire candidate pool (max(1, len(parents)))
+
+    so all candidates are scored before applying body preference and final truncation.
+    """
+    from app.services.lean_retrieval import plan_lean_retrieval
+    from app.services.ai_models import RerankResult
+    from app.services.locator_navigation import StructuralNavigationResult, StructuralNavigationStatus
+    from dataclasses import dataclass
+    from unittest.mock import MagicMock, AsyncMock, patch
+
+    p1 = RetrievedParentChunk(id="p1", document_id="doc1", chunk_index=1, text="Text 1")
+    p2 = RetrievedParentChunk(id="p2", document_id="doc1", chunk_index=2, text="Text 2")
+    p3 = RetrievedParentChunk(id="p3", document_id="doc1", chunk_index=3, text="Text 3")
+
+    @dataclass
+    class MockPlan:
+        standalone_query: str = "What is Section 1?"
+        retrieval_query: str = "What is Section 1?"
+        fallback_transformed_query: str = "Section 1"
+        effective_intent: Any = QueryIntent.FACT_QA
+        is_lean_eligible: bool = True
+        locator_plan: Any = None
+        evidence_slot_plan: Any = None
+        resolved_documents: tuple = ()
+        classification: Any = None
+        answer_spec: Any = None
+
+    locator = build_locator_plan("")
+    plan = MockPlan(
+        locator_plan=locator,
+        evidence_slot_plan=MagicMock(required_slots=()),
+        classification=MagicMock(intent=QueryIntent.FACT_QA),
+        standalone_query="What is Section 1?",
+    )
+
+    mock_reranker = MagicMock()
+    mock_reranker.rerank = AsyncMock(return_value=[
+        RerankResult(text="Text 1", score=0.9, original_index=0),
+        RerankResult(text="Text 2", score=0.8, original_index=1),
+        RerankResult(text="Text 3", score=0.7, original_index=2),
+    ])
+
+    async def mock_retrieve(**kwargs):
+        res = MagicMock()
+        res.parent_chunks = [p1, p2, p3]
+        return res
+
+    mock_embed = MagicMock()
+    mock_embed.embed_query = AsyncMock(return_value=[0.1] * 10)
+
+    with patch("app.services.lean_retrieval.get_reranker_service", return_value=mock_reranker), \
+         patch("app.services.lean_retrieval._narrow_locator_by_ownership", AsyncMock(return_value=locator)):
+        await plan_lean_retrieval(
+            plan=plan,
+            organization_id="org-1",
+            bot_id="bot-1",
+            supabase=None,
+            context_budget_chars=4000,
+            retrieval_top_k=5,
+            rerank_top_k=1,  # Note rerank_top_k is 1!
+            transform_fn=None,
+            embedding_factory=lambda: mock_embed,
+            retrieve_fn=mock_retrieve,
+            locator_resolver_fn=AsyncMock(return_value=locator),
+            navigation_fn=AsyncMock(return_value=StructuralNavigationResult(status=StructuralNavigationStatus.AMBIGUOUS)),
+        )
+        # Reranker must have been called with top_k >= len(parents) (3), NOT 1!
+        mock_reranker.rerank.assert_awaited_once()
+        call_kwargs = mock_reranker.rerank.await_args.kwargs
+        assert call_kwargs["top_k"] >= 3
+
+

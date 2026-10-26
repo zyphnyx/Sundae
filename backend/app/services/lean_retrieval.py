@@ -1062,12 +1062,7 @@ def _select_with_required_slot_coverage(
                 key = preferences[rank_index]
                 if key not in ids and fits((*ids, key)):
                     ids = (*ids, key)
-        fill_order = ranked if ranked else parents
-        if not is_toc_query and fill_order:
-            body_fill = [p for p in fill_order if not _is_navigational_toc_chunk(p.text)]
-            toc_fill = [p for p in fill_order if _is_navigational_toc_chunk(p.text)]
-            if body_fill:
-                fill_order = body_fill + toc_fill
+        fill_order = ordered
         for parent in fill_order:
             if parent.id not in ids and fits((*ids, parent.id)):
                 ids = (*ids, parent.id)
@@ -1086,12 +1081,7 @@ def _select_with_required_slot_coverage(
             selected_ids.add(candidate.id)
         if len(selected) >= limit:
             return selected
-    fill_order = ranked if ranked else parents
-    if not is_toc_query and fill_order:
-        body_fill = [p for p in fill_order if not _is_navigational_toc_chunk(p.text)]
-        toc_fill = [p for p in fill_order if _is_navigational_toc_chunk(p.text)]
-        if body_fill:
-            fill_order = body_fill + toc_fill
+    fill_order = ordered
     for parent in fill_order:
         if parent.id in selected_ids:
             continue
@@ -1707,11 +1697,7 @@ async def plan_lean_retrieval(
 
     await _status(status_callback, "reranking")
     required_slots = tuple(getattr(plan.evidence_slot_plan, "required_slots", ()))
-    global_rerank_limit = (
-        max(1, len(parents))
-        if required_slots
-        else max(1, rerank_top_k)
-    )
+    global_rerank_limit = max(1, len(parents))
     try:
         rankings = await get_reranker_service().rerank(
             query=plan.standalone_query,
