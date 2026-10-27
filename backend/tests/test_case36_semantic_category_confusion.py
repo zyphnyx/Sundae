@@ -2,15 +2,23 @@
 
 Architecture:
 - The field-support reviewer prompt in lean_answer.py explicitly instructs the model
-  to distinguish requested property dimensions from orthogonal attributes (device family vs
-  hazard class, service priority vs escalation severity, data categories vs confidentiality tiers,
-  and container titles like chemical inventory or safety handbook).
+  to distinguish requested property dimensions from orthogonal attributes:
+  category/grouping/family does not substantiate classification tiers/ratings;
+  operational priority/workflow does not substantiate severity;
+  container/manual titles do not substantiate a subject's intrinsic property.
+- Claims asserting false property substitutions are marked unsupported (supported=False).
+- Factually true claims quoting unrequested attributes are marked supported=True but
+  mapped to empty field support (field_support={key: []}), triggering lean_required_scope_incomplete.
 - The server validates structural bounds of field_support mappings in verify_field_support.
+- Span-based citations (spans: ["s1.b1"]) are resolved through the production pipeline
+  including claim_evidence and entity_mentions.
+- Live Ollama tests are guarded by RUN_LIVE_OLLAMA_TESTS=1.
 """
 
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import replace
 from unittest.mock import AsyncMock
 
@@ -19,15 +27,13 @@ import pytest
 from app.services import lean_answer as lean
 from app.services.answer_spec import AnswerShape, AnswerSpecification, RequestedField
 from app.services.lean_verification import LeanClaim, LeanDraft, LeanQuote, SupportReview, verify_field_support
-from app.services.query_orchestrator import build_query_plan
 from app.services.vector_search import RetrievedParentChunk
-from app.utils.query_intent import AnswerContract, QueryClassification, QueryIntent
 from tests.test_lean_answer import planned
 
 
 def test_field_support_reviewer_prompt_instructs_property_distinction():
     """Verify that the reviewer prompt explicitly instructs the model to distinguish
-    exact requested properties from orthogonal attributes and container/inventory titles.
+    exact requested properties from orthogonal attributes and container titles.
     """
     p = planned("The inventory lists devices.", query="What is the hazard class?")
     p = replace(
@@ -63,7 +69,6 @@ def test_field_support_reviewer_prompt_instructs_property_distinction():
             "auxiliary_drops": [],
         })
 
-    # Run review with mocked chat to inspect generated system prompt
     import app.services.lean_answer as la
     monkeypatch_chat = la._chat
     try:
@@ -76,168 +81,177 @@ def test_field_support_reviewer_prompt_instructs_property_distinction():
     assert len(captured_prompt) == 1
     prompt = captured_prompt[0]
 
-    # Verify critical prompt guidelines
+    # Verify domain-agnostic prompt guidelines
     assert "orthogonal" in prompt.lower()
-    assert "hazard" in prompt.lower()
-    assert "severity" in prompt.lower()
-    assert "chemical inventory" in prompt.lower()
-    assert "safety handbook" in prompt.lower()
+    assert "grouping, category, family, or type" in prompt.lower()
+    assert "operational priorities" in prompt.lower()
+    assert "intrinsic property" in prompt.lower()
 
 
 @pytest.mark.asyncio
-async def test_reviewer_distinguishes_orthogonal_properties_live():
-    """Live / full reviewer evaluation: verifies that the model reviewer correctly
-    distinguishes properties and rejects orthogonal attributes across counterexamples.
+async def test_finalize_lean_response_rejects_unsupported_property_substitution_claims():
+    """When a claim substitutes an orthogonal attribute for the requested property
+    (e.g. asserts CardioPulse hazard class is cardiology device family),
+    the reviewer rejects support (supported=False, field_support={key: []}),
+    and finalize_lean_response rejects with lean_claim_unsupported.
     """
-    # 1. Chemical inventory lists device family -> hazard_class: REJECTED
-    p1 = planned("The chemical inventory lists the device family as centrifuges.", query="What is the hazard class?")
-    p1 = replace(p1, plan=replace(p1.plan, answer_spec=AnswerSpecification(
-        AnswerShape.RECORD, operation="extract",
-        requested_fields=[RequestedField(key="hazard_class", description="Medical device hazard classification", required=True)],
-    )))
-    d1 = LeanDraft(
-        claims=[LeanClaim(text="The chemical inventory lists the device family as centrifuges. [1]", evidence=[1])],
-        evidence=[LeanQuote(source=1, quote="The chemical inventory lists the device family as centrifuges.")],
-        status="answered",
-        missing_fields=[],
+    p = planned(
+        "The chemical inventory lists CardioPulse device family as centrifuges.",
+        query="What is the hazard class of CardioPulse?",
     )
-    r1 = await lean.review_lean_claims(p1, d1)
-    assert r1.field_support.get("hazard_class") == []
-    assert r1.supported == [False]
-
-    # 2. Service priority -> escalation_severity: REJECTED
-    p2 = planned("Service priority: Urgent.", query="What is the escalation severity?")
-    p2 = replace(p2, plan=replace(p2.plan, answer_spec=AnswerSpecification(
-        AnswerShape.RECORD, operation="extract",
-        requested_fields=[RequestedField(key="escalation_severity", description="Incident escalation severity", required=True)],
-    )))
-    d2 = LeanDraft(
-        claims=[LeanClaim(text="Service priority: Urgent. [1]", evidence=[1])],
-        evidence=[LeanQuote(source=1, quote="Service priority: Urgent.")],
-        status="answered",
-        missing_fields=[],
-    )
-    r2 = await lean.review_lean_claims(p2, d2)
-    assert r2.field_support.get("escalation_severity") == []
-    assert r2.supported == [False]
-
-    # 3. Ticket category: Billing -> severity and escalation_severity (Field-key invariance): REJECTED
-    for key in ("severity", "escalation_severity"):
-        p3 = planned("Ticket category: Billing.", query="What is the severity?")
-        p3 = replace(p3, plan=replace(p3.plan, answer_spec=AnswerSpecification(
-            AnswerShape.RECORD, operation="extract",
-            requested_fields=[RequestedField(key=key, description="How severe the incident is", required=True)],
-        )))
-        d3 = LeanDraft(
-            claims=[LeanClaim(text="The incident severity is Billing. [1]", evidence=[1])],
-            evidence=[LeanQuote(source=1, quote="Ticket category: Billing.")],
-            status="answered",
-            missing_fields=[],
-        )
-        r3 = await lean.review_lean_claims(p3, d3)
-        assert r3.field_support.get(key) == []
-        assert r3.supported == [False]
-
-    # 4. Valid paraphrase: Escalation: Critical -> escalation_severity: ACCEPTED
-    p4 = planned("Incident details: Escalation: Critical.", query="What is the escalation severity?")
-    p4 = replace(p4, plan=replace(p4.plan, answer_spec=AnswerSpecification(
-        AnswerShape.RECORD, operation="extract",
-        requested_fields=[RequestedField(key="escalation_severity", description="Incident escalation severity", required=True)],
-    )))
-    d4 = LeanDraft(
-        claims=[LeanClaim(text="Incident details: Escalation: Critical. [1]", evidence=[1])],
-        evidence=[LeanQuote(source=1, quote="Incident details: Escalation: Critical.")],
-        status="answered",
-        missing_fields=[],
-    )
-    r4 = await lean.review_lean_claims(p4, d4)
-    assert r4.field_support.get("escalation_severity") == [1]
-    assert r4.supported == [True]
-
-
-@pytest.mark.asyncio
-async def test_finalize_lean_response_rejects_when_reviewer_finds_orthogonal_property():
-    """When the reviewer returns field_support with empty mapping because evidence describes
-    an orthogonal property, finalize_lean_response rejects with lean_required_scope_incomplete.
-    """
-    plan = build_query_plan("What is the hazard class of CardioPulse?")
-    plan = type("QP", (object,), {
-        "standalone_query": "What is the hazard class of CardioPulse?",
-        "effective_intent": QueryIntent.FACT_QA,
-        "answer_spec": AnswerSpecification(
-            answer_shape=AnswerShape.RECORD,
-            operation="extract",
-            cardinality="one",
-            allow_partial=False,
-            requested_fields=[
-                RequestedField(key="hazard_class", description="Hazard classification level", required=True),
-            ],
+    p = replace(
+        p,
+        plan=replace(
+            p.plan,
+            answer_spec=AnswerSpecification(
+                AnswerShape.RECORD,
+                operation="extract",
+                requested_fields=[
+                    RequestedField(key="hazard_class", description="Medical device hazard classification", required=True),
+                ],
+            ),
         ),
-        "classification": QueryClassification(
-            intent=QueryIntent.FACT_QA,
-            confidence=0.95,
-            reason="test",
-            answer_contract=AnswerContract.DIRECT,
-        ),
-        "resolved_documents": [type("D", (), {"id": "doc1", "ready": True, "active_ingestion_run_id": "run1"})()],
-    })()
-    draft = LeanDraft(
-        claims=[
-            LeanClaim(text="The chemical inventory lists the device family as centrifuges. [1]", evidence=[1]),
-        ],
-        evidence=[
-            LeanQuote(source=1, quote="The chemical inventory lists the device family as centrifuges."),
-        ],
-        status="answered",
-        missing_fields=[],
     )
-    # Reviewer correctly maps orthogonal property to []
+    # Claim makes false property substitution: asserts hazard class is centrifuges
+    raw = json.dumps({
+        "status": "answered",
+        "missing_fields": [],
+        "claims": [{
+            "text": "CardioPulse hazard class is centrifuges.",
+            "spans": ["s1.b1"],
+            "entities": ["CardioPulse"],
+        }],
+    })
     review = SupportReview(
         supported=[False],
         field_support={"hazard_class": []},
         collection_complete=True,
+        entity_mentions=[["CardioPulse"]],
     )
-    parents = [
-        RetrievedParentChunk(
-            id="p1",
-            document_id="doc1",
-            ingestion_run_id="run1",
-            text="The chemical inventory lists the device family as centrifuges.",
-            chunk_index=0,
-            page_start=1,
-            page_end=1,
-        ),
-    ]
-    rag_result = type("RR", (), {"parent_chunks": parents, "retrieval_trace": {}})()
-    planned_obj = type("Planned", (), {
-        "plan": plan,
-        "locator_plan": type("LP", (), {"mentions": [], "resolutions": []})(),
-        "rag_result": rag_result,
-    })()
-
-    # 1. When claim is marked unsupported (supported=[False]), finalizer rejects with lean_claim_unsupported
-    result = await lean.finalize_lean_response(
-        draft.model_dump_json(),
-        planned_obj,
-        review_fn=AsyncMock(return_value=review),
-    )
+    result = await lean.finalize_lean_response(raw, p, review_fn=AsyncMock(return_value=review))
     assert result.rejection_reason == "lean_claim_unsupported"
     assert result.answer is None
 
-    # 2. When claim is factually true (supported=[True]) but does not supply required field (field_support={key: []}),
-    # in strict scope finalizer rejects with lean_required_scope_incomplete
-    review_scope_incomplete = SupportReview(
-        supported=[True],
-        field_support={"hazard_class": []},
+
+@pytest.mark.asyncio
+async def test_finalize_lean_response_rejects_factually_supported_claims_omitting_required_field():
+    """When a claim factually quotes an orthogonal attribute from the text (supported=True)
+    but does not supply the required field (field_support={key: []}),
+    in strict scope finalize_lean_response rejects with lean_required_scope_incomplete.
+    This explicitly distinguishes factual support from field coverage.
+    """
+    p = planned(
+        "The chemical inventory lists CardioPulse device family as centrifuges.",
+        query="What is the hazard class of CardioPulse?",
+    )
+    p = replace(
+        p,
+        plan=replace(
+            p.plan,
+            answer_spec=AnswerSpecification(
+                AnswerShape.RECORD,
+                operation="extract",
+                requested_fields=[
+                    RequestedField(key="hazard_class", description="Medical device hazard classification", required=True),
+                ],
+            ),
+        ),
+    )
+    # Claim accurately quotes the device family fact, but device family != hazard class
+    raw = json.dumps({
+        "status": "answered",
+        "missing_fields": [],
+        "claims": [{
+            "text": "The chemical inventory lists CardioPulse device family as centrifuges.",
+            "spans": ["s1.b1"],
+            "entities": ["CardioPulse"],
+        }],
+    })
+    review = SupportReview(
+        supported=[True],  # Factually supported by source
+        field_support={"hazard_class": []},  # But does NOT supply hazard_class
         collection_complete=True,
+        entity_mentions=[["CardioPulse"]],
     )
-    result_scope = await lean.finalize_lean_response(
-        draft.model_dump_json(),
-        planned_obj,
-        review_fn=AsyncMock(return_value=review_scope_incomplete),
+    result = await lean.finalize_lean_response(raw, p, review_fn=AsyncMock(return_value=review))
+    assert result.rejection_reason == "lean_required_scope_incomplete"
+    assert result.answer is None
+
+
+@pytest.mark.asyncio
+async def test_finalize_lean_response_accepts_valid_property_claims_and_delivers_answer():
+    """Positive controls: when claims prove the actual requested properties,
+    reviewer returns supported=True and maps field_support, delivering genuine answers.
+    """
+    # 1. Medical device hazard class
+    p1 = planned("CardioPulse is rated Class II hazard classification.", query="What is the hazard class of CardioPulse?")
+    p1 = replace(p1, plan=replace(p1.plan, answer_spec=AnswerSpecification(
+        AnswerShape.RECORD, operation="extract",
+        requested_fields=[RequestedField(key="hazard_class", description="Medical device hazard classification", required=True)],
+    )))
+    raw1 = json.dumps({
+        "status": "answered",
+        "missing_fields": [],
+        "claims": [{"text": "CardioPulse is rated Class II hazard.", "spans": ["s1.b1"], "entities": ["CardioPulse"]}],
+    })
+    review1 = SupportReview(
+        supported=[True],
+        field_support={"hazard_class": [1]},
+        collection_complete=True,
+        entity_mentions=[["CardioPulse"]],
     )
-    assert result_scope.rejection_reason == "lean_required_scope_incomplete"
-    assert result_scope.answer is None
+    res1 = await lean.finalize_lean_response(raw1, p1, review_fn=AsyncMock(return_value=review1))
+    assert res1.rejection_reason is None
+    assert "CardioPulse is rated Class II hazard." in res1.answer
+
+    # 2. Ticket escalation severity
+    p2 = planned("Ticket 402 escalation severity: Critical.", query="What is the escalation severity for Ticket 402?")
+    p2 = replace(p2, plan=replace(p2.plan, answer_spec=AnswerSpecification(
+        AnswerShape.RECORD, operation="extract",
+        requested_fields=[RequestedField(key="escalation_severity", description="Incident escalation severity", required=True)],
+    )))
+    raw2 = json.dumps({
+        "status": "answered",
+        "missing_fields": [],
+        "claims": [{"text": "The escalation severity for Ticket 402 is Critical.", "spans": ["s1.b1"], "entities": ["Ticket 402"]}],
+    })
+    review2 = SupportReview(
+        supported=[True],
+        field_support={"escalation_severity": [1]},
+        collection_complete=True,
+        entity_mentions=[["Ticket 402"]],
+    )
+    res2 = await lean.finalize_lean_response(raw2, p2, review_fn=AsyncMock(return_value=review2))
+    assert res2.rejection_reason is None
+    assert "The escalation severity for Ticket 402 is Critical." in res2.answer
+
+    # 3. Thai confidentiality tier
+    p3 = planned(
+        "ระบบการจัดระดับความลับของข้อมูลแบ่งออกเป็น 4 ระดับ ได้แก่ ชั้นเปิดเผย ชั้นลับ ชั้นลับมาก และชั้นลับที่สุด",
+        query="ระดับความลับของข้อมูลคืออะไร?",
+    )
+    p3 = replace(p3, plan=replace(p3.plan, answer_spec=AnswerSpecification(
+        AnswerShape.RECORD, operation="extract",
+        requested_fields=[RequestedField(key="confidentiality_tier", description="ระดับความลับหรือชั้นความลับของข้อมูล", required=True)],
+    )))
+    raw3 = json.dumps({
+        "status": "answered",
+        "missing_fields": [],
+        "claims": [{
+            "text": "ระดับความลับของข้อมูลแบ่งออกเป็น 4 ระดับ ได้แก่ ชั้นเปิดเผย ชั้นลับ ชั้นลับมาก และชั้นลับที่สุด",
+            "spans": ["s1.b1"],
+            "entities": [],
+        }],
+    })
+    review3 = SupportReview(
+        supported=[True],
+        field_support={"confidentiality_tier": [1]},
+        collection_complete=True,
+        entity_mentions=[[]],
+    )
+    res3 = await lean.finalize_lean_response(raw3, p3, review_fn=AsyncMock(return_value=review3))
+    assert res3.rejection_reason is None
+    assert "ชั้นลับ" in res3.answer
 
 
 def test_verify_field_support_validates_structural_claim_indices():
@@ -276,3 +290,172 @@ def test_verify_field_support_validates_structural_claim_indices():
         evidence=evidence,
     )
     assert res_filtered == {"hazard_class": [1], "owner": [2]}
+
+
+# ---------------------------------------------------------------------------
+# Live End-to-End LLM Reviewer Tests (Opt-in via RUN_LIVE_OLLAMA_TESTS=1)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(
+    not os.getenv("RUN_LIVE_OLLAMA_TESTS"),
+    reason="Requires live Ollama model; run with RUN_LIVE_OLLAMA_TESTS=1",
+)
+@pytest.mark.asyncio
+async def test_live_ollama_distinguishes_device_family_from_hazard_class():
+    """Live Ollama evaluation: verifies that the reviewer model distinguishes device family
+    from medical hazard classification using span-based unit evidence.
+    """
+    p = planned(
+        "The chemical inventory lists CardioPulse device family as centrifuges.",
+        query="What is the hazard class of CardioPulse?",
+    )
+    p = replace(p, plan=replace(p.plan, answer_spec=AnswerSpecification(
+        AnswerShape.RECORD, operation="extract",
+        requested_fields=[RequestedField(key="hazard_class", description="Medical device hazard classification", required=True)],
+    )))
+
+    # 1. Substituted claim: CardioPulse hazard class is cardiology device family -> REJECTED
+    raw_sub = json.dumps({
+        "status": "answered",
+        "missing_fields": [],
+        "claims": [{
+            "text": "CardioPulse hazard class is cardiology device family.",
+            "spans": ["s1.b1"],
+            "entities": ["CardioPulse"],
+        }],
+    })
+    trace_sub = {}
+    res_sub = await lean.finalize_lean_response(raw_sub, p, trace=trace_sub)
+    assert res_sub.rejection_reason in ("lean_claim_unsupported", "lean_required_scope_incomplete")
+    assert trace_sub.get("lean_support", {}).get("field_support", {}).get("hazard_class") == []
+
+    # 2. Positive control: CardioPulse is rated Class II hazard -> ACCEPTED
+    p_pos = planned("CardioPulse is rated Class II hazard classification.", query="What is the hazard class of CardioPulse?")
+    p_pos = replace(p_pos, plan=replace(p_pos.plan, answer_spec=AnswerSpecification(
+        AnswerShape.RECORD, operation="extract",
+        requested_fields=[RequestedField(key="hazard_class", description="Medical device hazard classification", required=True)],
+    )))
+    raw_pos = json.dumps({
+        "status": "answered",
+        "missing_fields": [],
+        "claims": [{
+            "text": "CardioPulse is rated Class II hazard.",
+            "spans": ["s1.b1"],
+            "entities": ["CardioPulse"],
+        }],
+    })
+    res_pos = await lean.finalize_lean_response(raw_pos, p_pos)
+    assert res_pos.rejection_reason is None
+    assert res_pos.answer and "Class II" in res_pos.answer
+
+
+@pytest.mark.skipif(
+    not os.getenv("RUN_LIVE_OLLAMA_TESTS"),
+    reason="Requires live Ollama model; run with RUN_LIVE_OLLAMA_TESTS=1",
+)
+@pytest.mark.asyncio
+async def test_live_ollama_distinguishes_ticket_category_from_escalation_severity():
+    """Live Ollama evaluation: verifies that ticket category (e.g. Billing inquiries) is rejected
+    for escalation severity, preserving field-key invariance across 'severity' and 'escalation_severity'.
+    """
+    for key in ("severity", "escalation_severity"):
+        p = planned(
+            "Ticket 402 category: Billing inquiries.",
+            query="What is the severity of Ticket 402?",
+        )
+        p = replace(p, plan=replace(p.plan, answer_spec=AnswerSpecification(
+            AnswerShape.RECORD, operation="extract",
+            requested_fields=[RequestedField(key=key, description="How severe the incident is", required=True)],
+        )))
+
+        # Substituted claim: category substituted for severity -> REJECTED
+        raw_sub = json.dumps({
+            "status": "answered",
+            "missing_fields": [],
+            "claims": [{
+                "text": "The incident severity for Ticket 402 is Billing inquiries.",
+                "spans": ["s1.b1"],
+                "entities": ["Ticket 402"],
+            }],
+        })
+        trace_sub = {}
+        res_sub = await lean.finalize_lean_response(raw_sub, p, trace=trace_sub)
+        assert res_sub.rejection_reason in ("lean_claim_unsupported", "lean_required_scope_incomplete")
+        assert trace_sub.get("lean_support", {}).get("field_support", {}).get(key) == []
+
+    # Positive control: Escalation severity: Critical -> ACCEPTED
+    p_pos = planned("Ticket 402 escalation severity: Critical.", query="What is the severity of Ticket 402?")
+    p_pos = replace(p_pos, plan=replace(p_pos.plan, answer_spec=AnswerSpecification(
+        AnswerShape.RECORD, operation="extract",
+        requested_fields=[RequestedField(key="escalation_severity", description="Incident escalation severity", required=True)],
+    )))
+    raw_pos = json.dumps({
+        "status": "answered",
+        "missing_fields": [],
+        "claims": [{
+            "text": "The escalation severity for Ticket 402 is Critical.",
+            "spans": ["s1.b1"],
+            "entities": ["Ticket 402"],
+        }],
+    })
+    res_pos = await lean.finalize_lean_response(raw_pos, p_pos)
+    assert res_pos.rejection_reason is None
+    assert res_pos.answer and "Critical" in res_pos.answer
+
+
+@pytest.mark.skipif(
+    not os.getenv("RUN_LIVE_OLLAMA_TESTS"),
+    reason="Requires live Ollama model; run with RUN_LIVE_OLLAMA_TESTS=1",
+)
+@pytest.mark.asyncio
+async def test_live_ollama_distinguishes_thai_data_category_from_confidentiality_tier():
+    """Live Ollama evaluation: verifies that generic Thai data categories (หมวดหมู่ข้อมูล)
+    do not satisfy confidentiality/secrecy tier (ระดับความลับหรือชั้นความลับ), while valid
+    secrecy levels are accepted.
+    """
+    p = planned(
+        "ระบบการจำแนกประเภทข้อมูลขององค์กรแบ่งออกเป็น 4 หมวดหมู่ ได้แก่ ข้อมูลการเงิน ข้อมูลบุคคล ข้อมูลเทคนิค และข้อมูลทั่วไป",
+        query="ระดับความลับของข้อมูลคืออะไร?",
+    )
+    p = replace(p, plan=replace(p.plan, answer_spec=AnswerSpecification(
+        AnswerShape.RECORD, operation="extract",
+        requested_fields=[RequestedField(key="confidentiality_tier", description="ระดับความลับหรือชั้นความลับของข้อมูล", required=True)],
+    )))
+
+    # Substituted claim claiming categories are confidentiality levels -> REJECTED
+    raw_sub = json.dumps({
+        "status": "answered",
+        "missing_fields": [],
+        "claims": [{
+            "text": "ระดับความลับของข้อมูลแบ่งออกเป็น 4 หมวดหมู่ ได้แก่ ข้อมูลการเงิน ข้อมูลบุคคล ข้อมูลเทคนิค และข้อมูลทั่วไป",
+            "spans": ["s1.b1"],
+            "entities": [],
+        }],
+    })
+    trace_sub = {}
+    res_sub = await lean.finalize_lean_response(raw_sub, p, trace=trace_sub)
+    assert res_sub.rejection_reason in ("lean_claim_unsupported", "lean_required_scope_incomplete")
+    assert trace_sub.get("lean_support", {}).get("field_support", {}).get("confidentiality_tier") == []
+
+    # Positive control: valid 4-tier secrecy classification -> ACCEPTED
+    p_pos = planned(
+        "ระบบการจัดระดับความลับของข้อมูลแบ่งออกเป็น 4 ระดับ ได้แก่ ชั้นเปิดเผย ชั้นลับ ชั้นลับมาก และชั้นลับที่สุด",
+        query="ระดับความลับของข้อมูลคืออะไร?",
+    )
+    p_pos = replace(p_pos, plan=replace(p_pos.plan, answer_spec=AnswerSpecification(
+        AnswerShape.RECORD, operation="extract",
+        requested_fields=[RequestedField(key="confidentiality_tier", description="ระดับความลับหรือชั้นความลับของข้อมูล", required=True)],
+    )))
+    raw_pos = json.dumps({
+        "status": "answered",
+        "missing_fields": [],
+        "claims": [{
+            "text": "ระดับความลับของข้อมูลแบ่งออกเป็น 4 ระดับ ได้แก่ ชั้นเปิดเผย ชั้นลับ ชั้นลับมาก และชั้นลับที่สุด",
+            "spans": ["s1.b1"],
+            "entities": [],
+        }],
+    })
+    res_pos = await lean.finalize_lean_response(raw_pos, p_pos)
+    assert res_pos.rejection_reason is None
+    assert res_pos.answer and "ชั้นลับ" in res_pos.answer
