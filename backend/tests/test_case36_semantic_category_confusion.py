@@ -497,7 +497,7 @@ async def test_live_ollama_distinguishes_thai_data_category_from_confidentiality
     assert res_sub.rejection_reason in ("lean_claim_unsupported", "lean_required_scope_incomplete")
     assert trace_sub.get("lean_support", {}).get("field_support", {}).get("confidentiality_tier") == []
 
-    # 2a. Positive control: valid scalar secrecy classification -> ACCEPTED
+    # 2. Positive control: valid scalar secrecy classification -> ACCEPTED
     p_pos_scalar = planned(
         "ระดับความลับของข้อมูลรายงานนี้จัดอยู่ในชั้นลับ",
         query="ระดับความลับของข้อมูลรายงานนี้คืออะไร?",
@@ -519,8 +519,18 @@ async def test_live_ollama_distinguishes_thai_data_category_from_confidentiality
     assert res_pos_scalar.rejection_reason is None
     assert res_pos_scalar.answer and "ชั้นลับ" in res_pos_scalar.answer
 
-    # 2b. Positive control (Original question fixture): 'ระดับความลับของข้อมูลคืออะไร?'
-    # Preserved with original expected behavior; known live failure under current reviewer prompts.
+
+@pytest.mark.skipif(
+    os.getenv("RUN_LIVE_OLLAMA_TESTS") != "1",
+    reason="Requires live Ollama model; run with RUN_LIVE_OLLAMA_TESTS=1",
+)
+@pytest.mark.asyncio
+async def test_live_ollama_thai_confidentiality_original_question():
+    """Live Ollama evaluation with original Thai question: 'ระดับความลับของข้อมูลคืออะไร?'
+    Shares frozen 4-tier enumeration fixture and verifies original expected acceptance.
+    Known live failure under current reviewer prompts (model treats system enumeration
+    as omitting specific entity confidentiality tier).
+    """
     p_pos_orig = planned(
         "ระบบการจัดระดับความลับของข้อมูลแบ่งออกเป็น 4 ระดับ ได้แก่ ชั้นเปิดเผย ชั้นลับ ชั้นลับมาก และชั้นลับที่สุด",
         query="ระดับความลับของข้อมูลคืออะไร?",
@@ -542,8 +552,17 @@ async def test_live_ollama_distinguishes_thai_data_category_from_confidentiality
     assert res_pos_orig.rejection_reason is None
     assert res_pos_orig.answer and "ชั้นลับ" in res_pos_orig.answer
 
-    # 2c. Positive control (Enumeration question fixture): 'ระดับความลับของข้อมูลมีอะไรบ้าง?'
-    # Identical fixture varying only the question wording to explicitly prompt enumeration scope.
+
+@pytest.mark.skipif(
+    os.getenv("RUN_LIVE_OLLAMA_TESTS") != "1",
+    reason="Requires live Ollama model; run with RUN_LIVE_OLLAMA_TESTS=1",
+)
+@pytest.mark.asyncio
+async def test_live_ollama_thai_confidentiality_enumeration_question():
+    """Live Ollama evaluation with enumeration question: 'ระดับความลับของข้อมูลมีอะไรบ้าง?'
+    Shares identical frozen source, claim, answer_spec, and span references, varying only
+    the question phrasing to prompt enumeration scope.
+    """
     p_pos_new = planned(
         "ระบบการจัดระดับความลับของข้อมูลแบ่งออกเป็น 4 ระดับ ได้แก่ ชั้นเปิดเผย ชั้นลับ ชั้นลับมาก และชั้นลับที่สุด",
         query="ระดับความลับของข้อมูลมีอะไรบ้าง?",
