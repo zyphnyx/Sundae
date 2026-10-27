@@ -195,3 +195,105 @@ async def test_finalize_lean_response_rejects_dimension_substitution_on_strict_s
     # In strict scope, because hazard_class was not genuinely supported, it must be rejected!
     assert result.rejection_reason == "lean_required_scope_incomplete"
     assert result.answer is None
+
+
+def test_data_category_continuation_containing_secrecy_word_is_pruned():
+    """Even when the continuation span includes 'ข้อมูลความลับทางราชการ',
+    it is part of a category listing (หมวดหมู่ข้อมูล), not a confidentiality level (ระดับความลับ).
+    It must be pruned from field_support. Genuine tiers (ชั้นลับ, ชั้นลับมาก, ชั้นลับที่สุด) are accepted.
+    """
+    req_field = RequestedField(
+        key="ระดับความลับ",
+        description="ระดับความลับของข้อมูลตามที่กำหนดในคู่มือ",
+        required=True,
+    )
+    # Evidence with complete continuation span containing the word 'ความลับ' in category context
+    claims = [
+        LeanClaim(
+            text="การจำแนกประเภทข้อมูลตามระดับความลับของข้อมูลแบ่งออกเป็น 4 หมวดหมู่ ได้แก่ ข้อมูลสาธารณะ ข้อมูลส่วนบุคคล ข้อมูลความลับทางราชการ และข้อมูลความมั่นคง [1]",
+            evidence=[1],
+        ),
+    ]
+    evidence_category_continuation = [
+        LeanQuote(
+            source=1,
+            quote="บรรดารายการชุดข้อมูลที่องค์กรจัดทำแบ่งออกเป็น 4 หมวดหมู่ตามหมวดหมู่ธรรมาภิบาลข้อมูลภาครัฐ คือ ข้อมูลสาธารณะ ข้อมูลส่วนบุคคล ข้อมูลความลับทางราชการ และข้อมูลความมั่นคง",
+        ),
+    ]
+    filtered = verify_field_support(
+        field_support={"ระดับความลับ": [1]},
+        requested_fields=[req_field],
+        claims=claims,
+        evidence=evidence_category_continuation,
+    )
+    # The claim must be pruned because category naming cannot substitute for confidentiality level
+    assert filtered["ระดับความลับ"] == []
+
+    # Valid confidentiality tiers
+    claims_valid = [
+        LeanClaim(
+            text="การจัดระดับชั้นข้อมูลแบ่งออกเป็น ชั้นเปิดเผย ชั้นลับ ชั้นลับมาก และชั้นลับที่สุด [1]",
+            evidence=[1],
+        ),
+    ]
+    evidence_valid = [
+        LeanQuote(
+            source=1,
+            quote="การจัดระดับชั้นข้อมูลแบ่งออกเป็น ชั้นเปิดเผย ชั้นลับ ชั้นลับมาก และชั้นลับที่สุด",
+        ),
+    ]
+    filtered_valid = verify_field_support(
+        field_support={"ระดับความลับ": [1]},
+        requested_fields=[req_field],
+        claims=claims_valid,
+        evidence=evidence_valid,
+    )
+    assert filtered_valid["ระดับความลับ"] == [1]
+
+
+def test_predicate_classified_as_machine_accepted_for_pump_type():
+    """'The pump is classified as a centrifugal machine' is valid evidence for 'pump_type'.
+    The word 'classified' must not be falsely treated as an incompatible tier rating.
+    """
+    req_field = RequestedField(
+        key="pump_type",
+        description="Type of pump mechanism",
+        required=True,
+    )
+    claims = [
+        LeanClaim(text="The pump is classified as a centrifugal machine. [1]", evidence=[1]),
+    ]
+    evidence = [
+        LeanQuote(source=1, quote="The pump is classified as a centrifugal machine."),
+    ]
+    filtered = verify_field_support(
+        field_support={"pump_type": [1]},
+        requested_fields=[req_field],
+        claims=claims,
+        evidence=evidence,
+    )
+    assert filtered["pump_type"] == [1]
+
+
+def test_compound_modifier_high_throughput_rejected_for_hazard_class():
+    """'high-throughput sensors' contains 'high' as part of a compound capacity modifier,
+    not a hazard class rating. It must NOT be accepted as hazard_class evidence.
+    """
+    req_field = RequestedField(
+        key="hazard_class",
+        description="Hazard classification level",
+        required=True,
+    )
+    claims = [
+        LeanClaim(text="The sensor hazard class is high. [1]", evidence=[1]),
+    ]
+    evidence_compound = [
+        LeanQuote(source=1, quote="The facility uses high-throughput sensors for environmental monitoring."),
+    ]
+    filtered = verify_field_support(
+        field_support={"hazard_class": [1]},
+        requested_fields=[req_field],
+        claims=claims,
+        evidence=evidence_compound,
+    )
+    assert filtered["hazard_class"] == []
