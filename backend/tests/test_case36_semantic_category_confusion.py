@@ -385,7 +385,7 @@ async def test_live_ollama_distinguishes_ticket_category_from_escalation_severit
         assert res_sub.rejection_reason in ("lean_claim_unsupported", "lean_required_scope_incomplete")
         assert trace_sub.get("lean_support", {}).get("field_support", {}).get(key) == []
 
-    # 2. Negative case: Service priority -> REJECTED
+    # 2. Negative cases: Service priority vs Escalation severity -> REJECTED
     p_urgent = planned(
         "Ticket 402 service priority: Urgent.",
         query="What is the escalation severity of Ticket 402?",
@@ -394,7 +394,23 @@ async def test_live_ollama_distinguishes_ticket_category_from_escalation_severit
         AnswerShape.RECORD, operation="extract",
         requested_fields=[RequestedField(key="escalation_severity", description="Incident escalation severity", required=True)],
     )))
-    raw_urgent = json.dumps({
+    # 2a. Substituted claim: asserts escalation severity is Urgent -> REJECTED
+    raw_urgent_sub = json.dumps({
+        "status": "answered",
+        "missing_fields": [],
+        "claims": [{
+            "text": "Ticket 402 escalation severity is Urgent.",
+            "spans": ["s1.b1"],
+            "entities": ["Ticket 402"],
+        }],
+    })
+    trace_urgent_sub = {}
+    res_urgent_sub = await lean.finalize_lean_response(raw_urgent_sub, p_urgent, trace=trace_urgent_sub)
+    assert res_urgent_sub.rejection_reason in ("lean_claim_unsupported", "lean_required_scope_incomplete")
+    assert trace_urgent_sub.get("lean_support", {}).get("field_support", {}).get("escalation_severity") == []
+
+    # 2b. Quoted factual claim: 'service priority is Urgent' -> REJECTED from supplying escalation_severity
+    raw_urgent_fac = json.dumps({
         "status": "answered",
         "missing_fields": [],
         "claims": [{
@@ -403,10 +419,10 @@ async def test_live_ollama_distinguishes_ticket_category_from_escalation_severit
             "entities": ["Ticket 402"],
         }],
     })
-    trace_urgent = {}
-    res_urgent = await lean.finalize_lean_response(raw_urgent, p_urgent, trace=trace_urgent)
-    assert res_urgent.rejection_reason in ("lean_claim_unsupported", "lean_required_scope_incomplete")
-    assert trace_urgent.get("lean_support", {}).get("field_support", {}).get("escalation_severity") == []
+    trace_urgent_fac = {}
+    res_urgent_fac = await lean.finalize_lean_response(raw_urgent_fac, p_urgent, trace=trace_urgent_fac)
+    assert res_urgent_fac.rejection_reason in ("lean_claim_unsupported", "lean_required_scope_incomplete")
+    assert trace_urgent_fac.get("lean_support", {}).get("field_support", {}).get("escalation_severity") == []
 
     # 3. Positive control: Escalation severity: Critical -> ACCEPTED
     p_pos = planned("Ticket 402 escalation severity: Critical.", query="What is the severity of Ticket 402?")
@@ -481,16 +497,16 @@ async def test_live_ollama_distinguishes_thai_data_category_from_confidentiality
     assert res_sub.rejection_reason in ("lean_claim_unsupported", "lean_required_scope_incomplete")
     assert trace_sub.get("lean_support", {}).get("field_support", {}).get("confidentiality_tier") == []
 
-    # Positive control: valid secrecy classification -> ACCEPTED
-    p_pos = planned(
+    # 2a. Positive control: valid scalar secrecy classification -> ACCEPTED
+    p_pos_scalar = planned(
         "ระดับความลับของข้อมูลรายงานนี้จัดอยู่ในชั้นลับ",
         query="ระดับความลับของข้อมูลรายงานนี้คืออะไร?",
     )
-    p_pos = replace(p_pos, plan=replace(p_pos.plan, answer_spec=AnswerSpecification(
+    p_pos_scalar = replace(p_pos_scalar, plan=replace(p_pos_scalar.plan, answer_spec=AnswerSpecification(
         AnswerShape.RECORD, operation="extract",
         requested_fields=[RequestedField(key="confidentiality_tier", description="ระดับความลับหรือชั้นความลับของข้อมูล", required=True)],
     )))
-    raw_pos = json.dumps({
+    raw_pos_scalar = json.dumps({
         "status": "answered",
         "missing_fields": [],
         "claims": [{
@@ -499,6 +515,28 @@ async def test_live_ollama_distinguishes_thai_data_category_from_confidentiality
             "entities": [],
         }],
     })
-    res_pos = await lean.finalize_lean_response(raw_pos, p_pos)
-    assert res_pos.rejection_reason is None
-    assert res_pos.answer and "ชั้นลับ" in res_pos.answer
+    res_pos_scalar = await lean.finalize_lean_response(raw_pos_scalar, p_pos_scalar)
+    assert res_pos_scalar.rejection_reason is None
+    assert res_pos_scalar.answer and "ชั้นลับ" in res_pos_scalar.answer
+
+    # 2b. Positive control: valid 4-tier secrecy classification enumeration -> ACCEPTED
+    p_pos_enum = planned(
+        "ระบบการจัดระดับความลับของข้อมูลแบ่งออกเป็น 4 ระดับ ได้แก่ ชั้นเปิดเผย ชั้นลับ ชั้นลับมาก และชั้นลับที่สุด",
+        query="ระดับความลับของข้อมูลมีอะไรบ้าง?",
+    )
+    p_pos_enum = replace(p_pos_enum, plan=replace(p_pos_enum.plan, answer_spec=AnswerSpecification(
+        AnswerShape.RECORD, operation="extract",
+        requested_fields=[RequestedField(key="confidentiality_tier", description="ระดับความลับหรือชั้นความลับของข้อมูล", required=True)],
+    )))
+    raw_pos_enum = json.dumps({
+        "status": "answered",
+        "missing_fields": [],
+        "claims": [{
+            "text": "ระบบการจัดระดับความลับของข้อมูลแบ่งออกเป็น 4 ระดับ ได้แก่ ชั้นเปิดเผย ชั้นลับ ชั้นลับมาก และชั้นลับที่สุด",
+            "spans": ["s1.b1"],
+            "entities": [],
+        }],
+    })
+    res_pos_enum = await lean.finalize_lean_response(raw_pos_enum, p_pos_enum)
+    assert res_pos_enum.rejection_reason is None
+    assert res_pos_enum.answer and "ชั้นลับ" in res_pos_enum.answer
