@@ -480,3 +480,231 @@ async def test_explicit_toc_request_delivers_toc_evidence_directly(monkeypatch):
     # For explicit TOC query, TOC chunk is delivered
     assert len(result.rag_result.parent_chunks) == 1
     assert result.rag_result.parent_chunks[0].id == "chunk_toc_a"
+
+
+@pytest.mark.asyncio
+async def test_section_3_20_rejected_when_querying_section_3_2(monkeypatch):
+    """When querying Section 3.2, a candidate chunk representing Section 3.20 must NOT be
+    accepted by canonical locator resolution, and must return lean_locator_boundary_unproven.
+    """
+    plan = _make_plan(
+        "ตามหัวข้อ 3.2 ขั้นตอนการตรวจสอบ",
+        resolved_docs=[
+            type("Doc", (), {"id": "doc_manual_a", "active_ingestion_run_id": "run_a", "ready": True})(),
+        ],
+    )
+    mention = LocatorMention(raw_text="หัวข้อ 3.2", span=(3, 13), ordinal="3.2")
+    toc_anchor = _make_anchor(
+        document_id="doc_manual_a",
+        parent_id="chunk_toc_a",
+        ordinal="3.2",
+        title="ขั้นตอนการตรวจสอบ",
+        ingestion_run_id="run_a",
+        detection_source="toc_entry",
+        anchor_id="anchor_toc_a",
+    )
+    locator = LocatorPlan(
+        mentions=[mention],
+        resolutions=[LocatorResolution(
+            mention=mention,
+            status=LocatorResolutionStatus.RESOLVED,
+            selected=[toc_anchor],
+        )],
+    )
+    # Candidate chunk has Section 3.20, not Section 3.2
+    chunk_3_20 = RetrievedParentChunk(
+        id="chunk_3_20",
+        document_id="doc_manual_a",
+        document_name="Manual A",
+        ingestion_run_id="run_a",
+        text="หัวข้อ 3.20 การปรับตั้งความเร็วรอบเครื่องยนต์\nเนื้อหารายละเอียดของ 3.20",
+        chunk_index=60,
+        page_start=70,
+        page_end=70,
+    )
+    nav_toc = type("NavResult", (), {
+        "status": StructuralNavigationStatus.SUFFICIENT,
+        "reason_code": StructuralReasonCode.STRUCTURE_FOUND,
+        "parent_chunks": [RetrievedParentChunk(
+            id="chunk_toc_a",
+            document_id="doc_manual_a",
+            document_name="Manual A",
+            ingestion_run_id="run_a",
+            text="สารบัญ\n3.2 ขั้นตอนการตรวจสอบ..... หน้า 25",
+            chunk_index=1,
+            page_start=3,
+            page_end=3,
+        )],
+        "groups": [type("Group", (), {"anchor": toc_anchor})()],
+    })()
+
+    mock_retrieve = AsyncMock(return_value=type("Cands", (), {
+        "parent_chunks": [chunk_3_20],
+    })())
+    mock_nav = AsyncMock(return_value=nav_toc)
+
+    result = await _run_retrieval(
+        monkeypatch=monkeypatch,
+        plan=plan,
+        locator=locator,
+        retrieve_fn=mock_retrieve,
+        navigation_fn=mock_nav,
+    )
+
+    assert result.rag_result.decision == "lean_locator_boundary_unproven"
+    assert result.rag_result.parent_chunks == []
+    assert result.rag_result.retrieval_trace.get("toc_body_recovery") != "resolved"
+
+
+@pytest.mark.asyncio
+async def test_cross_reference_mention_rejected_when_querying_section_3_2(monkeypatch):
+    """An unrelated section merely containing a cross-reference 'ดูหัวข้อ 3.2' in body text
+    must NOT resolve section identity and must return lean_locator_boundary_unproven.
+    """
+    plan = _make_plan(
+        "ตามหัวข้อ 3.2 ขั้นตอนการตรวจสอบ",
+        resolved_docs=[
+            type("Doc", (), {"id": "doc_manual_a", "active_ingestion_run_id": "run_a", "ready": True})(),
+        ],
+    )
+    mention = LocatorMention(raw_text="หัวข้อ 3.2", span=(3, 13), ordinal="3.2")
+    toc_anchor = _make_anchor(
+        document_id="doc_manual_a",
+        parent_id="chunk_toc_a",
+        ordinal="3.2",
+        title="ขั้นตอนการตรวจสอบ",
+        ingestion_run_id="run_a",
+        detection_source="toc_entry",
+        anchor_id="anchor_toc_a",
+    )
+    locator = LocatorPlan(
+        mentions=[mention],
+        resolutions=[LocatorResolution(
+            mention=mention,
+            status=LocatorResolutionStatus.RESOLVED,
+            selected=[toc_anchor],
+        )],
+    )
+    # Chunk heading is Section 8.1, body mentions 3.2 as reference
+    chunk_cross_ref = RetrievedParentChunk(
+        id="chunk_8_1",
+        document_id="doc_manual_a",
+        document_name="Manual A",
+        ingestion_run_id="run_a",
+        text="หัวข้อ 8.1 การบำรุงรักษาทั่วไป\nสำหรับขั้นตอนความดัน โปรดดูหัวข้อ 3.2 สำหรับรายละเอียดเพิ่มเติม",
+        chunk_index=80,
+        page_start=90,
+        page_end=90,
+    )
+    nav_toc = type("NavResult", (), {
+        "status": StructuralNavigationStatus.SUFFICIENT,
+        "reason_code": StructuralReasonCode.STRUCTURE_FOUND,
+        "parent_chunks": [RetrievedParentChunk(
+            id="chunk_toc_a",
+            document_id="doc_manual_a",
+            document_name="Manual A",
+            ingestion_run_id="run_a",
+            text="สารบัญ\n3.2 ขั้นตอนการตรวจสอบ..... หน้า 25",
+            chunk_index=1,
+            page_start=3,
+            page_end=3,
+        )],
+        "groups": [type("Group", (), {"anchor": toc_anchor})()],
+    })()
+
+    mock_retrieve = AsyncMock(return_value=type("Cands", (), {
+        "parent_chunks": [chunk_cross_ref],
+    })())
+    mock_nav = AsyncMock(return_value=nav_toc)
+
+    result = await _run_retrieval(
+        monkeypatch=monkeypatch,
+        plan=plan,
+        locator=locator,
+        retrieve_fn=mock_retrieve,
+        navigation_fn=mock_nav,
+    )
+
+    assert result.rag_result.decision == "lean_locator_boundary_unproven"
+    assert result.rag_result.parent_chunks == []
+    assert result.rag_result.retrieval_trace.get("toc_body_recovery") != "resolved"
+
+
+@pytest.mark.asyncio
+async def test_failed_boundary_navigation_returns_unproven_and_zero_chunks(monkeypatch):
+    """When canonical resolution identifies the body section but boundary navigation fails
+    (status != SUFFICIENT), zero unverified candidates must be delivered and recovery must not be resolved.
+    """
+    plan = _make_plan(
+        "ตามหัวข้อ 6.4 แนวทางรักษาความดัน",
+        resolved_docs=[
+            type("Doc", (), {"id": "doc_manual_a", "active_ingestion_run_id": "run_a", "ready": True})(),
+        ],
+    )
+    mention = LocatorMention(raw_text="หัวข้อ 6.4", span=(3, 13), ordinal="6.4")
+    toc_anchor = _make_anchor(
+        document_id="doc_manual_a",
+        parent_id="chunk_toc_a",
+        ordinal="6.4",
+        title="การรักษา",
+        ingestion_run_id="run_a",
+        detection_source="toc_entry",
+        anchor_id="anchor_toc_a",
+    )
+    locator = LocatorPlan(
+        mentions=[mention],
+        resolutions=[LocatorResolution(
+            mention=mention,
+            status=LocatorResolutionStatus.RESOLVED,
+            selected=[toc_anchor],
+        )],
+    )
+    body_chunk = RetrievedParentChunk(
+        id="chunk_6_4",
+        document_id="doc_manual_a",
+        document_name="Manual A",
+        ingestion_run_id="run_a",
+        text="หัวข้อ 6.4 แนวทางการรักษาความดันโลหิต...\nเนื้อหาขั้นตอน...",
+        chunk_index=50,
+        page_start=57,
+        page_end=57,
+    )
+    nav_toc = type("NavResult", (), {
+        "status": StructuralNavigationStatus.SUFFICIENT,
+        "reason_code": StructuralReasonCode.STRUCTURE_FOUND,
+        "parent_chunks": [RetrievedParentChunk(
+            id="chunk_toc_a",
+            document_id="doc_manual_a",
+            document_name="Manual A",
+            ingestion_run_id="run_a",
+            text="สารบัญ\n6.4 การรักษาความดันโลหิต..... หน้า 57",
+            chunk_index=2,
+            page_start=5,
+            page_end=5,
+        )],
+        "groups": [type("Group", (), {"anchor": toc_anchor})()],
+    })()
+    # Boundary navigation fails!
+    nav_body_failed = type("NavResult", (), {
+        "status": StructuralNavigationStatus.BOUNDARY_NOT_FOUND,
+        "reason_code": StructuralReasonCode.LOCATOR_NOT_FOUND,
+        "parent_chunks": [],
+        "groups": [],
+    })()
+
+    mock_retrieve = AsyncMock(return_value=type("Cands", (), {
+        "parent_chunks": [body_chunk],
+    })())
+    mock_nav = AsyncMock(side_effect=[nav_toc, nav_body_failed])
+
+    result = await _run_retrieval(
+        monkeypatch=monkeypatch,
+        plan=plan,
+        locator=locator,
+        retrieve_fn=mock_retrieve,
+        navigation_fn=mock_nav,
+    )
+
+    assert result.rag_result.decision == "lean_locator_boundary_unproven"
+    assert result.rag_result.parent_chunks == []
+    assert result.rag_result.retrieval_trace.get("toc_body_recovery") != "resolved"
