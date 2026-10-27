@@ -1481,6 +1481,14 @@ async def plan_lean_retrieval(
                 body_locator = resolve_locator_plan_against_parents(locator, doc_candidates)
                 if not any(r.status is LocatorResolutionStatus.RESOLVED for r in getattr(body_locator, "resolutions", ())):
                     return result([], "lean_locator_boundary_unproven", retrieved=retrieved, embedding=embedding)
+                clean_resolutions = []
+                for r in getattr(body_locator, "resolutions", ()):
+                    if r.status is LocatorResolutionStatus.RESOLVED and r.selected:
+                        clean_r = replace(r, selected_scopes=(), candidate_scopes=())
+                        clean_resolutions.append(clean_r)
+                    else:
+                        clean_resolutions.append(r)
+                body_locator = replace(body_locator, resolutions=tuple(clean_resolutions))
                 body_nav = await navigation_fn(
                     body_locator,
                     organization_id=organization_id,
@@ -1726,7 +1734,16 @@ async def plan_lean_retrieval(
 
     await _status(status_callback, "reranking")
     required_slots = tuple(getattr(plan.evidence_slot_plan, "required_slots", ()))
-    global_rerank_limit = max(1, len(parents))
+    has_mixed_body_and_toc = (
+        not is_toc_query
+        and any(_is_navigational_toc_chunk(p.text) for p in parents)
+        and any(not _is_navigational_toc_chunk(p.text) for p in parents)
+    )
+    global_rerank_limit = (
+        max(1, len(parents))
+        if required_slots or has_mixed_body_and_toc
+        else max(1, rerank_top_k)
+    )
     try:
         rankings = await get_reranker_service().rerank(
             query=plan.standalone_query,

@@ -708,3 +708,114 @@ async def test_failed_boundary_navigation_returns_unproven_and_zero_chunks(monke
     assert result.rag_result.decision == "lean_locator_boundary_unproven"
     assert result.rag_result.parent_chunks == []
     assert result.rag_result.retrieval_trace.get("toc_body_recovery") != "resolved"
+
+
+@pytest.mark.asyncio
+async def test_candidate_discovery_fetches_continuation_chunk_from_active_document(monkeypatch):
+    """Candidate subset contains only partial section evidence (chunk 1).
+    Candidate-derived scopes must be stripped so boundary navigation verifies
+    boundaries against active document storage and returns continuation chunks
+    (e.g. locking-pin instructions on page 2).
+    """
+    plan = _make_plan(
+        "ตามข้อ 3.2 ขั้นตอนการตรวจสอบและล็อคสลัก",
+        resolved_docs=[
+            type("Doc", (), {"id": "doc_manual_a", "active_ingestion_run_id": "run_a", "ready": True})(),
+        ],
+    )
+    mention = LocatorMention(raw_text="ข้อ 3.2", span=(4, 10), ordinal="3.2")
+    toc_anchor = _make_anchor(
+        document_id="doc_manual_a",
+        parent_id="chunk_toc_a",
+        ordinal="3.2",
+        title="ขั้นตอนการตรวจสอบและล็อคสลัก",
+        ingestion_run_id="run_a",
+        detection_source="toc_entry",
+        anchor_id="anchor_toc_a",
+    )
+    locator = LocatorPlan(
+        mentions=[mention],
+        resolutions=[LocatorResolution(
+            mention=mention,
+            status=LocatorResolutionStatus.RESOLVED,
+            selected=[toc_anchor],
+        )],
+    )
+
+    # Retrieval only discovered the first chunk (page 10)
+    body_chunk_p1 = RetrievedParentChunk(
+        id="chunk_body_3_2_p1",
+        document_id="doc_manual_a",
+        document_name="Manual A",
+        ingestion_run_id="run_a",
+        text="ข้อ 3.2 ขั้นตอนการตรวจสอบและล็อคสลัก\n1. ตรวจสอบสลักก่อนเริ่มการทำงาน...",
+        chunk_index=15,
+        page_start=10,
+        page_end=10,
+    )
+    # Continuation chunk (page 11) located in active document storage
+    body_chunk_p2 = RetrievedParentChunk(
+        id="chunk_body_3_2_p2",
+        document_id="doc_manual_a",
+        document_name="Manual A",
+        ingestion_run_id="run_a",
+        text="2. การใส่สลักล็อค (Locking-Pin Insertion Procedure):\nดันสลักเข้าตำแหน่งให้สุดจนได้ยินเสียงคลิก...",
+        chunk_index=16,
+        page_start=11,
+        page_end=11,
+    )
+
+    nav_toc = type("NavResult", (), {
+        "status": StructuralNavigationStatus.SUFFICIENT,
+        "reason_code": StructuralReasonCode.STRUCTURE_FOUND,
+        "parent_chunks": [RetrievedParentChunk(
+            id="chunk_toc_a",
+            document_id="doc_manual_a",
+            document_name="Manual A",
+            ingestion_run_id="run_a",
+            text="สารบัญ\n3.2 ขั้นตอนการตรวจสอบและล็อคสลัก ..... หน้า 10",
+            chunk_index=2,
+            page_start=2,
+            page_end=2,
+        )],
+        "groups": [type("Group", (), {"anchor": toc_anchor})()],
+    })()
+
+    passed_body_plans = []
+
+    async def _mock_navigation(locator_plan, **kwargs):
+        # First call is for TOC
+        if not passed_body_plans:
+            passed_body_plans.append(locator_plan)
+            return nav_toc
+        # Second call is for Body recovery
+        passed_body_plans.append(locator_plan)
+        # Verify that candidate-derived scopes were stripped
+        for res in locator_plan.resolutions:
+            assert res.selected_scopes == (), "Candidate-derived scopes must be stripped for navigation"
+            assert res.candidate_scopes == (), "Candidate-derived scopes must be stripped for navigation"
+        return type("NavResult", (), {
+            "status": StructuralNavigationStatus.SUFFICIENT,
+            "reason_code": StructuralReasonCode.STRUCTURE_FOUND,
+            "parent_chunks": [body_chunk_p1, body_chunk_p2],
+            "groups": [type("Group", (), {"anchor": res.selected[0]})() for res in locator_plan.resolutions if res.selected],
+        })()
+
+    mock_retrieve = AsyncMock(return_value=type("Cands", (), {
+        "parent_chunks": [body_chunk_p1],
+    })())
+
+    result = await _run_retrieval(
+        monkeypatch=monkeypatch,
+        plan=plan,
+        locator=locator,
+        retrieve_fn=mock_retrieve,
+        navigation_fn=_mock_navigation,
+    )
+
+    assert result.rag_result.decision == "lean_ranked_candidates"
+    assert len(result.rag_result.parent_chunks) == 2
+    assert result.rag_result.parent_chunks[0].id == "chunk_body_3_2_p1"
+    assert result.rag_result.parent_chunks[1].id == "chunk_body_3_2_p2"
+    assert "Locking-Pin" in result.rag_result.parent_chunks[1].text
+    assert result.rag_result.retrieval_trace.get("toc_body_recovery") == "resolved"
