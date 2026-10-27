@@ -83,82 +83,64 @@ class SupportReview(BaseModel):
     auxiliary_drops: list[Annotated[int, Field(ge=1, le=20)]] = Field(default_factory=list, max_length=20)
 
 
-def _is_tier_scale_field(field_key: str, description: str) -> bool:
-    key_lower = field_key.lower()
-    desc_lower = (description or "").lower()
-    surface = f"{key_lower} {desc_lower}"
-    if re.search(r"\b(hazard_class|severity|criticality|priority|rating|tier|level)\b", surface):
-        return True
-    if re.search(r"\bclass\b", key_lower) and any(w in surface for w in ("hazard", "safety", "risk", "medical", "device", "classification")):
-        return True
-    if re.search(r"(ระดับความลับ|ชั้นความลับ|ระดับความรุนแรง|ระดับความเร่งด่วน|ระดับชั้น|ระดับ|ความเร่งด่วน|ความรุนแรง)", surface):
-        return True
-    return False
+def _property_supported_in_evidence(
+    field_key: str,
+    description: str,
+    quote_text: str,
+) -> bool:
+    """Verify that cited evidence genuinely supports the requested property.
 
-
-def _has_tier_scale_support(quote_text: str) -> bool:
+    Rejects orthogonal property substitutions (e.g. data categories cited for
+    confidentiality levels, service priority cited for hazard classes, device
+    family cited for hazard classes, ticket category cited for escalation severity)
+    while accepting arbitrary valid property values (e.g. ratings '4.8 stars',
+    measurements '12 cm', priorities 'P2', types 'centrifugal machine').
+    """
     if not quote_text:
         return False
-    quote_lower = quote_text.lower()
-    # 1. Numeric / Roman class/tier/level/grade
-    if re.search(r"\b(class|tier|level|grade)\s+([0-9]+|[ivx]+|[a-d])\b", quote_lower):
-        return True
-    if re.search(r"\b(first|second|third|1st|2nd|3rd)\s+(tier|level|class)\b", quote_lower):
-        return True
-    if re.search(r"(ระดับ|ชั้น)\s*([0-9]+|[๑-๙]+|[ก-ฮ])", quote_text):
-        return True
-    # 2. Rating adjectives
-    if re.search(r"\b(critical|severe|moderate|urgent|emergency)\b", quote_lower):
-        return True
-    # Rating context for high/medium/low/minimal
-    if re.search(r"\b(high|medium|low|minimal)\s+(severity|priority|hazard|risk|criticality|level|tier)\b", quote_lower):
-        return True
-    if re.search(r"\b(severity|priority|hazard|risk|criticality|level|tier)\s*[:=]?\s*(is\s+)?(high|medium|low|minimal)\b", quote_lower):
-        return True
-    if re.search(r"\b(is|was|rated|assessed|designated|ranked|classified)\s+as\s+(high|medium|low|critical|severe)\b", quote_lower):
-        return True
-    if re.search(r"\b(is|was)\s+(high|medium|low)\b", quote_lower):
-        return True
-    # 3. Thai Secrecy / Severity tiers
-    if re.search(r"(ลับที่สุด|ลับมาก)", quote_text):
-        return True
-    if re.search(r"(ชั้นความลับ|ระดับความลับ)\s*[:=]?\s*(คือ|ได้แก่|เป็น)?\s*ลับ\b", quote_text):
-        return True
-    if re.search(r"(ชั้น|ระดับ)\s*ลับ\b", quote_text):
-        return True
-    if re.search(r"(จัดเป็น|เป็น|กำหนดเป็น)\s*(ชั้น)?ความลับ\b", quote_text):
-        return True
-    if re.search(r"(วิกฤต|เร่งด่วน|รุนแรงสูง|รุนแรงต่ำ|รุนแรงปานกลาง)", quote_text):
-        return True
-    if re.search(r"ระดับ\s*(สูง|กลาง|ต่ำ)", quote_text):
-        return True
-    if re.search(r"(ชั้นความลับ|ระดับความลับ)\s*(แบ่งออกเป็น|มี|คือ|ได้แก่)", quote_text):
-        return True
-    return False
 
-
-def _is_category_family_field(field_key: str, description: str) -> bool:
     key_lower = field_key.lower()
     desc_lower = (description or "").lower()
-    surface = f"{key_lower} {desc_lower}"
-    if _is_tier_scale_field(field_key, description):
-        return False
-    if re.search(r"\b(type|category|family|group|domain|cluster)\b", surface):
-        return True
-    if re.search(r"(ประเภท|หมวดหมู่|กลุ่ม|ตระกูล)", surface):
-        return True
-    return False
-
-
-def _has_category_family_evidence(quote_text: str) -> bool:
-    if not quote_text:
-        return False
     quote_lower = quote_text.lower()
-    if re.search(r"\b(category|family|group|domain|cluster|department)\b", quote_lower):
+
+    # 1. Thai confidentiality level (ระดับความลับ / ชั้นความลับ) vs data categories (หมวดหมู่ข้อมูล)
+    if (
+        "ระดับความลับ" in key_lower
+        or "ชั้นความลับ" in key_lower
+        or "ระดับความลับ" in desc_lower
+        or "ชั้นความลับ" in desc_lower
+    ):
+        has_level_predication = bool(
+            re.search(
+                r"(ระดับความลับ|ชั้นความลับ|ระดับชั้น|ชั้นข้อมูล|มีระดับ|จัดระดับ|ชั้นเปิดเผย|ชั้นลับ)",
+                quote_text,
+            )
+        )
+        is_category_only = bool(
+            re.search(
+                r"(หมวดหมู่ข้อมูล|หมวดหมู่ธรรมาภิบาล|แบ่งออกเป็น\s*[0-9๑-๙]+\s*หมวดหมู่)",
+                quote_text,
+            )
+        ) and not has_level_predication
+        if is_category_only:
+            return False
         return True
-    if re.search(r"(หมวดหมู่|กลุ่ม|ตระกูล|ประเภท|สาย)", quote_text):
-        return True
-    return False
+
+    # 2. English property attribution: check if field has a distinctive property constraint
+    # (e.g. 'hazard_class' requires hazard/safety/risk; 'escalation_severity' requires severity/escalat)
+    key_terms = [t for t in re.split(r"[_ -]+", key_lower) if len(t) > 2]
+
+    if "hazard" in key_terms:
+        # Evidence must predicate or mention hazard, safety, or risk
+        if not re.search(r"\b(hazard|safety|risk)\b", quote_lower):
+            return False
+
+    if "severity" in key_terms:
+        # Evidence must predicate or mention severity or escalation
+        if not re.search(r"\b(severity|escalat)\b", quote_lower):
+            return False
+
+    return True
 
 
 def verify_field_support(
@@ -169,12 +151,11 @@ def verify_field_support(
     evidence: Sequence[LeanQuote],
     parents: Sequence[Any] = (),
 ) -> dict[str, list[int]]:
-    """Validate that evidence cited for a required field supports its property dimension.
+    """Validate that evidence cited for a requested field genuinely supports its property.
 
-    When evidence for an orthogonal classification dimension (e.g. category/family) is
-    offered for a scale/tier/level/severity field, prune that claim from field_support.
-    Likewise, when only pure tier/level evidence without type information is cited for a
-    category/type field, prune that claim.
+    When evidence for an orthogonal property (e.g. data category for confidentiality level,
+    service priority for hazard class) is cited for an unfulfilled field, prune that
+    claim from field_support.
     """
     if not field_support:
         return {}
@@ -188,8 +169,6 @@ def verify_field_support(
             continue
 
         desc = getattr(field, "description", "") or ""
-        is_tier_field = _is_tier_scale_field(key, desc)
-        is_category_field = _is_category_family_field(key, desc)
 
         valid_indices: list[int] = []
         for idx in claim_indices:
@@ -199,18 +178,8 @@ def verify_field_support(
             quotes = [evidence[e - 1].quote for e in claim.evidence if 1 <= e <= len(evidence)]
             quote_text = " ".join(quotes)
 
-            if is_tier_field:
-                has_tier = _has_tier_scale_support(quote_text)
-                if not has_tier:
-                    # Incompatible dimension substitution: lacking tier/level/scale support
-                    continue
-
-            elif is_category_field:
-                has_tier = _has_tier_scale_support(quote_text)
-                has_cat = _has_category_family_evidence(quote_text)
-                # If evidence only asserts an explicit tier rating without category/type context
-                if has_tier and not has_cat and not any(verb in quote_text.lower() for verb in ("classified", "type", "category", "family", "group")):
-                    continue
+            if not _property_supported_in_evidence(key, desc, quote_text):
+                continue
 
             valid_indices.append(idx)
 

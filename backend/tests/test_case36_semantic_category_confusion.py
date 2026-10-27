@@ -297,3 +297,57 @@ def test_compound_modifier_high_throughput_rejected_for_hazard_class():
         evidence=evidence_compound,
     )
     assert filtered["hazard_class"] == []
+
+
+def test_customer_rating_water_level_and_ticket_priority_accepted():
+    """Arbitrary domain measurements and ratings (e.g. 4.8 stars, 12 cm, P2) must not be
+    rejected by rigid vocabulary checks.
+    """
+    fields = [
+        RequestedField(key="customer_rating", description="Customer satisfaction rating", required=True),
+        RequestedField(key="water_level", description="Water level of tank", required=True),
+        RequestedField(key="ticket_priority", description="Ticket priority code", required=True),
+    ]
+    claims = [
+        LeanClaim(text="The customer rating is 4.8 stars. [1]", evidence=[1]),
+        LeanClaim(text="The water level measured 12 cm. [2]", evidence=[2]),
+        LeanClaim(text="Ticket priority was assigned as P2. [3]", evidence=[3]),
+    ]
+    evidence = [
+        LeanQuote(source=1, quote="Overall customer rating is 4.8 stars based on reviews."),
+        LeanQuote(source=2, quote="The water level was recorded at 12 cm yesterday."),
+        LeanQuote(source=3, quote="Ticket priority was determined as P2 for billing."),
+    ]
+    filtered = verify_field_support(
+        field_support={"customer_rating": [1], "water_level": [2], "ticket_priority": [3]},
+        requested_fields=fields,
+        claims=claims,
+        evidence=evidence,
+    )
+    assert filtered["customer_rating"] == [1]
+    assert filtered["water_level"] == [2]
+    assert filtered["ticket_priority"] == [3]
+
+
+def test_service_priority_urgent_not_accepted_for_hazard_class():
+    """Evidence containing service priority 'urgent' must NOT substantiate 'hazard_class'.
+    The word 'urgent' relates to service priority, not device hazard.
+    """
+    req_field = RequestedField(
+        key="hazard_class",
+        description="Medical device hazard classification",
+        required=True,
+    )
+    claims = [
+        LeanClaim(text="CardioPulse hazard class is urgent. [1]", evidence=[1]),
+    ]
+    evidence = [
+        LeanQuote(source=1, quote="The device family is laboratory instruments; service priority is urgent."),
+    ]
+    filtered = verify_field_support(
+        field_support={"hazard_class": [1]},
+        requested_fields=[req_field],
+        claims=claims,
+        evidence=evidence,
+    )
+    assert filtered["hazard_class"] == []
