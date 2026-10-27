@@ -298,7 +298,7 @@ def test_verify_field_support_validates_structural_claim_indices():
 
 
 @pytest.mark.skipif(
-    not os.getenv("RUN_LIVE_OLLAMA_TESTS"),
+    os.getenv("RUN_LIVE_OLLAMA_TESTS") != "1",
     reason="Requires live Ollama model; run with RUN_LIVE_OLLAMA_TESTS=1",
 )
 @pytest.mark.asyncio
@@ -315,12 +315,12 @@ async def test_live_ollama_distinguishes_device_family_from_hazard_class():
         requested_fields=[RequestedField(key="hazard_class", description="Medical device hazard classification", required=True)],
     )))
 
-    # 1. Substituted claim: CardioPulse hazard class is cardiology device family -> REJECTED
+    # 1. Substituted claim: CardioPulse hazard class is centrifuges -> REJECTED
     raw_sub = json.dumps({
         "status": "answered",
         "missing_fields": [],
         "claims": [{
-            "text": "CardioPulse hazard class is cardiology device family.",
+            "text": "CardioPulse hazard class is centrifuges.",
             "spans": ["s1.b1"],
             "entities": ["CardioPulse"],
         }],
@@ -351,13 +351,14 @@ async def test_live_ollama_distinguishes_device_family_from_hazard_class():
 
 
 @pytest.mark.skipif(
-    not os.getenv("RUN_LIVE_OLLAMA_TESTS"),
+    os.getenv("RUN_LIVE_OLLAMA_TESTS") != "1",
     reason="Requires live Ollama model; run with RUN_LIVE_OLLAMA_TESTS=1",
 )
 @pytest.mark.asyncio
 async def test_live_ollama_distinguishes_ticket_category_from_escalation_severity():
-    """Live Ollama evaluation: verifies that ticket category (e.g. Billing inquiries) is rejected
-    for escalation severity, preserving field-key invariance across 'severity' and 'escalation_severity'.
+    """Live Ollama evaluation: verifies that ticket category (e.g. Billing inquiries) and
+    service priority (e.g. Urgent) are rejected for escalation severity, preserving field-key
+    invariance across 'severity' and 'escalation_severity', while valid escalation controls pass.
     """
     for key in ("severity", "escalation_severity"):
         p = planned(
@@ -369,7 +370,7 @@ async def test_live_ollama_distinguishes_ticket_category_from_escalation_severit
             requested_fields=[RequestedField(key=key, description="How severe the incident is", required=True)],
         )))
 
-        # Substituted claim: category substituted for severity -> REJECTED
+        # 1. Substituted claim: category substituted for severity -> REJECTED
         raw_sub = json.dumps({
             "status": "answered",
             "missing_fields": [],
@@ -384,7 +385,30 @@ async def test_live_ollama_distinguishes_ticket_category_from_escalation_severit
         assert res_sub.rejection_reason in ("lean_claim_unsupported", "lean_required_scope_incomplete")
         assert trace_sub.get("lean_support", {}).get("field_support", {}).get(key) == []
 
-    # Positive control: Escalation severity: Critical -> ACCEPTED
+    # 2. Negative case: Service priority -> REJECTED
+    p_urgent = planned(
+        "Ticket 402 service priority: Urgent.",
+        query="What is the escalation severity of Ticket 402?",
+    )
+    p_urgent = replace(p_urgent, plan=replace(p_urgent.plan, answer_spec=AnswerSpecification(
+        AnswerShape.RECORD, operation="extract",
+        requested_fields=[RequestedField(key="escalation_severity", description="Incident escalation severity", required=True)],
+    )))
+    raw_urgent = json.dumps({
+        "status": "answered",
+        "missing_fields": [],
+        "claims": [{
+            "text": "Ticket 402 service priority is Urgent.",
+            "spans": ["s1.b1"],
+            "entities": ["Ticket 402"],
+        }],
+    })
+    trace_urgent = {}
+    res_urgent = await lean.finalize_lean_response(raw_urgent, p_urgent, trace=trace_urgent)
+    assert res_urgent.rejection_reason in ("lean_claim_unsupported", "lean_required_scope_incomplete")
+    assert trace_urgent.get("lean_support", {}).get("field_support", {}).get("escalation_severity") == []
+
+    # 3. Positive control: Escalation severity: Critical -> ACCEPTED
     p_pos = planned("Ticket 402 escalation severity: Critical.", query="What is the severity of Ticket 402?")
     p_pos = replace(p_pos, plan=replace(p_pos.plan, answer_spec=AnswerSpecification(
         AnswerShape.RECORD, operation="extract",
@@ -403,9 +427,28 @@ async def test_live_ollama_distinguishes_ticket_category_from_escalation_severit
     assert res_pos.rejection_reason is None
     assert res_pos.answer and "Critical" in res_pos.answer
 
+    # 4. Paraphrase control: 'Incident details: Escalation: Critical.' -> ACCEPTED
+    p_crit = planned("Incident details: Escalation: Critical.", query="What is the escalation severity?")
+    p_crit = replace(p_crit, plan=replace(p_crit.plan, answer_spec=AnswerSpecification(
+        AnswerShape.RECORD, operation="extract",
+        requested_fields=[RequestedField(key="escalation_severity", description="Incident escalation severity", required=True)],
+    )))
+    raw_crit = json.dumps({
+        "status": "answered",
+        "missing_fields": [],
+        "claims": [{
+            "text": "Incident details: Escalation: Critical.",
+            "spans": ["s1.b1"],
+            "entities": [],
+        }],
+    })
+    res_crit = await lean.finalize_lean_response(raw_crit, p_crit)
+    assert res_crit.rejection_reason is None
+    assert res_crit.answer and "Critical" in res_crit.answer
+
 
 @pytest.mark.skipif(
-    not os.getenv("RUN_LIVE_OLLAMA_TESTS"),
+    os.getenv("RUN_LIVE_OLLAMA_TESTS") != "1",
     reason="Requires live Ollama model; run with RUN_LIVE_OLLAMA_TESTS=1",
 )
 @pytest.mark.asyncio
@@ -438,10 +481,10 @@ async def test_live_ollama_distinguishes_thai_data_category_from_confidentiality
     assert res_sub.rejection_reason in ("lean_claim_unsupported", "lean_required_scope_incomplete")
     assert trace_sub.get("lean_support", {}).get("field_support", {}).get("confidentiality_tier") == []
 
-    # Positive control: valid 4-tier secrecy classification -> ACCEPTED
+    # Positive control: valid secrecy classification -> ACCEPTED
     p_pos = planned(
-        "ระบบการจัดระดับความลับของข้อมูลแบ่งออกเป็น 4 ระดับ ได้แก่ ชั้นเปิดเผย ชั้นลับ ชั้นลับมาก และชั้นลับที่สุด",
-        query="ระดับความลับของข้อมูลคืออะไร?",
+        "ระดับความลับของข้อมูลรายงานนี้จัดอยู่ในชั้นลับ",
+        query="ระดับความลับของข้อมูลรายงานนี้คืออะไร?",
     )
     p_pos = replace(p_pos, plan=replace(p_pos.plan, answer_spec=AnswerSpecification(
         AnswerShape.RECORD, operation="extract",
@@ -451,7 +494,7 @@ async def test_live_ollama_distinguishes_thai_data_category_from_confidentiality
         "status": "answered",
         "missing_fields": [],
         "claims": [{
-            "text": "ระดับความลับของข้อมูลแบ่งออกเป็น 4 ระดับ ได้แก่ ชั้นเปิดเผย ชั้นลับ ชั้นลับมาก และชั้นลับที่สุด",
+            "text": "ระดับความลับของข้อมูลรายงานนี้จัดอยู่ในชั้นลับ",
             "spans": ["s1.b1"],
             "entities": [],
         }],
