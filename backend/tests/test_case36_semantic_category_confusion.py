@@ -351,3 +351,107 @@ def test_service_priority_urgent_not_accepted_for_hazard_class():
         evidence=evidence,
     )
     assert filtered["hazard_class"] == []
+
+
+def test_valid_escalation_critical_paraphrase_accepted_for_escalation_severity():
+    """Valid paraphrase 'Escalation: Critical.' must be accepted for escalation_severity.
+    Property validation must recognize 'Escalation:' without requiring rigid vocabulary.
+    """
+    req_field = RequestedField(
+        key="escalation_severity",
+        description="Incident escalation severity level",
+        required=True,
+    )
+    claims = [
+        LeanClaim(text="The incident escalation severity is Critical. [1]", evidence=[1]),
+    ]
+    evidence = [
+        LeanQuote(source=1, quote="Incident details: Escalation: Critical."),
+    ]
+    filtered = verify_field_support(
+        field_support={"escalation_severity": [1]},
+        requested_fields=[req_field],
+        claims=claims,
+        evidence=evidence,
+    )
+    assert filtered["escalation_severity"] == [1]
+
+
+def test_safety_handbook_listing_device_family_rejected_for_hazard_class():
+    """'The safety handbook lists device family as laboratory instruments.'
+    Mentions 'safety handbook' only as a document title, while predicating 'device family'.
+    It must NOT be accepted as hazard_class evidence.
+    """
+    req_field = RequestedField(
+        key="hazard_class",
+        description="Medical device hazard classification",
+        required=True,
+    )
+    claims = [
+        LeanClaim(text="CardioPulse hazard class is laboratory instruments. [1]", evidence=[1]),
+    ]
+    evidence = [
+        LeanQuote(source=1, quote="The safety handbook lists device family as laboratory instruments."),
+    ]
+    filtered = verify_field_support(
+        field_support={"hazard_class": [1]},
+        requested_fields=[req_field],
+        claims=claims,
+        evidence=evidence,
+    )
+    assert filtered["hazard_class"] == []
+
+
+def test_field_key_invariance_for_hazard_classification():
+    """Changing field key from 'hazard_class' to 'classification' while preserving identical
+    description 'Medical device hazard classification' must produce identical verdicts:
+    rejecting 'device family' and accepting genuine hazard ratings.
+    """
+    field_slug = RequestedField(
+        key="hazard_class",
+        description="Medical device hazard classification",
+        required=True,
+    )
+    field_generic = RequestedField(
+        key="classification",
+        description="Medical device hazard classification",
+        required=True,
+    )
+
+    # 1. Unrelated property: 'The safety handbook lists device family as laboratory instruments.'
+    claim_unrelated = [LeanClaim(text="Device classification is laboratory instruments. [1]", evidence=[1])]
+    ev_unrelated = [LeanQuote(source=1, quote="The safety handbook lists device family as laboratory instruments.")]
+
+    filtered_slug_unrelated = verify_field_support(
+        field_support={"hazard_class": [1]},
+        requested_fields=[field_slug],
+        claims=claim_unrelated,
+        evidence=ev_unrelated,
+    )
+    filtered_generic_unrelated = verify_field_support(
+        field_support={"classification": [1]},
+        requested_fields=[field_generic],
+        claims=claim_unrelated,
+        evidence=ev_unrelated,
+    )
+    assert filtered_slug_unrelated["hazard_class"] == []
+    assert filtered_generic_unrelated["classification"] == []
+
+    # 2. Genuine hazard: 'CardioPulse is rated Class II under medical device hazard regulations.'
+    claim_valid = [LeanClaim(text="Device classification is Class II hazard. [1]", evidence=[1])]
+    ev_valid = [LeanQuote(source=1, quote="CardioPulse is rated Class II under medical device hazard regulations.")]
+
+    filtered_slug_valid = verify_field_support(
+        field_support={"hazard_class": [1]},
+        requested_fields=[field_slug],
+        claims=claim_valid,
+        evidence=ev_valid,
+    )
+    filtered_generic_valid = verify_field_support(
+        field_support={"classification": [1]},
+        requested_fields=[field_generic],
+        claims=claim_valid,
+        evidence=ev_valid,
+    )
+    assert filtered_slug_valid["hazard_class"] == [1]
+    assert filtered_generic_valid["classification"] == [1]
