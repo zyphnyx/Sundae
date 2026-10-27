@@ -83,89 +83,6 @@ class SupportReview(BaseModel):
     auxiliary_drops: list[Annotated[int, Field(ge=1, le=20)]] = Field(default_factory=list, max_length=20)
 
 
-_DOCUMENT_REFERENCE_PATTERN = re.compile(
-    r"\b(safety|security|hazard|risk|compliance|quality)\s+"
-    r"(handbook|manual|guide|guidelines|documentation|document|standard|policy|procedure|bulletin|report|specification)s?\b",
-    re.IGNORECASE,
-)
-
-
-def _property_supported_in_evidence(
-    field_key: str,
-    description: str,
-    quote_text: str,
-) -> bool:
-    """Verify that cited evidence genuinely predicates the requested property.
-
-    Enforces property-to-evidence alignment with field-key invariance, rejecting
-    orthogonal dimension substitutions (e.g. data categories for confidentiality
-    levels, device family or service priority for hazard classes, ticket category
-    for escalation severity) while accepting valid paraphrases, measurements,
-    and arbitrary domain values.
-    """
-    if not quote_text:
-        return False
-
-    field_surface = f"{field_key} {description}".lower()
-    quote_lower = quote_text.lower()
-
-    # 1. Thai Confidentiality / Secrecy Level vs Generic Categorization
-    if "ระดับความลับ" in field_surface or "ชั้นความลับ" in field_surface:
-        has_secrecy_level = bool(
-            re.search(
-                r"(ระดับความลับ|ชั้นความลับ|ระดับชั้น|ชั้นข้อมูล|ระดับข้อมูล|ชั้นเปิดเผย|ชั้นลับ|ลับที่สุด|ลับมาก|\bลับ\b|ไม่ลับ|เปิดเผย)",
-                quote_text,
-            )
-        )
-        is_generic_category_only = bool(
-            re.search(r"(หมวดหมู่|กลุ่มข้อมูล|ประเภทข้อมูล|การจัดหมวด)", quote_text)
-        ) and not has_secrecy_level
-        if is_generic_category_only or not has_secrecy_level:
-            return False
-        return True
-
-    # 2. English Hazard / Risk Property Validation
-    if re.search(r"\b(hazard|risk)\b", field_surface):
-        # Disregard mentions that only identify document/manual titles (e.g. 'safety handbook')
-        stripped_quote = _DOCUMENT_REFERENCE_PATTERN.sub(" ", quote_lower)
-
-        # Check if the remaining quote actively predicates hazard, risk, or safety level
-        has_hazard_predication = bool(
-            re.search(
-                r"\b(hazard|risk)\b|"
-                r"\b(safety)\s+(class|classification|level|tier|rating|grade)\b|"
-                r"\b(classified|rated|designated|assessed|ranked)\s+as\s+([a-z0-9_ -]+\s+)?(hazard|risk|safety)\b|"
-                r"\b(biohazard|radiation|chemical)\b",
-                stripped_quote,
-            )
-        )
-        if not has_hazard_predication:
-            return False
-        return True
-
-    # 3. English Severity / Escalation Property Validation
-    if re.search(r"\b(severity|escalat)\b", field_surface):
-        has_severity_predication = bool(
-            re.search(
-                r"\b(escalat[a-z]*|severity|criticality)\b|"
-                r"\b(priority\s*[:=]?\s*(critical|urgent|severe|p[0-9]|high|medium|low))\b",
-                quote_lower,
-            )
-        )
-        is_orthogonal_ticket_prop = bool(
-            re.search(
-                r"\b(ticket\s+category|request\s+type|response\s+time|department)\s*[:=is\sas]",
-                quote_lower,
-            )
-        ) and not has_severity_predication
-
-        if is_orthogonal_ticket_prop or not has_severity_predication:
-            return False
-        return True
-
-    return True
-
-
 def verify_field_support(
     *,
     field_support: dict[str, list[int]] | None,
@@ -174,38 +91,24 @@ def verify_field_support(
     evidence: Sequence[LeanQuote],
     parents: Sequence[Any] = (),
 ) -> dict[str, list[int]]:
-    """Validate that evidence cited for a requested field genuinely supports its property.
+    """Validate that field_support mappings refer to valid surviving claims.
 
-    When evidence for an orthogonal property (e.g. data category for confidentiality level,
-    service priority for hazard class) is cited for an unfulfilled field, prune that
-    claim from field_support.
+    Semantic property distinction is governed by the field-support reviewer
+    against answer_specification.requested_fields. The server validates structural
+    integrity and claim-index bounds.
     """
     if not field_support:
         return {}
     verified: dict[str, list[int]] = {}
-    field_map = {getattr(f, "key", ""): f for f in requested_fields}
+    field_keys = {getattr(f, "key", "") for f in requested_fields}
 
     for key, claim_indices in field_support.items():
-        field = field_map.get(key)
-        if not field:
-            verified[key] = list(claim_indices)
+        if key not in field_keys:
             continue
-
-        desc = getattr(field, "description", "") or ""
-
-        valid_indices: list[int] = []
-        for idx in claim_indices:
-            if not (1 <= idx <= len(claims)):
-                continue
-            claim = claims[idx - 1]
-            quotes = [evidence[e - 1].quote for e in claim.evidence if 1 <= e <= len(evidence)]
-            quote_text = " ".join(quotes)
-
-            if not _property_supported_in_evidence(key, desc, quote_text):
-                continue
-
-            valid_indices.append(idx)
-
+        valid_indices = [
+            idx for idx in claim_indices
+            if isinstance(idx, int) and 1 <= idx <= len(claims)
+        ]
         verified[key] = valid_indices
 
     return verified
