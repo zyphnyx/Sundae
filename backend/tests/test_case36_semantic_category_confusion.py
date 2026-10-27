@@ -519,16 +519,17 @@ async def test_live_ollama_distinguishes_thai_data_category_from_confidentiality
     assert res_pos_scalar.rejection_reason is None
     assert res_pos_scalar.answer and "ชั้นลับ" in res_pos_scalar.answer
 
-    # 2b. Positive control: valid 4-tier secrecy classification enumeration -> ACCEPTED
-    p_pos_enum = planned(
+    # 2b. Positive control (Original question fixture): 'ระดับความลับของข้อมูลคืออะไร?'
+    # Preserved with original expected behavior; known live failure under current reviewer prompts.
+    p_pos_orig = planned(
         "ระบบการจัดระดับความลับของข้อมูลแบ่งออกเป็น 4 ระดับ ได้แก่ ชั้นเปิดเผย ชั้นลับ ชั้นลับมาก และชั้นลับที่สุด",
-        query="ระดับความลับของข้อมูลมีอะไรบ้าง?",
+        query="ระดับความลับของข้อมูลคืออะไร?",
     )
-    p_pos_enum = replace(p_pos_enum, plan=replace(p_pos_enum.plan, answer_spec=AnswerSpecification(
+    p_pos_orig = replace(p_pos_orig, plan=replace(p_pos_orig.plan, answer_spec=AnswerSpecification(
         AnswerShape.RECORD, operation="extract",
         requested_fields=[RequestedField(key="confidentiality_tier", description="ระดับความลับหรือชั้นความลับของข้อมูล", required=True)],
     )))
-    raw_pos_enum = json.dumps({
+    raw_pos_orig = json.dumps({
         "status": "answered",
         "missing_fields": [],
         "claims": [{
@@ -537,6 +538,29 @@ async def test_live_ollama_distinguishes_thai_data_category_from_confidentiality
             "entities": [],
         }],
     })
-    res_pos_enum = await lean.finalize_lean_response(raw_pos_enum, p_pos_enum)
-    assert res_pos_enum.rejection_reason is None
-    assert res_pos_enum.answer and "ชั้นลับ" in res_pos_enum.answer
+    res_pos_orig = await lean.finalize_lean_response(raw_pos_orig, p_pos_orig)
+    assert res_pos_orig.rejection_reason is None
+    assert res_pos_orig.answer and "ชั้นลับ" in res_pos_orig.answer
+
+    # 2c. Positive control (Enumeration question fixture): 'ระดับความลับของข้อมูลมีอะไรบ้าง?'
+    # Identical fixture varying only the question wording to explicitly prompt enumeration scope.
+    p_pos_new = planned(
+        "ระบบการจัดระดับความลับของข้อมูลแบ่งออกเป็น 4 ระดับ ได้แก่ ชั้นเปิดเผย ชั้นลับ ชั้นลับมาก และชั้นลับที่สุด",
+        query="ระดับความลับของข้อมูลมีอะไรบ้าง?",
+    )
+    p_pos_new = replace(p_pos_new, plan=replace(p_pos_new.plan, answer_spec=AnswerSpecification(
+        AnswerShape.RECORD, operation="extract",
+        requested_fields=[RequestedField(key="confidentiality_tier", description="ระดับความลับหรือชั้นความลับของข้อมูล", required=True)],
+    )))
+    raw_pos_new = json.dumps({
+        "status": "answered",
+        "missing_fields": [],
+        "claims": [{
+            "text": "ระบบการจัดระดับความลับของข้อมูลแบ่งออกเป็น 4 ระดับ ได้แก่ ชั้นเปิดเผย ชั้นลับ ชั้นลับมาก และชั้นลับที่สุด",
+            "spans": ["s1.b1"],
+            "entities": [],
+        }],
+    })
+    res_pos_new = await lean.finalize_lean_response(raw_pos_new, p_pos_new)
+    assert res_pos_new.rejection_reason is None
+    assert res_pos_new.answer and "ชั้นลับ" in res_pos_new.answer
