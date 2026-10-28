@@ -426,6 +426,13 @@ class MockLifecycleAdapter(LifecycleAdapter):
 MockServiceController = MockLifecycleAdapter
 
 
+SUPPORTED_EXCLUSIVITY_MECHANISMS: Dict[str, str] = {
+    "unix_socket_isolation": "Isolated UNIX domain socket with verified exclusive file permissions",
+    "network_namespace_isolation": "Isolated network namespace with exclusive loopback interface",
+    "loopback_filter_token": "Verified loopback filtering token ensuring exclusive client access",
+}
+
+
 class LiveLifecycleAdapter(LifecycleAdapter):
     """Configurable lifecycle adapter for live Ollama daemon management.
     Requires an authorized restart mechanism (e.g. systemd or configured command)
@@ -441,6 +448,8 @@ class LiveLifecycleAdapter(LifecycleAdapter):
         timeout_seconds: float = 30.0,
         poll_interval: float = 1.0,
         exclusivity_mechanism: Optional[str] = None,
+        mock_exclusivity_evidence: Optional[Dict[str, Any]] = None,
+        exclusivity_verifier: Optional[Callable[[], Tuple[bool, str, Dict[str, Any]]]] = None,
     ):
         parsed = urlparse(base_url)
         scheme = parsed.scheme or "http"
@@ -451,9 +460,48 @@ class LiveLifecycleAdapter(LifecycleAdapter):
         self.timeout_seconds = timeout_seconds
         self.poll_interval = poll_interval
         self.exclusivity_mechanism = exclusivity_mechanism or os.getenv("OLLAMA_EXCLUSIVITY_MECHANISM")
+        self.mock_exclusivity_evidence = mock_exclusivity_evidence
+        self.exclusivity_verifier = exclusivity_verifier
         self.restart_count = 0
         self.inference_call_history: List[str] = []
         self.total_calls_dispatched: int = 0
+
+    def verify_exclusivity_evidence(self) -> Tuple[bool, str, Dict[str, Any]]:
+        """Independently verifies that the configured exclusivity mechanism provides positive,
+        concrete evidence of exclusive control of the diagnostic endpoint.
+        A nonempty CLI argument or environment variable is configuration, NOT evidence.
+        A clean socket snapshot alone is also insufficient.
+        """
+        if not self.exclusivity_mechanism:
+            return False, (
+                "Exclusivity mechanism unavailable: no exclusivity mechanism configured. "
+                "A positively verified exclusivity mechanism is required to unblock live execution. "
+                "Configure via --exclusivity-mechanism or OLLAMA_EXCLUSIVITY_MECHANISM."
+            ), {"status": "UNAVAILABLE", "error": "MISSING_MECHANISM"}
+
+        if self.exclusivity_mechanism not in SUPPORTED_EXCLUSIVITY_MECHANISMS:
+            return False, (
+                f"Exclusivity mechanism unsupported: '{self.exclusivity_mechanism}' is not an implemented "
+                f"exclusivity verification mechanism. Supported mechanisms: {list(SUPPORTED_EXCLUSIVITY_MECHANISMS.keys())}"
+            ), {"status": "UNAVAILABLE", "error": "UNSUPPORTED_MECHANISM"}
+
+        if self.exclusivity_verifier:
+            return self.exclusivity_verifier()
+
+        if self.mock_exclusivity_evidence is not None:
+            return True, f"Exclusivity verified via mocked evidence for '{self.exclusivity_mechanism}'", {
+                "mechanism": self.exclusivity_mechanism,
+                "evidence": self.mock_exclusivity_evidence,
+                "status": "CONFIRMED",
+            }
+
+        # In live execution without an active, verified environment providing concrete evidence:
+        # Return UNAVAILABLE and stop before inference or restart.
+        return False, (
+            f"Exclusivity evidence unavailable: mechanism '{self.exclusivity_mechanism}' cannot independently "
+            f"verify exclusive control of endpoint '{self.base_url}' in this environment. "
+            "Keeping live execution blocked."
+        ), {"status": "UNAVAILABLE", "error": "UNVERIFIED_EVIDENCE"}
 
     def verify_capability(self) -> Tuple[bool, str]:
         has_restart_mechanism = False
@@ -622,17 +670,17 @@ class LiveLifecycleAdapter(LifecycleAdapter):
 
     def check_exclusive_access(self) -> Tuple[bool, str, Dict[str, Any]]:
         """Verify that exclusive control of the diagnostic instance is established and maintained.
-        Requires a positively verified exclusivity mechanism; a socket snapshot alone does not
-        establish exclusive control. Fails closed on inspection failure, permission denial,
-        or unverifiable ownership.
+        Requires an implemented mechanism to independently verify exclusive control.
+        Configuration alone (CLI flag / env var) is not evidence. A clean socket snapshot alone
+        is also insufficient. Fails closed on unverified evidence, inspection failure,
+        permission denial, or foreign connection detection.
         """
-        if not self.exclusivity_mechanism:
-            return False, (
-                "Exclusivity mechanism unavailable: socket snapshot does not establish exclusive control; "
-                "a positively verified exclusivity mechanism is required to unblock live execution. "
-                "Provide a verified exclusivity mechanism via --exclusivity-mechanism or OLLAMA_EXCLUSIVITY_MECHANISM."
-            ), {"status": "UNAVAILABLE", "error": "NO_EXCLUSIVITY_MECHANISM"}
+        # 1. Independent mechanism verification (must provide positive evidence)
+        mech_ok, mech_msg, mech_data = self.verify_exclusivity_evidence()
+        if not mech_ok:
+            return False, f"Exclusivity verification failed: {mech_msg}", mech_data
 
+        # 2. Socket table inspection (must confirm zero foreign connections to daemon)
         port = urlparse(self.base_url).port or 11434
         foreign_conns = []
         current_pid = os.getpid()
@@ -683,7 +731,11 @@ class LiveLifecycleAdapter(LifecycleAdapter):
         if foreign_conns:
             return False, f"Exclusive access violation: foreign client connection detected: {foreign_conns}", {"connections": foreign_conns, "status": "FOREIGN_CONNECTION"}
 
-        return True, f"Exclusive access confirmed via mechanism '{self.exclusivity_mechanism}' and clean socket inspection", {"mechanism": self.exclusivity_mechanism, "status": "CONFIRMED"}
+        return True, f"Exclusive access confirmed via verified mechanism '{self.exclusivity_mechanism}' and clean socket inspection", {
+            "mechanism": self.exclusivity_mechanism,
+            "evidence": mech_data,
+            "status": "CONFIRMED",
+        }
 
     def record_inference_call(self, attempt_id: str) -> None:
         self.inference_call_history.append(attempt_id)
@@ -729,6 +781,8 @@ class DiagnosticHarness:
         ollama_base_url: str = "http://localhost:11434",
         restart_command: Optional[str] = None,
         exclusivity_mechanism: Optional[str] = None,
+        mock_exclusivity_evidence: Optional[Dict[str, Any]] = None,
+        exclusivity_verifier: Optional[Callable[[], Tuple[bool, str, Dict[str, Any]]]] = None,
     ):
         self.artifact_dir = Path(artifact_dir)
         self.is_live = is_live
@@ -743,6 +797,8 @@ class DiagnosticHarness:
                 base_url=self.ollama_base_url,
                 restart_command=restart_command,
                 exclusivity_mechanism=exclusivity_mechanism,
+                mock_exclusivity_evidence=mock_exclusivity_evidence,
+                exclusivity_verifier=exclusivity_verifier,
             )
             if is_live
             else MockLifecycleAdapter(endpoint=self.ollama_base_url)
@@ -930,10 +986,12 @@ class DiagnosticHarness:
         manifest_path = self.artifact_dir / "manifest_provenance.json"
         manifest_data = self.get_provenance_manifest(isolation_evidence, model_evidence)
         try:
-            with open(manifest_path, "w", encoding="utf-8", newline="\n") as f:
+            with open(manifest_path, "x", encoding="utf-8", newline="\n") as f:
                 f.write(json.dumps(manifest_data, indent=2))
             if not manifest_path.exists():
                 raise OSError("Manifest file missing after write")
+        except FileExistsError as fee:
+            raise PreflightError(f"Mandatory preflight capture failure: Manifest file already exists at '{manifest_path}': {fee}") from fee
         except (OSError, IOError) as e:
             raise PreflightError(f"Mandatory preflight capture failure: Unable to persist provenance manifest: {e}") from e
         return manifest_path
@@ -1880,12 +1938,22 @@ class DiagnosticHarness:
             "primary_cause": PRIMARY_CAUSE,
         }
 
+        return self.persist_diagnostic_summary(summary)
+
+    def persist_diagnostic_summary(self, summary: Dict[str, Any]) -> Dict[str, Any]:
+        """Persists the final diagnostic summary into the run artifact directory.
+        Uses exclusive file creation ('x' mode) to strictly refuse overwriting an existing summary.
+        """
         try:
             summary_path = self.artifact_dir / "diagnostic_summary.json"
-            with open(summary_path, "w", encoding="utf-8", newline="\n") as f:
+            with open(summary_path, "x", encoding="utf-8", newline="\n") as f:
                 f.write(json.dumps(summary, indent=2))
             if not summary_path.exists():
                 raise OSError("Summary file missing after write")
+        except FileExistsError as fee:
+            err_msg = f"Summary persistence collision: file already exists at '{summary_path}': {fee}"
+            sys.stderr.write(f"Error: {err_msg}\n")
+            summary["summary_persistence_error"] = err_msg
         except (OSError, IOError) as e:
             sys.stderr.write(f"Warning: Failed to persist diagnostic summary: {e}\n")
             summary["summary_persistence_error"] = str(e)
@@ -1933,33 +2001,13 @@ async def main_async(args: argparse.Namespace) -> int:
         summary = await harness.run_full_protocol()
     except PreflightError as pe:
         sys.stderr.write(f"Preflight failure: {pe}\n")
-        try:
-            aborted_summary = {
-                "protocol_version": PROTOCOL_VERSION,
-                "execution_mode": "LIVE" if is_live else "OFFLINE_MOCK",
-                "run_status": "ABORTED",
-                "aborted": True,
-                "abort_reason": str(pe),
-                "abort_phase": "PREFLIGHT",
-                "total_calls": harness.total_dispatched_calls,
-                "total_retries": harness.total_retry_count,
-                "ceiling_respected": True,
-                "e1": {"status": "NOT_RUN"},
-                "e2": {"status": "NOT_RUN"},
-                "e3": {"status": "NOT_RUN"},
-                "primary_cause": PRIMARY_CAUSE,
-            }
-            summary_path = harness.artifact_dir / "diagnostic_summary.json"
-            with open(summary_path, "w", encoding="utf-8", newline="\n") as f:
-                f.write(json.dumps(aborted_summary, indent=2))
-        except Exception:
-            pass
         return 1
     except Exception as exc:
         sys.stderr.write(f"Execution failure: {exc}\n")
         return 1
 
     if summary.get("summary_persistence_error"):
+        sys.stderr.write(f"Persistence failure: {summary['summary_persistence_error']}\n")
         return 1
 
     all_complete = (

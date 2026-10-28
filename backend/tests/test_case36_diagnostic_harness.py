@@ -48,6 +48,7 @@ from scripts.case36_diagnostic_harness import (
     MAX_SCHEDULED_CALLS,
     MAX_TRANSPORT_RETRIES,
     PRIMARY_CAUSE,
+    PROTOCOL_VERSION,
     AttemptRecord,
     DiagnosticHarness,
     FinalizerDelivery,
@@ -887,7 +888,7 @@ async def test_preflight_provenance_write_failure_halts_before_inference(temp_ar
 
     orig_open = open
     def mock_failing_open(file, mode="r", *args, **kwargs):
-        if "manifest_provenance.json" in str(file) and "w" in mode:
+        if "manifest_provenance.json" in str(file) and any(m in mode for m in ("w", "x")):
             raise OSError("Simulated disk error writing manifest_provenance.json")
         return orig_open(file, mode, *args, **kwargs)
 
@@ -973,7 +974,7 @@ async def test_summary_write_failure_surfaces_cli_failure(temp_artifact_dir):
     orig_open = open
 
     def mock_failing_summary_open(file, mode="r", *args, **kwargs):
-        if "diagnostic_summary.json" in str(file) and "w" in mode:
+        if "diagnostic_summary.json" in str(file) and any(m in mode for m in ("w", "x")):
             raise OSError("Simulated error writing diagnostic summary")
         return orig_open(file, mode, *args, **kwargs)
 
@@ -1353,6 +1354,7 @@ async def test_endpoint_routing_all_destinations_target_verified_diagnostic_endp
         is_live=True,
         transport_call_fn=mock_transport,
         exclusivity_mechanism="unix_socket_isolation",
+        mock_exclusivity_evidence={"token": "mock_verified"},
     )
 
     try:
@@ -2177,7 +2179,11 @@ def test_live_lifecycle_check_exclusive_access_socket_inspection():
             self.pid = pid
             self.status = status
 
-    adapter = LiveLifecycleAdapter(base_url="http://localhost:11434", exclusivity_mechanism="unix_socket_isolation")
+    adapter = LiveLifecycleAdapter(
+        base_url="http://localhost:11434",
+        exclusivity_mechanism="unix_socket_isolation",
+        mock_exclusivity_evidence={"token": "mock_verified"},
+    )
 
     # 1. Only our own process has client sockets connected to daemon port
     self_conns = [
@@ -2211,7 +2217,11 @@ def test_live_lifecycle_check_exclusive_access_socket_inspection():
 
 def test_exclusivity_check_fails_closed_when_inspection_denied():
     """Verify that permission denial during connection inspection fails closed with False."""
-    adapter = LiveLifecycleAdapter(base_url="http://localhost:11434", exclusivity_mechanism="unix_socket_isolation")
+    adapter = LiveLifecycleAdapter(
+        base_url="http://localhost:11434",
+        exclusivity_mechanism="unix_socket_isolation",
+        mock_exclusivity_evidence={"token": "mock_verified"},
+    )
     with patch("psutil.net_connections", side_effect=PermissionError("Permission denied [Errno 13]")):
         ok, msg, data = adapter.check_exclusive_access()
         assert ok is False
@@ -2221,7 +2231,11 @@ def test_exclusivity_check_fails_closed_when_inspection_denied():
 
 def test_exclusivity_check_fails_closed_when_inspection_unavailable():
     """Verify that psutil inspection error fails closed with False rather than skipping."""
-    adapter = LiveLifecycleAdapter(base_url="http://localhost:11434", exclusivity_mechanism="unix_socket_isolation")
+    adapter = LiveLifecycleAdapter(
+        base_url="http://localhost:11434",
+        exclusivity_mechanism="unix_socket_isolation",
+        mock_exclusivity_evidence={"token": "mock_verified"},
+    )
     with patch("psutil.net_connections", side_effect=RuntimeError("psutil net_connections unavailable")):
         ok, msg, data = adapter.check_exclusive_access()
         assert ok is False
@@ -2237,7 +2251,7 @@ def test_exclusivity_check_fails_closed_when_no_mechanism_configured():
     with patch.dict(os.environ, {}, clear=True):
         ok, msg, data = adapter.check_exclusive_access()
         assert ok is False
-        assert "socket snapshot does not establish exclusive control" in msg
+        assert "no exclusivity mechanism configured" in msg.lower()
         assert data.get("status") == "UNAVAILABLE"
 
 
@@ -2246,7 +2260,11 @@ async def test_diagnostic_harness_check_exclusive_access_combines_socket_and_tra
     """Verify DiagnosticHarness.check_exclusive_access in live mode combines both
     socket listener inspection and /api/ps traffic isolation.
     """
-    adapter = LiveLifecycleAdapter(base_url="http://localhost:11434", exclusivity_mechanism="unix_socket_isolation")
+    adapter = LiveLifecycleAdapter(
+        base_url="http://localhost:11434",
+        exclusivity_mechanism="unix_socket_isolation",
+        mock_exclusivity_evidence={"token": "mock_verified"},
+    )
     harness = DiagnosticHarness(temp_artifact_dir, is_live=True, mock_controller=adapter)
 
     # Socket ok, but /api/ps reports concurrent requests active
@@ -2369,6 +2387,266 @@ async def test_full_orchestrator_lost_exclusivity_during_e3(temp_artifact_dir):
     assert harness.total_dispatched_calls == 25
     assert harness.controller.restart_count == 1, "Only trial B1 should have executed restart before failure"
     assert summary["e3"]["status"] == "ABORTED"
+
+
+# ==============================================================================
+# Finding 1 Tests: Verified Exclusivity (Fail-Closed, Evidence-Required)
+# ==============================================================================
+
+def test_exclusivity_check_rejects_arbitrary_mechanism_name(temp_artifact_dir):
+    """Verify that an arbitrary mechanism name is rejected with UNAVAILABLE and stops
+    before any inference requests or daemon restarts are dispatched.
+    """
+    adapter = LiveLifecycleAdapter(
+        base_url="http://localhost:11434",
+        exclusivity_mechanism="arbitrary_unimplemented_mechanism",
+    )
+    ok, msg, data = adapter.check_exclusive_access()
+    assert ok is False
+    assert data.get("status") == "UNAVAILABLE"
+    assert "is not an implemented exclusivity verification mechanism" in msg
+
+    # In DiagnosticHarness, arbitrary mechanism must halt preflight and execute 0 calls, 0 restarts
+    harness = DiagnosticHarness(temp_artifact_dir, is_live=True, mock_controller=adapter)
+    with patch.object(adapter, "verify_capability", return_value=(True, "mock_cap_ok")), \
+         patch.object(adapter, "check_health", return_value=True), \
+         pytest.raises(PreflightError) as exc_info:
+        asyncio.run(harness.run_preflight())
+    assert "Exclusivity verification failed" in str(exc_info.value)
+    assert harness.total_dispatched_calls == 0
+    assert adapter.restart_count == 0
+
+
+def test_exclusivity_check_rejects_plausible_but_unverified_mechanism(temp_artifact_dir):
+    """Verify that a plausible mechanism name without independently verified evidence
+    is rejected with UNAVAILABLE. Configuration is not evidence.
+    """
+    adapter = LiveLifecycleAdapter(
+        base_url="http://localhost:11434",
+        exclusivity_mechanism="unix_socket_isolation",
+        # mock_exclusivity_evidence omitted -> unverified in host environment
+    )
+    ok, msg, data = adapter.check_exclusive_access()
+    assert ok is False
+    assert data.get("status") == "UNAVAILABLE"
+    assert "Exclusivity evidence unavailable" in msg
+
+    harness = DiagnosticHarness(temp_artifact_dir, is_live=True, mock_controller=adapter)
+    with patch.object(adapter, "verify_capability", return_value=(True, "mock_cap_ok")), \
+         patch.object(adapter, "check_health", return_value=True), \
+         pytest.raises(PreflightError) as exc_info:
+        asyncio.run(harness.run_preflight())
+    assert "Exclusivity verification failed" in str(exc_info.value)
+    assert harness.total_dispatched_calls == 0
+    assert adapter.restart_count == 0
+
+
+def test_exclusivity_check_succeeds_only_with_explicitly_mocked_evidence():
+    """Verify that exclusivity succeeds only when positive evidence is explicitly verified
+    and socket inspection confirms zero foreign connections.
+    """
+    current_pid = os.getpid()
+
+    class DummyAddr:
+        port = 11434
+
+    class DummyConn:
+        laddr = DummyAddr()
+        raddr = None
+        pid = current_pid
+        status = "ESTABLISHED"
+
+    adapter = LiveLifecycleAdapter(
+        base_url="http://localhost:11434",
+        exclusivity_mechanism="unix_socket_isolation",
+        mock_exclusivity_evidence={"token": "verified_dacl_0x123", "mechanism": "unix_socket_isolation"},
+    )
+    with patch("psutil.net_connections", return_value=[DummyConn()]):
+        ok, msg, data = adapter.check_exclusive_access()
+        assert ok is True
+        assert data.get("status") == "CONFIRMED"
+        assert "Exclusive access confirmed via verified mechanism" in msg
+
+
+@pytest.mark.asyncio
+async def test_loss_of_previously_verified_control_latches_abort_and_dispatches_zero_further(temp_artifact_dir):
+    """Verify that if verified exclusivity is lost during execution, the whole-run abort
+    is latched, no further inference or restart calls are dispatched, and captures are preserved.
+    """
+    async def mock_transport(payload, **kwargs):
+        content = {
+            "supported": [False],
+            "field_support": {"hazard_class": []},
+            "entities_complete": [True],
+            "entity_mentions": [["CardioPulse"]],
+            "items_supported": [],
+            "auxiliary_claims": [],
+            "auxiliary_drops": [],
+        }
+        return {
+            "status": 200,
+            "raw_text": json.dumps({
+                "model": "qwen3.5:9b",
+                "message": {"role": "assistant", "content": json.dumps(content)},
+                "done": True,
+            }),
+        }
+
+    # Simulate adapter that has valid evidence at call 1 (warmup), then loses it
+    adapter = MockLifecycleAdapter(simulate_exclusivity_loss_at_call=1)
+    harness = DiagnosticHarness(temp_artifact_dir, mock_controller=adapter, transport_call_fn=mock_transport)
+
+    summary = await harness.run_full_protocol()
+
+    assert summary["aborted"] is True
+    assert summary["run_status"] == "ABORTED"
+    assert harness.total_dispatched_calls == 1  # only warmup executed before loss
+    assert adapter.restart_count == 0  # zero restarts
+    assert summary["e1"]["status"] == "NOT_RUN"
+    assert summary["e2"]["status"] == "NOT_RUN"
+    assert summary["e3"]["status"] == "NOT_RUN"
+
+
+@pytest.mark.asyncio
+async def test_rejected_exclusivity_paths_dispatch_zero_inference_and_zero_restarts(temp_artifact_dir):
+    """Verify across all rejected exclusivity conditions (missing, arbitrary, unverified plausible,
+    inspection denied, inspection unavailable) that 0 inference requests and 0 restarts are executed.
+    """
+    rejected_configs = [
+        ("missing", None, None),
+        ("arbitrary", "magic_namespace_99", None),
+        ("plausible_unverified", "network_namespace_isolation", None),
+        ("inspection_denied", "unix_socket_isolation", {"token": "dacl_ok"}),
+    ]
+
+    for label, mech, evidence in rejected_configs:
+        art_dir = temp_artifact_dir / f"art_{label}"
+        art_dir.mkdir(parents=True, exist_ok=True)
+        adapter = LiveLifecycleAdapter(
+            base_url="http://localhost:11434",
+            exclusivity_mechanism=mech,
+            mock_exclusivity_evidence=evidence,
+        )
+        harness = DiagnosticHarness(art_dir, is_live=True, mock_controller=adapter)
+
+        if label == "inspection_denied":
+            ctx_mgr = patch("psutil.net_connections", side_effect=PermissionError("Permission denied"))
+        else:
+            ctx_mgr = patch("psutil.net_connections", return_value=[])
+
+        with ctx_mgr, \
+             patch.object(adapter, "verify_capability", return_value=(True, "mock_cap_ok")), \
+             patch.object(adapter, "check_health", return_value=True):
+            with pytest.raises(PreflightError):
+                await harness.run_preflight()
+
+        assert harness.total_dispatched_calls == 0, f"Condition {label} dispatched calls"
+        assert adapter.restart_count == 0, f"Condition {label} executed restarts"
+
+
+# ==============================================================================
+# Finding 2 Tests: Preserve Existing Artifacts & Collision Handling
+# ==============================================================================
+
+def test_cli_preserves_existing_artifacts_on_preflight_rejection_in_fresh_subprocess(tmp_path):
+    """Verify that when the CLI rejects an existing non-empty artifact directory:
+    - Entire contents and hashes remain completely unchanged (sentinel and existing summary preserved)
+    - Rejection is reported through stderr
+    - Error handler does not open diagnostic_summary.json with 'w'
+    - Exit code is nonzero (1)
+    - Zero inference requests or service restarts occur
+    """
+    script_path = _BACKEND_DIR / "scripts" / "case36_diagnostic_harness.py"
+    target_art_dir = tmp_path / "existing_run_dir"
+    target_art_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Create existing summary and sentinel file with unique content
+    existing_summary = target_art_dir / "diagnostic_summary.json"
+    existing_summary_content = json.dumps({"existing_run_id": "original_run_12345", "status": "PRESERVED"}, indent=2)
+    existing_summary.write_text(existing_summary_content, encoding="utf-8")
+
+    sentinel_file = target_art_dir / "sentinel.txt"
+    sentinel_content = "DO_NOT_OVERWRITE_SENTINEL_20261028"
+    sentinel_file.write_text(sentinel_content, encoding="utf-8")
+
+    # Record filenames and SHA-256 hashes before invocation
+    files_before = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in target_art_dir.iterdir()}
+    assert len(files_before) == 2
+
+    clean_env = {
+        "SYSTEMROOT": os.environ.get("SYSTEMROOT", "C:\\Windows"),
+        "PATH": os.environ.get("PATH", ""),
+        "TMP": os.environ.get("TMP", ""),
+        "TEMP": os.environ.get("TEMP", ""),
+    }
+
+    res = subprocess.run(
+        [sys.executable, str(_BLOCKER_PATH), str(script_path), "--offline", "--artifact-dir", str(target_art_dir)],
+        env=clean_env,
+        capture_output=True,
+        text=True,
+    )
+
+    # Must exit with code 1
+    assert res.returncode == 1
+    assert "Preflight failure" in res.stderr
+    assert "Artifact directory reuse detected" in res.stderr
+
+    # Verify filenames and SHA-256 hashes after invocation are 100% IDENTICAL
+    files_after = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in target_art_dir.iterdir()}
+    assert files_after == files_before
+
+    # Verify exact contents unchanged
+    assert existing_summary.read_text(encoding="utf-8") == existing_summary_content
+    assert sentinel_file.read_text(encoding="utf-8") == sentinel_content
+
+
+def test_persist_diagnostic_summary_refuses_to_overwrite_existing_file_collision(tmp_path):
+    """Verify that persist_diagnostic_summary uses exclusive file creation mode ('x')
+    and refuses to overwrite an existing diagnostic_summary.json, reporting FileExistsError.
+    """
+    target_art_dir = tmp_path / "collision_dir"
+    target_art_dir.mkdir(parents=True, exist_ok=True)
+
+    summary_file = target_art_dir / "diagnostic_summary.json"
+    original_text = json.dumps({"original": "unmodified_content"}, indent=2)
+    summary_file.write_text(original_text, encoding="utf-8")
+    original_hash = hashlib.sha256(summary_file.read_bytes()).hexdigest()
+
+    harness = DiagnosticHarness(target_art_dir)
+    dummy_summary = {"new_run": "should_not_overwrite"}
+
+    res = harness.persist_diagnostic_summary(dummy_summary)
+
+    # Collision must be recorded in summary and original file must remain untouched
+    assert "summary_persistence_error" in res
+    assert "Summary persistence collision: file already exists" in res["summary_persistence_error"]
+    assert hashlib.sha256(summary_file.read_bytes()).hexdigest() == original_hash
+    assert summary_file.read_text(encoding="utf-8") == original_text
+
+
+def test_persist_diagnostic_summary_succeeds_in_fresh_directory(tmp_path):
+    """Verify that persist_diagnostic_summary writes diagnostic_summary.json with mode 'x'
+    successfully in a fresh, uncollided directory.
+    """
+    target_art_dir = tmp_path / "fresh_run_dir"
+    target_art_dir.mkdir(parents=True, exist_ok=True)
+
+    harness = DiagnosticHarness(target_art_dir)
+    summary_payload = {
+        "protocol_version": PROTOCOL_VERSION,
+        "run_status": "COMPLETE",
+        "primary_cause": PRIMARY_CAUSE,
+    }
+
+    res = harness.persist_diagnostic_summary(summary_payload)
+
+    assert res.get("summary_persistence_error") is None
+    summary_file = target_art_dir / "diagnostic_summary.json"
+    assert summary_file.exists()
+    disk_data = json.loads(summary_file.read_text(encoding="utf-8"))
+    assert disk_data["run_status"] == "COMPLETE"
+
 
 
 
