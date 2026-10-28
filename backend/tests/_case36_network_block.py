@@ -93,3 +93,28 @@ def install() -> Callable[[], None]:
         saved.clear()
 
     return uninstall
+
+
+if __name__ == "__main__":
+    import runpy
+    import sys
+    from pathlib import Path
+
+    # Ensure backend is resolvable inside the child process without inherited PYTHONPATH
+    _bdir = Path(__file__).resolve().parent.parent
+    if str(_bdir) not in sys.path:
+        sys.path.insert(0, str(_bdir))
+
+    # Install network blocker before loading any application or harness code
+    install()
+
+    if len(sys.argv) > 1:
+        if sys.argv[1] == "-c" and len(sys.argv) > 2:
+            code = sys.argv[2]
+            sys.argv = ["-c"] + sys.argv[3:]
+            exec(code, {"__name__": "__main__"})
+        else:
+            target_path = Path(sys.argv[1]).resolve()
+            sys.argv = [str(target_path)] + sys.argv[2:]
+            runpy.run_path(str(target_path), run_name="__main__")
+

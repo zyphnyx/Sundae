@@ -1067,11 +1067,54 @@ async def test_check_model_drift_edge_cases(temp_artifact_dir):
 
 
 # ==============================================================================
-# Finding 5: Documented Invocation & Subprocess Execution
+# Finding 5: Documented Invocation & Subprocess Execution With Network Blocker
 # ==============================================================================
 
+_BLOCKER_PATH = _BACKEND_DIR / "tests" / "_case36_network_block.py"
+
+
+def test_subprocess_network_blocker_active_for_socket_connect():
+    """Verify that child subprocess running with explicit blocker bootstrap cannot connect via raw socket."""
+    clean_env = {
+        "SYSTEMROOT": os.environ.get("SYSTEMROOT", "C:\\Windows"),
+        "PATH": os.environ.get("PATH", ""),
+        "TMP": os.environ.get("TMP", ""),
+        "TEMP": os.environ.get("TEMP", ""),
+    }
+    test_code = "import socket; s = socket.socket(); s.connect(('127.0.0.1', 11434))"
+    res = subprocess.run(
+        [sys.executable, str(_BLOCKER_PATH), "-c", test_code],
+        env=clean_env,
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode != 0
+    assert "NetworkBlockedError" in res.stderr
+    assert "blocked socket connect" in res.stderr
+
+
+def test_subprocess_network_blocker_active_for_httpx_request():
+    """Verify that child subprocess running with explicit blocker bootstrap cannot make outbound HTTP requests."""
+    clean_env = {
+        "SYSTEMROOT": os.environ.get("SYSTEMROOT", "C:\\Windows"),
+        "PATH": os.environ.get("PATH", ""),
+        "TMP": os.environ.get("TMP", ""),
+        "TEMP": os.environ.get("TEMP", ""),
+    }
+    test_code = "import httpx; httpx.get('http://127.0.0.1:11434/api/tags')"
+    res = subprocess.run(
+        [sys.executable, str(_BLOCKER_PATH), "-c", test_code],
+        env=clean_env,
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode != 0
+    assert "NetworkBlockedError" in res.stderr
+    assert "blocked httpx request" in res.stderr
+
+
 def test_cli_help_in_fresh_subprocess():
-    """Verify that the harness CLI runs --help in a fresh subprocess without relying on inherited PYTHONPATH."""
+    """Verify that the harness CLI runs --help in a fresh subprocess under network blocker bootstrap."""
     script_path = _BACKEND_DIR / "scripts" / "case36_diagnostic_harness.py"
     clean_env = {
         "SYSTEMROOT": os.environ.get("SYSTEMROOT", "C:\\Windows"),
@@ -1081,7 +1124,7 @@ def test_cli_help_in_fresh_subprocess():
     }
 
     res = subprocess.run(
-        [sys.executable, str(script_path), "--help"],
+        [sys.executable, str(_BLOCKER_PATH), str(script_path), "--help"],
         env=clean_env,
         capture_output=True,
         text=True,
@@ -1091,7 +1134,7 @@ def test_cli_help_in_fresh_subprocess():
 
 
 def test_default_offline_execution_in_fresh_subprocess(tmp_path):
-    """Verify that default offline execution in a fresh subprocess completes nominal protocol with exit code 0."""
+    """Verify that default offline execution in a fresh subprocess completes nominal protocol under network blocker."""
     script_path = _BACKEND_DIR / "scripts" / "case36_diagnostic_harness.py"
     target_art_dir = tmp_path / "subproc_offline_run"
 
@@ -1103,7 +1146,7 @@ def test_default_offline_execution_in_fresh_subprocess(tmp_path):
     }
 
     res = subprocess.run(
-        [sys.executable, str(script_path), "--offline", "--artifact-dir", str(target_art_dir)],
+        [sys.executable, str(_BLOCKER_PATH), str(script_path), "--offline", "--artifact-dir", str(target_art_dir)],
         env=clean_env,
         capture_output=True,
         text=True,
@@ -1126,7 +1169,7 @@ def test_cli_rejects_live_without_authorization_in_fresh_subprocess(tmp_path):
     }
 
     res = subprocess.run(
-        [sys.executable, str(script_path), "--live", "--artifact-dir", str(target_art_dir)],
+        [sys.executable, str(_BLOCKER_PATH), str(script_path), "--live", "--artifact-dir", str(target_art_dir)],
         env=clean_env,
         capture_output=True,
         text=True,
@@ -1136,7 +1179,7 @@ def test_cli_rejects_live_without_authorization_in_fresh_subprocess(tmp_path):
 
 
 def test_cli_rejects_live_with_invalid_authorization(tmp_path):
-    """Verify that --live with RUN_LIVE_OLLAMA_TESTS=0 exits with code 1."""
+    """Verify that --live with RUN_LIVE_OLLAMA_TESTS=0 exits with code 1 in fresh subprocess."""
     script_path = _BACKEND_DIR / "scripts" / "case36_diagnostic_harness.py"
     target_art_dir = tmp_path / "subproc_live_zero"
 
@@ -1147,7 +1190,7 @@ def test_cli_rejects_live_with_invalid_authorization(tmp_path):
     }
 
     res = subprocess.run(
-        [sys.executable, str(script_path), "--live", "--artifact-dir", str(target_art_dir)],
+        [sys.executable, str(_BLOCKER_PATH), str(script_path), "--live", "--artifact-dir", str(target_art_dir)],
         env=env,
         capture_output=True,
         text=True,
@@ -1166,7 +1209,7 @@ def test_cli_rejects_live_and_offline_passed_together(tmp_path):
         "TEMP": os.environ.get("TEMP", ""),
     }
     res = subprocess.run(
-        [sys.executable, str(script_path), "--live", "--offline"],
+        [sys.executable, str(_BLOCKER_PATH), str(script_path), "--live", "--offline"],
         env=clean_env,
         capture_output=True,
         text=True,
@@ -1309,11 +1352,13 @@ async def test_endpoint_routing_all_destinations_target_verified_diagnostic_endp
         ollama_base_url=diag_url,
         is_live=True,
         transport_call_fn=mock_transport,
+        exclusivity_mechanism="unix_socket_isolation",
     )
 
     try:
         with patch("httpx.get", side_effect=mock_httpx_get), \
-             patch("httpx.AsyncClient.get", side_effect=mock_async_get):
+             patch("httpx.AsyncClient.get", side_effect=mock_async_get), \
+             patch("psutil.net_connections", return_value=[]):
             harness.controller.check_health()
             await harness.check_model_drift()
             await harness.check_traffic_isolation()
@@ -1563,9 +1608,35 @@ def test_systemd_cross_reference_matching_listener():
         assert token == "systemd_pid_5555_ts_12345678"
 
 
-def test_systemd_ignored_if_listener_pid_differs():
-    """Verify that when systemd MainPID belongs to an unrelated daemon (e.g. 9999)
-    while the configured endpoint listener is PID 2020, the endpoint listener is used.
+def test_systemd_fallback_removed_no_listener_returns_unavailable():
+    """Verify that when no listener exists on the configured port, get_instance_token returns
+    UNAVAILABLE even if systemd has a valid-looking token. Never invokes restart command.
+    """
+    systemctl_out = "MainPID=1234\nActiveEnterTimestampMonotonic=12345678\n"
+    mock_restart_called = False
+
+    def mock_subp_run(cmd, *args, **kwargs):
+        nonlocal mock_restart_called
+        if "restart" in str(cmd):
+            mock_restart_called = True
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=systemctl_out, stderr="")
+
+    mock_resp = httpx.Response(status_code=200, json={"version": "0.1.28"})
+    with patch("httpx.get", return_value=mock_resp), \
+         patch("shutil.which", side_effect=lambda x: "/bin/systemctl" if x == "systemctl" else None), \
+         patch("psutil.net_connections", return_value=[]), \
+         patch("subprocess.run", side_effect=mock_subp_run):
+        adapter = LiveLifecycleAdapter()
+        token = adapter.get_instance_token()
+        assert token == "UNAVAILABLE", "Must not use unverified systemd token when socket listener is absent"
+        assert adapter.restart_and_confirm() is False
+        assert mock_restart_called is False, "Failed verification must never invoke restart command"
+
+
+def test_systemd_mismatched_service_listener_pids_returns_unavailable():
+    """Verify that when systemd MainPID (9999) differs from the resolved listener PID (2020),
+    ownership is UNAVAILABLE and restart is never invoked.
     """
     class DummyAddr:
         port = 11434
@@ -1578,6 +1649,104 @@ def test_systemd_ignored_if_listener_pid_differs():
             return 1700000000.0
 
     systemctl_out = "MainPID=9999\nActiveEnterTimestampMonotonic=88888888\n"
+    mock_restart_called = False
+
+    def mock_subp_run(cmd, *args, **kwargs):
+        nonlocal mock_restart_called
+        if "restart" in str(cmd):
+            mock_restart_called = True
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=systemctl_out, stderr="")
+
+    mock_resp = httpx.Response(status_code=200, json={"version": "0.1.28"})
+    with patch("httpx.get", return_value=mock_resp), \
+         patch("shutil.which", side_effect=lambda x: "/bin/systemctl" if x == "systemctl" else None), \
+         patch("psutil.net_connections", return_value=[DummyConn()]), \
+         patch("psutil.Process", return_value=DummyProc()), \
+         patch("subprocess.run", side_effect=mock_subp_run):
+        adapter = LiveLifecycleAdapter()
+        token = adapter.get_instance_token()
+        assert token == "UNAVAILABLE", "Mismatched service and listener PIDs must return UNAVAILABLE"
+        assert adapter.restart_and_confirm() is False
+        assert mock_restart_called is False, "Failed verification must never invoke restart command"
+
+
+def test_systemd_ambiguous_listeners_returns_ambiguous():
+    """Verify that multiple listeners on the endpoint port return AMBIGUOUS and block restart."""
+    class DummyAddr:
+        port = 11434
+    class DummyConn:
+        status = "LISTEN"
+        laddr = DummyAddr()
+        def __init__(self, pid):
+            self.pid = pid
+
+    mock_resp = httpx.Response(status_code=200, json={"version": "0.1.28"})
+    mock_restart_called = False
+
+    def mock_subp_run(cmd, *args, **kwargs):
+        nonlocal mock_restart_called
+        if "restart" in str(cmd):
+            mock_restart_called = True
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+    with patch("httpx.get", return_value=mock_resp), \
+         patch("shutil.which", return_value=None), \
+         patch("psutil.net_connections", return_value=[DummyConn(111), DummyConn(222)]), \
+         patch("subprocess.run", side_effect=mock_subp_run):
+        adapter = LiveLifecycleAdapter()
+        token = adapter.get_instance_token()
+        assert token == "AMBIGUOUS"
+        assert adapter.restart_and_confirm() is False
+        assert mock_restart_called is False, "Ambiguous listeners must never invoke restart command"
+
+
+def test_systemd_missing_creation_time_evidence_returns_unavailable():
+    """Verify that single listener with missing creation-time evidence returns UNAVAILABLE and blocks restart."""
+    class DummyAddr:
+        port = 11434
+    class DummyConn:
+        status = "LISTEN"
+        laddr = DummyAddr()
+        pid = 3333
+    class DummyProcNoTime:
+        def create_time(self):
+            return None
+
+    mock_resp = httpx.Response(status_code=200, json={"version": "0.1.28"})
+    mock_restart_called = False
+
+    def mock_subp_run(cmd, *args, **kwargs):
+        nonlocal mock_restart_called
+        if "restart" in str(cmd):
+            mock_restart_called = True
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+    with patch("httpx.get", return_value=mock_resp), \
+         patch("shutil.which", return_value=None), \
+         patch("psutil.net_connections", return_value=[DummyConn()]), \
+         patch("psutil.Process", return_value=DummyProcNoTime()), \
+         patch("subprocess.run", side_effect=mock_subp_run):
+        adapter = LiveLifecycleAdapter()
+        token = adapter.get_instance_token()
+        assert token == "UNAVAILABLE"
+        assert adapter.restart_and_confirm() is False
+        assert mock_restart_called is False, "Missing creation-time evidence must never invoke restart command"
+
+
+def test_systemd_correctly_matched_listener_succeeds():
+    """Verify that when systemd MainPID matches the socket listener PID, verification succeeds."""
+    class DummyAddr:
+        port = 11434
+    class DummyConn:
+        status = "LISTEN"
+        laddr = DummyAddr()
+        pid = 5555
+    class DummyProc:
+        def create_time(self):
+            return 1700000000.0
+
+    systemctl_out = "MainPID=5555\nActiveEnterTimestampMonotonic=12345678\n"
     def mock_subp_run(cmd, *args, **kwargs):
         return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=systemctl_out, stderr="")
 
@@ -1589,7 +1758,7 @@ def test_systemd_ignored_if_listener_pid_differs():
          patch("subprocess.run", side_effect=mock_subp_run):
         adapter = LiveLifecycleAdapter()
         token = adapter.get_instance_token()
-        assert token == "pid_2020_started_1700000000.0"
+        assert token == "systemd_pid_5555_ts_12345678"
 
 
 # ==============================================================================
@@ -1978,24 +2147,20 @@ async def test_drift_during_e3_trial_aborts_before_next_inference_and_preserves_
     res_e3 = await harness.execute_e3_composite_conditions()
 
     assert res_e3.status == "ABORTED"
-    assert "Pre-dispatch check failed before trial" in res_e3.findings.get("abort_reason", "")
+    assert "drift check failed before trial" in res_e3.findings.get("abort_reason", "")
     assert "digest changed" in res_e3.findings.get("abort_reason", "")
-    # Exactly 2 attempts completed and preserved before drift halted call 3
-    assert len(res_e3.attempts) == 2
+    # Exactly 1 attempt completed and preserved before drift halted next trial restart
+    assert len(res_e3.attempts) == 1
     assert res_e3.attempts[0].step_name == "trial_B1_target"
-    assert res_e3.attempts[1].step_name == "trial_A1_hist_01"
     # Preserved attempt artifacts verified on disk
     rec1_dir = temp_artifact_dir / res_e3.attempts[0].run_id
-    rec2_dir = temp_artifact_dir / res_e3.attempts[1].run_id
     assert (rec1_dir / "request.json").exists()
     assert (rec1_dir / "response.txt").exists()
-    assert (rec2_dir / "request.json").exists()
-    assert (rec2_dir / "response.txt").exists()
 
 
 def test_live_lifecycle_check_exclusive_access_socket_inspection():
     """Verify LiveLifecycleAdapter.check_exclusive_access correctly distinguishes self sockets
-    from foreign client connections using port and PID inspection.
+    from foreign client connections using port and PID inspection when exclusivity mechanism is configured.
     """
     current_pid = os.getpid()
 
@@ -2012,7 +2177,7 @@ def test_live_lifecycle_check_exclusive_access_socket_inspection():
             self.pid = pid
             self.status = status
 
-    adapter = LiveLifecycleAdapter(base_url="http://localhost:11434")
+    adapter = LiveLifecycleAdapter(base_url="http://localhost:11434", exclusivity_mechanism="unix_socket_isolation")
 
     # 1. Only our own process has client sockets connected to daemon port
     self_conns = [
@@ -2044,12 +2209,44 @@ def test_live_lifecycle_check_exclusive_access_socket_inspection():
         assert "foreign client connection detected" in msg
 
 
+def test_exclusivity_check_fails_closed_when_inspection_denied():
+    """Verify that permission denial during connection inspection fails closed with False."""
+    adapter = LiveLifecycleAdapter(base_url="http://localhost:11434", exclusivity_mechanism="unix_socket_isolation")
+    with patch("psutil.net_connections", side_effect=PermissionError("Permission denied [Errno 13]")):
+        ok, msg, data = adapter.check_exclusive_access()
+        assert ok is False
+        assert "permission denied" in msg
+        assert data.get("status") == "PERMISSION_DENIED"
+
+
+def test_exclusivity_check_fails_closed_when_inspection_unavailable():
+    """Verify that psutil inspection error fails closed with False rather than skipping."""
+    adapter = LiveLifecycleAdapter(base_url="http://localhost:11434", exclusivity_mechanism="unix_socket_isolation")
+    with patch("psutil.net_connections", side_effect=RuntimeError("psutil net_connections unavailable")):
+        ok, msg, data = adapter.check_exclusive_access()
+        assert ok is False
+        assert "inspection failed" in msg
+        assert data.get("status") == "INSPECTION_FAILED"
+
+
+def test_exclusivity_check_fails_closed_when_no_mechanism_configured():
+    """Verify that live execution is blocked when no verified exclusivity mechanism is configured.
+    Socket snapshot alone does not establish exclusive control.
+    """
+    adapter = LiveLifecycleAdapter(base_url="http://localhost:11434", exclusivity_mechanism=None)
+    with patch.dict(os.environ, {}, clear=True):
+        ok, msg, data = adapter.check_exclusive_access()
+        assert ok is False
+        assert "socket snapshot does not establish exclusive control" in msg
+        assert data.get("status") == "UNAVAILABLE"
+
+
 @pytest.mark.asyncio
 async def test_diagnostic_harness_check_exclusive_access_combines_socket_and_traffic_isolation(temp_artifact_dir):
     """Verify DiagnosticHarness.check_exclusive_access in live mode combines both
     socket listener inspection and /api/ps traffic isolation.
     """
-    adapter = LiveLifecycleAdapter(base_url="http://localhost:11434")
+    adapter = LiveLifecycleAdapter(base_url="http://localhost:11434", exclusivity_mechanism="unix_socket_isolation")
     harness = DiagnosticHarness(temp_artifact_dir, is_live=True, mock_controller=adapter)
 
     # Socket ok, but /api/ps reports concurrent requests active
@@ -2062,6 +2259,116 @@ async def test_diagnostic_harness_check_exclusive_access_combines_socket_and_tra
         ok, msg, data = await harness.check_exclusive_access()
         assert ok is False
         assert "Exclusive access violation: Traffic isolation failure: concurrent requests active" in msg
+
+
+# ==============================================================================
+# Full Orchestrator Latching Tests Across Transient Drift and Exclusivity Loss
+# ==============================================================================
+
+@pytest.mark.asyncio
+async def test_full_orchestrator_transient_drift_during_e1(temp_artifact_dir):
+    """Verify that transient model drift during E1 permanently latches run abort across the entire orchestrator:
+    - Exactly 4 dispatched calls (2 calibration + 2 E1 reps)
+    - Zero retry attempts allowed on drift
+    - E1 marked ABORTED, E2 and E3 marked NOT_RUN
+    - Zero daemon restarts
+    - Completed captures preserved and summary persisted with run_status=ABORTED
+    """
+    # Fail on call 4 (len(inference_call_history) == 4, meaning after 4 dispatched calls: 2 calib + 2 E1)
+    adapter = MockLifecycleAdapter(simulate_transient_drift_at_call=4)
+    harness = DiagnosticHarness(temp_artifact_dir, mock_controller=adapter)
+
+    summary = await harness.run_full_protocol()
+
+    assert summary["aborted"] is True
+    assert summary["run_status"] == "ABORTED"
+    assert summary["abort_phase"] == "E1"
+    assert "transient drift" in summary["abort_reason"]
+    assert summary["total_calls"] == 4
+    assert harness.total_dispatched_calls == 4
+    assert summary["total_retries"] == 0
+    assert harness.controller.restart_count == 0
+    assert summary["e1"]["status"] == "ABORTED"
+    assert summary["e2"]["status"] == "NOT_RUN"
+    assert summary["e3"]["status"] == "NOT_RUN"
+    assert len(summary["e1"]["findings"]) > 0
+
+    # Summary persisted with aborted state
+    summary_path = temp_artifact_dir / "diagnostic_summary.json"
+    assert summary_path.exists()
+    disk_summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    assert disk_summary["run_status"] == "ABORTED"
+    assert disk_summary["aborted"] is True
+
+
+@pytest.mark.asyncio
+async def test_full_orchestrator_drift_during_e2(temp_artifact_dir):
+    """Verify that model drift during E2 permanently aborts the whole run:
+    - Exactly 13 dispatched calls (2 calib + 10 E1 + 1 E2)
+    - E1 is COMPLETE, E2 is ABORTED, E3 is NOT_RUN
+    - Zero daemon restarts
+    """
+    # 2 calib + 10 E1 = 12 calls. After 1 E2 call (call 13), fail on call 14 (len == 13)
+    adapter = MockLifecycleAdapter(simulate_transient_drift_at_call=13)
+    harness = DiagnosticHarness(temp_artifact_dir, mock_controller=adapter)
+
+    summary = await harness.run_full_protocol()
+
+    assert summary["aborted"] is True
+    assert summary["run_status"] == "ABORTED"
+    assert summary["abort_phase"] == "E2"
+    assert summary["total_calls"] == 13
+    assert harness.total_dispatched_calls == 13
+    assert harness.controller.restart_count == 0
+    assert summary["e1"]["status"] == "COMPLETE"
+    assert summary["e2"]["status"] == "ABORTED"
+    assert summary["e3"]["status"] == "NOT_RUN"
+
+
+@pytest.mark.asyncio
+async def test_full_orchestrator_lost_exclusivity_before_e3(temp_artifact_dir):
+    """Verify that exclusivity loss detected before E3 starts permanently aborts the whole run:
+    - Exactly 24 dispatched calls (2 calib + 10 E1 + 12 E2)
+    - Zero daemon restarts (pre-trial check fails before restart is ever called)
+    - E1 COMPLETE, E2 COMPLETE, E3 ABORTED
+    """
+    # 2 calib + 10 E1 + 12 E2 = 24 calls. Exclusivity lost when call history reaches 24
+    adapter = MockLifecycleAdapter(simulate_exclusivity_loss_at_call=24)
+    harness = DiagnosticHarness(temp_artifact_dir, mock_controller=adapter)
+
+    summary = await harness.run_full_protocol()
+
+    assert summary["aborted"] is True
+    assert summary["run_status"] == "ABORTED"
+    assert summary["abort_phase"] == "E3"
+    assert summary["total_calls"] == 24
+    assert harness.total_dispatched_calls == 24
+    assert harness.controller.restart_count == 0, "Failed exclusivity before trial 1 must prevent restart"
+    assert summary["e1"]["status"] == "COMPLETE"
+    assert summary["e2"]["status"] == "COMPLETE"
+    assert summary["e3"]["status"] == "ABORTED"
+
+
+@pytest.mark.asyncio
+async def test_full_orchestrator_lost_exclusivity_during_e3(temp_artifact_dir):
+    """Verify that exclusivity loss during E3 (after trial B1 target completes) permanently aborts:
+    - Exactly 25 dispatched calls (24 prior + 1 B1 target)
+    - Exactly 1 daemon restart (B1 only, zero subsequent restarts)
+    - E3 ABORTED
+    """
+    # 2 calib + 10 E1 + 12 E2 + 1 B1 target = 25 calls. Exclusivity lost when call history reaches 25
+    adapter = MockLifecycleAdapter(simulate_exclusivity_loss_at_call=25)
+    harness = DiagnosticHarness(temp_artifact_dir, mock_controller=adapter)
+
+    summary = await harness.run_full_protocol()
+
+    assert summary["aborted"] is True
+    assert summary["run_status"] == "ABORTED"
+    assert summary["abort_phase"] == "E3"
+    assert summary["total_calls"] == 25
+    assert harness.total_dispatched_calls == 25
+    assert harness.controller.restart_count == 1, "Only trial B1 should have executed restart before failure"
+    assert summary["e3"]["status"] == "ABORTED"
 
 
 

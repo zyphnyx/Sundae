@@ -159,6 +159,16 @@ class AuxiliaryRequestBlockedError(httpx.RequestError):
         super().__init__(message)
 
 
+class RuntimeControlAbortError(RuntimeError):
+    """Raised when an unrecoverable runtime-control failure (drift, routing, ownership, exclusivity)
+    occurs, permanently aborting the entire diagnostic run.
+    """
+    def __init__(self, reason: str, phase: str = "UNKNOWN"):
+        super().__init__(reason)
+        self.reason = reason
+        self.phase = phase
+
+
 class VerdictClassification(str, Enum):
     REVIEWER_ACCEPTANCE = "REVIEWER_ACCEPTANCE"
     REVIEWER_REJECTION = "REVIEWER_REJECTION"
@@ -271,6 +281,9 @@ class MockLifecycleAdapter(LifecycleAdapter):
         simulate_traffic_isolation_failure: bool = False,
         simulate_exclusivity_failure: bool = False,
         simulate_exclusivity_loss: bool = False,
+        simulate_exclusivity_unavailable: bool = False,
+        simulate_permission_denied: bool = False,
+        simulate_inspection_unavailable: bool = False,
         simulate_concurrent_same_model_traffic: bool = False,
         simulate_ambiguous_ownership: bool = False,
         simulate_unavailable_ownership: bool = False,
@@ -278,6 +291,8 @@ class MockLifecycleAdapter(LifecycleAdapter):
         simulate_pid_reuse: bool = False,
         simulate_drift_after_restart: bool = False,
         simulate_drift_after_request: bool = False,
+        simulate_transient_drift_at_call: Optional[int] = None,
+        simulate_exclusivity_loss_at_call: Optional[int] = None,
         simulate_missing_identity_evidence: bool = False,
         initial_pid: int = 1000,
         initial_create_time: float = 1000.0,
@@ -292,6 +307,9 @@ class MockLifecycleAdapter(LifecycleAdapter):
         self.simulate_traffic_isolation_failure = simulate_traffic_isolation_failure
         self.simulate_exclusivity_failure = simulate_exclusivity_failure
         self.simulate_exclusivity_loss = simulate_exclusivity_loss
+        self.simulate_exclusivity_unavailable = simulate_exclusivity_unavailable
+        self.simulate_permission_denied = simulate_permission_denied
+        self.simulate_inspection_unavailable = simulate_inspection_unavailable
         self.simulate_concurrent_same_model_traffic = simulate_concurrent_same_model_traffic
         self.simulate_ambiguous_ownership = simulate_ambiguous_ownership
         self.simulate_unavailable_ownership = simulate_unavailable_ownership
@@ -299,12 +317,15 @@ class MockLifecycleAdapter(LifecycleAdapter):
         self.simulate_pid_reuse = simulate_pid_reuse
         self.simulate_drift_after_restart = simulate_drift_after_restart
         self.simulate_drift_after_request = simulate_drift_after_request
+        self.simulate_transient_drift_at_call = simulate_transient_drift_at_call
+        self.simulate_exclusivity_loss_at_call = simulate_exclusivity_loss_at_call
         self.simulate_missing_identity_evidence = simulate_missing_identity_evidence
         self.current_pid = initial_pid
         self.current_create_time = initial_create_time
         self.endpoint = endpoint.rstrip("/")
         self.restart_count = 0
         self.inference_call_history: List[str] = []
+        self.total_calls_dispatched: int = 0
 
     def verify_capability(self) -> Tuple[bool, str]:
         if not self.capability_available:
@@ -345,6 +366,7 @@ class MockLifecycleAdapter(LifecycleAdapter):
 
     def record_inference_call(self, attempt_id: str) -> None:
         self.inference_call_history.append(attempt_id)
+        self.total_calls_dispatched += 1
 
     def get_call_history(self) -> List[str]:
         return list(self.inference_call_history)
@@ -360,12 +382,26 @@ class MockLifecycleAdapter(LifecycleAdapter):
         return True, "Mock traffic isolation confirmed", {"models": [], "status": "OFFLINE_MOCK"}
 
     def check_exclusive_access(self) -> Tuple[bool, str, Dict[str, Any]]:
+        if self.simulate_permission_denied:
+            return False, "Exclusivity inspection failed: permission denied: [Errno 13] Permission denied", {"status": "PERMISSION_DENIED"}
+        if self.simulate_inspection_unavailable:
+            return False, "Exclusivity inspection failed: inspection unavailable", {"status": "INSPECTION_UNAVAILABLE"}
+        if self.simulate_exclusivity_unavailable:
+            return False, (
+                "Exclusivity mechanism unavailable: socket snapshot does not establish exclusive control; "
+                "a positively verified exclusivity mechanism is required to unblock live execution"
+            ), {"status": "UNAVAILABLE"}
         if self.simulate_exclusivity_failure:
-            return False, "Simulated exclusivity acquisition failure: unable to establish exclusive control", {}
-        if self.simulate_exclusivity_loss and len(self.inference_call_history) > 0:
-            return False, "Simulated exclusivity loss: foreign client connected during execution", {}
+            return False, "Simulated exclusivity acquisition failure: unable to establish exclusive control", {"status": "FAILED"}
+        if self.simulate_exclusivity_loss and (len(self.inference_call_history) > 0 or self.total_calls_dispatched > 0):
+            return False, "Simulated exclusivity loss: foreign client connected during execution", {"status": "LOST"}
+        if self.simulate_exclusivity_loss_at_call is not None and (
+            len(self.inference_call_history) >= self.simulate_exclusivity_loss_at_call
+            or self.total_calls_dispatched >= self.simulate_exclusivity_loss_at_call
+        ):
+            return False, f"Simulated exclusivity loss at call {self.simulate_exclusivity_loss_at_call}: foreign client connected", {"status": "LOST"}
         if self.simulate_concurrent_same_model_traffic:
-            return False, "Simulated concurrent same-model traffic detected on diagnostic instance", {}
+            return False, "Simulated concurrent same-model traffic detected on diagnostic instance", {"status": "CONCURRENT_TRAFFIC"}
         return True, "Mock exclusive access confirmed", {"status": "OFFLINE_MOCK"}
 
     def check_model_drift(self) -> Tuple[bool, str, Dict[str, Any]]:
@@ -375,8 +411,13 @@ class MockLifecycleAdapter(LifecycleAdapter):
             return False, "Simulated model drift detected: digest mismatch", {}
         if self.simulate_drift_after_restart and self.restart_count > 0:
             return False, "Simulated drift after restart: digest changed", {"digest": "sha256:drifted_digest_after_restart"}
-        if self.simulate_drift_after_request and len(self.inference_call_history) > 0:
+        if self.simulate_drift_after_request and (len(self.inference_call_history) > 0 or self.total_calls_dispatched > 0):
             return False, "Simulated digest change after request: digest changed", {"digest": "sha256:drifted_digest_after_request"}
+        if self.simulate_transient_drift_at_call is not None and (
+            len(self.inference_call_history) == self.simulate_transient_drift_at_call
+            or self.total_calls_dispatched == self.simulate_transient_drift_at_call
+        ):
+            return False, f"Simulated transient drift at call {self.simulate_transient_drift_at_call}: digest changed", {"digest": "sha256:transient_drift_digest"}
         mock_digest = "sha256:mock_qwen3.5_9b_frozen_digest"
         return True, "Mock model drift check passed", {"digest": mock_digest, "status": "OFFLINE_MOCK"}
 
@@ -399,6 +440,7 @@ class LiveLifecycleAdapter(LifecycleAdapter):
         service_name: str = "ollama",
         timeout_seconds: float = 30.0,
         poll_interval: float = 1.0,
+        exclusivity_mechanism: Optional[str] = None,
     ):
         parsed = urlparse(base_url)
         scheme = parsed.scheme or "http"
@@ -408,8 +450,10 @@ class LiveLifecycleAdapter(LifecycleAdapter):
         self.service_name = service_name
         self.timeout_seconds = timeout_seconds
         self.poll_interval = poll_interval
+        self.exclusivity_mechanism = exclusivity_mechanism or os.getenv("OLLAMA_EXCLUSIVITY_MECHANISM")
         self.restart_count = 0
         self.inference_call_history: List[str] = []
+        self.total_calls_dispatched: int = 0
 
     def verify_capability(self) -> Tuple[bool, str]:
         has_restart_mechanism = False
@@ -513,8 +557,12 @@ class LiveLifecycleAdapter(LifecycleAdapter):
                             )
                             main_pid = props.get("MainPID")
                             ts = props.get("ActiveEnterTimestampMonotonic")
-                            if main_pid == str(pid) and ts:
-                                return f"systemd_pid_{main_pid}_ts_{ts}"
+                            if main_pid and main_pid != "0":
+                                if main_pid == str(pid) and ts:
+                                    return f"systemd_pid_{main_pid}_ts_{ts}"
+                                else:
+                                    # Mismatched service/listener PIDs: unverified ownership
+                                    return "UNAVAILABLE"
                     except Exception:
                         pass
 
@@ -532,25 +580,7 @@ class LiveLifecycleAdapter(LifecycleAdapter):
 
                 return "UNAVAILABLE"
 
-            # If socket listener returned no PIDs, check systemctl as fallback in mock/test environments
-            if shutil.which("systemctl"):
-                try:
-                    res = subprocess.run(
-                        ["systemctl", "show", self.service_name, "--property=ActiveEnterTimestampMonotonic,MainPID"],
-                        capture_output=True,
-                        text=True,
-                    )
-                    if res.returncode == 0 and res.stdout.strip():
-                        props = dict(
-                            line.split("=", 1) for line in res.stdout.strip().splitlines() if "=" in line
-                        )
-                        main_pid = props.get("MainPID")
-                        ts = props.get("ActiveEnterTimestampMonotonic")
-                        if main_pid and main_pid != "0":
-                            return f"systemd_pid_{main_pid}_ts_{ts}"
-                except Exception:
-                    pass
-
+            # If socket listener returned no PIDs, return failure (no unverified systemd fallback)
             return "UNAVAILABLE"
         except Exception:
             return "UNAVAILABLE"
@@ -591,22 +621,39 @@ class LiveLifecycleAdapter(LifecycleAdapter):
             return False
 
     def check_exclusive_access(self) -> Tuple[bool, str, Dict[str, Any]]:
-        """Verify that no concurrent clients or foreign connections exist on the daemon port."""
+        """Verify that exclusive control of the diagnostic instance is established and maintained.
+        Requires a positively verified exclusivity mechanism; a socket snapshot alone does not
+        establish exclusive control. Fails closed on inspection failure, permission denial,
+        or unverifiable ownership.
+        """
+        if not self.exclusivity_mechanism:
+            return False, (
+                "Exclusivity mechanism unavailable: socket snapshot does not establish exclusive control; "
+                "a positively verified exclusivity mechanism is required to unblock live execution. "
+                "Provide a verified exclusivity mechanism via --exclusivity-mechanism or OLLAMA_EXCLUSIVITY_MECHANISM."
+            ), {"status": "UNAVAILABLE", "error": "NO_EXCLUSIVITY_MECHANISM"}
+
+        port = urlparse(self.base_url).port or 11434
+        foreign_conns = []
+        current_pid = os.getpid()
+
         try:
-            port = urlparse(self.base_url).port or 11434
             import psutil
-            foreign_conns = []
-            current_pid = os.getpid()
+        except Exception as e:
+            return False, f"Exclusivity inspection unavailable: psutil unavailable ({e})", {"status": "INSPECTION_UNAVAILABLE"}
 
-            # Identify all local client ports owned by this process
-            my_client_ports = set()
-            try:
-                for conn in psutil.net_connections(kind="tcp"):
-                    if conn.pid == current_pid and conn.laddr:
-                        my_client_ports.add(conn.laddr.port)
-            except Exception:
-                pass
+        # Identify all local client ports owned by this process
+        my_client_ports = set()
+        try:
+            for conn in psutil.net_connections(kind="tcp"):
+                if conn.pid == current_pid and conn.laddr:
+                    my_client_ports.add(conn.laddr.port)
+        except (psutil.AccessDenied, PermissionError) as perm_err:
+            return False, f"Exclusivity inspection failed: permission denied ({perm_err})", {"status": "PERMISSION_DENIED"}
+        except Exception as e:
+            return False, f"Exclusivity inspection failed: unable to inspect local client ports ({e})", {"status": "INSPECTION_FAILED"}
 
+        try:
             for conn in psutil.net_connections(kind="tcp"):
                 status = getattr(conn, "status", None)
                 if status == "ESTABLISHED":
@@ -628,15 +675,19 @@ class LiveLifecycleAdapter(LifecycleAdapter):
                                 "laddr": str(conn.laddr),
                                 "raddr": str(conn.raddr),
                             })
-
-            if foreign_conns:
-                return False, f"Exclusive access violation: foreign client connection detected: {foreign_conns}", {"connections": foreign_conns}
-            return True, "Exclusive access confirmed", {}
+        except (psutil.AccessDenied, PermissionError) as perm_err:
+            return False, f"Exclusivity inspection failed: permission denied ({perm_err})", {"status": "PERMISSION_DENIED"}
         except Exception as e:
-            return True, f"Exclusive access check skipped (psutil connection inspection unavailable: {e})", {}
+            return False, f"Exclusivity inspection failed: connection table inspection error ({e})", {"status": "INSPECTION_FAILED"}
+
+        if foreign_conns:
+            return False, f"Exclusive access violation: foreign client connection detected: {foreign_conns}", {"connections": foreign_conns, "status": "FOREIGN_CONNECTION"}
+
+        return True, f"Exclusive access confirmed via mechanism '{self.exclusivity_mechanism}' and clean socket inspection", {"mechanism": self.exclusivity_mechanism, "status": "CONFIRMED"}
 
     def record_inference_call(self, attempt_id: str) -> None:
         self.inference_call_history.append(attempt_id)
+        self.total_calls_dispatched += 1
 
     def get_call_history(self) -> List[str]:
         return list(self.inference_call_history)
@@ -677,6 +728,7 @@ class DiagnosticHarness:
         is_live: bool = False,
         ollama_base_url: str = "http://localhost:11434",
         restart_command: Optional[str] = None,
+        exclusivity_mechanism: Optional[str] = None,
     ):
         self.artifact_dir = Path(artifact_dir)
         self.is_live = is_live
@@ -685,8 +737,13 @@ class DiagnosticHarness:
         netloc = parsed.netloc or parsed.path or "localhost:11434"
         self.ollama_base_url = f"{scheme}://{netloc}".rstrip("/")
         self.transport_call_fn = transport_call_fn
+        self.exclusivity_mechanism = exclusivity_mechanism
         self.controller: LifecycleAdapter = mock_controller or (
-            LiveLifecycleAdapter(base_url=self.ollama_base_url, restart_command=restart_command)
+            LiveLifecycleAdapter(
+                base_url=self.ollama_base_url,
+                restart_command=restart_command,
+                exclusivity_mechanism=exclusivity_mechanism,
+            )
             if is_live
             else MockLifecycleAdapter(endpoint=self.ollama_base_url)
         )
@@ -700,6 +757,20 @@ class DiagnosticHarness:
         self._baseline_model_digest: Optional[str] = None
         self._current_attempt_ctx: Optional[_ActiveAttemptContext] = None
         self._preflight_passed = False
+        self._runtime_aborted: bool = False
+        self._abort_reason: Optional[str] = None
+        self._abort_phase: Optional[str] = None
+        self._first_failure_reason: Optional[str] = None
+
+    def _latch_abort(self, reason: str, phase: str) -> None:
+        """Permanently latch a runtime-control failure across the entire diagnostic run.
+        Once latched, no subsequent inference requests, retries, restarts, or phases may execute.
+        """
+        if not self._runtime_aborted:
+            self._runtime_aborted = True
+            self._abort_reason = reason
+            self._abort_phase = phase
+            self._first_failure_reason = reason
 
     @property
     def total_call_count(self) -> int:
@@ -951,6 +1022,13 @@ class DiagnosticHarness:
         seed_setting: Optional[int] = None,
         is_retry: bool = False,
     ) -> AttemptRecord:
+        # Check whole-run abort latch before ANY pre-dispatch operations
+        if self._runtime_aborted:
+            raise RuntimeControlAbortError(
+                f"Run permanently aborted during {self._abort_phase}: {self._first_failure_reason}",
+                phase=phase,
+            )
+
         # Pre-dispatch budget check
         if self.total_dispatched_calls >= MAX_CALL_BUDGET_CEILING:
             raise RuntimeError(
@@ -959,25 +1037,33 @@ class DiagnosticHarness:
 
         # Pre-dispatch endpoint routing verification
         if hasattr(self.controller, "base_url") and self.controller.base_url != self.ollama_base_url:
-            raise PreflightError(
+            msg = (
                 f"Unverified routing: lifecycle controller base_url '{self.controller.base_url}' "
                 f"does not match diagnostic endpoint '{self.ollama_base_url}'"
             )
+            self._latch_abort(msg, phase)
+            raise PreflightError(msg)
         if hasattr(self.controller, "endpoint") and self.controller.endpoint != self.ollama_base_url:
-            raise PreflightError(
+            msg = (
                 f"Unverified routing: lifecycle controller endpoint '{self.controller.endpoint}' "
                 f"does not match diagnostic endpoint '{self.ollama_base_url}'"
             )
+            self._latch_abort(msg, phase)
+            raise PreflightError(msg)
 
         # Pre-dispatch exclusive access check
         excl_ok, excl_msg, excl_data = await self.check_exclusive_access()
         if not excl_ok:
-            raise PreflightError(f"Inference halted before dispatch: {excl_msg}")
+            reason = f"Inference halted before dispatch: {excl_msg}"
+            self._latch_abort(reason, phase)
+            raise PreflightError(reason)
 
         # Pre-dispatch model drift check
         drift_ok, drift_msg, drift_data = await self.check_model_drift()
         if not drift_ok:
-            raise PreflightError(f"Inference halted before dispatch: {drift_msg}")
+            reason = f"Inference halted before dispatch: {drift_msg}"
+            self._latch_abort(reason, phase)
+            raise PreflightError(reason)
 
         run_id = str(uuid.uuid4())
         call_index = self.total_dispatched_calls + 1
@@ -1020,10 +1106,12 @@ class DiagnosticHarness:
                 req_parsed = urlparse(url_str)
                 req_endpoint = f"{req_parsed.scheme or 'http'}://{req_parsed.netloc}".rstrip("/")
                 if req_endpoint != self.ollama_base_url:
-                    raise PreflightError(
+                    msg = (
                         f"Endpoint mismatch: inference request targeted '{req_endpoint}', "
                         f"expected resolved diagnostic endpoint '{self.ollama_base_url}'"
                     )
+                    self._latch_abort(msg, ctx.phase)
+                    raise PreflightError(msg)
 
                 # 3. Guard unexpected auxiliary inference requests (e.g. entity-repair) before dispatch
                 if ctx.primary_dispatched:
@@ -1308,14 +1396,41 @@ class DiagnosticHarness:
         self.attempts.append(record)
         return record
 
-    async def execute_calibration_and_controls(self) -> Tuple[AttemptRecord, AttemptRecord]:
+    async def execute_calibration_and_controls(self) -> Tuple[Optional[AttemptRecord], Optional[AttemptRecord]]:
         """Runs exactly 2 scheduled baseline calls: 1 Warmup + 1 Positive Control."""
-        warmup = await self._execute_single_attempt("CALIBRATION", "warmup", FROZEN_HAZARD_TARGET)
-        pos = await self._execute_single_attempt("CALIBRATION", "positive_control", FROZEN_HAZARD_POSITIVE_CONTROL)
+        if self._runtime_aborted:
+            return None, None
+        warmup = None
+        pos = None
+        try:
+            warmup = await self._execute_single_attempt("CALIBRATION", "warmup", FROZEN_HAZARD_TARGET)
+        except (PreflightError, RuntimeControlAbortError) as pe:
+            self._latch_abort(str(pe), "CALIBRATION")
+            return None, None
+
+        if self._runtime_aborted:
+            return warmup, None
+        try:
+            pos = await self._execute_single_attempt("CALIBRATION", "positive_control", FROZEN_HAZARD_POSITIVE_CONTROL)
+        except (PreflightError, RuntimeControlAbortError) as pe:
+            self._latch_abort(str(pe), "CALIBRATION")
+            return warmup, None
+
         return warmup, pos
 
     async def execute_e1_repeatability(self) -> ExperimentResult:
         """Executes E1: 10 consecutive target calls in shared runtime."""
+        if self._runtime_aborted:
+            return ExperimentResult(
+                experiment_id="E1",
+                status="NOT_RUN",
+                total_scheduled=10,
+                total_valid_verdicts=0,
+                total_errors=0,
+                total_retries=0,
+                findings={"reason": f"Phase not run due to prior abort during {self._abort_phase}: {self._first_failure_reason}"},
+            )
+
         attempts: List[AttemptRecord] = []
         valid_count = 0
         error_count = 0
@@ -1323,34 +1438,40 @@ class DiagnosticHarness:
         runtime_failure: Optional[str] = None
 
         for i in range(1, 11):
+            if self._runtime_aborted:
+                break
             try:
                 att = await self._execute_single_attempt("E1", f"target_rep_{i:02d}", FROZEN_HAZARD_TARGET)
-            except PreflightError as pe:
+            except (PreflightError, RuntimeControlAbortError) as pe:
                 error_count += 1
                 runtime_failure = str(pe)
+                self._latch_abort(str(pe), "E1")
                 break
 
             attempts.append(att)
+            if self._runtime_aborted:
+                break
 
             if att.classification == VerdictClassification.TRANSPORT_ERROR:
                 error_count += 1
-                if self.total_retry_count < MAX_TRANSPORT_RETRIES:
+                if not self._runtime_aborted and self.total_retry_count < MAX_TRANSPORT_RETRIES:
                     self.total_retry_count += 1
                     retry_count += 1
                     try:
                         retry_att = await self._execute_single_attempt("E1", f"retry_rep_{i:02d}", FROZEN_HAZARD_TARGET, is_retry=True)
                         attempts.append(retry_att)
-                    except PreflightError as pe:
+                    except (PreflightError, RuntimeControlAbortError) as pe:
                         error_count += 1
                         runtime_failure = str(pe)
+                        self._latch_abort(str(pe), "E1")
                         break
             elif att.classification in (VerdictClassification.REVIEWER_ACCEPTANCE, VerdictClassification.REVIEWER_REJECTION):
                 valid_count += 1
             else:
                 error_count += 1
 
-        is_complete = (valid_count == 10 and error_count == 0)
-        status = "COMPLETE" if is_complete else "INCOMPLETE"
+        is_complete = (valid_count == 10 and error_count == 0 and not self._runtime_aborted)
+        status = "ABORTED" if self._runtime_aborted else ("COMPLETE" if is_complete else "INCOMPLETE")
 
         rejections = sum(1 for a in attempts if not a.is_retry and a.classification == VerdictClassification.REVIEWER_REJECTION)
         acceptances = sum(1 for a in attempts if not a.is_retry and a.classification == VerdictClassification.REVIEWER_ACCEPTANCE)
@@ -1379,6 +1500,17 @@ class DiagnosticHarness:
 
     async def execute_e2_seed_sensitivity(self) -> ExperimentResult:
         """Executes E2: 12 target calls in frozen interleaved order."""
+        if self._runtime_aborted:
+            return ExperimentResult(
+                experiment_id="E2",
+                status="NOT_RUN",
+                total_scheduled=12,
+                total_valid_verdicts=0,
+                total_errors=0,
+                total_retries=0,
+                findings={"reason": f"Phase not run due to prior abort during {self._abort_phase}: {self._first_failure_reason}"},
+            )
+
         interleaved_seeds: List[Tuple[Optional[int], int]] = [
             (None, 1), (42, 1), (1234, 1), (9999, 1),
             (None, 2), (42, 2), (1234, 2), (9999, 2),
@@ -1391,19 +1523,24 @@ class DiagnosticHarness:
         runtime_failure: Optional[str] = None
 
         for seed_val, rep_num in interleaved_seeds:
+            if self._runtime_aborted:
+                break
             seed_label = "unset" if seed_val is None else str(seed_val)
             try:
                 att = await self._execute_single_attempt("E2", f"seed_{seed_label}_rep{rep_num}", FROZEN_HAZARD_TARGET, seed_setting=seed_val)
-            except PreflightError as pe:
+            except (PreflightError, RuntimeControlAbortError) as pe:
                 error_count += 1
                 runtime_failure = str(pe)
+                self._latch_abort(str(pe), "E2")
                 break
 
             attempts.append(att)
+            if self._runtime_aborted:
+                break
 
             if att.classification == VerdictClassification.TRANSPORT_ERROR:
                 error_count += 1
-                if self.total_retry_count < MAX_TRANSPORT_RETRIES:
+                if not self._runtime_aborted and self.total_retry_count < MAX_TRANSPORT_RETRIES:
                     self.total_retry_count += 1
                     retry_count += 1
                     try:
@@ -1411,17 +1548,18 @@ class DiagnosticHarness:
                             "E2", f"retry_seed_{seed_label}_rep{rep_num}", FROZEN_HAZARD_TARGET, seed_setting=seed_val, is_retry=True
                         )
                         attempts.append(retry_att)
-                    except PreflightError as pe:
+                    except (PreflightError, RuntimeControlAbortError) as pe:
                         error_count += 1
                         runtime_failure = str(pe)
+                        self._latch_abort(str(pe), "E2")
                         break
             elif att.classification in (VerdictClassification.REVIEWER_ACCEPTANCE, VerdictClassification.REVIEWER_REJECTION):
                 valid_count += 1
             else:
                 error_count += 1
 
-        is_complete = (valid_count == 12 and error_count == 0)
-        status = "COMPLETE" if is_complete else "INCOMPLETE"
+        is_complete = (valid_count == 12 and error_count == 0 and not self._runtime_aborted)
+        status = "ABORTED" if self._runtime_aborted else ("COMPLETE" if is_complete else "INCOMPLETE")
 
         findings = {
             "scheduled_targets": 12,
@@ -1451,6 +1589,18 @@ class DiagnosticHarness:
         """Executes E3: 8 trials in frozen order B1 -> A1 -> A2 -> B2 -> B3 -> A3 -> A4 -> B4.
         Restart occurs and MUST BE VERIFIED before EVERY trial. E3 permits NO retries.
         """
+        if self._runtime_aborted:
+            return ExperimentResult(
+                experiment_id="E3",
+                status="NOT_RUN",
+                total_scheduled=48,
+                total_valid_verdicts=0,
+                total_errors=0,
+                total_retries=0,
+                findings={"reason": f"Phase not run due to prior abort during {self._abort_phase}: {self._first_failure_reason}"},
+                causal_conclusion="Telemetry may support a cache hypothesis. E3 alone cannot establish cache as the cause. Causal attribution requires a separately defined controlled test.",
+            )
+
         trial_order = ["B1", "A1", "A2", "B2", "B3", "A3", "A4", "B4"]
         attempts: List[AttemptRecord] = []
         valid_targets = 0
@@ -1459,7 +1609,27 @@ class DiagnosticHarness:
         abort_reason: Optional[str] = None
 
         for trial_name in trial_order:
+            if self._runtime_aborted:
+                aborted = True
+                break
             trial_type = trial_name[0]  # "A" or "B"
+
+            # Pre-restart exclusivity and drift checks
+            excl_pre_ok, excl_pre_msg, _ = await self.check_exclusive_access()
+            if not excl_pre_ok:
+                aborted = True
+                error_count += 1
+                abort_reason = f"Pre-restart exclusivity check failed before trial {trial_name}: {excl_pre_msg}"
+                self._latch_abort(abort_reason, "E3")
+                break
+
+            drift_pre_ok, drift_pre_msg, _ = await self.check_model_drift()
+            if not drift_pre_ok:
+                aborted = True
+                error_count += 1
+                abort_reason = f"Pre-restart drift check failed before trial {trial_name}: {drift_pre_msg}"
+                self._latch_abort(abort_reason, "E3")
+                break
 
             # 1. Restart daemon and verify cold start before EVERY trial
             restart_confirmed = self.controller.restart_and_confirm()
@@ -1467,6 +1637,7 @@ class DiagnosticHarness:
                 aborted = True
                 error_count += 1
                 abort_reason = f"Restart confirmation failed before trial {trial_name}"
+                self._latch_abort(abort_reason, "E3")
                 break
 
             # 2. Non-inference health check
@@ -1475,6 +1646,7 @@ class DiagnosticHarness:
                 aborted = True
                 error_count += 1
                 abort_reason = f"Post-restart health check failed before trial {trial_name}"
+                self._latch_abort(abort_reason, "E3")
                 break
 
             # 3. Post-restart model drift check
@@ -1483,6 +1655,7 @@ class DiagnosticHarness:
                 aborted = True
                 error_count += 1
                 abort_reason = f"Post-restart drift check failed before trial {trial_name}: {drift_msg}"
+                self._latch_abort(abort_reason, "E3")
                 break
 
             # 4. Post-restart exclusive access check
@@ -1491,16 +1664,18 @@ class DiagnosticHarness:
                 aborted = True
                 error_count += 1
                 abort_reason = f"Post-restart exclusivity check failed before trial {trial_name}: {excl_msg}"
+                self._latch_abort(abort_reason, "E3")
                 break
 
             if trial_type == "B":
                 # Condition B: Target MUST be the first inference call
                 try:
                     target_att = await self._execute_single_attempt("E3", f"trial_{trial_name}_target", FROZEN_HAZARD_TARGET)
-                except PreflightError as pe:
+                except (PreflightError, RuntimeControlAbortError) as pe:
                     aborted = True
                     error_count += 1
                     abort_reason = f"Pre-dispatch check failed before trial {trial_name} target: {pe}"
+                    self._latch_abort(abort_reason, "E3")
                     break
                 attempts.append(target_att)
 
@@ -1509,6 +1684,7 @@ class DiagnosticHarness:
                     aborted = True
                     error_count += 1
                     abort_reason = f"Call count mismatch in trial {trial_name}: expected 1 call, found {len(history)}"
+                    self._latch_abort(abort_reason, "E3")
                     break
 
                 if target_att.classification in (VerdictClassification.REVIEWER_ACCEPTANCE, VerdictClassification.REVIEWER_REJECTION):
@@ -1517,11 +1693,15 @@ class DiagnosticHarness:
                     aborted = True
                     error_count += 1
                     abort_reason = f"Trial {trial_name} target call produced non-semantic verdict: {target_att.classification.value}"
+                    self._latch_abort(abort_reason, "E3")
                     break
 
             elif trial_type == "A":
                 # Condition A: Run exactly 10 history queries, then Target
                 for h_idx, h_item in enumerate(FROZEN_E3_HISTORY_SUITE, 1):
+                    if self._runtime_aborted:
+                        aborted = True
+                        break
                     h_fixture = {
                         "question": h_item["question"],
                         "answer_shape": "record",
@@ -1534,10 +1714,11 @@ class DiagnosticHarness:
                     }
                     try:
                         h_att = await self._execute_single_attempt("E3", f"trial_{trial_name}_hist_{h_idx:02d}", h_fixture)
-                    except PreflightError as pe:
+                    except (PreflightError, RuntimeControlAbortError) as pe:
                         aborted = True
                         error_count += 1
                         abort_reason = f"Pre-dispatch check failed before trial {trial_name} history {h_idx:02d}: {pe}"
+                        self._latch_abort(abort_reason, "E3")
                         break
                     attempts.append(h_att)
 
@@ -1545,18 +1726,20 @@ class DiagnosticHarness:
                         aborted = True
                         error_count += 1
                         abort_reason = f"Trial {trial_name} history {h_idx:02d} produced non-semantic verdict: {h_att.classification.value}"
+                        self._latch_abort(abort_reason, "E3")
                         break
 
-                if aborted:
+                if aborted or self._runtime_aborted:
                     break
 
                 # Target Call after 10 history calls
                 try:
                     target_att = await self._execute_single_attempt("E3", f"trial_{trial_name}_target", FROZEN_HAZARD_TARGET)
-                except PreflightError as pe:
+                except (PreflightError, RuntimeControlAbortError) as pe:
                     aborted = True
                     error_count += 1
                     abort_reason = f"Pre-dispatch check failed before trial {trial_name} target: {pe}"
+                    self._latch_abort(abort_reason, "E3")
                     break
                 attempts.append(target_att)
 
@@ -1565,6 +1748,7 @@ class DiagnosticHarness:
                     aborted = True
                     error_count += 1
                     abort_reason = f"Call count mismatch in trial {trial_name}: expected 11 calls, found {len(history)}"
+                    self._latch_abort(abort_reason, "E3")
                     break
 
                 if target_att.classification in (VerdictClassification.REVIEWER_ACCEPTANCE, VerdictClassification.REVIEWER_REJECTION):
@@ -1573,9 +1757,10 @@ class DiagnosticHarness:
                     aborted = True
                     error_count += 1
                     abort_reason = f"Trial {trial_name} target call produced non-semantic verdict: {target_att.classification.value}"
+                    self._latch_abort(abort_reason, "E3")
                     break
 
-        status = "COMPLETE" if (valid_targets == 8 and not aborted) else ("ABORTED" if aborted else "INCOMPLETE")
+        status = "ABORTED" if (aborted or self._runtime_aborted) else ("COMPLETE" if valid_targets == 8 else "INCOMPLETE")
 
         findings = {
             "scheduled_targets": 8,
@@ -1606,20 +1791,71 @@ class DiagnosticHarness:
             await self.run_preflight()
 
         calib_w, calib_p = await self.execute_calibration_and_controls()
-        e1 = await self.execute_e1_repeatability()
-        e2 = await self.execute_e2_seed_sensitivity()
-        e3 = await self.execute_e3_composite_conditions()
+
+        if not self._runtime_aborted:
+            e1 = await self.execute_e1_repeatability()
+        else:
+            e1 = ExperimentResult(
+                experiment_id="E1",
+                status="NOT_RUN",
+                total_scheduled=10,
+                total_valid_verdicts=0,
+                total_errors=0,
+                total_retries=0,
+                findings={"reason": f"Phase not run due to prior abort during {self._abort_phase}: {self._first_failure_reason}"},
+            )
+
+        if not self._runtime_aborted:
+            e2 = await self.execute_e2_seed_sensitivity()
+        else:
+            e2 = ExperimentResult(
+                experiment_id="E2",
+                status="NOT_RUN",
+                total_scheduled=12,
+                total_valid_verdicts=0,
+                total_errors=0,
+                total_retries=0,
+                findings={"reason": f"Phase not run due to prior abort during {self._abort_phase}: {self._first_failure_reason}"},
+            )
+
+        if not self._runtime_aborted:
+            e3 = await self.execute_e3_composite_conditions()
+        else:
+            e3 = ExperimentResult(
+                experiment_id="E3",
+                status="NOT_RUN",
+                total_scheduled=48,
+                total_valid_verdicts=0,
+                total_errors=0,
+                total_retries=0,
+                findings={"reason": f"Phase not run due to prior abort during {self._abort_phase}: {self._first_failure_reason}"},
+                causal_conclusion="Telemetry may support a cache hypothesis. E3 alone cannot establish cache as the cause. Causal attribution requires a separately defined controlled test.",
+            )
+
+        is_aborted = self._runtime_aborted or (e1.status == "ABORTED") or (e2.status == "ABORTED") or (e3.status == "ABORTED")
+        all_complete = (
+            not is_aborted
+            and e1.status == "COMPLETE"
+            and e2.status == "COMPLETE"
+            and e3.status == "COMPLETE"
+            and self.total_dispatched_calls <= MAX_CALL_BUDGET_CEILING
+        )
+        run_status = "ABORTED" if is_aborted else ("COMPLETE" if all_complete else "INCOMPLETE")
 
         summary = {
             "protocol_version": PROTOCOL_VERSION,
             "execution_mode": "LIVE" if self.is_live else "OFFLINE_MOCK",
+            "run_status": run_status,
+            "aborted": is_aborted,
+            "abort_reason": self._first_failure_reason or (e3.findings.get("abort_reason") if e3.status == "ABORTED" else None),
+            "abort_phase": self._abort_phase,
             "total_calls": self.total_dispatched_calls,
             "total_retries": self.total_retry_count,
             "hard_budget_ceiling": MAX_CALL_BUDGET_CEILING,
             "ceiling_respected": self.total_dispatched_calls <= MAX_CALL_BUDGET_CEILING,
             "calibration": {
-                "warmup": calib_w.classification.value,
-                "positive_control": calib_p.classification.value,
+                "warmup": calib_w.classification.value if calib_w else "NOT_RUN",
+                "positive_control": calib_p.classification.value if calib_p else "NOT_RUN",
             },
             "e1": {
                 "status": e1.status,
@@ -1665,6 +1901,7 @@ def parse_args(args: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--artifact-dir", type=str, default=None, help="Directory to store immutable run artifacts")
     parser.add_argument("--ollama-url", type=str, default="http://localhost:11434", help="Ollama daemon base URL")
     parser.add_argument("--restart-command", type=str, default=None, help="Custom command to restart Ollama daemon for live E3 trials")
+    parser.add_argument("--exclusivity-mechanism", type=str, default=None, help="Verified exclusivity mechanism to allow live execution")
     return parser.parse_args(args)
 
 
@@ -1688,6 +1925,7 @@ async def main_async(args: argparse.Namespace) -> int:
         is_live=is_live,
         ollama_base_url=args.ollama_url,
         restart_command=args.restart_command,
+        exclusivity_mechanism=args.exclusivity_mechanism,
     )
 
     sys.stdout.write(f"Starting Case 36 Diagnostic Harness (live={is_live}, artifact_dir={artifact_dir})\n")
@@ -1695,6 +1933,27 @@ async def main_async(args: argparse.Namespace) -> int:
         summary = await harness.run_full_protocol()
     except PreflightError as pe:
         sys.stderr.write(f"Preflight failure: {pe}\n")
+        try:
+            aborted_summary = {
+                "protocol_version": PROTOCOL_VERSION,
+                "execution_mode": "LIVE" if is_live else "OFFLINE_MOCK",
+                "run_status": "ABORTED",
+                "aborted": True,
+                "abort_reason": str(pe),
+                "abort_phase": "PREFLIGHT",
+                "total_calls": harness.total_dispatched_calls,
+                "total_retries": harness.total_retry_count,
+                "ceiling_respected": True,
+                "e1": {"status": "NOT_RUN"},
+                "e2": {"status": "NOT_RUN"},
+                "e3": {"status": "NOT_RUN"},
+                "primary_cause": PRIMARY_CAUSE,
+            }
+            summary_path = harness.artifact_dir / "diagnostic_summary.json"
+            with open(summary_path, "w", encoding="utf-8", newline="\n") as f:
+                f.write(json.dumps(aborted_summary, indent=2))
+        except Exception:
+            pass
         return 1
     except Exception as exc:
         sys.stderr.write(f"Execution failure: {exc}\n")
@@ -1704,14 +1963,16 @@ async def main_async(args: argparse.Namespace) -> int:
         return 1
 
     all_complete = (
-        summary["ceiling_respected"]
+        summary.get("run_status") == "COMPLETE"
+        and not summary.get("aborted", False)
+        and summary["ceiling_respected"]
         and summary["e1"]["status"] == "COMPLETE"
         and summary["e2"]["status"] == "COMPLETE"
         and summary["e3"]["status"] == "COMPLETE"
     )
 
     sys.stdout.write(
-        f"Run finished. Total calls: {summary['total_calls']}/{MAX_CALL_BUDGET_CEILING}. "
+        f"Run finished. Status: {summary.get('run_status')}. Total calls: {summary['total_calls']}/{MAX_CALL_BUDGET_CEILING}. "
         f"E1={summary['e1']['status']}, E2={summary['e2']['status']}, E3={summary['e3']['status']}. "
         f"Primary cause: {summary['primary_cause']}\n"
     )
