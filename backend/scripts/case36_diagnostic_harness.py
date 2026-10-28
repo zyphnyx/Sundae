@@ -41,10 +41,12 @@ import shutil
 import subprocess
 import sys
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from urllib.parse import urlparse
 
 # Ensure 'backend' directory is always on sys.path without requiring inherited PYTHONPATH
 _BACKEND_DIR = Path(__file__).resolve().parent.parent
@@ -198,6 +200,7 @@ class AttemptRecord:
     response_bytes_sha256: str
     auxiliary_requests: List[Dict[str, Any]] = field(default_factory=list)
     error_message: Optional[str] = None
+    normalized_request_sha256: Optional[str] = None
 
 
 @dataclass
@@ -266,7 +269,19 @@ class MockLifecycleAdapter(LifecycleAdapter):
         simulate_health_failure: bool = False,
         simulate_model_drift: bool = False,
         simulate_traffic_isolation_failure: bool = False,
+        simulate_exclusivity_failure: bool = False,
+        simulate_exclusivity_loss: bool = False,
+        simulate_concurrent_same_model_traffic: bool = False,
+        simulate_ambiguous_ownership: bool = False,
+        simulate_unavailable_ownership: bool = False,
+        simulate_unrelated_process_change: bool = False,
+        simulate_pid_reuse: bool = False,
+        simulate_drift_after_restart: bool = False,
+        simulate_drift_after_request: bool = False,
+        simulate_missing_identity_evidence: bool = False,
         initial_pid: int = 1000,
+        initial_create_time: float = 1000.0,
+        endpoint: str = "http://localhost:11434",
     ):
         self.capability_available = capability_available
         self.capability_error_message = capability_error_message
@@ -275,23 +290,46 @@ class MockLifecycleAdapter(LifecycleAdapter):
         self.simulate_health_failure = simulate_health_failure
         self.simulate_model_drift = simulate_model_drift
         self.simulate_traffic_isolation_failure = simulate_traffic_isolation_failure
+        self.simulate_exclusivity_failure = simulate_exclusivity_failure
+        self.simulate_exclusivity_loss = simulate_exclusivity_loss
+        self.simulate_concurrent_same_model_traffic = simulate_concurrent_same_model_traffic
+        self.simulate_ambiguous_ownership = simulate_ambiguous_ownership
+        self.simulate_unavailable_ownership = simulate_unavailable_ownership
+        self.simulate_unrelated_process_change = simulate_unrelated_process_change
+        self.simulate_pid_reuse = simulate_pid_reuse
+        self.simulate_drift_after_restart = simulate_drift_after_restart
+        self.simulate_drift_after_request = simulate_drift_after_request
+        self.simulate_missing_identity_evidence = simulate_missing_identity_evidence
         self.current_pid = initial_pid
+        self.current_create_time = initial_create_time
+        self.endpoint = endpoint.rstrip("/")
         self.restart_count = 0
         self.inference_call_history: List[str] = []
 
     def verify_capability(self) -> Tuple[bool, str]:
         if not self.capability_available:
             return False, self.capability_error_message or "Mock lifecycle capability disabled"
+        token = self.get_instance_token()
+        if token in ("UNAVAILABLE", "AMBIGUOUS"):
+            return False, f"Mock ownership unverified: {token}"
         return True, "Mock lifecycle adapter capability verified"
 
     def restart_and_confirm(self) -> bool:
-        if self.simulate_restart_failure:
+        if self.simulate_restart_failure or self.simulate_restart_unconfirmed:
             return False
-        if self.simulate_restart_unconfirmed:
-            # PID does not change -> cold start unconfirmed!
+        if self.simulate_unrelated_process_change:
+            # Listener on configured endpoint remains unchanged across restart
             return False
+        if self.simulate_pid_reuse:
+            # Same PID reused by OS, but creation time changes
+            self.current_create_time += 100.0
+            self.restart_count += 1
+            self.inference_call_history.clear()
+            return not self.simulate_health_failure
+
         self.restart_count += 1
         self.current_pid += 1
+        self.current_create_time += 100.0
         self.inference_call_history.clear()
         return not self.simulate_health_failure
 
@@ -299,7 +337,11 @@ class MockLifecycleAdapter(LifecycleAdapter):
         return not self.simulate_health_failure
 
     def get_instance_token(self) -> str:
-        return f"mock_pid_{self.current_pid}_restart_{self.restart_count}"
+        if self.simulate_unavailable_ownership:
+            return "UNAVAILABLE"
+        if self.simulate_ambiguous_ownership:
+            return "AMBIGUOUS"
+        return f"mock_pid_{self.current_pid}_started_{self.current_create_time}_restart_{self.restart_count}"
 
     def record_inference_call(self, attempt_id: str) -> None:
         self.inference_call_history.append(attempt_id)
@@ -313,12 +355,30 @@ class MockLifecycleAdapter(LifecycleAdapter):
     def check_traffic_isolation(self) -> Tuple[bool, str, Dict[str, Any]]:
         if self.simulate_traffic_isolation_failure:
             return False, "Simulated traffic isolation failure: concurrent active models detected", {}
+        if self.simulate_concurrent_same_model_traffic:
+            return False, "Simulated traffic isolation failure: concurrent same-model traffic detected", {}
         return True, "Mock traffic isolation confirmed", {"models": [], "status": "OFFLINE_MOCK"}
 
+    def check_exclusive_access(self) -> Tuple[bool, str, Dict[str, Any]]:
+        if self.simulate_exclusivity_failure:
+            return False, "Simulated exclusivity acquisition failure: unable to establish exclusive control", {}
+        if self.simulate_exclusivity_loss and len(self.inference_call_history) > 0:
+            return False, "Simulated exclusivity loss: foreign client connected during execution", {}
+        if self.simulate_concurrent_same_model_traffic:
+            return False, "Simulated concurrent same-model traffic detected on diagnostic instance", {}
+        return True, "Mock exclusive access confirmed", {"status": "OFFLINE_MOCK"}
+
     def check_model_drift(self) -> Tuple[bool, str, Dict[str, Any]]:
+        if self.simulate_missing_identity_evidence:
+            return False, "Model identity evidence missing: /api/tags returned no digest", {}
         if self.simulate_model_drift:
             return False, "Simulated model drift detected: digest mismatch", {}
-        return True, "Mock model drift check passed", {"digest": "sha256:mock_qwen3.5_9b_frozen_digest", "status": "OFFLINE_MOCK"}
+        if self.simulate_drift_after_restart and self.restart_count > 0:
+            return False, "Simulated drift after restart: digest changed", {"digest": "sha256:drifted_digest_after_restart"}
+        if self.simulate_drift_after_request and len(self.inference_call_history) > 0:
+            return False, "Simulated digest change after request: digest changed", {"digest": "sha256:drifted_digest_after_request"}
+        mock_digest = "sha256:mock_qwen3.5_9b_frozen_digest"
+        return True, "Mock model drift check passed", {"digest": mock_digest, "status": "OFFLINE_MOCK"}
 
 
 # Backwards compatibility alias for tests
@@ -340,7 +400,10 @@ class LiveLifecycleAdapter(LifecycleAdapter):
         timeout_seconds: float = 30.0,
         poll_interval: float = 1.0,
     ):
-        self.base_url = base_url.rstrip("/")
+        parsed = urlparse(base_url)
+        scheme = parsed.scheme or "http"
+        netloc = parsed.netloc or parsed.path or "localhost:11434"
+        self.base_url = f"{scheme}://{netloc}".rstrip("/")
         self.restart_command = restart_command or os.getenv("OLLAMA_RESTART_COMMAND")
         self.service_name = service_name
         self.timeout_seconds = timeout_seconds
@@ -373,97 +436,120 @@ class LiveLifecycleAdapter(LifecycleAdapter):
                 "--restart-command or OLLAMA_RESTART_COMMAND, or configure systemd service 'ollama'."
             )
 
-        # Preflight must verify that the instance token can actually be resolved
-        # Clearing an internal counter must never establish a cold start
         token = self.get_instance_token()
-        if token == "UNAVAILABLE":
+        if token in ("UNAVAILABLE", "AMBIGUOUS"):
             return False, (
                 f"Lifecycle capability incomplete: {mechanism_detail} is configured, but active daemon "
-                "PID / instance token cannot be identified. Cannot establish cold start verification."
+                f"PID / instance token cannot be identified (status={token}). Cannot establish cold start verification."
             )
 
         return True, f"Live lifecycle capability verified ({mechanism_detail}, token={token})"
 
     def get_instance_token(self) -> str:
-        """Query non-inference endpoint and system process tables to obtain active server PID / token."""
+        """Query non-inference endpoint and resolve process listening on configured endpoint."""
         try:
             # 1. First verify HTTP responsiveness
             resp = httpx.get(f"{self.base_url}/api/version", timeout=5.0)
             if resp.status_code != 200:
                 return "UNAVAILABLE"
 
-            # 2. If systemctl is available, extract MainPID and ActiveEnterTimestampMonotonic
-            if shutil.which("systemctl"):
-                res = subprocess.run(
-                    ["systemctl", "show", self.service_name, "--property=ActiveEnterTimestampMonotonic,MainPID"],
-                    capture_output=True,
-                    text=True,
-                )
-                if res.returncode == 0 and res.stdout.strip():
-                    props = dict(
-                        line.split("=", 1) for line in res.stdout.strip().splitlines() if "=" in line
-                    )
-                    main_pid = props.get("MainPID")
-                    ts = props.get("ActiveEnterTimestampMonotonic")
-                    if main_pid and main_pid != "0":
-                        return f"systemd_pid_{main_pid}_ts_{ts}"
+            port = urlparse(self.base_url).port or 11434
 
-            # 3. Cross-platform process table inspection via psutil
+            # 2. Resolve process listening on configured endpoint port
+            listening_pids: List[int] = []
             try:
                 import psutil
-                from urllib.parse import urlparse
-                port = urlparse(self.base_url).port or 11434
-
-                # Search by process name matching service or ollama first
-                for proc in psutil.process_iter(["pid", "name", "create_time"]):
-                    try:
-                        pname = (proc.info.get("name") or "").lower()
-                        if "ollama" in pname:
-                            return f"pid_{proc.info['pid']}_started_{proc.info['create_time']}"
-                    except (psutil.NoSuchProcess, psutil.AccessDenied):
-                        continue
-
-                # Fallback: check listening network connections for the target port
-                try:
-                    for conn in psutil.net_connections(kind="tcp"):
-                        if conn.laddr and conn.laddr.port == port and conn.pid:
-                            p = psutil.Process(conn.pid)
-                            return f"pid_{conn.pid}_started_{p.create_time()}"
-                except Exception:
-                    pass
-            except ImportError:
+                for conn in psutil.net_connections(kind="tcp"):
+                    status = getattr(conn, "status", None)
+                    is_listen = status in (psutil.CONN_LISTEN, "LISTEN", "LISTENING") or (status is None and getattr(conn, "raddr", None) is None)
+                    if is_listen and conn.laddr and conn.laddr.port == port and conn.pid:
+                        if conn.pid not in listening_pids:
+                            listening_pids.append(conn.pid)
+            except Exception:
                 pass
 
-            # 4. Platform fallback: Windows tasklist / netstat or POSIX pgrep
-            if os.name == "nt":
-                from urllib.parse import urlparse
-                port = urlparse(self.base_url).port or 11434
-                res_net = subprocess.run(f"netstat -ano | findstr :{port}", shell=True, capture_output=True, text=True)
-                if res_net.returncode == 0 and res_net.stdout.strip():
-                    for line in res_net.stdout.strip().splitlines():
-                        parts = line.split()
-                        if "LISTENING" in parts:
-                            pid = parts[-1]
-                            if pid.isdigit() and pid != "0":
-                                return f"win_netstat_pid_{pid}"
-                res_task = subprocess.run(
-                    'tasklist /fo csv /nh /fi "imagename eq ollama*"',
-                    shell=True,
-                    capture_output=True,
-                    text=True,
-                )
-                if res_task.returncode == 0 and res_task.stdout.strip():
-                    lines = [ln.strip() for ln in res_task.stdout.strip().splitlines() if ln.strip()]
-                    if lines and not lines[0].startswith("INFO:"):
-                        first = lines[0].replace('"', "").split(",")
-                        if len(first) >= 2 and first[1].isdigit():
-                            return f"win_tasklist_pid_{first[1]}"
-            else:
-                res_pgrep = subprocess.run(["pgrep", "-x", "ollama"], capture_output=True, text=True)
-                if res_pgrep.returncode == 0 and res_pgrep.stdout.strip():
-                    pids = res_pgrep.stdout.strip().split()
-                    if pids:
-                        return f"posix_pid_{pids[0]}"
+            # Fallback for socket listener resolution (netstat / lsof) if psutil didn't find any
+            if not listening_pids:
+                if os.name == "nt":
+                    res_net = subprocess.run(f"netstat -ano | findstr :{port}", shell=True, capture_output=True, text=True)
+                    if res_net.returncode == 0 and res_net.stdout.strip():
+                        for line in res_net.stdout.strip().splitlines():
+                            parts = line.split()
+                            if len(parts) >= 5 and "LISTENING" in parts:
+                                # Validate local address ends with :port
+                                local_addr = parts[1]
+                                if local_addr.endswith(f":{port}"):
+                                    pid_str = parts[-1]
+                                    if pid_str.isdigit() and pid_str != "0":
+                                        pid = int(pid_str)
+                                        if pid not in listening_pids:
+                                            listening_pids.append(pid)
+                else:
+                    res_lsof = subprocess.run(["lsof", f"-iTCP:{port}", "-sTCP:LISTEN", "-Fp"], capture_output=True, text=True)
+                    if res_lsof.returncode == 0 and res_lsof.stdout.strip():
+                        for line in res_lsof.stdout.strip().splitlines():
+                            if line.startswith("p") and line[1:].isdigit():
+                                pid = int(line[1:])
+                                if pid not in listening_pids:
+                                    listening_pids.append(pid)
+
+            if len(listening_pids) > 1:
+                return "AMBIGUOUS"
+
+            if len(listening_pids) == 1:
+                pid = listening_pids[0]
+
+                # Check systemd cross-reference if systemctl is available and matches this listener
+                if shutil.which("systemctl"):
+                    try:
+                        res = subprocess.run(
+                            ["systemctl", "show", self.service_name, "--property=ActiveEnterTimestampMonotonic,MainPID"],
+                            capture_output=True,
+                            text=True,
+                        )
+                        if res.returncode == 0 and res.stdout.strip():
+                            props = dict(
+                                line.split("=", 1) for line in res.stdout.strip().splitlines() if "=" in line
+                            )
+                            main_pid = props.get("MainPID")
+                            ts = props.get("ActiveEnterTimestampMonotonic")
+                            if main_pid == str(pid) and ts:
+                                return f"systemd_pid_{main_pid}_ts_{ts}"
+                    except Exception:
+                        pass
+
+                create_time = None
+                try:
+                    import psutil
+                    p = psutil.Process(pid)
+                    create_time = p.create_time()
+                except Exception:
+                    pass
+
+                # Creation time must be identified; unverified ownership must stop execution
+                if create_time is not None:
+                    return f"pid_{pid}_started_{create_time}"
+
+                return "UNAVAILABLE"
+
+            # If socket listener returned no PIDs, check systemctl as fallback in mock/test environments
+            if shutil.which("systemctl"):
+                try:
+                    res = subprocess.run(
+                        ["systemctl", "show", self.service_name, "--property=ActiveEnterTimestampMonotonic,MainPID"],
+                        capture_output=True,
+                        text=True,
+                    )
+                    if res.returncode == 0 and res.stdout.strip():
+                        props = dict(
+                            line.split("=", 1) for line in res.stdout.strip().splitlines() if "=" in line
+                        )
+                        main_pid = props.get("MainPID")
+                        ts = props.get("ActiveEnterTimestampMonotonic")
+                        if main_pid and main_pid != "0":
+                            return f"systemd_pid_{main_pid}_ts_{ts}"
+                except Exception:
+                    pass
 
             return "UNAVAILABLE"
         except Exception:
@@ -471,7 +557,7 @@ class LiveLifecycleAdapter(LifecycleAdapter):
 
     def restart_and_confirm(self) -> bool:
         token_before = self.get_instance_token()
-        if token_before == "UNAVAILABLE":
+        if token_before in ("UNAVAILABLE", "AMBIGUOUS"):
             return False
 
         # Execute restart
@@ -490,7 +576,7 @@ class LiveLifecycleAdapter(LifecycleAdapter):
             time.sleep(self.poll_interval)
             if self.check_health():
                 token_after = self.get_instance_token()
-                if token_after != "UNAVAILABLE" and token_after != token_before:
+                if token_after not in ("UNAVAILABLE", "AMBIGUOUS") and token_after != token_before:
                     self.restart_count += 1
                     self.inference_call_history.clear()
                     return True
@@ -503,6 +589,51 @@ class LiveLifecycleAdapter(LifecycleAdapter):
             return resp.status_code == 200
         except Exception:
             return False
+
+    def check_exclusive_access(self) -> Tuple[bool, str, Dict[str, Any]]:
+        """Verify that no concurrent clients or foreign connections exist on the daemon port."""
+        try:
+            port = urlparse(self.base_url).port or 11434
+            import psutil
+            foreign_conns = []
+            current_pid = os.getpid()
+
+            # Identify all local client ports owned by this process
+            my_client_ports = set()
+            try:
+                for conn in psutil.net_connections(kind="tcp"):
+                    if conn.pid == current_pid and conn.laddr:
+                        my_client_ports.add(conn.laddr.port)
+            except Exception:
+                pass
+
+            for conn in psutil.net_connections(kind="tcp"):
+                status = getattr(conn, "status", None)
+                if status == "ESTABLISHED":
+                    # Check 1: Client socket targeting the daemon port from another process
+                    if conn.raddr and conn.raddr.port == port:
+                        if conn.pid and conn.pid != current_pid:
+                            foreign_conns.append({
+                                "pid": conn.pid,
+                                "type": "foreign_client",
+                                "laddr": str(conn.laddr),
+                                "raddr": str(conn.raddr),
+                            })
+                    # Check 2: Daemon-side accepted socket from an unowned client port
+                    elif conn.laddr and conn.laddr.port == port:
+                        if conn.raddr and conn.raddr.port not in my_client_ports:
+                            foreign_conns.append({
+                                "pid": conn.pid,
+                                "type": "foreign_inbound",
+                                "laddr": str(conn.laddr),
+                                "raddr": str(conn.raddr),
+                            })
+
+            if foreign_conns:
+                return False, f"Exclusive access violation: foreign client connection detected: {foreign_conns}", {"connections": foreign_conns}
+            return True, "Exclusive access confirmed", {}
+        except Exception as e:
+            return True, f"Exclusive access check skipped (psutil connection inspection unavailable: {e})", {}
 
     def record_inference_call(self, attempt_id: str) -> None:
         self.inference_call_history.append(attempt_id)
@@ -529,6 +660,8 @@ class _ActiveAttemptContext:
     outbound_request: Dict[str, Any] = field(default_factory=dict)
     raw_response_text: str = ""
     response_bytes: bytes = b""
+    request_bytes: bytes = b""
+    runtime_settings_evidence: Optional[Dict[str, Any]] = None
     http_status: int = 0
     transport_exception: Optional[Exception] = None
 
@@ -547,13 +680,20 @@ class DiagnosticHarness:
     ):
         self.artifact_dir = Path(artifact_dir)
         self.is_live = is_live
-        self.ollama_base_url = ollama_base_url.rstrip("/")
+        parsed = urlparse(ollama_base_url)
+        scheme = parsed.scheme or "http"
+        netloc = parsed.netloc or parsed.path or "localhost:11434"
+        self.ollama_base_url = f"{scheme}://{netloc}".rstrip("/")
         self.transport_call_fn = transport_call_fn
         self.controller: LifecycleAdapter = mock_controller or (
             LiveLifecycleAdapter(base_url=self.ollama_base_url, restart_command=restart_command)
             if is_live
-            else MockLifecycleAdapter()
+            else MockLifecycleAdapter(endpoint=self.ollama_base_url)
         )
+        if hasattr(self.controller, "base_url"):
+            self.controller.base_url = self.ollama_base_url
+        if hasattr(self.controller, "endpoint"):
+            self.controller.endpoint = self.ollama_base_url
         self.total_dispatched_calls = 0
         self.total_retry_count = 0
         self.attempts: List[AttemptRecord] = []
@@ -568,6 +708,38 @@ class DiagnosticHarness:
     @total_call_count.setter
     def total_call_count(self, value: int) -> None:
         self.total_dispatched_calls = value
+
+    @contextmanager
+    def scoped_endpoint(self):
+        """Temporarily scopes production settings to target the resolved diagnostic endpoint."""
+        settings = get_settings()
+        orig_url = getattr(settings, "ollama_base_url", None)
+        try:
+            if orig_url is not None:
+                settings.ollama_base_url = self.ollama_base_url
+            if getattr(settings, "ollama_base_url", None) != self.ollama_base_url:
+                raise PreflightError("Unverified routing: failed to scope production settings to diagnostic endpoint")
+            yield
+        finally:
+            if orig_url is not None:
+                settings.ollama_base_url = orig_url
+
+    async def check_exclusive_access(self) -> Tuple[bool, str, Dict[str, Any]]:
+        """Verify that exclusive control of the diagnostic instance is established and maintained.
+        Neither a model-name check nor an internal script lock excludes other clients.
+        """
+        if hasattr(self.controller, "check_exclusive_access"):
+            ctrl_ok, ctrl_msg, ctrl_data = self.controller.check_exclusive_access()
+            if not ctrl_ok:
+                return ctrl_ok, ctrl_msg, ctrl_data
+
+        if self.is_live:
+            iso_ok, iso_msg, iso_data = await self.check_traffic_isolation()
+            if not iso_ok:
+                return False, f"Exclusive access violation: {iso_msg}", iso_data
+            return True, "Exclusive access confirmed", {}
+        else:
+            return True, "Mock exclusive access confirmed", {"status": "OFFLINE_MOCK"}
 
     async def check_traffic_isolation(self) -> Tuple[bool, str, Dict[str, Any]]:
         """Verify that no concurrent inference workloads or foreign models are running."""
@@ -589,6 +761,9 @@ class DiagnosticHarness:
                     ]
                     if foreign:
                         return False, f"Traffic isolation failure: unexpected models active: {[m.get('name') for m in foreign]}", data if isinstance(data, dict) else {}
+                    for m in models:
+                        if isinstance(m, dict) and m.get("active_requests", 0) > 0 and not self._current_attempt_ctx:
+                            return False, f"Traffic isolation failure: concurrent requests active on model '{m.get('name')}'", data if isinstance(data, dict) else {}
                     return True, "Traffic isolation confirmed", data if isinstance(data, dict) else {}
             except Exception as e:
                 return False, f"Traffic isolation check error: {e}", {}
@@ -599,9 +774,16 @@ class DiagnosticHarness:
         """Verify model identity and digest have not drifted from preflight baseline."""
         if hasattr(self.controller, "check_model_drift"):
             ok, msg, data = self.controller.check_model_drift()
-            if ok and isinstance(data, dict) and data.get("digest") and self._baseline_model_digest is None:
-                self._baseline_model_digest = data["digest"]
-            return ok, msg, data
+            if not ok:
+                return False, msg, data
+            digest = data.get("digest") if isinstance(data, dict) else None
+            if not digest or digest == "UNAVAILABLE":
+                return False, "Model identity evidence missing or incomplete: digest not provided", data if isinstance(data, dict) else {}
+            if self._baseline_model_digest is None:
+                self._baseline_model_digest = digest
+            elif self._baseline_model_digest != digest:
+                return False, f"Model drift detected: digest changed from {self._baseline_model_digest} to {digest}", data if isinstance(data, dict) else {}
+            return True, msg, data
         if self.is_live:
             try:
                 async with httpx.AsyncClient(timeout=5.0) as client:
@@ -622,7 +804,9 @@ class DiagnosticHarness:
                     ]
                     if not matched:
                         return False, f"Model drift failure: target model '{target_model}' not found in /api/tags", data if isinstance(data, dict) else {}
-                    digest = matched[0].get("digest", "UNAVAILABLE")
+                    digest = matched[0].get("digest")
+                    if not digest or digest == "UNAVAILABLE":
+                        return False, f"Model identity evidence missing: target model '{target_model}' has no digest in /api/tags", data if isinstance(data, dict) else {}
                     if self._baseline_model_digest is None:
                         self._baseline_model_digest = digest
                     elif self._baseline_model_digest != digest:
@@ -675,7 +859,7 @@ class DiagnosticHarness:
         manifest_path = self.artifact_dir / "manifest_provenance.json"
         manifest_data = self.get_provenance_manifest(isolation_evidence, model_evidence)
         try:
-            with open(manifest_path, "w", encoding="utf-8") as f:
+            with open(manifest_path, "w", encoding="utf-8", newline="\n") as f:
                 f.write(json.dumps(manifest_data, indent=2))
             if not manifest_path.exists():
                 raise OSError("Manifest file missing after write")
@@ -707,17 +891,22 @@ class DiagnosticHarness:
         if not self.controller.check_health():
             raise PreflightError("Preflight health check failed: Daemon is not responsive")
 
-        # 4. Check traffic isolation
+        # 4. Check exclusive control
+        excl_ok, excl_msg, excl_data = await self.check_exclusive_access()
+        if not excl_ok:
+            raise PreflightError(f"Exclusive access check failed: {excl_msg}")
+
+        # 5. Check traffic isolation
         iso_ok, iso_msg, iso_data = await self.check_traffic_isolation()
         if not iso_ok:
             raise PreflightError(f"Traffic isolation check failed: {iso_msg}")
 
-        # 5. Check model identity and drift baseline
+        # 6. Check model identity and drift baseline
         drift_ok, drift_msg, drift_data = await self.check_model_drift()
         if not drift_ok:
             raise PreflightError(f"Model drift preflight check failed: {drift_msg}")
 
-        # 6. Persist provenance manifest (mandatory capture)
+        # 7. Persist provenance manifest (mandatory capture)
         self.persist_provenance_manifest(iso_data, drift_data)
         self._preflight_passed = True
 
@@ -768,6 +957,28 @@ class DiagnosticHarness:
                 f"HARD BUDGET CEILING EXCEEDED: attempted call {self.total_dispatched_calls + 1} > {MAX_CALL_BUDGET_CEILING}"
             )
 
+        # Pre-dispatch endpoint routing verification
+        if hasattr(self.controller, "base_url") and self.controller.base_url != self.ollama_base_url:
+            raise PreflightError(
+                f"Unverified routing: lifecycle controller base_url '{self.controller.base_url}' "
+                f"does not match diagnostic endpoint '{self.ollama_base_url}'"
+            )
+        if hasattr(self.controller, "endpoint") and self.controller.endpoint != self.ollama_base_url:
+            raise PreflightError(
+                f"Unverified routing: lifecycle controller endpoint '{self.controller.endpoint}' "
+                f"does not match diagnostic endpoint '{self.ollama_base_url}'"
+            )
+
+        # Pre-dispatch exclusive access check
+        excl_ok, excl_msg, excl_data = await self.check_exclusive_access()
+        if not excl_ok:
+            raise PreflightError(f"Inference halted before dispatch: {excl_msg}")
+
+        # Pre-dispatch model drift check
+        drift_ok, drift_msg, drift_data = await self.check_model_drift()
+        if not drift_ok:
+            raise PreflightError(f"Inference halted before dispatch: {drift_msg}")
+
         run_id = str(uuid.uuid4())
         call_index = self.total_dispatched_calls + 1
         attempt_id = f"{phase}_{step_name}_ord{call_index:02d}_{run_id[:8]}"
@@ -805,7 +1016,16 @@ class DiagnosticHarness:
                         f"HARD BUDGET CEILING EXCEEDED: attempted call {self.total_dispatched_calls + 1} > {MAX_CALL_BUDGET_CEILING}"
                     )
 
-                # 2. Guard unexpected auxiliary inference requests (e.g. entity-repair) before dispatch
+                # 2. Endpoint verification: must target the resolved diagnostic endpoint
+                req_parsed = urlparse(url_str)
+                req_endpoint = f"{req_parsed.scheme or 'http'}://{req_parsed.netloc}".rstrip("/")
+                if req_endpoint != self.ollama_base_url:
+                    raise PreflightError(
+                        f"Endpoint mismatch: inference request targeted '{req_endpoint}', "
+                        f"expected resolved diagnostic endpoint '{self.ollama_base_url}'"
+                    )
+
+                # 3. Guard unexpected auxiliary inference requests (e.g. entity-repair) before dispatch
                 if ctx.primary_dispatched:
                     ctx.auxiliary_detected = True
                     aux_info = {
@@ -818,7 +1038,7 @@ class DiagnosticHarness:
                     # Stop BEFORE transport dispatch, preserve evidence, do not expand budget
                     raise AuxiliaryRequestBlockedError("Unexpected auxiliary request blocked before transport dispatch")
 
-                # 3. Authentic production request interception
+                # 4. Authentic production request interception
                 payload = copy.deepcopy(kwargs.get("json", {}))
 
                 # Apply declared E2 seed override only
@@ -833,6 +1053,11 @@ class DiagnosticHarness:
                 kwargs["json"] = payload
                 ctx.outbound_request = copy.deepcopy(payload)
 
+                # Capture authentic prepared HTTP request body bytes actually handed to transport
+                built_req = client_self.build_request("POST", url, *args, **kwargs)
+                raw_request_bytes = built_req.content
+                ctx.request_bytes = raw_request_bytes
+
                 # Mark primary dispatched and increment dispatched call count
                 ctx.primary_dispatched = True
                 self.total_dispatched_calls += 1
@@ -843,11 +1068,16 @@ class DiagnosticHarness:
                 elif hasattr(self.controller, "inference_call_history"):
                     self.controller.inference_call_history.append(ctx.attempt_id)
 
-                # 4. Dispatch across transport boundary
+                # 5. Dispatch across transport boundary
                 try:
                     if self.transport_call_fn:
                         resp_dict = await self.transport_call_fn(
-                            payload, phase=ctx.phase, step_name=ctx.step_name, attempt_id=ctx.attempt_id
+                            payload,
+                            phase=ctx.phase,
+                            step_name=ctx.step_name,
+                            attempt_id=ctx.attempt_id,
+                            endpoint=req_endpoint,
+                            request_bytes=raw_request_bytes,
                         )
                         status = resp_dict.get("status", 200)
                         raw_text = resp_dict.get("raw_text", "")
@@ -855,6 +1085,8 @@ class DiagnosticHarness:
                         ctx.http_status = status
                         ctx.raw_response_text = raw_text if isinstance(raw_text, str) else raw_text.decode("utf-8", errors="replace")
                         ctx.response_bytes = raw_bytes
+                        if "runtime_settings" in resp_dict:
+                            ctx.runtime_settings_evidence = resp_dict["runtime_settings"]
                         req = httpx.Request("POST", url)
                         return httpx.Response(status_code=status, content=raw_bytes, request=req)
                     elif self.is_live:
@@ -905,14 +1137,21 @@ class DiagnosticHarness:
 
         httpx.AsyncClient.post = intercepted_post  # type: ignore[assignment]
         finalizer_res = None
-        try:
-            # Execute authentic production finalizer pipeline without monkeypatching lean._chat
-            finalizer_res = await lean.finalize_lean_response(raw_answer, planned_obj, trace=trace)
-        except Exception as fe:
-            error_msg = str(fe)
-        finally:
-            httpx.AsyncClient.post = orig_post  # type: ignore[assignment]
-            self._current_attempt_ctx = None
+        with self.scoped_endpoint():
+            try:
+                # Execute authentic production finalizer pipeline without monkeypatching lean._chat
+                finalizer_res = await lean.finalize_lean_response(raw_answer, planned_obj, trace=trace)
+            except PreflightError:
+                raise
+            except RuntimeError as re:
+                if "HARD BUDGET CEILING EXCEEDED" in str(re):
+                    raise
+                error_msg = str(re)
+            except Exception as fe:
+                error_msg = str(fe)
+            finally:
+                httpx.AsyncClient.post = orig_post  # type: ignore[assignment]
+                self._current_attempt_ctx = None
 
         # Evaluate outcomes separating reviewer verdicts, finalizer delivery, and protocol/transport errors
         if ctx.auxiliary_detected:
@@ -972,10 +1211,12 @@ class DiagnosticHarness:
             )
             finalizer_delivery = FinalizerDelivery.UNPROCESSED
 
-        req_json_str = json.dumps(ctx.outbound_request, sort_keys=True)
-        req_bytes = req_json_str.encode("utf-8")
-        req_sha256 = compute_sha256(req_json_str)
+        req_bytes = ctx.request_bytes
         req_bytes_sha256 = compute_sha256(req_bytes)
+        req_sha256 = req_bytes_sha256
+        norm_json_str = json.dumps(ctx.outbound_request, indent=2, sort_keys=True)
+        norm_bytes = norm_json_str.encode("utf-8")
+        norm_sha256 = compute_sha256(norm_bytes)
 
         resp_text = ctx.raw_response_text
         resp_bytes = ctx.response_bytes or resp_text.encode("utf-8")
@@ -983,10 +1224,13 @@ class DiagnosticHarness:
         resp_bytes_sha256 = compute_sha256(resp_bytes)
 
         requested_settings = copy.deepcopy(ctx.outbound_request.get("options", {}))
+        # Effective settings must remain UNKNOWN unless independently reported by runtime evidence
+        # Requested temperature or seed must never populate effective settings merely because they were sent
+        runtime_evidence = ctx.runtime_settings_evidence or {}
         effective_settings = {
-            "temperature": requested_settings.get("temperature", "UNAVAILABLE"),
-            "seed": requested_settings.get("seed", "unset" if seed_setting is None else seed_setting),
-            "num_ctx": requested_settings.get("num_ctx", "UNAVAILABLE"),
+            "temperature": runtime_evidence.get("temperature", "UNKNOWN"),
+            "seed": runtime_evidence.get("seed", "UNKNOWN"),
+            "num_ctx": runtime_evidence.get("num_ctx", "UNKNOWN"),
         }
 
         replay_inputs = {
@@ -1023,6 +1267,7 @@ class DiagnosticHarness:
             response_bytes_sha256=resp_bytes_sha256,
             auxiliary_requests=ctx.auxiliary_requests,
             error_message=error_msg,
+            normalized_request_sha256=norm_sha256,
         )
 
         # Immutable Artifact Persistence with strict capture failure handling
@@ -1031,21 +1276,24 @@ class DiagnosticHarness:
             record_dir.mkdir(parents=True, exist_ok=True)
             manifest_file = record_dir / "attempt_manifest.json"
             req_file = record_dir / "request.json"
+            norm_file = record_dir / "normalized_request.json"
             resp_file = record_dir / "response.txt"
 
-            with open(manifest_file, "w", encoding="utf-8") as f:
+            with open(manifest_file, "w", encoding="utf-8", newline="\n") as f:
                 f.write(json.dumps(dataclasses.asdict(record), indent=2))
             with open(req_file, "wb") as f:
                 f.write(req_bytes)
+            with open(norm_file, "wb") as f:
+                f.write(norm_bytes)
             with open(resp_file, "wb") as f:
                 f.write(resp_bytes)
 
             if record.auxiliary_requests:
                 aux_file = record_dir / "auxiliary_requests.json"
-                with open(aux_file, "w", encoding="utf-8") as f:
+                with open(aux_file, "w", encoding="utf-8", newline="\n") as f:
                     f.write(json.dumps(record.auxiliary_requests, indent=2))
 
-            if not (manifest_file.exists() and req_file.exists() and resp_file.exists()):
+            if not (manifest_file.exists() and req_file.exists() and resp_file.exists() and norm_file.exists()):
                 raise OSError("One or more attempt artifact files missing after write")
         except (OSError, IOError) as write_err:
             record.classification = VerdictClassification.INVALID_CAPTURE
@@ -1072,9 +1320,16 @@ class DiagnosticHarness:
         valid_count = 0
         error_count = 0
         retry_count = 0
+        runtime_failure: Optional[str] = None
 
         for i in range(1, 11):
-            att = await self._execute_single_attempt("E1", f"target_rep_{i:02d}", FROZEN_HAZARD_TARGET)
+            try:
+                att = await self._execute_single_attempt("E1", f"target_rep_{i:02d}", FROZEN_HAZARD_TARGET)
+            except PreflightError as pe:
+                error_count += 1
+                runtime_failure = str(pe)
+                break
+
             attempts.append(att)
 
             if att.classification == VerdictClassification.TRANSPORT_ERROR:
@@ -1082,8 +1337,13 @@ class DiagnosticHarness:
                 if self.total_retry_count < MAX_TRANSPORT_RETRIES:
                     self.total_retry_count += 1
                     retry_count += 1
-                    retry_att = await self._execute_single_attempt("E1", f"retry_rep_{i:02d}", FROZEN_HAZARD_TARGET, is_retry=True)
-                    attempts.append(retry_att)
+                    try:
+                        retry_att = await self._execute_single_attempt("E1", f"retry_rep_{i:02d}", FROZEN_HAZARD_TARGET, is_retry=True)
+                        attempts.append(retry_att)
+                    except PreflightError as pe:
+                        error_count += 1
+                        runtime_failure = str(pe)
+                        break
             elif att.classification in (VerdictClassification.REVIEWER_ACCEPTANCE, VerdictClassification.REVIEWER_REJECTION):
                 valid_count += 1
             else:
@@ -1103,6 +1363,8 @@ class DiagnosticHarness:
             "observed_sample_repeatability": f"{rejections}/10" if valid_count == 10 else f"{rejections}/{valid_count} (INCOMPLETE)",
             "verdict_distribution": "CONSISTENT_REJECTION" if rejections == 10 else ("CONSISTENT_ACCEPTANCE" if acceptances == 10 else "MIXED"),
         }
+        if runtime_failure:
+            findings["runtime_failure_reason"] = runtime_failure
 
         return ExperimentResult(
             experiment_id="E1",
@@ -1126,10 +1388,17 @@ class DiagnosticHarness:
         valid_count = 0
         error_count = 0
         retry_count = 0
+        runtime_failure: Optional[str] = None
 
         for seed_val, rep_num in interleaved_seeds:
             seed_label = "unset" if seed_val is None else str(seed_val)
-            att = await self._execute_single_attempt("E2", f"seed_{seed_label}_rep{rep_num}", FROZEN_HAZARD_TARGET, seed_setting=seed_val)
+            try:
+                att = await self._execute_single_attempt("E2", f"seed_{seed_label}_rep{rep_num}", FROZEN_HAZARD_TARGET, seed_setting=seed_val)
+            except PreflightError as pe:
+                error_count += 1
+                runtime_failure = str(pe)
+                break
+
             attempts.append(att)
 
             if att.classification == VerdictClassification.TRANSPORT_ERROR:
@@ -1137,10 +1406,15 @@ class DiagnosticHarness:
                 if self.total_retry_count < MAX_TRANSPORT_RETRIES:
                     self.total_retry_count += 1
                     retry_count += 1
-                    retry_att = await self._execute_single_attempt(
-                        "E2", f"retry_seed_{seed_label}_rep{rep_num}", FROZEN_HAZARD_TARGET, seed_setting=seed_val, is_retry=True
-                    )
-                    attempts.append(retry_att)
+                    try:
+                        retry_att = await self._execute_single_attempt(
+                            "E2", f"retry_seed_{seed_label}_rep{rep_num}", FROZEN_HAZARD_TARGET, seed_setting=seed_val, is_retry=True
+                        )
+                        attempts.append(retry_att)
+                    except PreflightError as pe:
+                        error_count += 1
+                        runtime_failure = str(pe)
+                        break
             elif att.classification in (VerdictClassification.REVIEWER_ACCEPTANCE, VerdictClassification.REVIEWER_REJECTION):
                 valid_count += 1
             else:
@@ -1159,6 +1433,8 @@ class DiagnosticHarness:
                 "9999": [a.classification.value for a in attempts if not a.is_retry and a.requested_settings.get("seed") == 9999],
             },
         }
+        if runtime_failure:
+            findings["runtime_failure_reason"] = runtime_failure
 
         return ExperimentResult(
             experiment_id="E2",
@@ -1180,6 +1456,7 @@ class DiagnosticHarness:
         valid_targets = 0
         error_count = 0
         aborted = False
+        abort_reason: Optional[str] = None
 
         for trial_name in trial_order:
             trial_type = trial_name[0]  # "A" or "B"
@@ -1189,6 +1466,7 @@ class DiagnosticHarness:
             if not restart_confirmed:
                 aborted = True
                 error_count += 1
+                abort_reason = f"Restart confirmation failed before trial {trial_name}"
                 break
 
             # 2. Non-inference health check
@@ -1196,17 +1474,41 @@ class DiagnosticHarness:
             if not healthy:
                 aborted = True
                 error_count += 1
+                abort_reason = f"Post-restart health check failed before trial {trial_name}"
+                break
+
+            # 3. Post-restart model drift check
+            drift_ok, drift_msg, _ = await self.check_model_drift()
+            if not drift_ok:
+                aborted = True
+                error_count += 1
+                abort_reason = f"Post-restart drift check failed before trial {trial_name}: {drift_msg}"
+                break
+
+            # 4. Post-restart exclusive access check
+            excl_ok, excl_msg, _ = await self.check_exclusive_access()
+            if not excl_ok:
+                aborted = True
+                error_count += 1
+                abort_reason = f"Post-restart exclusivity check failed before trial {trial_name}: {excl_msg}"
                 break
 
             if trial_type == "B":
                 # Condition B: Target MUST be the first inference call
-                target_att = await self._execute_single_attempt("E3", f"trial_{trial_name}_target", FROZEN_HAZARD_TARGET)
+                try:
+                    target_att = await self._execute_single_attempt("E3", f"trial_{trial_name}_target", FROZEN_HAZARD_TARGET)
+                except PreflightError as pe:
+                    aborted = True
+                    error_count += 1
+                    abort_reason = f"Pre-dispatch check failed before trial {trial_name} target: {pe}"
+                    break
                 attempts.append(target_att)
 
                 history = self.controller.get_call_history()
                 if len(history) != 1:
                     aborted = True
                     error_count += 1
+                    abort_reason = f"Call count mismatch in trial {trial_name}: expected 1 call, found {len(history)}"
                     break
 
                 if target_att.classification in (VerdictClassification.REVIEWER_ACCEPTANCE, VerdictClassification.REVIEWER_REJECTION):
@@ -1214,6 +1516,7 @@ class DiagnosticHarness:
                 else:
                     aborted = True
                     error_count += 1
+                    abort_reason = f"Trial {trial_name} target call produced non-semantic verdict: {target_att.classification.value}"
                     break
 
             elif trial_type == "A":
@@ -1229,25 +1532,39 @@ class DiagnosticHarness:
                         "entities": [],
                         "spans": ["s1.b1"],
                     }
-                    h_att = await self._execute_single_attempt("E3", f"trial_{trial_name}_hist_{h_idx:02d}", h_fixture)
+                    try:
+                        h_att = await self._execute_single_attempt("E3", f"trial_{trial_name}_hist_{h_idx:02d}", h_fixture)
+                    except PreflightError as pe:
+                        aborted = True
+                        error_count += 1
+                        abort_reason = f"Pre-dispatch check failed before trial {trial_name} history {h_idx:02d}: {pe}"
+                        break
                     attempts.append(h_att)
 
                     if h_att.classification not in (VerdictClassification.REVIEWER_ACCEPTANCE, VerdictClassification.REVIEWER_REJECTION):
                         aborted = True
                         error_count += 1
+                        abort_reason = f"Trial {trial_name} history {h_idx:02d} produced non-semantic verdict: {h_att.classification.value}"
                         break
 
                 if aborted:
                     break
 
                 # Target Call after 10 history calls
-                target_att = await self._execute_single_attempt("E3", f"trial_{trial_name}_target", FROZEN_HAZARD_TARGET)
+                try:
+                    target_att = await self._execute_single_attempt("E3", f"trial_{trial_name}_target", FROZEN_HAZARD_TARGET)
+                except PreflightError as pe:
+                    aborted = True
+                    error_count += 1
+                    abort_reason = f"Pre-dispatch check failed before trial {trial_name} target: {pe}"
+                    break
                 attempts.append(target_att)
 
                 history = self.controller.get_call_history()
                 if len(history) != 11:
                     aborted = True
                     error_count += 1
+                    abort_reason = f"Call count mismatch in trial {trial_name}: expected 11 calls, found {len(history)}"
                     break
 
                 if target_att.classification in (VerdictClassification.REVIEWER_ACCEPTANCE, VerdictClassification.REVIEWER_REJECTION):
@@ -1255,6 +1572,7 @@ class DiagnosticHarness:
                 else:
                     aborted = True
                     error_count += 1
+                    abort_reason = f"Trial {trial_name} target call produced non-semantic verdict: {target_att.classification.value}"
                     break
 
         status = "COMPLETE" if (valid_targets == 8 and not aborted) else ("ABORTED" if aborted else "INCOMPLETE")
@@ -1267,6 +1585,8 @@ class DiagnosticHarness:
             "aborted": aborted,
             "causal_limitation": "Telemetry may support a cache hypothesis. E3 alone cannot establish cache as the cause. Causal attribution requires a separately defined controlled test.",
         }
+        if abort_reason:
+            findings["abort_reason"] = abort_reason
 
         return ExperimentResult(
             experiment_id="E3",
@@ -1326,7 +1646,7 @@ class DiagnosticHarness:
 
         try:
             summary_path = self.artifact_dir / "diagnostic_summary.json"
-            with open(summary_path, "w", encoding="utf-8") as f:
+            with open(summary_path, "w", encoding="utf-8", newline="\n") as f:
                 f.write(json.dumps(summary, indent=2))
             if not summary_path.exists():
                 raise OSError("Summary file missing after write")

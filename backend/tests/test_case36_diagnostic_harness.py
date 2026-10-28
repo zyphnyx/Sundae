@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import copy
+import hashlib
 import json
 import os
 import shutil
@@ -200,12 +201,21 @@ def test_live_lifecycle_get_instance_token_systemd():
     """LiveLifecycleAdapter resolves systemd token from MainPID and enter timestamp."""
     systemctl_out = "MainPID=5555\nActiveEnterTimestampMonotonic=12345678\n"
 
+    class DummyAddr:
+        port = 11434
+
+    class DummyConn:
+        status = "LISTEN"
+        laddr = DummyAddr()
+        pid = 5555
+
     def mock_subp_run(cmd, *args, **kwargs):
         return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=systemctl_out, stderr="")
 
     mock_resp = httpx.Response(status_code=200, json={"version": "0.1.28"})
     with patch("httpx.get", return_value=mock_resp), \
          patch("shutil.which", side_effect=lambda x: "/bin/systemctl" if x == "systemctl" else None), \
+         patch("psutil.net_connections", return_value=[DummyConn()]), \
          patch("subprocess.run", side_effect=mock_subp_run):
         adapter = LiveLifecycleAdapter(service_name="ollama")
         token = adapter.get_instance_token()
@@ -213,16 +223,24 @@ def test_live_lifecycle_get_instance_token_systemd():
 
 
 def test_live_lifecycle_get_instance_token_psutil():
-    """LiveLifecycleAdapter resolves token via psutil process inspection when systemctl is absent."""
+    """LiveLifecycleAdapter resolves token via socket listener inspection when systemctl is absent."""
+    class DummyAddr:
+        port = 11434
+
+    class DummyConn:
+        status = "LISTEN"
+        laddr = DummyAddr()
+        pid = 8888
+
     class DummyProc:
-        def __init__(self, pid, create_time):
-            self.info = {"pid": pid, "name": "ollama.exe", "create_time": create_time}
+        def create_time(self):
+            return 1600000000.0
 
     mock_resp = httpx.Response(status_code=200, json={"version": "0.1.28"})
     with patch("httpx.get", return_value=mock_resp), \
          patch("shutil.which", return_value=None), \
-         patch("psutil.net_connections", return_value=[]), \
-         patch("psutil.process_iter", return_value=[DummyProc(8888, 1600000000.0)]):
+         patch("psutil.net_connections", return_value=[DummyConn()]), \
+         patch("psutil.Process", return_value=DummyProc()):
         adapter = LiveLifecycleAdapter()
         token = adapter.get_instance_token()
         assert token == "pid_8888_started_1600000000.0"
@@ -1230,4 +1248,820 @@ def test_network_block_enforced_across_all_tests():
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     with pytest.raises(NetworkBlockedError):
         s.connect(("127.0.0.1", 11434))
+
+
+# ==============================================================================
+# Finding 1 Tests: One Verified Endpoint & Strict Scoping
+# ==============================================================================
+
+@pytest.mark.asyncio
+async def test_endpoint_routing_all_destinations_target_verified_diagnostic_endpoint(temp_artifact_dir):
+    """Verify that when production and harness URLs differ, every destination
+    (lifecycle, health, metadata, isolation, exclusivity, inference) targets the
+    diagnostic endpoint, none reach production, and settings.ollama_base_url is restored.
+    """
+    from app.core.config import get_settings
+
+    settings = get_settings()
+    orig_prod_url = getattr(settings, "ollama_base_url", "http://localhost:11434")
+    diag_url = "http://diagnostic-endpoint:22434"
+    settings.ollama_base_url = "http://production-endpoint:11434"
+
+    captured_urls: List[str] = []
+
+    def mock_httpx_get(url, *args, **kwargs):
+        captured_urls.append(str(url))
+        return httpx.Response(status_code=200, json={"version": "0.1.28"})
+
+    async def mock_async_get(*args, **kwargs):
+        url = args[1] if len(args) > 1 else (args[0] if len(args) > 0 else kwargs.get("url"))
+        url_str = str(url)
+        captured_urls.append(url_str)
+        if "/api/ps" in url_str:
+            return httpx.Response(status_code=200, json={"models": []})
+        if "/api/tags" in url_str:
+            return httpx.Response(status_code=200, json={"models": [{"name": "qwen3.5:9b", "digest": "sha256:diag_digest"}]})
+        return httpx.Response(status_code=200, json={})
+
+    async def mock_transport(payload, **kwargs):
+        if "endpoint" in kwargs:
+            captured_urls.append(str(kwargs["endpoint"]))
+        content = {
+            "supported": [False],
+            "field_support": {"hazard_class": []},
+            "entities_complete": [True],
+            "entity_mentions": [["CardioPulse"]],
+            "items_supported": [],
+            "auxiliary_claims": [],
+            "auxiliary_drops": [],
+        }
+        return {
+            "status": 200,
+            "raw_text": json.dumps({
+                "model": "qwen3.5:9b",
+                "message": {"role": "assistant", "content": json.dumps(content)},
+                "done": True,
+            }),
+        }
+
+    harness = DiagnosticHarness(
+        artifact_dir=temp_artifact_dir,
+        ollama_base_url=diag_url,
+        is_live=True,
+        transport_call_fn=mock_transport,
+    )
+
+    try:
+        with patch("httpx.get", side_effect=mock_httpx_get), \
+             patch("httpx.AsyncClient.get", side_effect=mock_async_get):
+            harness.controller.check_health()
+            await harness.check_model_drift()
+            await harness.check_traffic_isolation()
+            await harness.check_exclusive_access()
+            await harness._execute_single_attempt("CALIB", "endpoint_check", FROZEN_HAZARD_TARGET)
+
+        assert len(captured_urls) >= 5
+        for u in captured_urls:
+            assert diag_url in u, f"Targeted URL {u} did not contain diagnostic endpoint {diag_url}"
+            assert "http://production-endpoint:11434" not in u, f"Targeted URL {u} incorrectly reached production endpoint"
+
+        assert settings.ollama_base_url == "http://production-endpoint:11434"
+    finally:
+        settings.ollama_base_url = orig_prod_url
+
+
+@pytest.mark.asyncio
+async def test_endpoint_mismatch_prevents_inference_and_halts_before_transport(temp_artifact_dir):
+    """Verify that an endpoint mismatch raises PreflightError and stops execution
+    before transport dispatch without eating call budget.
+    """
+    transport_invoked = False
+
+    async def mock_spy(payload, **kwargs):
+        nonlocal transport_invoked
+        transport_invoked = True
+        return {"status": 200, "raw_text": "{}"}
+
+    harness = DiagnosticHarness(
+        artifact_dir=temp_artifact_dir,
+        ollama_base_url="http://diagnostic-endpoint:22434",
+        transport_call_fn=mock_spy,
+    )
+
+    from app.core.config import get_settings
+    real_settings = get_settings()
+
+    mock_settings = copy.copy(real_settings)
+    mock_settings.ollama_base_url = "http://unverified-other:11434"
+
+    with patch("app.services.lean_answer.get_settings", return_value=mock_settings):
+        with pytest.raises(PreflightError, match="Endpoint mismatch"):
+            await harness._execute_single_attempt("TEST", "mismatch_test", FROZEN_HAZARD_TARGET)
+
+    assert transport_invoked is False
+    assert harness.total_dispatched_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_prompt_schema_options_preserved_except_declared_seed_override(temp_artifact_dir):
+    """Verify authentic production prompt, review JSON schema, and options are preserved,
+    with only the declared seed override applied when specified.
+    """
+    harness = DiagnosticHarness(temp_artifact_dir)
+
+    rec_e1 = await harness._execute_single_attempt("E1", "baseline_payload", FROZEN_HAZARD_TARGET)
+    req_e1 = rec_e1.outbound_request
+
+    assert "messages" in req_e1
+    assert any("CardioPulse hazard class is centrifuges." in m.get("content", "") for m in req_e1["messages"])
+    assert "format" in req_e1
+    assert "properties" in req_e1["format"]
+    assert "field_support" in req_e1["format"]["properties"]
+    assert "options" in req_e1
+    assert "seed" not in req_e1["options"]
+
+    rec_e2 = await harness._execute_single_attempt("E2", "seeded_payload", FROZEN_HAZARD_TARGET, seed_setting=42)
+    req_e2 = rec_e2.outbound_request
+
+    assert req_e2["options"]["seed"] == 42
+    e1_opts_without_seed = {k: v for k, v in req_e1["options"].items() if k != "seed"}
+    e2_opts_without_seed = {k: v for k, v in req_e2["options"].items() if k != "seed"}
+    assert e1_opts_without_seed == e2_opts_without_seed
+    assert req_e1["messages"] == req_e2["messages"]
+    assert req_e1["format"] == req_e2["format"]
+
+
+# ==============================================================================
+# Finding 2 Tests: Verify Daemon Process & Listener Resolution
+# ==============================================================================
+
+def test_multiple_ollama_processes_resolves_listener_on_configured_endpoint():
+    """Verify that when multiple Ollama processes exist, get_instance_token resolves
+    the exact process listening on the configured endpoint port.
+    """
+    class DummyAddr:
+        def __init__(self, port):
+            self.port = port
+
+    class DummyConn:
+        def __init__(self, port, pid):
+            self.status = "LISTEN"
+            self.laddr = DummyAddr(port)
+            self.pid = pid
+
+    class DummyProc:
+        def __init__(self, pid, create_time):
+            self.pid = pid
+            self._create_time = create_time
+        def create_time(self):
+            return self._create_time
+
+    conns = [
+        DummyConn(8080, 1010),
+        DummyConn(11434, 2020),
+    ]
+
+    mock_resp = httpx.Response(status_code=200, json={"version": "0.1.28"})
+    with patch("httpx.get", return_value=mock_resp), \
+         patch("shutil.which", return_value=None), \
+         patch("psutil.net_connections", return_value=conns), \
+         patch("psutil.Process", side_effect=lambda pid: DummyProc(pid, 1700000000.0 if pid == 2020 else 1600000000.0)):
+        adapter = LiveLifecycleAdapter(base_url="http://localhost:11434")
+        token = adapter.get_instance_token()
+        assert token == "pid_2020_started_1700000000.0"
+
+
+def test_unrelated_process_changes_while_listener_unchanged_unconfirmed_restart():
+    """Verify that if an unrelated process changes while the endpoint listener is unchanged,
+    restart is unconfirmed.
+    """
+    adapter = MockLifecycleAdapter(initial_pid=1000, initial_create_time=100.0, simulate_unrelated_process_change=True)
+    tok1 = adapter.get_instance_token()
+    confirmed = adapter.restart_and_confirm()
+    assert confirmed is False
+    assert adapter.restart_count == 0
+    assert adapter.get_instance_token() == tok1
+
+
+def test_unchanged_daemon_unconfirmed_restart():
+    """Verify that an unchanged daemon token marks restart as unconfirmed."""
+    adapter = MockLifecycleAdapter(initial_pid=1000, initial_create_time=100.0, simulate_restart_unconfirmed=True)
+    tok1 = adapter.get_instance_token()
+    confirmed = adapter.restart_and_confirm()
+    assert confirmed is False
+    assert adapter.restart_count == 0
+    assert adapter.get_instance_token() == tok1
+
+
+def test_verified_new_daemon_instance_confirmed_restart():
+    """Verify that a genuine daemon restart with changed PID and timestamp is confirmed."""
+    adapter = MockLifecycleAdapter(initial_pid=1000, initial_create_time=100.0)
+    tok1 = adapter.get_instance_token()
+    confirmed = adapter.restart_and_confirm()
+    assert confirmed is True
+    assert adapter.restart_count == 1
+    assert adapter.current_pid == 1001
+    tok2 = adapter.get_instance_token()
+    assert tok1 != tok2
+
+
+def test_pid_reuse_with_changed_creation_time_confirmed_restart():
+    """Verify that PID reuse by the OS with changed process creation time confirms restart."""
+    adapter = MockLifecycleAdapter(initial_pid=1000, initial_create_time=100.0, simulate_pid_reuse=True)
+    tok1 = adapter.get_instance_token()
+    confirmed = adapter.restart_and_confirm()
+    assert confirmed is True
+    assert adapter.restart_count == 1
+    assert adapter.current_pid == 1000
+    assert adapter.current_create_time == 200.0
+    tok2 = adapter.get_instance_token()
+    assert tok1 != tok2
+
+
+@pytest.mark.asyncio
+async def test_unavailable_and_ambiguous_ownership_stops_execution(temp_artifact_dir):
+    """Verify that unavailable or ambiguous ownership halts execution during preflight."""
+    # 1. Unavailable ownership
+    adapter_unavail = MockLifecycleAdapter(simulate_unavailable_ownership=True)
+    harness_unavail = DiagnosticHarness(temp_artifact_dir, mock_controller=adapter_unavail)
+    with pytest.raises(PreflightError, match="Mock ownership unverified: UNAVAILABLE"):
+        await harness_unavail.run_preflight()
+    assert harness_unavail.total_dispatched_calls == 0
+
+    # 2. Ambiguous ownership (mock)
+    adapter_ambig = MockLifecycleAdapter(simulate_ambiguous_ownership=True)
+    harness_ambig = DiagnosticHarness(temp_artifact_dir, mock_controller=adapter_ambig)
+    with pytest.raises(PreflightError, match="Mock ownership unverified: AMBIGUOUS"):
+        await harness_ambig.run_preflight()
+    assert harness_ambig.total_dispatched_calls == 0
+
+    # 3. Ambiguous ownership in LiveLifecycleAdapter (multiple listeners on same port)
+    class DummyAddr:
+        port = 11434
+    class DummyConn:
+        status = "LISTEN"
+        laddr = DummyAddr()
+        def __init__(self, pid):
+            self.pid = pid
+
+    mock_resp = httpx.Response(status_code=200, json={"version": "0.1.28"})
+    with patch("httpx.get", return_value=mock_resp), \
+         patch("shutil.which", return_value=None), \
+         patch("psutil.net_connections", return_value=[DummyConn(111), DummyConn(222)]):
+        live_adapter = LiveLifecycleAdapter()
+        token = live_adapter.get_instance_token()
+        assert token == "AMBIGUOUS"
+
+
+def test_listener_create_time_unavailable_stops_execution():
+    """Verify that if listener creation time cannot be identified, ownership is UNAVAILABLE."""
+    class DummyAddr:
+        port = 11434
+    class DummyConn:
+        status = "LISTEN"
+        laddr = DummyAddr()
+        pid = 3333
+    class DummyProcNoTime:
+        def create_time(self):
+            return None
+
+    mock_resp = httpx.Response(status_code=200, json={"version": "0.1.28"})
+    with patch("httpx.get", return_value=mock_resp), \
+         patch("psutil.net_connections", return_value=[DummyConn()]), \
+         patch("psutil.Process", return_value=DummyProcNoTime()):
+        live_adapter = LiveLifecycleAdapter()
+        token = live_adapter.get_instance_token()
+        assert token == "UNAVAILABLE"
+
+
+def test_systemd_cross_reference_matching_listener():
+    """Verify that when systemd is available and MainPID matches the socket listener PID,
+    the systemd token is resolved.
+    """
+    class DummyAddr:
+        port = 11434
+    class DummyConn:
+        status = "LISTEN"
+        laddr = DummyAddr()
+        pid = 5555
+    class DummyProc:
+        def create_time(self):
+            return 1700000000.0
+
+    systemctl_out = "MainPID=5555\nActiveEnterTimestampMonotonic=12345678\n"
+    def mock_subp_run(cmd, *args, **kwargs):
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=systemctl_out, stderr="")
+
+    mock_resp = httpx.Response(status_code=200, json={"version": "0.1.28"})
+    with patch("httpx.get", return_value=mock_resp), \
+         patch("shutil.which", side_effect=lambda x: "/bin/systemctl" if x == "systemctl" else None), \
+         patch("psutil.net_connections", return_value=[DummyConn()]), \
+         patch("psutil.Process", return_value=DummyProc()), \
+         patch("subprocess.run", side_effect=mock_subp_run):
+        adapter = LiveLifecycleAdapter()
+        token = adapter.get_instance_token()
+        assert token == "systemd_pid_5555_ts_12345678"
+
+
+def test_systemd_ignored_if_listener_pid_differs():
+    """Verify that when systemd MainPID belongs to an unrelated daemon (e.g. 9999)
+    while the configured endpoint listener is PID 2020, the endpoint listener is used.
+    """
+    class DummyAddr:
+        port = 11434
+    class DummyConn:
+        status = "LISTEN"
+        laddr = DummyAddr()
+        pid = 2020
+    class DummyProc:
+        def create_time(self):
+            return 1700000000.0
+
+    systemctl_out = "MainPID=9999\nActiveEnterTimestampMonotonic=88888888\n"
+    def mock_subp_run(cmd, *args, **kwargs):
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=systemctl_out, stderr="")
+
+    mock_resp = httpx.Response(status_code=200, json={"version": "0.1.28"})
+    with patch("httpx.get", return_value=mock_resp), \
+         patch("shutil.which", side_effect=lambda x: "/bin/systemctl" if x == "systemctl" else None), \
+         patch("psutil.net_connections", return_value=[DummyConn()]), \
+         patch("psutil.Process", return_value=DummyProc()), \
+         patch("subprocess.run", side_effect=mock_subp_run):
+        adapter = LiveLifecycleAdapter()
+        token = adapter.get_instance_token()
+        assert token == "pid_2020_started_1700000000.0"
+
+
+# ==============================================================================
+# Finding 3 Tests: Actual Request Bytes & Honest Settings
+# ==============================================================================
+
+@pytest.mark.asyncio
+async def test_actual_request_bytes_independently_captured_and_byte_for_byte_verified(temp_artifact_dir):
+    """Independently capture transport wire bytes and compare byte-for-byte with saved
+    request.json artifacts, verifying no json.dumps reconstruction occurred,
+    testing Unicode multi-byte encoding, and confirming serialization differences.
+    """
+    captured_transport_bytes: List[bytes] = []
+
+    async def mock_transport_capture(payload, **kwargs):
+        if "request_bytes" in kwargs:
+            captured_transport_bytes.append(kwargs["request_bytes"])
+        content = {
+            "supported": [False],
+            "field_support": {"hazard_class": []},
+            "entities_complete": [True],
+            "entity_mentions": [["CardioPulse"]],
+            "items_supported": [],
+            "auxiliary_claims": [],
+            "auxiliary_drops": [],
+        }
+        return {
+            "status": 200,
+            "raw_text": json.dumps({
+                "model": "qwen3.5:9b",
+                "message": {"role": "assistant", "content": json.dumps(content)},
+                "done": True,
+            }),
+        }
+
+    harness = DiagnosticHarness(temp_artifact_dir, transport_call_fn=mock_transport_capture)
+    rec = await harness._execute_single_attempt("CALIB", "byte_verif", FROZEN_HAZARD_TARGET)
+
+    assert len(captured_transport_bytes) == 1
+    wire_bytes = captured_transport_bytes[0]
+
+    record_dir = temp_artifact_dir / rec.run_id
+    req_file = record_dir / "request.json"
+    disk_bytes = req_file.read_bytes()
+
+    # 1. Byte-for-byte exact comparison between transport wire bytes and saved artifact
+    assert disk_bytes == wire_bytes
+    assert rec.request_bytes_sha256 == compute_sha256(wire_bytes)
+    assert rec.request_sha256 == compute_sha256(wire_bytes)
+
+    # 2. Serialization differences: raw wire bytes differ from indented json.dumps
+    dumps_reconstructed = json.dumps(rec.outbound_request, indent=2, sort_keys=True).encode("utf-8")
+    assert dumps_reconstructed != wire_bytes, "Wire bytes must not be identical to indented json.dumps"
+
+    # 3. Normalized request JSON is separately labelled and preserved
+    norm_file = record_dir / "normalized_request.json"
+    assert norm_file.exists()
+    norm_bytes = norm_file.read_bytes()
+    assert norm_bytes == dumps_reconstructed
+    assert rec.normalized_request_sha256 == compute_sha256(norm_bytes)
+    norm_data = json.loads(norm_bytes.decode("utf-8"))
+    assert norm_data["model"] == "qwen3.5:9b"
+
+    # 4. Unicode test: authentic Thai Unicode strings in source quote, claim, and field description
+    thai_fixture = {
+        "fixture_id": "thai_unicode_verification_v1",
+        "source_quote": "อุปกรณ์ตรวจวัด CardioPulse มีระบบหมุนเหวี่ยงความเร็วสูง",
+        "claim_text": "CardioPulse จัดอยู่ในหมวดหมู่เครื่องหมุนเหวี่ยง",
+        "question": "CardioPulse เป็นเครื่องมือประเภทใด?",
+        "requested_field": {
+            "key": "device_category",
+            "description": "หมวดหมู่อุปกรณ์ทางการแพทย์",
+            "required": True,
+            "value_type": "string",
+        },
+        "answer_shape": "record",
+        "cardinality": "one",
+        "entities": ["CardioPulse"],
+        "spans": ["s1.b1"],
+    }
+    rec_thai = await harness._execute_single_attempt("CALIB", "thai_byte_verif", thai_fixture)
+    assert len(captured_transport_bytes) == 2
+    thai_wire_bytes = captured_transport_bytes[1]
+
+    rec_thai_dir = temp_artifact_dir / rec_thai.run_id
+    thai_disk_bytes = (rec_thai_dir / "request.json").read_bytes()
+
+    assert thai_disk_bytes == thai_wire_bytes
+    assert rec_thai.request_bytes_sha256 == compute_sha256(thai_wire_bytes)
+    assert "เครื่องหมุนเหวี่ยง".encode("utf-8") in thai_disk_bytes
+    assert "หมวดหมู่อุปกรณ์ทางการแพทย์".encode("utf-8") in thai_disk_bytes
+
+
+@pytest.mark.asyncio
+async def test_honest_settings_effective_settings_unknown_unless_runtime_evidence(temp_artifact_dir):
+    """Verify that effective_settings temperature, seed, and num_ctx remain UNKNOWN
+    unless independently reported by runtime evidence.
+    """
+    harness = DiagnosticHarness(temp_artifact_dir)
+
+    # 1. Omitted seed (E1)
+    rec_omitted = await harness._execute_single_attempt("E1", "omitted_seed", FROZEN_HAZARD_TARGET)
+    assert "seed" not in rec_omitted.requested_settings
+    assert rec_omitted.effective_settings == {
+        "temperature": "UNKNOWN",
+        "seed": "UNKNOWN",
+        "num_ctx": "UNKNOWN",
+    }
+
+    # 2. Explicit seed (E2)
+    rec_explicit = await harness._execute_single_attempt("E2", "explicit_seed", FROZEN_HAZARD_TARGET, seed_setting=42)
+    assert rec_explicit.requested_settings.get("seed") == 42
+    assert rec_explicit.effective_settings == {
+        "temperature": "UNKNOWN",
+        "seed": "UNKNOWN",
+        "num_ctx": "UNKNOWN",
+    }
+
+    # 3. With independent runtime evidence
+    harness_evidence: Optional[DiagnosticHarness] = None
+
+    async def mock_transport_with_evidence(payload, **kwargs):
+        if harness_evidence and harness_evidence._current_attempt_ctx:
+            harness_evidence._current_attempt_ctx.runtime_settings_evidence = {
+                "temperature": 0.7,
+                "seed": 9999,
+                "num_ctx": 4096,
+            }
+        content = {
+            "supported": [False],
+            "field_support": {"hazard_class": []},
+            "entities_complete": [True],
+            "entity_mentions": [["CardioPulse"]],
+            "items_supported": [],
+            "auxiliary_claims": [],
+            "auxiliary_drops": [],
+        }
+        return {
+            "status": 200,
+            "raw_text": json.dumps({
+                "model": "qwen3.5:9b",
+                "message": {"role": "assistant", "content": json.dumps(content)},
+                "done": True,
+            }),
+        }
+
+    harness_evidence = DiagnosticHarness(temp_artifact_dir, transport_call_fn=mock_transport_with_evidence)
+    rec_evidence = await harness_evidence._execute_single_attempt("TEST", "with_evidence", FROZEN_HAZARD_TARGET)
+    assert rec_evidence.effective_settings == {
+        "temperature": 0.7,
+        "seed": 9999,
+        "num_ctx": 4096,
+    }
+
+
+# ==============================================================================
+# Finding 4 Tests: Runtime Drift Checks & Exclusive Access
+# ==============================================================================
+
+@pytest.mark.asyncio
+async def test_model_drift_digest_change_after_request_stops_before_next_inference(temp_artifact_dir):
+    """Verify that a digest change after a successful request halts execution before
+    the next inference dispatch, preserving completed captures with failure reason.
+    """
+    transport_calls = 0
+
+    async def mock_transport(payload, **kwargs):
+        nonlocal transport_calls
+        transport_calls += 1
+        content = {
+            "supported": [False],
+            "field_support": {"hazard_class": []},
+            "entities_complete": [True],
+            "entity_mentions": [["CardioPulse"]],
+            "items_supported": [],
+            "auxiliary_claims": [],
+            "auxiliary_drops": [],
+        }
+        return {
+            "status": 200,
+            "raw_text": json.dumps({
+                "model": "qwen3.5:9b",
+                "message": {"role": "assistant", "content": json.dumps(content)},
+                "done": True,
+            }),
+        }
+
+    adapter = MockLifecycleAdapter(simulate_drift_after_request=True)
+    harness = DiagnosticHarness(temp_artifact_dir, mock_controller=adapter, transport_call_fn=mock_transport)
+
+    rec1 = await harness._execute_single_attempt("E1", "first_call", FROZEN_HAZARD_TARGET)
+    assert transport_calls == 1
+    assert harness.total_dispatched_calls == 1
+    rec1_dir = temp_artifact_dir / rec1.run_id
+    assert (rec1_dir / "request.json").exists()
+    assert (rec1_dir / "response.txt").exists()
+
+    with pytest.raises(PreflightError, match="digest changed"):
+        await harness._execute_single_attempt("E1", "second_call", FROZEN_HAZARD_TARGET)
+
+    assert transport_calls == 1
+    assert harness.total_dispatched_calls == 1
+    assert (rec1_dir / "request.json").exists()
+
+
+@pytest.mark.asyncio
+async def test_drift_after_restart_in_e3_aborts_before_trial_inference(temp_artifact_dir):
+    """Verify that model drift detected after restart in E3 aborts immediately
+    before any trial inference call is dispatched.
+    """
+    transport_invoked = False
+
+    async def mock_transport(payload, **kwargs):
+        nonlocal transport_invoked
+        transport_invoked = True
+        return {"status": 200, "raw_text": "{}"}
+
+    adapter = MockLifecycleAdapter(simulate_drift_after_restart=True)
+    harness = DiagnosticHarness(temp_artifact_dir, mock_controller=adapter, transport_call_fn=mock_transport)
+
+    res_e3 = await harness.execute_e3_composite_conditions()
+    assert res_e3.status == "ABORTED"
+    assert transport_invoked is False
+    assert harness.total_dispatched_calls == 0
+    assert len(res_e3.attempts) == 0
+
+
+@pytest.mark.asyncio
+async def test_concurrent_same_model_traffic_stops_before_inference(temp_artifact_dir):
+    """Verify that concurrent same-model traffic on the diagnostic instance raises PreflightError
+    and halts before dispatch without reaching transport.
+    """
+    transport_invoked = False
+
+    async def mock_transport(payload, **kwargs):
+        nonlocal transport_invoked
+        transport_invoked = True
+        return {"status": 200, "raw_text": "{}"}
+
+    adapter = MockLifecycleAdapter(simulate_concurrent_same_model_traffic=True)
+    harness = DiagnosticHarness(temp_artifact_dir, mock_controller=adapter, transport_call_fn=mock_transport)
+
+    with pytest.raises(PreflightError, match="concurrent same-model traffic"):
+        await harness._execute_single_attempt("TEST", "conc_traffic", FROZEN_HAZARD_TARGET)
+
+    assert transport_invoked is False
+    assert harness.total_dispatched_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_exclusivity_acquisition_failure_and_loss(temp_artifact_dir):
+    """Verify that exclusivity acquisition failure and mid-run exclusivity loss
+    both halt execution before transport dispatch.
+    """
+    adapter_acq = MockLifecycleAdapter(simulate_exclusivity_failure=True)
+    harness_acq = DiagnosticHarness(temp_artifact_dir, mock_controller=adapter_acq)
+    with pytest.raises(PreflightError, match="unable to establish exclusive control"):
+        await harness_acq.run_preflight()
+    assert harness_acq.total_dispatched_calls == 0
+
+    transport_calls = 0
+
+    async def mock_transport(payload, **kwargs):
+        nonlocal transport_calls
+        transport_calls += 1
+        content = {
+            "supported": [False],
+            "field_support": {"hazard_class": []},
+            "entities_complete": [True],
+            "entity_mentions": [["CardioPulse"]],
+            "items_supported": [],
+            "auxiliary_claims": [],
+            "auxiliary_drops": [],
+        }
+        return {
+            "status": 200,
+            "raw_text": json.dumps({
+                "model": "qwen3.5:9b",
+                "message": {"role": "assistant", "content": json.dumps(content)},
+                "done": True,
+            }),
+        }
+
+    adapter_loss = MockLifecycleAdapter(simulate_exclusivity_loss=True)
+    harness_loss = DiagnosticHarness(temp_artifact_dir, mock_controller=adapter_loss, transport_call_fn=mock_transport)
+
+    await harness_loss._execute_single_attempt("E1", "first_call", FROZEN_HAZARD_TARGET)
+    assert transport_calls == 1
+
+    with pytest.raises(PreflightError, match="foreign client connected"):
+        await harness_loss._execute_single_attempt("E1", "second_call", FROZEN_HAZARD_TARGET)
+
+    assert transport_calls == 1
+    assert harness_loss.total_dispatched_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_missing_required_identity_evidence_stops_before_inference(temp_artifact_dir):
+    """Verify that missing model identity evidence halts before inference."""
+    transport_invoked = False
+
+    async def mock_transport(payload, **kwargs):
+        nonlocal transport_invoked
+        transport_invoked = True
+        return {"status": 200, "raw_text": "{}"}
+
+    adapter = MockLifecycleAdapter(simulate_missing_identity_evidence=True)
+    harness = DiagnosticHarness(temp_artifact_dir, mock_controller=adapter, transport_call_fn=mock_transport)
+
+    with pytest.raises(PreflightError, match="Model identity evidence missing"):
+        await harness._execute_single_attempt("TEST", "missing_id", FROZEN_HAZARD_TARGET)
+
+    assert transport_invoked is False
+    assert harness.total_dispatched_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_all_drift_and_exclusivity_blocks_never_reach_transport(temp_artifact_dir):
+    """Verify across all drift and exclusivity failure conditions that the blocked request
+    never reaches the transport function.
+    """
+    transport_invoked = False
+
+    async def mock_spy(payload, **kwargs):
+        nonlocal transport_invoked
+        transport_invoked = True
+        return {"status": 200, "raw_text": "{}"}
+
+    conditions = [
+        ("simulate_model_drift", "(?i)model drift detected"),
+        ("simulate_concurrent_same_model_traffic", "concurrent same-model traffic"),
+        ("simulate_exclusivity_failure", "unable to establish exclusive control"),
+        ("simulate_missing_identity_evidence", "Model identity evidence missing"),
+    ]
+
+    for flag, match_str in conditions:
+        transport_invoked = False
+        adapter = MockLifecycleAdapter(**{flag: True})
+        harness = DiagnosticHarness(temp_artifact_dir, mock_controller=adapter, transport_call_fn=mock_spy)
+
+        with pytest.raises(PreflightError, match=match_str):
+            await harness._execute_single_attempt("TEST", f"block_{flag}", FROZEN_HAZARD_TARGET)
+
+        assert transport_invoked is False, f"Transport was invoked despite failure in {flag}"
+        assert harness.total_dispatched_calls == 0
+
+    # Traffic isolation failure during preflight also halts before any dispatch
+    adapter_iso = MockLifecycleAdapter(simulate_traffic_isolation_failure=True)
+    harness_iso = DiagnosticHarness(temp_artifact_dir, mock_controller=adapter_iso, transport_call_fn=mock_spy)
+    with pytest.raises(PreflightError, match="Traffic isolation check failed"):
+        await harness_iso.run_preflight()
+    assert harness_iso.total_dispatched_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_drift_during_e3_trial_aborts_before_next_inference_and_preserves_captures(temp_artifact_dir):
+    """Verify that model drift occurring mid-trial during E3 halts before the next inference dispatch,
+    aborts E3 cleanly without an unhandled exception, records abort_reason, and preserves completed captures.
+    """
+    async def mock_transport(payload, **kwargs):
+        fmt = payload.get("format", {})
+        fs_props = fmt.get("properties", {}).get("field_support", {}).get("properties", {})
+        req_keys = list(fs_props.keys()) if fs_props else ["hazard_class"]
+        content = {
+            "supported": [False],
+            "field_support": {k: [] for k in req_keys},
+            "entities_complete": [True],
+            "entity_mentions": [["CardioPulse"]],
+            "items_supported": [],
+            "auxiliary_claims": [],
+            "auxiliary_drops": [],
+        }
+        return {
+            "status": 200,
+            "raw_text": json.dumps({
+                "model": "qwen3.5:9b",
+                "message": {"role": "assistant", "content": json.dumps(content)},
+                "done": True,
+            }),
+        }
+
+    # Adapter simulates drift after the first inference call
+    adapter = MockLifecycleAdapter(simulate_drift_after_request=True)
+    harness = DiagnosticHarness(temp_artifact_dir, mock_controller=adapter, transport_call_fn=mock_transport)
+
+    res_e3 = await harness.execute_e3_composite_conditions()
+
+    assert res_e3.status == "ABORTED"
+    assert "Pre-dispatch check failed before trial" in res_e3.findings.get("abort_reason", "")
+    assert "digest changed" in res_e3.findings.get("abort_reason", "")
+    # Exactly 2 attempts completed and preserved before drift halted call 3
+    assert len(res_e3.attempts) == 2
+    assert res_e3.attempts[0].step_name == "trial_B1_target"
+    assert res_e3.attempts[1].step_name == "trial_A1_hist_01"
+    # Preserved attempt artifacts verified on disk
+    rec1_dir = temp_artifact_dir / res_e3.attempts[0].run_id
+    rec2_dir = temp_artifact_dir / res_e3.attempts[1].run_id
+    assert (rec1_dir / "request.json").exists()
+    assert (rec1_dir / "response.txt").exists()
+    assert (rec2_dir / "request.json").exists()
+    assert (rec2_dir / "response.txt").exists()
+
+
+def test_live_lifecycle_check_exclusive_access_socket_inspection():
+    """Verify LiveLifecycleAdapter.check_exclusive_access correctly distinguishes self sockets
+    from foreign client connections using port and PID inspection.
+    """
+    current_pid = os.getpid()
+
+    class DummyAddr:
+        def __init__(self, port):
+            self.port = port
+        def __str__(self):
+            return f"127.0.0.1:{self.port}"
+
+    class DummyConn:
+        def __init__(self, lport, rport, pid, status="ESTABLISHED"):
+            self.laddr = DummyAddr(lport)
+            self.raddr = DummyAddr(rport) if rport else None
+            self.pid = pid
+            self.status = status
+
+    adapter = LiveLifecycleAdapter(base_url="http://localhost:11434")
+
+    # 1. Only our own process has client sockets connected to daemon port
+    self_conns = [
+        DummyConn(50001, 11434, current_pid),
+        DummyConn(11434, 50001, 1234),  # daemon side socket accepted from our client port
+    ]
+    with patch("psutil.net_connections", return_value=self_conns):
+        ok, msg, data = adapter.check_exclusive_access()
+        assert ok is True
+        assert "Exclusive access confirmed" in msg
+
+    # 2. Foreign client process on localhost connected to daemon port
+    foreign_client_conns = [
+        DummyConn(50001, 11434, current_pid),
+        DummyConn(50002, 11434, 9999),  # Foreign PID 9999
+    ]
+    with patch("psutil.net_connections", return_value=foreign_client_conns):
+        ok, msg, data = adapter.check_exclusive_access()
+        assert ok is False
+        assert "foreign client connection detected" in msg
+
+    # 3. Foreign inbound connection accepted by daemon from unowned client port
+    foreign_inbound_conns = [
+        DummyConn(11434, 59999, 1234),  # daemon side socket with remote port not owned by current_pid
+    ]
+    with patch("psutil.net_connections", return_value=foreign_inbound_conns):
+        ok, msg, data = adapter.check_exclusive_access()
+        assert ok is False
+        assert "foreign client connection detected" in msg
+
+
+@pytest.mark.asyncio
+async def test_diagnostic_harness_check_exclusive_access_combines_socket_and_traffic_isolation(temp_artifact_dir):
+    """Verify DiagnosticHarness.check_exclusive_access in live mode combines both
+    socket listener inspection and /api/ps traffic isolation.
+    """
+    adapter = LiveLifecycleAdapter(base_url="http://localhost:11434")
+    harness = DiagnosticHarness(temp_artifact_dir, is_live=True, mock_controller=adapter)
+
+    # Socket ok, but /api/ps reports concurrent requests active
+    mock_ps_busy = httpx.Response(status_code=200, json={
+        "models": [{"name": "qwen3.5:9b", "active_requests": 2}]
+    })
+
+    with patch.object(adapter, "check_exclusive_access", return_value=(True, "Exclusive access confirmed", {})), \
+         patch("httpx.AsyncClient.get", return_value=mock_ps_busy):
+        ok, msg, data = await harness.check_exclusive_access()
+        assert ok is False
+        assert "Exclusive access violation: Traffic isolation failure: concurrent requests active" in msg
+
+
 
