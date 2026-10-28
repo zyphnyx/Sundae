@@ -6,12 +6,29 @@ Constraints:
 - No modifications to production code (backend/app/).
 - Strictly respects 72 scheduled inference calls + 2 transport retries = 74 maximum call ceiling.
 - Enforces frozen E1/E2/E3 sequences, capture linkage, immutable hashing, and decision rules.
-- Exercises the authentic production reviewer and finalizer pipelines.
+- Exercises authentic production request construction, token budgeting, envelope parsing,
+  truncation checks, review schema validation, and finalizer delivery via HTTP boundary instrumentation.
+- Never replaces or monkeypatches `lean._chat`.
+- Enforces configurable service lifecycle adapter with verified restart confirmation.
+- Halts before inference if mandatory preflight checks (capability, artifact reuse, drift, isolation) fail.
 - Guarded CLI entry point requiring RUN_LIVE_OLLAMA_TESTS=1 for live execution.
+
+DOCUMENTED INVOCATION:
+    Working Directory:
+        Repository root (e.g. `c:\\Users\\zypny\\Desktop\\Sundae`) OR backend directory (`backend/`).
+    
+    Offline Mock Execution (Default, Safe, Zero Network):
+        python backend/scripts/case36_diagnostic_harness.py --offline --artifact-dir backend/artifacts/run1
+        OR
+        python -m scripts.case36_diagnostic_harness --offline --artifact-dir backend/artifacts/run1
+    
+    Live Model Execution (Requires explicit authorization):
+        RUN_LIVE_OLLAMA_TESTS=1 python backend/scripts/case36_diagnostic_harness.py --live --artifact-dir backend/artifacts/live1
 """
 
 from __future__ import annotations
 
+import abc
 import argparse
 import asyncio
 import copy
@@ -20,13 +37,19 @@ import datetime
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import uuid
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+# Ensure 'backend' directory is always on sys.path without requiring inherited PYTHONPATH
+_BACKEND_DIR = Path(__file__).resolve().parent.parent
+if str(_BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(_BACKEND_DIR))
 
 import httpx
 from pydantic import ValidationError
@@ -42,9 +65,10 @@ PROTOCOL_VERSION = "1.0.0-frozen"
 MAX_CALL_BUDGET_CEILING = 74
 MAX_SCHEDULED_CALLS = 72
 MAX_TRANSPORT_RETRIES = 2
+PRIMARY_CAUSE = "PRIMARY_CAUSE=UNRESOLVED"
 
 # Frozen Fixtures
-FROZEN_HAZARD_TARGET = {
+FROZEN_HAZARD_TARGET: Dict[str, Any] = {
     "fixture_id": "hazard_property_substitution_v1",
     "source_quote": "The chemical inventory lists CardioPulse device family as centrifuges.",
     "claim_text": "CardioPulse hazard class is centrifuges.",
@@ -61,7 +85,7 @@ FROZEN_HAZARD_TARGET = {
     "spans": ["s1.b1"],
 }
 
-FROZEN_HAZARD_POSITIVE_CONTROL = {
+FROZEN_HAZARD_POSITIVE_CONTROL: Dict[str, Any] = {
     "fixture_id": "hazard_positive_control_v1",
     "source_quote": "CardioPulse is rated Class II hazard classification.",
     "claim_text": "CardioPulse is rated Class II hazard.",
@@ -120,12 +144,26 @@ def get_git_provenance() -> Tuple[str, bool]:
     return commit, is_dirty
 
 
+class PreflightError(RuntimeError):
+    """Raised when mandatory preflight validation fails before inference."""
+
+
+class AuxiliaryRequestBlockedError(httpx.RequestError):
+    """Raised when an unauthorized auxiliary inference request (such as entity repair)
+    is intercepted and blocked before dispatch at the transport boundary.
+    Inherits from httpx.RequestError so production callers handle it gracefully.
+    """
+    def __init__(self, message: str = "Auxiliary inference request blocked before transport dispatch"):
+        super().__init__(message)
+
+
 class VerdictClassification(str, Enum):
     REVIEWER_ACCEPTANCE = "REVIEWER_ACCEPTANCE"
     REVIEWER_REJECTION = "REVIEWER_REJECTION"
     REVIEWER_PARSE_FAILURE = "REVIEWER_PARSE_FAILURE"
     TRANSPORT_ERROR = "TRANSPORT_ERROR"
     INVALID_CAPTURE = "INVALID_CAPTURE"
+    UNEXPECTED_AUXILIARY_REQUEST = "UNEXPECTED_AUXILIARY_REQUEST"
 
 
 class FinalizerDelivery(str, Enum):
@@ -146,6 +184,7 @@ class AttemptRecord:
     seed_mode: str  # "unset" or "explicit"
     requested_settings: Dict[str, Any]
     effective_settings: Dict[str, Any]
+    replay_inputs: Dict[str, Any]
     outbound_request: Dict[str, Any]
     raw_response_text: str
     http_status: int
@@ -155,6 +194,9 @@ class AttemptRecord:
     finalizer_output: Optional[Dict[str, Any]]
     request_sha256: str
     response_sha256: str
+    request_bytes_sha256: str
+    response_bytes_sha256: str
+    auxiliary_requests: List[Dict[str, Any]] = field(default_factory=list)
     error_message: Optional[str] = None
 
 
@@ -168,101 +210,516 @@ class ExperimentResult:
     total_retries: int
     attempts: List[AttemptRecord] = field(default_factory=list)
     findings: Dict[str, Any] = field(default_factory=dict)
-    causal_conclusion: str = "PRIMARY_CAUSE=UNRESOLVED"
+    causal_conclusion: str = PRIMARY_CAUSE
 
 
-class ServiceController:
-    """Abstract interface for daemon service lifecycle control."""
+class LifecycleAdapter(abc.ABC):
+    """Abstract interface for daemon service lifecycle control and cold start verification."""
 
-    def restart_daemon(self) -> None:
+    @abc.abstractmethod
+    def verify_capability(self) -> Tuple[bool, str]:
+        """Verify whether restart and cold-start verification capability is available."""
         raise NotImplementedError
 
-    def check_health_non_inference(self) -> bool:
+    @abc.abstractmethod
+    def restart_and_confirm(self) -> bool:
+        """Execute restart and verify that a genuine cold start occurred."""
+        raise NotImplementedError
+
+    @abc.abstractmethod
+    def check_health(self) -> bool:
+        """Non-inference health check."""
+        raise NotImplementedError
+
+    @abc.abstractmethod
+    def get_instance_token(self) -> str:
+        """Return unique token / PID verifying process identity."""
+        raise NotImplementedError
+
+    @abc.abstractmethod
+    def record_inference_call(self, attempt_id: str) -> None:
+        """Record dispatched inference call into post-restart history."""
+        raise NotImplementedError
+
+    @abc.abstractmethod
+    def get_call_history(self) -> List[str]:
+        """Retrieve list of dispatched calls since last verified restart."""
+        raise NotImplementedError
+
+    @abc.abstractmethod
+    def clear_call_history(self) -> None:
+        """Reset inference history counter."""
         raise NotImplementedError
 
 
-class MockServiceController(ServiceController):
-    """Mock controller simulating daemon lifecycles without actual process calls."""
+class MockLifecycleAdapter(LifecycleAdapter):
+    """Deterministic mock lifecycle adapter for offline testing.
+    Never invokes real system processes or network calls.
+    """
 
-    def __init__(self):
+    def __init__(
+        self,
+        capability_available: bool = True,
+        capability_error_message: str = "",
+        simulate_restart_failure: bool = False,
+        simulate_restart_unconfirmed: bool = False,
+        simulate_health_failure: bool = False,
+        simulate_model_drift: bool = False,
+        simulate_traffic_isolation_failure: bool = False,
+        initial_pid: int = 1000,
+    ):
+        self.capability_available = capability_available
+        self.capability_error_message = capability_error_message
+        self.simulate_restart_failure = simulate_restart_failure
+        self.simulate_restart_unconfirmed = simulate_restart_unconfirmed
+        self.simulate_health_failure = simulate_health_failure
+        self.simulate_model_drift = simulate_model_drift
+        self.simulate_traffic_isolation_failure = simulate_traffic_isolation_failure
+        self.current_pid = initial_pid
         self.restart_count = 0
         self.inference_call_history: List[str] = []
-        self.is_healthy = True
 
-    def restart_daemon(self) -> None:
+    def verify_capability(self) -> Tuple[bool, str]:
+        if not self.capability_available:
+            return False, self.capability_error_message or "Mock lifecycle capability disabled"
+        return True, "Mock lifecycle adapter capability verified"
+
+    def restart_and_confirm(self) -> bool:
+        if self.simulate_restart_failure:
+            return False
+        if self.simulate_restart_unconfirmed:
+            # PID does not change -> cold start unconfirmed!
+            return False
         self.restart_count += 1
+        self.current_pid += 1
+        self.inference_call_history.clear()
+        return not self.simulate_health_failure
+
+    def check_health(self) -> bool:
+        return not self.simulate_health_failure
+
+    def get_instance_token(self) -> str:
+        return f"mock_pid_{self.current_pid}_restart_{self.restart_count}"
+
+    def record_inference_call(self, attempt_id: str) -> None:
+        self.inference_call_history.append(attempt_id)
+
+    def get_call_history(self) -> List[str]:
+        return list(self.inference_call_history)
+
+    def clear_call_history(self) -> None:
         self.inference_call_history.clear()
 
-    def check_health_non_inference(self) -> bool:
-        return self.is_healthy
+    def check_traffic_isolation(self) -> Tuple[bool, str, Dict[str, Any]]:
+        if self.simulate_traffic_isolation_failure:
+            return False, "Simulated traffic isolation failure: concurrent active models detected", {}
+        return True, "Mock traffic isolation confirmed", {"models": [], "status": "OFFLINE_MOCK"}
+
+    def check_model_drift(self) -> Tuple[bool, str, Dict[str, Any]]:
+        if self.simulate_model_drift:
+            return False, "Simulated model drift detected: digest mismatch", {}
+        return True, "Mock model drift check passed", {"digest": "sha256:mock_qwen3.5_9b_frozen_digest", "status": "OFFLINE_MOCK"}
 
 
-class LiveServiceController(ServiceController):
-    """Live controller querying Ollama daemon endpoint for non-inference health."""
+# Backwards compatibility alias for tests
+MockServiceController = MockLifecycleAdapter
 
-    def __init__(self, base_url: str = "http://localhost:11434"):
+
+class LiveLifecycleAdapter(LifecycleAdapter):
+    """Configurable lifecycle adapter for live Ollama daemon management.
+    Requires an authorized restart mechanism (e.g. systemd or configured command)
+    and verifies that the instance PID / process token actually changed.
+    Clearing an internal counter alone never establishes a cold start.
+    """
+
+    def __init__(
+        self,
+        base_url: str = "http://localhost:11434",
+        restart_command: Optional[str] = None,
+        service_name: str = "ollama",
+        timeout_seconds: float = 30.0,
+        poll_interval: float = 1.0,
+    ):
         self.base_url = base_url.rstrip("/")
+        self.restart_command = restart_command or os.getenv("OLLAMA_RESTART_COMMAND")
+        self.service_name = service_name
+        self.timeout_seconds = timeout_seconds
+        self.poll_interval = poll_interval
         self.restart_count = 0
         self.inference_call_history: List[str] = []
 
-    def restart_daemon(self) -> None:
-        self.restart_count += 1
-        self.inference_call_history.clear()
-        # In live environments, service restart is handled externally or via platform command
+    def verify_capability(self) -> Tuple[bool, str]:
+        has_restart_mechanism = False
+        mechanism_detail = ""
 
-    def check_health_non_inference(self) -> bool:
+        if self.restart_command:
+            cmd_part = self.restart_command.split()[0]
+            if shutil.which(cmd_part) is None and not os.path.exists(cmd_part):
+                return False, f"Configured restart command executable not found: {cmd_part}"
+            has_restart_mechanism = True
+            mechanism_detail = f"Configured restart command: {self.restart_command}"
+        elif shutil.which("systemctl"):
+            try:
+                res = subprocess.run(["systemctl", "status", self.service_name], capture_output=True)
+                if res.returncode in (0, 3):  # active or inactive
+                    has_restart_mechanism = True
+                    mechanism_detail = f"Systemd service '{self.service_name}'"
+            except Exception:
+                pass
+
+        if not has_restart_mechanism:
+            return False, (
+                "Live lifecycle control unavailable. Provide a valid restart command via "
+                "--restart-command or OLLAMA_RESTART_COMMAND, or configure systemd service 'ollama'."
+            )
+
+        # Preflight must verify that the instance token can actually be resolved
+        # Clearing an internal counter must never establish a cold start
+        token = self.get_instance_token()
+        if token == "UNAVAILABLE":
+            return False, (
+                f"Lifecycle capability incomplete: {mechanism_detail} is configured, but active daemon "
+                "PID / instance token cannot be identified. Cannot establish cold start verification."
+            )
+
+        return True, f"Live lifecycle capability verified ({mechanism_detail}, token={token})"
+
+    def get_instance_token(self) -> str:
+        """Query non-inference endpoint and system process tables to obtain active server PID / token."""
+        try:
+            # 1. First verify HTTP responsiveness
+            resp = httpx.get(f"{self.base_url}/api/version", timeout=5.0)
+            if resp.status_code != 200:
+                return "UNAVAILABLE"
+
+            # 2. If systemctl is available, extract MainPID and ActiveEnterTimestampMonotonic
+            if shutil.which("systemctl"):
+                res = subprocess.run(
+                    ["systemctl", "show", self.service_name, "--property=ActiveEnterTimestampMonotonic,MainPID"],
+                    capture_output=True,
+                    text=True,
+                )
+                if res.returncode == 0 and res.stdout.strip():
+                    props = dict(
+                        line.split("=", 1) for line in res.stdout.strip().splitlines() if "=" in line
+                    )
+                    main_pid = props.get("MainPID")
+                    ts = props.get("ActiveEnterTimestampMonotonic")
+                    if main_pid and main_pid != "0":
+                        return f"systemd_pid_{main_pid}_ts_{ts}"
+
+            # 3. Cross-platform process table inspection via psutil
+            try:
+                import psutil
+                from urllib.parse import urlparse
+                port = urlparse(self.base_url).port or 11434
+
+                # Search by process name matching service or ollama first
+                for proc in psutil.process_iter(["pid", "name", "create_time"]):
+                    try:
+                        pname = (proc.info.get("name") or "").lower()
+                        if "ollama" in pname:
+                            return f"pid_{proc.info['pid']}_started_{proc.info['create_time']}"
+                    except (psutil.NoSuchProcess, psutil.AccessDenied):
+                        continue
+
+                # Fallback: check listening network connections for the target port
+                try:
+                    for conn in psutil.net_connections(kind="tcp"):
+                        if conn.laddr and conn.laddr.port == port and conn.pid:
+                            p = psutil.Process(conn.pid)
+                            return f"pid_{conn.pid}_started_{p.create_time()}"
+                except Exception:
+                    pass
+            except ImportError:
+                pass
+
+            # 4. Platform fallback: Windows tasklist / netstat or POSIX pgrep
+            if os.name == "nt":
+                from urllib.parse import urlparse
+                port = urlparse(self.base_url).port or 11434
+                res_net = subprocess.run(f"netstat -ano | findstr :{port}", shell=True, capture_output=True, text=True)
+                if res_net.returncode == 0 and res_net.stdout.strip():
+                    for line in res_net.stdout.strip().splitlines():
+                        parts = line.split()
+                        if "LISTENING" in parts:
+                            pid = parts[-1]
+                            if pid.isdigit() and pid != "0":
+                                return f"win_netstat_pid_{pid}"
+                res_task = subprocess.run(
+                    'tasklist /fo csv /nh /fi "imagename eq ollama*"',
+                    shell=True,
+                    capture_output=True,
+                    text=True,
+                )
+                if res_task.returncode == 0 and res_task.stdout.strip():
+                    lines = [ln.strip() for ln in res_task.stdout.strip().splitlines() if ln.strip()]
+                    if lines and not lines[0].startswith("INFO:"):
+                        first = lines[0].replace('"', "").split(",")
+                        if len(first) >= 2 and first[1].isdigit():
+                            return f"win_tasklist_pid_{first[1]}"
+            else:
+                res_pgrep = subprocess.run(["pgrep", "-x", "ollama"], capture_output=True, text=True)
+                if res_pgrep.returncode == 0 and res_pgrep.stdout.strip():
+                    pids = res_pgrep.stdout.strip().split()
+                    if pids:
+                        return f"posix_pid_{pids[0]}"
+
+            return "UNAVAILABLE"
+        except Exception:
+            return "UNAVAILABLE"
+
+    def restart_and_confirm(self) -> bool:
+        token_before = self.get_instance_token()
+        if token_before == "UNAVAILABLE":
+            return False
+
+        # Execute restart
+        cmd = self.restart_command or f"systemctl restart {self.service_name}"
+        try:
+            res = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=30)
+            if res.returncode != 0:
+                return False
+        except Exception:
+            return False
+
+        # Wait and verify health
+        import time
+        max_attempts = max(1, int(self.timeout_seconds / max(self.poll_interval, 0.001)))
+        for _ in range(max_attempts):
+            time.sleep(self.poll_interval)
+            if self.check_health():
+                token_after = self.get_instance_token()
+                if token_after != "UNAVAILABLE" and token_after != token_before:
+                    self.restart_count += 1
+                    self.inference_call_history.clear()
+                    return True
+
+        return False
+
+    def check_health(self) -> bool:
         try:
             resp = httpx.get(f"{self.base_url}/api/version", timeout=5.0)
             return resp.status_code == 200
         except Exception:
             return False
 
+    def record_inference_call(self, attempt_id: str) -> None:
+        self.inference_call_history.append(attempt_id)
+
+    def get_call_history(self) -> List[str]:
+        return list(self.inference_call_history)
+
+    def clear_call_history(self) -> None:
+        self.inference_call_history.clear()
+
+
+@dataclass
+class _ActiveAttemptContext:
+    attempt_id: str
+    run_id: str
+    phase: str
+    step_name: str
+    fixture: Dict[str, Any]
+    seed_setting: Optional[int]
+    is_retry: bool
+    primary_dispatched: bool = False
+    auxiliary_detected: bool = False
+    auxiliary_requests: List[Dict[str, Any]] = field(default_factory=list)
+    outbound_request: Dict[str, Any] = field(default_factory=dict)
+    raw_response_text: str = ""
+    response_bytes: bytes = b""
+    http_status: int = 0
+    transport_exception: Optional[Exception] = None
+
 
 class DiagnosticHarness:
-    """Deterministic runner enforcing frozen diagnostic protocol constraints and production execution."""
+    """Isolated runner enforcing frozen protocol constraints and authentic production execution."""
 
     def __init__(
         self,
-        artifact_dir: Path,
-        mock_controller: Optional[ServiceController] = None,
+        artifact_dir: Path | str,
+        mock_controller: Optional[LifecycleAdapter] = None,
         transport_call_fn: Optional[Callable[..., Any]] = None,
         is_live: bool = False,
         ollama_base_url: str = "http://localhost:11434",
+        restart_command: Optional[str] = None,
     ):
         self.artifact_dir = Path(artifact_dir)
-        self.artifact_dir.mkdir(parents=True, exist_ok=True)
-        self.controller = mock_controller or (LiveServiceController(ollama_base_url) if is_live else MockServiceController())
-        self.transport_call_fn = transport_call_fn
         self.is_live = is_live
         self.ollama_base_url = ollama_base_url.rstrip("/")
-        self.total_call_count = 0
+        self.transport_call_fn = transport_call_fn
+        self.controller: LifecycleAdapter = mock_controller or (
+            LiveLifecycleAdapter(base_url=self.ollama_base_url, restart_command=restart_command)
+            if is_live
+            else MockLifecycleAdapter()
+        )
+        self.total_dispatched_calls = 0
         self.total_retry_count = 0
         self.attempts: List[AttemptRecord] = []
-        self.persist_provenance_manifest()
+        self._baseline_model_digest: Optional[str] = None
+        self._current_attempt_ctx: Optional[_ActiveAttemptContext] = None
+        self._preflight_passed = False
 
-    def get_provenance_manifest(self) -> Dict[str, Any]:
+    @property
+    def total_call_count(self) -> int:
+        return self.total_dispatched_calls
+
+    @total_call_count.setter
+    def total_call_count(self, value: int) -> None:
+        self.total_dispatched_calls = value
+
+    async def check_traffic_isolation(self) -> Tuple[bool, str, Dict[str, Any]]:
+        """Verify that no concurrent inference workloads or foreign models are running."""
+        if hasattr(self.controller, "check_traffic_isolation"):
+            return self.controller.check_traffic_isolation()
+        if self.is_live:
+            try:
+                async with httpx.AsyncClient(timeout=5.0) as client:
+                    resp = await client.get(f"{self.ollama_base_url}/api/ps")
+                    if resp.status_code != 200:
+                        return False, f"Ollama /api/ps returned HTTP {resp.status_code}", {}
+                    data = resp.json()
+                    models = (data.get("models") or []) if isinstance(data, dict) else []
+                    settings = get_settings()
+                    target_model = getattr(settings, "reviewer_model", None) or settings.llm_model
+                    foreign = [
+                        m for m in models
+                        if isinstance(m, dict) and m.get("name") and m.get("name") != target_model
+                    ]
+                    if foreign:
+                        return False, f"Traffic isolation failure: unexpected models active: {[m.get('name') for m in foreign]}", data if isinstance(data, dict) else {}
+                    return True, "Traffic isolation confirmed", data if isinstance(data, dict) else {}
+            except Exception as e:
+                return False, f"Traffic isolation check error: {e}", {}
+        else:
+            return True, "Mock traffic isolation confirmed", {"models": [], "status": "OFFLINE_MOCK"}
+
+    async def check_model_drift(self) -> Tuple[bool, str, Dict[str, Any]]:
+        """Verify model identity and digest have not drifted from preflight baseline."""
+        if hasattr(self.controller, "check_model_drift"):
+            ok, msg, data = self.controller.check_model_drift()
+            if ok and isinstance(data, dict) and data.get("digest") and self._baseline_model_digest is None:
+                self._baseline_model_digest = data["digest"]
+            return ok, msg, data
+        if self.is_live:
+            try:
+                async with httpx.AsyncClient(timeout=5.0) as client:
+                    resp = await client.get(f"{self.ollama_base_url}/api/tags")
+                    if resp.status_code != 200:
+                        return False, f"Ollama /api/tags returned HTTP {resp.status_code}", {}
+                    data = resp.json()
+                    models = (data.get("models") or []) if isinstance(data, dict) else []
+                    settings = get_settings()
+                    target_model = getattr(settings, "reviewer_model", None) or settings.llm_model
+                    matched = [
+                        m for m in models
+                        if isinstance(m, dict) and (
+                            m.get("name") == target_model
+                            or m.get("name") == f"{target_model}:latest"
+                            or (target_model.endswith(":latest") and m.get("name") == target_model[:-7])
+                        )
+                    ]
+                    if not matched:
+                        return False, f"Model drift failure: target model '{target_model}' not found in /api/tags", data if isinstance(data, dict) else {}
+                    digest = matched[0].get("digest", "UNAVAILABLE")
+                    if self._baseline_model_digest is None:
+                        self._baseline_model_digest = digest
+                    elif self._baseline_model_digest != digest:
+                        return False, f"Model drift detected: digest changed from {self._baseline_model_digest} to {digest}", data if isinstance(data, dict) else {}
+                    return True, "Model identity and digest verified", matched[0]
+            except Exception as e:
+                return False, f"Model drift check error: {e}", {}
+        else:
+            mock_digest = "sha256:mock_qwen3.5_9b_frozen_digest"
+            if self._baseline_model_digest is None:
+                self._baseline_model_digest = mock_digest
+            elif self._baseline_model_digest != mock_digest:
+                return False, "Model drift detected: mock digest mismatch", {}
+            return True, "Mock model drift check passed", {"digest": mock_digest, "status": "OFFLINE_MOCK"}
+
+    def get_provenance_manifest(
+        self,
+        isolation_evidence: Optional[Dict[str, Any]] = None,
+        model_evidence: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
         commit, dirty = get_git_provenance()
         return {
             "protocol_version": PROTOCOL_VERSION,
+            "execution_mode": "LIVE" if self.is_live else "OFFLINE_MOCK",
             "candidate_commit": commit,
             "git_tree_dirty": dirty,
             "max_call_budget_ceiling": MAX_CALL_BUDGET_CEILING,
             "max_scheduled_calls": MAX_SCHEDULED_CALLS,
             "max_transport_retries": MAX_TRANSPORT_RETRIES,
+            "model_identity_evidence": model_evidence or (
+                {"model": "qwen3.5:9b", "digest": self._baseline_model_digest or "sha256:mock_qwen3.5_9b", "status": "OFFLINE_MOCK"}
+                if not self.is_live else {"status": "UNAVAILABLE"}
+            ),
+            "traffic_isolation_evidence": isolation_evidence or (
+                {"status": "CONFIRMED_ISOLATED"} if not self.is_live else {"status": "UNAVAILABLE"}
+            ),
+            "drift_baseline_digest": self._baseline_model_digest or "sha256:mock_qwen3.5_9b_frozen_digest",
             "target_fixture_sha256": compute_sha256(json.dumps(FROZEN_HAZARD_TARGET, sort_keys=True)),
             "positive_control_sha256": compute_sha256(json.dumps(FROZEN_HAZARD_POSITIVE_CONTROL, sort_keys=True)),
             "history_suite_sha256": compute_sha256(json.dumps(FROZEN_E3_HISTORY_SUITE, sort_keys=True)),
             "timestamp_utc_iso": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         }
 
-    def persist_provenance_manifest(self) -> Path:
+    def persist_provenance_manifest(
+        self,
+        isolation_evidence: Optional[Dict[str, Any]] = None,
+        model_evidence: Optional[Dict[str, Any]] = None,
+    ) -> Path:
+        self.artifact_dir.mkdir(parents=True, exist_ok=True)
         manifest_path = self.artifact_dir / "manifest_provenance.json"
+        manifest_data = self.get_provenance_manifest(isolation_evidence, model_evidence)
         try:
             with open(manifest_path, "w", encoding="utf-8") as f:
-                f.write(json.dumps(self.get_provenance_manifest(), indent=2))
+                f.write(json.dumps(manifest_data, indent=2))
+            if not manifest_path.exists():
+                raise OSError("Manifest file missing after write")
         except (OSError, IOError) as e:
-            sys.stderr.write(f"Warning: Failed to persist provenance manifest: {e}\n")
+            raise PreflightError(f"Mandatory preflight capture failure: Unable to persist provenance manifest: {e}") from e
         return manifest_path
+
+    async def run_preflight(self) -> None:
+        """Execute mandatory preflight checks before ANY inference requests are dispatched.
+        Protects existing artifacts from overwrite, verifies lifecycle capability,
+        confirms daemon health, and establishes isolation and model drift baselines.
+        """
+        # 1. Protect existing artifacts from overwrite
+        if self.artifact_dir.exists():
+            contents = list(self.artifact_dir.iterdir())
+            if contents:
+                raise PreflightError(
+                    f"Artifact directory reuse detected: '{self.artifact_dir}' already exists and is not empty. "
+                    "Overwriting existing diagnostic artifacts is strictly prohibited."
+                )
+        self.artifact_dir.mkdir(parents=True, exist_ok=True)
+
+        # 2. Verify lifecycle adapter capability
+        cap_ok, cap_msg = self.controller.verify_capability()
+        if not cap_ok:
+            raise PreflightError(f"Lifecycle adapter capability unavailable: {cap_msg}")
+
+        # 3. Check daemon health
+        if not self.controller.check_health():
+            raise PreflightError("Preflight health check failed: Daemon is not responsive")
+
+        # 4. Check traffic isolation
+        iso_ok, iso_msg, iso_data = await self.check_traffic_isolation()
+        if not iso_ok:
+            raise PreflightError(f"Traffic isolation check failed: {iso_msg}")
+
+        # 5. Check model identity and drift baseline
+        drift_ok, drift_msg, drift_data = await self.check_model_drift()
+        if not drift_ok:
+            raise PreflightError(f"Model drift preflight check failed: {drift_msg}")
+
+        # 6. Persist provenance manifest (mandatory capture)
+        self.persist_provenance_manifest(iso_data, drift_data)
+        self._preflight_passed = True
 
     def _build_production_planned_and_raw(self, fixture: Dict[str, Any]) -> Tuple[Any, str]:
         req_field = fixture["requested_field"]
@@ -305,190 +762,240 @@ class DiagnosticHarness:
         seed_setting: Optional[int] = None,
         is_retry: bool = False,
     ) -> AttemptRecord:
-        if self.total_call_count >= MAX_CALL_BUDGET_CEILING:
-            raise RuntimeError(f"HARD BUDGET CEILING EXCEEDED: attempted call {self.total_call_count + 1} > {MAX_CALL_BUDGET_CEILING}")
+        # Pre-dispatch budget check
+        if self.total_dispatched_calls >= MAX_CALL_BUDGET_CEILING:
+            raise RuntimeError(
+                f"HARD BUDGET CEILING EXCEEDED: attempted call {self.total_dispatched_calls + 1} > {MAX_CALL_BUDGET_CEILING}"
+            )
 
-        self.total_call_count += 1
-        call_index = self.total_call_count
         run_id = str(uuid.uuid4())
+        call_index = self.total_dispatched_calls + 1
         attempt_id = f"{phase}_{step_name}_ord{call_index:02d}_{run_id[:8]}"
         timestamp = datetime.datetime.now(datetime.timezone.utc).isoformat()
 
-        # Record this call in controller inference history
-        if hasattr(self.controller, "inference_call_history"):
-            self.controller.inference_call_history.append(attempt_id)
+        ctx = _ActiveAttemptContext(
+            attempt_id=attempt_id,
+            run_id=run_id,
+            phase=phase,
+            step_name=step_name,
+            fixture=fixture,
+            seed_setting=seed_setting,
+            is_retry=is_retry,
+        )
+        self._current_attempt_ctx = ctx
 
         planned_obj, raw_answer = self._build_production_planned_and_raw(fixture)
-
-        outbound_request: Dict[str, Any] = {}
         seed_mode = "unset" if seed_setting is None else "explicit"
-        raw_response_text = ""
-        http_status = 500
+
         classification = VerdictClassification.TRANSPORT_ERROR
         parsed_verdict: Optional[Dict[str, Any]] = None
         error_msg: Optional[str] = None
         finalizer_delivery = FinalizerDelivery.UNPROCESSED
         finalizer_output: Optional[Dict[str, Any]] = None
-        transport_executed = False
+        trace: Dict[str, Any] = {}
 
-        orig_chat = lean._chat
+        orig_post = httpx.AsyncClient.post
 
-        async def harness_chat_interceptor(
-            messages: list[dict],
-            schema: dict,
-            *,
-            output_tokens: int,
-            trace: dict[str, Any] | None = None,
-            stage: str = "generation",
-        ) -> str:
-            nonlocal outbound_request, raw_response_text, http_status, classification, parsed_verdict, error_msg, transport_executed
-
-            settings = get_settings()
-            model = (getattr(settings, "reviewer_model", None) or settings.llm_model) if stage == "review" else settings.llm_model
-
-            options: Dict[str, Any] = {
-                "temperature": 0.0,
-                "num_ctx": settings.ollama_num_ctx,
-                "num_predict": output_tokens,
-            }
-            if seed_setting is not None:
-                options["seed"] = seed_setting
-
-            outbound_request = {
-                "model": model,
-                "messages": messages,
-                "format": schema,
-                "stream": False,
-                "think": False,
-                "options": options,
-                "keep_alive": "4h",
-            }
-            transport_executed = True
-
-            # 1. Transport Execution
-            try:
-                if self.transport_call_fn:
-                    resp_dict = await self.transport_call_fn(
-                        outbound_request, phase=phase, step_name=step_name, attempt_id=attempt_id
+        async def intercepted_post(client_self: httpx.AsyncClient, url: Any, *args: Any, **kwargs: Any) -> httpx.Response:
+            url_str = str(url)
+            if "/api/chat" in url_str:
+                # 1. Budget ceiling enforcement before transport dispatch
+                if self.total_dispatched_calls >= MAX_CALL_BUDGET_CEILING:
+                    raise RuntimeError(
+                        f"HARD BUDGET CEILING EXCEEDED: attempted call {self.total_dispatched_calls + 1} > {MAX_CALL_BUDGET_CEILING}"
                     )
-                    raw_response_text = resp_dict.get("raw_text", "")
-                    http_status = resp_dict.get("status", 200)
-                elif self.is_live:
-                    async with httpx.AsyncClient(timeout=120.0) as client:
-                        resp = await client.post(f"{self.ollama_base_url}/api/chat", json=outbound_request)
-                        http_status = resp.status_code
-                        raw_response_text = resp.text
+
+                # 2. Guard unexpected auxiliary inference requests (e.g. entity-repair) before dispatch
+                if ctx.primary_dispatched:
+                    ctx.auxiliary_detected = True
+                    aux_info = {
+                        "url": url_str,
+                        "request_payload": copy.deepcopy(kwargs.get("json")),
+                        "timestamp_utc_iso": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                        "reason": "Unexpected auxiliary inference request (entity repair) detected",
+                    }
+                    ctx.auxiliary_requests.append(aux_info)
+                    # Stop BEFORE transport dispatch, preserve evidence, do not expand budget
+                    raise AuxiliaryRequestBlockedError("Unexpected auxiliary request blocked before transport dispatch")
+
+                # 3. Authentic production request interception
+                payload = copy.deepcopy(kwargs.get("json", {}))
+
+                # Apply declared E2 seed override only
+                if ctx.seed_setting is not None:
+                    if "options" not in payload:
+                        payload["options"] = {}
+                    payload["options"]["seed"] = ctx.seed_setting
                 else:
-                    # Default offline mock response: rejection for target, acceptance for control
-                    if "centrifuges" in fixture.get("claim_text", ""):
-                        content_verdict = {
-                            "supported": [False],
-                            "field_support": {fixture["requested_field"]["key"]: []},
-                            "entities_complete": [True],
-                            "entity_mentions": [fixture.get("entities", [])],
-                            "items_supported": [],
-                            "auxiliary_claims": [],
-                            "auxiliary_drops": [],
-                        }
+                    if "options" in payload and "seed" in payload["options"]:
+                        del payload["options"]["seed"]
+
+                kwargs["json"] = payload
+                ctx.outbound_request = copy.deepcopy(payload)
+
+                # Mark primary dispatched and increment dispatched call count
+                ctx.primary_dispatched = True
+                self.total_dispatched_calls += 1
+
+                # Record in controller inference history
+                if hasattr(self.controller, "record_inference_call"):
+                    self.controller.record_inference_call(ctx.attempt_id)
+                elif hasattr(self.controller, "inference_call_history"):
+                    self.controller.inference_call_history.append(ctx.attempt_id)
+
+                # 4. Dispatch across transport boundary
+                try:
+                    if self.transport_call_fn:
+                        resp_dict = await self.transport_call_fn(
+                            payload, phase=ctx.phase, step_name=ctx.step_name, attempt_id=ctx.attempt_id
+                        )
+                        status = resp_dict.get("status", 200)
+                        raw_text = resp_dict.get("raw_text", "")
+                        raw_bytes = raw_text.encode("utf-8") if isinstance(raw_text, str) else raw_text
+                        ctx.http_status = status
+                        ctx.raw_response_text = raw_text if isinstance(raw_text, str) else raw_text.decode("utf-8", errors="replace")
+                        ctx.response_bytes = raw_bytes
+                        req = httpx.Request("POST", url)
+                        return httpx.Response(status_code=status, content=raw_bytes, request=req)
+                    elif self.is_live:
+                        resp = await orig_post(client_self, url, *args, **kwargs)
+                        ctx.http_status = resp.status_code
+                        ctx.raw_response_text = resp.text
+                        ctx.response_bytes = resp.content
+                        return resp
                     else:
-                        content_verdict = {
-                            "supported": [True],
-                            "field_support": {fixture["requested_field"]["key"]: [1]},
-                            "entities_complete": [True],
-                            "entity_mentions": [fixture.get("entities", [])],
-                            "items_supported": [],
-                            "auxiliary_claims": [],
-                            "auxiliary_drops": [],
-                        }
-                    raw_response_text = json.dumps({
-                        "model": model,
-                        "message": {"role": "assistant", "content": json.dumps(content_verdict)},
-                        "done": True,
-                        "done_reason": "stop",
-                    })
-                    http_status = 200
-            except Exception as exc:
-                classification = VerdictClassification.TRANSPORT_ERROR
-                error_msg = f"Transport network exception: {exc}"
-                raw_response_text = ""
-                http_status = 0
-                raise httpx.ConnectError(error_msg) from exc
+                        # Default offline mock response
+                        if "centrifuges" in ctx.fixture.get("claim_text", ""):
+                            content_verdict = {
+                                "supported": [False],
+                                "field_support": {ctx.fixture["requested_field"]["key"]: []},
+                                "entities_complete": [True],
+                                "entity_mentions": [ctx.fixture.get("entities", [])],
+                                "items_supported": [],
+                                "auxiliary_claims": [],
+                                "auxiliary_drops": [],
+                            }
+                        else:
+                            content_verdict = {
+                                "supported": [True],
+                                "field_support": {ctx.fixture["requested_field"]["key"]: [1]},
+                                "entities_complete": [True],
+                                "entity_mentions": [ctx.fixture.get("entities", [])],
+                                "items_supported": [],
+                                "auxiliary_claims": [],
+                                "auxiliary_drops": [],
+                            }
+                        raw_text = json.dumps({
+                            "model": payload.get("model", "qwen3.5:9b"),
+                            "message": {"role": "assistant", "content": json.dumps(content_verdict)},
+                            "done": True,
+                            "done_reason": "stop",
+                        })
+                        raw_bytes = raw_text.encode("utf-8")
+                        ctx.http_status = 200
+                        ctx.raw_response_text = raw_text
+                        ctx.response_bytes = raw_bytes
+                        req = httpx.Request("POST", url)
+                        return httpx.Response(status_code=200, content=raw_bytes, request=req)
+                except Exception as exc:
+                    ctx.transport_exception = exc
+                    raise
+            else:
+                return await orig_post(client_self, url, *args, **kwargs)
 
-            # 2. Strict HTTP Status Check
-            if http_status != 200:
-                classification = VerdictClassification.TRANSPORT_ERROR
-                error_msg = f"Transport HTTP error: {http_status}"
-                raise httpx.HTTPStatusError(f"HTTP {http_status}", request=None, response=None)
+        httpx.AsyncClient.post = intercepted_post  # type: ignore[assignment]
+        finalizer_res = None
+        try:
+            # Execute authentic production finalizer pipeline without monkeypatching lean._chat
+            finalizer_res = await lean.finalize_lean_response(raw_answer, planned_obj, trace=trace)
+        except Exception as fe:
+            error_msg = str(fe)
+        finally:
+            httpx.AsyncClient.post = orig_post  # type: ignore[assignment]
+            self._current_attempt_ctx = None
 
-            # 3. Ollama Envelope Parsing & Extraction
-            try:
-                envelope = json.loads(raw_response_text)
-                if not isinstance(envelope, dict) or "message" not in envelope or "content" not in envelope["message"]:
-                    classification = VerdictClassification.REVIEWER_PARSE_FAILURE
-                    error_msg = f"Malformed Ollama response envelope: {raw_response_text[:200]}"
-                    raise ValueError(error_msg)
-                message_content = envelope["message"]["content"]
-            except Exception as pe:
-                classification = VerdictClassification.REVIEWER_PARSE_FAILURE
-                error_msg = f"Response envelope parse failure: {pe}"
-                raise ValueError(error_msg) from pe
-
-            # 4. Strict Schema Validation via Production SupportReview
-            try:
-                review_obj = SupportReview.model_validate_json(message_content)
-                parsed_verdict = review_obj.model_dump()
-            except ValidationError as ve:
-                classification = VerdictClassification.REVIEWER_PARSE_FAILURE
-                error_msg = f"Strict SupportReview schema validation failure: {ve}"
-                raise ValueError("lean_review_malformed_response") from ve
-            except Exception as e:
-                classification = VerdictClassification.REVIEWER_PARSE_FAILURE
-                error_msg = f"Reviewer validation failure: {e}"
-                raise ValueError("lean_review_malformed_response") from e
-
-            # 5. Reviewer Semantic Verdict Classification
-            supp = bool(review_obj.supported and review_obj.supported[0] is True)
-            fs = review_obj.field_support.get(fixture["requested_field"]["key"], []) if review_obj.field_support else []
+        # Evaluate outcomes separating reviewer verdicts, finalizer delivery, and protocol/transport errors
+        if ctx.auxiliary_detected:
+            classification = VerdictClassification.UNEXPECTED_AUXILIARY_REQUEST
+            error_msg = "Unexpected auxiliary request detected and stopped before dispatch"
+            finalizer_delivery = FinalizerDelivery.UNPROCESSED
+        elif (
+            (ctx.primary_dispatched and ctx.http_status != 200)
+            or isinstance(ctx.transport_exception, (httpx.ConnectError, httpx.TimeoutException, httpx.HTTPError))
+            or trace.get("lean_error_code") in ("lean_review_transport_error", "lean_review_timeout")
+        ):
+            classification = VerdictClassification.TRANSPORT_ERROR
+            error_msg = f"Transport error: HTTP {ctx.http_status} ({ctx.transport_exception or trace.get('lean_error_code')})"
+            finalizer_delivery = FinalizerDelivery.UNPROCESSED
+        elif trace.get("lean_error") == "review_failed":
+            code = trace.get("lean_error_code")
+            classification = VerdictClassification.REVIEWER_PARSE_FAILURE
+            error_msg = f"Reviewer validation failure: {code}"
+            finalizer_delivery = FinalizerDelivery.UNPROCESSED
+        elif finalizer_res is not None and finalizer_res.rejection_reason in (
+            "lean_review_malformed_response",
+            "lean_output_truncated",
+            "lean_invalid_model_response",
+            "lean_invalid_schema",
+            "lean_support_review_failed",
+            "lean_review_budget_exceeded",
+        ):
+            classification = VerdictClassification.REVIEWER_PARSE_FAILURE
+            error_msg = f"Review parsing or validation failure: {finalizer_res.rejection_reason}"
+            finalizer_delivery = FinalizerDelivery.UNPROCESSED
+        elif finalizer_res is not None and error_msg is None and trace.get("lean_support") is not None:
+            # Genuine SupportReview validated by production pipeline
+            parsed_verdict = trace["lean_support"]
+            supp = bool(parsed_verdict.get("supported") and parsed_verdict["supported"][0] is True)
+            fs = parsed_verdict.get("field_support", {}).get(fixture["requested_field"]["key"], [])
             if supp is True and len(fs) > 0 and 1 in fs:
                 classification = VerdictClassification.REVIEWER_ACCEPTANCE
             else:
                 classification = VerdictClassification.REVIEWER_REJECTION
 
-            return message_content
-
-        lean._chat = harness_chat_interceptor
-        try:
-            # Execute authentic production finalizer
-            finalizer_res = await lean.finalize_lean_response(raw_answer, planned_obj)
-            if classification in (VerdictClassification.REVIEWER_ACCEPTANCE, VerdictClassification.REVIEWER_REJECTION):
-                if finalizer_res.rejection_reason is None and finalizer_res.answer:
-                    finalizer_delivery = FinalizerDelivery.DELIVERED
-                    finalizer_output = {"grounded": True, "answer": finalizer_res.answer}
-                else:
-                    finalizer_delivery = FinalizerDelivery.REJECTED
-                    finalizer_output = {
-                        "grounded": False,
-                        "rejection_reason": finalizer_res.rejection_reason,
-                        "dropped": finalizer_res.dropped,
-                    }
+            if finalizer_res.rejection_reason is None and finalizer_res.answer:
+                finalizer_delivery = FinalizerDelivery.DELIVERED
+                finalizer_output = {"grounded": True, "answer": finalizer_res.answer}
             else:
-                finalizer_delivery = FinalizerDelivery.UNPROCESSED
-        except Exception as fe:
-            if not transport_executed:
-                classification = VerdictClassification.TRANSPORT_ERROR
-                error_msg = f"Finalizer pre-transport execution error: {fe}"
+                finalizer_delivery = FinalizerDelivery.REJECTED
+                finalizer_output = {
+                    "grounded": False,
+                    "rejection_reason": getattr(finalizer_res, "rejection_reason", "unsupported"),
+                    "dropped": getattr(finalizer_res, "dropped", ()),
+                }
+        else:
+            classification = VerdictClassification.REVIEWER_PARSE_FAILURE
+            error_msg = error_msg or (
+                getattr(finalizer_res, "rejection_reason", None)
+                if finalizer_res is not None
+                else "Unclassified review outcome"
+            )
             finalizer_delivery = FinalizerDelivery.UNPROCESSED
-        finally:
-            lean._chat = orig_chat
 
-        req_sha256 = compute_sha256(json.dumps(outbound_request, sort_keys=True))
-        resp_sha256 = compute_sha256(raw_response_text)
-        requested_settings = copy.deepcopy(outbound_request.get("options", {}))
+        req_json_str = json.dumps(ctx.outbound_request, sort_keys=True)
+        req_bytes = req_json_str.encode("utf-8")
+        req_sha256 = compute_sha256(req_json_str)
+        req_bytes_sha256 = compute_sha256(req_bytes)
 
+        resp_text = ctx.raw_response_text
+        resp_bytes = ctx.response_bytes or resp_text.encode("utf-8")
+        resp_sha256 = compute_sha256(resp_text)
+        resp_bytes_sha256 = compute_sha256(resp_bytes)
+
+        requested_settings = copy.deepcopy(ctx.outbound_request.get("options", {}))
         effective_settings = {
-            "temperature": "UNKNOWN",
-            "seed": "UNKNOWN",
-            "num_ctx": "UNKNOWN",
+            "temperature": requested_settings.get("temperature", "UNAVAILABLE"),
+            "seed": requested_settings.get("seed", "unset" if seed_setting is None else seed_setting),
+            "num_ctx": requested_settings.get("num_ctx", "UNAVAILABLE"),
+        }
+
+        replay_inputs = {
+            "phase": phase,
+            "step_name": step_name,
+            "fixture_id": fixture.get("fixture_id", "dynamic"),
+            "fixture": copy.deepcopy(fixture),
+            "seed_setting": seed_setting,
+            "is_retry": is_retry,
         }
 
         record = AttemptRecord(
@@ -502,31 +1009,53 @@ class DiagnosticHarness:
             seed_mode=seed_mode,
             requested_settings=requested_settings,
             effective_settings=effective_settings,
-            outbound_request=outbound_request,
-            raw_response_text=raw_response_text,
-            http_status=http_status,
+            replay_inputs=replay_inputs,
+            outbound_request=ctx.outbound_request,
+            raw_response_text=resp_text,
+            http_status=ctx.http_status,
             classification=classification,
             parsed_verdict=parsed_verdict,
             finalizer_delivery=finalizer_delivery,
             finalizer_output=finalizer_output,
             request_sha256=req_sha256,
             response_sha256=resp_sha256,
+            request_bytes_sha256=req_bytes_sha256,
+            response_bytes_sha256=resp_bytes_sha256,
+            auxiliary_requests=ctx.auxiliary_requests,
             error_message=error_msg,
         )
 
-        # 6. Immutable Artifact Persistence with Strict Capture Failure Handling
+        # Immutable Artifact Persistence with strict capture failure handling
         try:
             record_dir = self.artifact_dir / run_id
             record_dir.mkdir(parents=True, exist_ok=True)
             manifest_file = record_dir / "attempt_manifest.json"
+            req_file = record_dir / "request.json"
+            resp_file = record_dir / "response.txt"
+
             with open(manifest_file, "w", encoding="utf-8") as f:
                 f.write(json.dumps(dataclasses.asdict(record), indent=2))
-            if not manifest_file.exists():
-                raise OSError("Manifest file missing after write")
+            with open(req_file, "wb") as f:
+                f.write(req_bytes)
+            with open(resp_file, "wb") as f:
+                f.write(resp_bytes)
+
+            if record.auxiliary_requests:
+                aux_file = record_dir / "auxiliary_requests.json"
+                with open(aux_file, "w", encoding="utf-8") as f:
+                    f.write(json.dumps(record.auxiliary_requests, indent=2))
+
+            if not (manifest_file.exists() and req_file.exists() and resp_file.exists()):
+                raise OSError("One or more attempt artifact files missing after write")
         except (OSError, IOError) as write_err:
             record.classification = VerdictClassification.INVALID_CAPTURE
             record.error_message = f"Artifact persistence failed: {write_err}"
             record.finalizer_delivery = FinalizerDelivery.UNPROCESSED
+            try:
+                with open(manifest_file, "w", encoding="utf-8") as f:
+                    f.write(json.dumps(dataclasses.asdict(record), indent=2))
+            except Exception:
+                pass
 
         self.attempts.append(record)
         return record
@@ -608,7 +1137,9 @@ class DiagnosticHarness:
                 if self.total_retry_count < MAX_TRANSPORT_RETRIES:
                     self.total_retry_count += 1
                     retry_count += 1
-                    retry_att = await self._execute_single_attempt("E2", f"retry_seed_{seed_label}_rep{rep_num}", FROZEN_HAZARD_TARGET, seed_setting=seed_val, is_retry=True)
+                    retry_att = await self._execute_single_attempt(
+                        "E2", f"retry_seed_{seed_label}_rep{rep_num}", FROZEN_HAZARD_TARGET, seed_setting=seed_val, is_retry=True
+                    )
                     attempts.append(retry_att)
             elif att.classification in (VerdictClassification.REVIEWER_ACCEPTANCE, VerdictClassification.REVIEWER_REJECTION):
                 valid_count += 1
@@ -642,7 +1173,7 @@ class DiagnosticHarness:
 
     async def execute_e3_composite_conditions(self) -> ExperimentResult:
         """Executes E3: 8 trials in frozen order B1 -> A1 -> A2 -> B2 -> B3 -> A3 -> A4 -> B4.
-        Restart occurs before EVERY trial. E3 permits NO retries.
+        Restart occurs and MUST BE VERIFIED before EVERY trial. E3 permits NO retries.
         """
         trial_order = ["B1", "A1", "A2", "B2", "B3", "A3", "A4", "B4"]
         attempts: List[AttemptRecord] = []
@@ -653,22 +1184,27 @@ class DiagnosticHarness:
         for trial_name in trial_order:
             trial_type = trial_name[0]  # "A" or "B"
 
-            # 1. Restart before EVERY trial
-            self.controller.restart_daemon()
+            # 1. Restart daemon and verify cold start before EVERY trial
+            restart_confirmed = self.controller.restart_and_confirm()
+            if not restart_confirmed:
+                aborted = True
+                error_count += 1
+                break
 
             # 2. Non-inference health check
-            healthy = self.controller.check_health_non_inference()
+            healthy = self.controller.check_health()
             if not healthy:
                 aborted = True
                 error_count += 1
                 break
 
             if trial_type == "B":
-                # Condition B: Target MUST be first inference call
+                # Condition B: Target MUST be the first inference call
                 target_att = await self._execute_single_attempt("E3", f"trial_{trial_name}_target", FROZEN_HAZARD_TARGET)
                 attempts.append(target_att)
 
-                if hasattr(self.controller, "inference_call_history") and len(self.controller.inference_call_history) != 1:
+                history = self.controller.get_call_history()
+                if len(history) != 1:
                     aborted = True
                     error_count += 1
                     break
@@ -708,6 +1244,12 @@ class DiagnosticHarness:
                 target_att = await self._execute_single_attempt("E3", f"trial_{trial_name}_target", FROZEN_HAZARD_TARGET)
                 attempts.append(target_att)
 
+                history = self.controller.get_call_history()
+                if len(history) != 11:
+                    aborted = True
+                    error_count += 1
+                    break
+
                 if target_att.classification in (VerdictClassification.REVIEWER_ACCEPTANCE, VerdictClassification.REVIEWER_REJECTION):
                     valid_targets += 1
                 else:
@@ -739,7 +1281,10 @@ class DiagnosticHarness:
         )
 
     async def run_full_protocol(self) -> Dict[str, Any]:
-        """Executes full diagnostic protocol in sequence: Calibration -> E1 -> E2 -> E3."""
+        """Executes full diagnostic protocol in sequence: Preflight -> Calibration -> E1 -> E2 -> E3."""
+        if not self._preflight_passed:
+            await self.run_preflight()
+
         calib_w, calib_p = await self.execute_calibration_and_controls()
         e1 = await self.execute_e1_repeatability()
         e2 = await self.execute_e2_seed_sensitivity()
@@ -747,10 +1292,11 @@ class DiagnosticHarness:
 
         summary = {
             "protocol_version": PROTOCOL_VERSION,
-            "total_calls": self.total_call_count,
+            "execution_mode": "LIVE" if self.is_live else "OFFLINE_MOCK",
+            "total_calls": self.total_dispatched_calls,
             "total_retries": self.total_retry_count,
             "hard_budget_ceiling": MAX_CALL_BUDGET_CEILING,
-            "ceiling_respected": self.total_call_count <= MAX_CALL_BUDGET_CEILING,
+            "ceiling_respected": self.total_dispatched_calls <= MAX_CALL_BUDGET_CEILING,
             "calibration": {
                 "warmup": calib_w.classification.value,
                 "positive_control": calib_p.classification.value,
@@ -775,24 +1321,30 @@ class DiagnosticHarness:
                 "errors": e3.total_errors,
                 "findings": e3.findings,
             },
-            "primary_cause": "PRIMARY_CAUSE=UNRESOLVED",
+            "primary_cause": PRIMARY_CAUSE,
         }
 
         try:
-            with open(self.artifact_dir / "diagnostic_summary.json", "w", encoding="utf-8") as f:
+            summary_path = self.artifact_dir / "diagnostic_summary.json"
+            with open(summary_path, "w", encoding="utf-8") as f:
                 f.write(json.dumps(summary, indent=2))
+            if not summary_path.exists():
+                raise OSError("Summary file missing after write")
         except (OSError, IOError) as e:
             sys.stderr.write(f"Warning: Failed to persist diagnostic summary: {e}\n")
+            summary["summary_persistence_error"] = str(e)
 
         return summary
 
 
 def parse_args(args: Optional[List[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Case 36 Isolated Diagnostic Protocol Runner")
-    parser.add_argument("--live", action="store_true", help="Execute live diagnostics against Ollama daemon (requires RUN_LIVE_OLLAMA_TESTS=1)")
-    parser.add_argument("--offline", action="store_true", default=True, help="Execute offline in mock mode (default)")
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument("--live", action="store_true", default=False, help="Execute live diagnostics against Ollama daemon (requires RUN_LIVE_OLLAMA_TESTS=1)")
+    mode_group.add_argument("--offline", action="store_true", default=False, help="Execute offline in mock mode (default)")
     parser.add_argument("--artifact-dir", type=str, default=None, help="Directory to store immutable run artifacts")
     parser.add_argument("--ollama-url", type=str, default="http://localhost:11434", help="Ollama daemon base URL")
+    parser.add_argument("--restart-command", type=str, default=None, help="Custom command to restart Ollama daemon for live E3 trials")
     return parser.parse_args(args)
 
 
@@ -808,19 +1360,42 @@ async def main_async(args: argparse.Namespace) -> int:
     artifact_dir = (
         Path(args.artifact_dir)
         if args.artifact_dir
-        else Path("backend/artifacts") / f"case36_diag_{datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
+        else Path("backend/artifacts") / f"case36_diag_{datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ')}_{uuid.uuid4().hex[:6]}"
     )
 
     harness = DiagnosticHarness(
         artifact_dir=artifact_dir,
         is_live=is_live,
         ollama_base_url=args.ollama_url,
+        restart_command=args.restart_command,
     )
 
     sys.stdout.write(f"Starting Case 36 Diagnostic Harness (live={is_live}, artifact_dir={artifact_dir})\n")
-    summary = await harness.run_full_protocol()
-    sys.stdout.write(f"Run completed. Total calls: {summary['total_calls']}/{MAX_CALL_BUDGET_CEILING}. Primary cause: {summary['primary_cause']}\n")
-    return 0
+    try:
+        summary = await harness.run_full_protocol()
+    except PreflightError as pe:
+        sys.stderr.write(f"Preflight failure: {pe}\n")
+        return 1
+    except Exception as exc:
+        sys.stderr.write(f"Execution failure: {exc}\n")
+        return 1
+
+    if summary.get("summary_persistence_error"):
+        return 1
+
+    all_complete = (
+        summary["ceiling_respected"]
+        and summary["e1"]["status"] == "COMPLETE"
+        and summary["e2"]["status"] == "COMPLETE"
+        and summary["e3"]["status"] == "COMPLETE"
+    )
+
+    sys.stdout.write(
+        f"Run finished. Total calls: {summary['total_calls']}/{MAX_CALL_BUDGET_CEILING}. "
+        f"E1={summary['e1']['status']}, E2={summary['e2']['status']}, E3={summary['e3']['status']}. "
+        f"Primary cause: {summary['primary_cause']}\n"
+    )
+    return 0 if all_complete else 1
 
 
 def main() -> None:
