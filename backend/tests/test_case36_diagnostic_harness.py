@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import copy
+import datetime
 import hashlib
 import json
 import os
@@ -2739,6 +2740,297 @@ def test_persist_diagnostic_summary_succeeds_in_fresh_directory(tmp_path):
     assert summary_file.exists()
     disk_data = json.loads(summary_file.read_text(encoding="utf-8"))
     assert disk_data["run_status"] == "COMPLETE"
+
+
+# ==============================================================================
+# Verifier Evidence Verification & Binding Tests
+# ==============================================================================
+
+def test_verifier_valid_simulated_evidence_succeeds(tmp_path):
+    """Verify that a properly bound evidence file matching daemon PID, start_time,
+    endpoint, fresh TTL, and mechanism succeeds during exclusivity verification.
+    """
+    ev_file = tmp_path / "valid_evidence.json"
+    ev_data = {
+        "mechanism": "loopback_filter_token",
+        "endpoint": "http://localhost:11434",
+        "daemon_pid": 24516,
+        "daemon_start_time": 1000.0,
+        "evidence_id": "ev_valid_01",
+        "issued_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "ttl_seconds": 3600,
+        "token_hash": "sha256:0123456789abcdef0123456789abcdef",
+        "filter_active": True,
+        "filter_status": "ENFORCING",
+    }
+    ev_file.write_text(json.dumps(ev_data), encoding="utf-8")
+
+    adapter = LiveLifecycleAdapter(
+        base_url="http://localhost:11434",
+        exclusivity_mechanism="loopback_filter_token",
+        evidence_path=str(ev_file),
+    )
+
+    with patch.object(adapter, "get_listener_process_details", return_value=(24516, 1000.0, None, {})):
+        ok, msg, data = adapter.verify_exclusivity_evidence()
+
+    assert ok is True
+    assert data.get("status") == "CONFIRMED"
+    assert "Exclusivity verified via 'loopback_filter_token'" in msg
+
+
+def test_verifier_missing_evidence_file_fails_closed(tmp_path):
+    """Verify that a nonexistent evidence path fails closed with MISSING_EVIDENCE."""
+    non_existent = tmp_path / "does_not_exist.json"
+    adapter = LiveLifecycleAdapter(
+        base_url="http://localhost:11434",
+        exclusivity_mechanism="loopback_filter_token",
+        evidence_path=str(non_existent),
+    )
+    ok, msg, data = adapter.verify_exclusivity_evidence()
+    assert ok is False
+    assert data.get("status") == "UNAVAILABLE"
+    assert data.get("error") == "MISSING_EVIDENCE"
+    assert "Exclusivity evidence unavailable" in msg
+
+
+def test_verifier_permission_denied_reading_evidence_fails_closed(tmp_path):
+    """Verify that PermissionError reading the evidence file fails closed with PERMISSION_DENIED."""
+    ev_file = tmp_path / "restricted_evidence.json"
+    ev_file.write_text("{}", encoding="utf-8")
+
+    adapter = LiveLifecycleAdapter(
+        base_url="http://localhost:11434",
+        exclusivity_mechanism="loopback_filter_token",
+        evidence_path=str(ev_file),
+    )
+
+    with patch("builtins.open", side_effect=PermissionError("Access denied to evidence file")):
+        ok, msg, data = adapter.verify_exclusivity_evidence()
+
+    assert ok is False
+    assert data.get("status") == "PERMISSION_DENIED"
+    assert "permission denied reading evidence file" in msg
+
+
+def test_verifier_instance_mismatch_pid_and_start_time_fails_closed(tmp_path):
+    """Verify that if the active daemon PID or start time does not match the evidence,
+    the verifier fails closed with INSTANCE_MISMATCH.
+    """
+    ev_file = tmp_path / "evidence.json"
+    ev_data = {
+        "mechanism": "loopback_filter_token",
+        "endpoint": "http://localhost:11434",
+        "daemon_pid": 24516,
+        "daemon_start_time": 1000.0,
+        "issued_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "ttl_seconds": 3600,
+        "token_hash": "sha256:0123456789abcdef0123456789abcdef",
+        "filter_active": True,
+        "filter_status": "ENFORCING",
+    }
+    ev_file.write_text(json.dumps(ev_data), encoding="utf-8")
+
+    adapter = LiveLifecycleAdapter(
+        base_url="http://localhost:11434",
+        exclusivity_mechanism="loopback_filter_token",
+        evidence_path=str(ev_file),
+    )
+
+    # 1. PID mismatch
+    with patch.object(adapter, "get_listener_process_details", return_value=(99999, 1000.0, None, {})):
+        ok, msg, data = adapter.verify_exclusivity_evidence()
+    assert ok is False
+    assert data.get("status") == "INSTANCE_MISMATCH"
+    assert "does not match active listener PID 99999" in msg
+
+    # 2. Start time mismatch (e.g. daemon restarted under same PID)
+    with patch.object(adapter, "get_listener_process_details", return_value=(24516, 2000.0, None, {})):
+        ok, msg, data = adapter.verify_exclusivity_evidence()
+    assert ok is False
+    assert data.get("status") == "INSTANCE_MISMATCH"
+    assert "does not match active listener start time 2000.0" in msg
+
+
+def test_verifier_endpoint_and_mechanism_mismatch_fails_closed(tmp_path):
+    """Verify that mechanism or endpoint mismatch fails closed."""
+    ev_file = tmp_path / "mismatch_evidence.json"
+    ev_data = {
+        "mechanism": "network_namespace_isolation",
+        "endpoint": "http://127.0.0.1:11435",
+        "daemon_pid": 24516,
+        "daemon_start_time": 1000.0,
+        "issued_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "ttl_seconds": 3600,
+    }
+    ev_file.write_text(json.dumps(ev_data), encoding="utf-8")
+
+    # 1. Mechanism mismatch
+    adapter = LiveLifecycleAdapter(
+        base_url="http://localhost:11434",
+        exclusivity_mechanism="loopback_filter_token",
+        evidence_path=str(ev_file),
+    )
+    ok, msg, data = adapter.verify_exclusivity_evidence()
+    assert ok is False
+    assert data.get("status") == "MECHANISM_MISMATCH"
+
+    # 2. Endpoint mismatch
+    adapter2 = LiveLifecycleAdapter(
+        base_url="http://localhost:11434",
+        exclusivity_mechanism="network_namespace_isolation",
+        evidence_path=str(ev_file),
+    )
+    ok2, msg2, data2 = adapter2.verify_exclusivity_evidence()
+    assert ok2 is False
+    assert data2.get("status") == "ENDPOINT_MISMATCH"
+
+
+def test_verifier_stale_expired_evidence_fails_closed(tmp_path):
+    """Verify that expired evidence (issued_at + ttl < now) fails closed with STALE_EVIDENCE."""
+    stale_time = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=2)).isoformat()
+    ev_file = tmp_path / "stale_evidence.json"
+    ev_data = {
+        "mechanism": "loopback_filter_token",
+        "endpoint": "http://localhost:11434",
+        "daemon_pid": 24516,
+        "daemon_start_time": 1000.0,
+        "issued_at_utc": stale_time,
+        "ttl_seconds": 3600,  # expired 1 hour ago
+        "token_hash": "sha256:0123456789abcdef0123456789abcdef",
+        "filter_active": True,
+        "filter_status": "ENFORCING",
+    }
+    ev_file.write_text(json.dumps(ev_data), encoding="utf-8")
+
+    adapter = LiveLifecycleAdapter(
+        base_url="http://localhost:11434",
+        exclusivity_mechanism="loopback_filter_token",
+        evidence_path=str(ev_file),
+    )
+    ok, msg, data = adapter.verify_exclusivity_evidence()
+    assert ok is False
+    assert data.get("status") == "STALE_EVIDENCE"
+    assert "Exclusivity evidence stale: evidence expired" in msg
+
+
+def test_verifier_no_listener_or_permission_denied_on_listener(tmp_path):
+    """Verify that listener inspection failures (missing listener, permission denied) fail closed."""
+    ev_file = tmp_path / "valid_evidence.json"
+    ev_data = {
+        "mechanism": "loopback_filter_token",
+        "endpoint": "http://localhost:11434",
+        "daemon_pid": 24516,
+        "daemon_start_time": 1000.0,
+        "issued_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "ttl_seconds": 3600,
+        "token_hash": "sha256:0123456789abcdef0123456789abcdef",
+        "filter_active": True,
+        "filter_status": "ENFORCING",
+    }
+    ev_file.write_text(json.dumps(ev_data), encoding="utf-8")
+
+    adapter = LiveLifecycleAdapter(
+        base_url="http://localhost:11434",
+        exclusivity_mechanism="loopback_filter_token",
+        evidence_path=str(ev_file),
+    )
+
+    # 1. No listener found
+    with patch.object(adapter, "get_listener_process_details", return_value=(None, None, "no listener process found", {"status": "UNAVAILABLE", "error": "NO_LISTENER"})):
+        ok, msg, data = adapter.verify_exclusivity_evidence()
+    assert ok is False
+    assert data.get("status") == "UNAVAILABLE"
+    assert data.get("error") == "NO_LISTENER"
+
+    # 2. Permission denied inspecting listener
+    with patch.object(adapter, "get_listener_process_details", return_value=(None, None, "permission denied", {"status": "PERMISSION_DENIED"})):
+        ok, msg, data = adapter.verify_exclusivity_evidence()
+    assert ok is False
+    assert data.get("status") == "PERMISSION_DENIED"
+
+
+def test_verifier_unix_socket_mode_checks(tmp_path):
+    """Verify UNIX domain socket specific validation (missing socket, not a socket, insecure permissions)."""
+    ev_file = tmp_path / "unix_evidence.json"
+    sock_path = tmp_path / "ollama.sock"
+    ev_data = {
+        "mechanism": "unix_socket_isolation",
+        "endpoint": "http://localhost:11434",
+        "daemon_pid": 24516,
+        "daemon_start_time": 1000.0,
+        "issued_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "ttl_seconds": 3600,
+        "socket_path": str(sock_path),
+    }
+    ev_file.write_text(json.dumps(ev_data), encoding="utf-8")
+
+    adapter = LiveLifecycleAdapter(
+        base_url="http://localhost:11434",
+        exclusivity_mechanism="unix_socket_isolation",
+        evidence_path=str(ev_file),
+    )
+
+    # 1. Socket file missing
+    with patch.object(adapter, "get_listener_process_details", return_value=(24516, 1000.0, None, {})):
+        ok, msg, data = adapter.verify_exclusivity_evidence()
+    assert ok is False
+    assert data.get("status") == "UNAVAILABLE"
+    assert data.get("error") == "SOCKET_NOT_FOUND"
+
+    # 2. Path exists but is a regular file (not a socket)
+    sock_path.write_text("regular file", encoding="utf-8")
+    with patch.object(adapter, "get_listener_process_details", return_value=(24516, 1000.0, None, {})):
+        ok, msg, data = adapter.verify_exclusivity_evidence()
+    assert ok is False
+    assert data.get("status") == "UNAVAILABLE"
+    assert data.get("error") == "NOT_A_SOCKET"
+
+
+def test_verifier_unverified_host_filter_status_fails_closed(tmp_path):
+    """Verify that loopback filter with filter_status != 'ENFORCING' fails closed."""
+    ev_file = tmp_path / "permissive_evidence.json"
+    ev_data = {
+        "mechanism": "loopback_filter_token",
+        "endpoint": "http://localhost:11434",
+        "daemon_pid": 24516,
+        "daemon_start_time": 1000.0,
+        "issued_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "ttl_seconds": 3600,
+        "token_hash": "sha256:0123456789abcdef0123456789abcdef",
+        "filter_active": True,
+        "filter_status": "PERMISSIVE",  # not ENFORCING
+    }
+    ev_file.write_text(json.dumps(ev_data), encoding="utf-8")
+
+    adapter = LiveLifecycleAdapter(
+        base_url="http://localhost:11434",
+        exclusivity_mechanism="loopback_filter_token",
+        evidence_path=str(ev_file),
+    )
+
+    with patch.object(adapter, "get_listener_process_details", return_value=(24516, 1000.0, None, {})):
+        ok, msg, data = adapter.verify_exclusivity_evidence()
+    assert ok is False
+    assert data.get("status") == "UNVERIFIED_EVIDENCE"
+    assert "expected 'ENFORCING'" in msg
+
+
+def test_verifier_cli_and_harness_integration_with_evidence_path(tmp_path):
+    """Verify that CLI parser and DiagnosticHarness properly wire evidence_path,
+    and missing evidence halts preflight before any calls or restarts.
+    """
+    args = parse_args(["--offline", "--evidence-path", str(tmp_path / "ev.json")])
+    assert args.evidence_path == str(tmp_path / "ev.json")
+
+    harness = DiagnosticHarness(
+        tmp_path / "art_dir",
+        is_live=True,
+        exclusivity_mechanism="loopback_filter_token",
+        evidence_path=str(tmp_path / "ev.json"),
+    )
+    assert harness.evidence_path == str(tmp_path / "ev.json")
+    assert getattr(harness.controller, "evidence_path", None) == str(tmp_path / "ev.json")
 
 
 

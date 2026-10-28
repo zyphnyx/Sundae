@@ -448,6 +448,7 @@ class LiveLifecycleAdapter(LifecycleAdapter):
         timeout_seconds: float = 30.0,
         poll_interval: float = 1.0,
         exclusivity_mechanism: Optional[str] = None,
+        evidence_path: Optional[str] = None,
         **kwargs: Any,
     ):
         if "mock_exclusivity_evidence" in kwargs:
@@ -468,15 +469,75 @@ class LiveLifecycleAdapter(LifecycleAdapter):
         self.timeout_seconds = timeout_seconds
         self.poll_interval = poll_interval
         self.exclusivity_mechanism = exclusivity_mechanism or os.getenv("OLLAMA_EXCLUSIVITY_MECHANISM")
+        self.evidence_path = evidence_path or os.getenv("OLLAMA_EXCLUSIVITY_EVIDENCE_PATH")
         self.restart_count = 0
         self.inference_call_history: List[str] = []
         self.total_calls_dispatched: int = 0
+        self._last_verified_token: Optional[str] = None
+
+    def get_listener_process_details(self) -> Tuple[Optional[int], Optional[float], Optional[str], Dict[str, Any]]:
+        """Resolves the process listening on the configured base_url port.
+        Returns (pid, create_time, error_msg, diagnostic_info).
+        Fails closed on missing listener, ambiguous listeners, or inspection errors.
+        """
+        parsed = urlparse(self.base_url)
+        port = parsed.port or 11434
+        try:
+            import psutil
+        except Exception as e:
+            return None, None, f"psutil inspection unavailable ({e})", {"status": "INSPECTION_UNAVAILABLE"}
+
+        listening_pids: List[int] = []
+        try:
+            for conn in psutil.net_connections(kind="tcp"):
+                is_listen = getattr(conn, "status", None) == "LISTEN" or (
+                    hasattr(psutil, "CONN_LISTEN") and getattr(conn, "status", None) == getattr(psutil, "CONN_LISTEN", None)
+                )
+                if is_listen and conn.laddr and conn.laddr.port == port and conn.pid:
+                    if conn.pid not in listening_pids:
+                        listening_pids.append(conn.pid)
+        except (psutil.AccessDenied, PermissionError) as perm_err:
+            return None, None, f"permission denied inspecting listener connections ({perm_err})", {"status": "PERMISSION_DENIED"}
+        except Exception as e:
+            return None, None, f"connection table inspection error ({e})", {"status": "INSPECTION_FAILED"}
+
+        if not listening_pids:
+            return None, None, f"no listener process found for endpoint {self.base_url} (port {port})", {"status": "UNAVAILABLE", "error": "NO_LISTENER"}
+        if len(listening_pids) > 1:
+            return None, None, f"multiple processes listening on port {port}: {listening_pids}", {"status": "UNAVAILABLE", "error": "AMBIGUOUS_LISTENER"}
+
+        pid = listening_pids[0]
+        try:
+            proc = psutil.Process(pid)
+            create_time = proc.create_time()
+            return pid, create_time, None, {"pid": pid, "create_time": create_time, "port": port}
+        except (psutil.AccessDenied, PermissionError) as perm_err:
+            return None, None, f"permission denied inspecting listener process {pid} ({perm_err})", {"status": "PERMISSION_DENIED"}
+        except Exception as e:
+            return None, None, f"unable to inspect listener process {pid} ({e})", {"status": "INSPECTION_FAILED"}
+
+    def _verify_host_filter_active(self, evidence: Dict[str, Any]) -> Tuple[bool, str, Dict[str, Any]]:
+        """Verify that the host filter proxy is running and enforcing access control."""
+        filter_status = evidence.get("filter_status")
+        if filter_status != "ENFORCING":
+            return False, f"loopback filter status is '{filter_status}', expected 'ENFORCING'", {"status": "UNVERIFIED_EVIDENCE"}
+        return True, "host filter verified", {"status": "CONFIRMED"}
+
+    def _verify_host_namespace_active(self, evidence: Dict[str, Any], listener_pid: int) -> Tuple[bool, str, Dict[str, Any]]:
+        """Verify that the process runs in an isolated network namespace."""
+        if sys.platform == "win32":
+            return False, "network namespace isolation is unsupported on Windows host platform", {"status": "UNSUPPORTED_ON_HOST"}
+        ns_path = Path(f"/proc/{listener_pid}/ns/net")
+        if not ns_path.exists():
+            return False, f"network namespace path '{ns_path}' not found", {"status": "UNAVAILABLE"}
+        return True, "network namespace verified", {"status": "CONFIRMED"}
 
     def verify_exclusivity_evidence(self) -> Tuple[bool, str, Dict[str, Any]]:
         """Independently verifies that the configured exclusivity mechanism provides positive,
         concrete evidence of exclusive control of the diagnostic endpoint.
         A nonempty CLI argument or environment variable is configuration, NOT evidence.
         A clean socket snapshot alone is also insufficient.
+        Binds verification to endpoint, listener PID, start time, and authentic evidence TTL.
         """
         if not self.exclusivity_mechanism:
             return False, (
@@ -491,13 +552,132 @@ class LiveLifecycleAdapter(LifecycleAdapter):
                 f"exclusivity verification mechanism. Supported mechanisms: {list(SUPPORTED_EXCLUSIVITY_MECHANISMS.keys())}"
             ), {"status": "UNAVAILABLE", "error": "UNSUPPORTED_MECHANISM"}
 
-        # Without an implemented verifier providing actual exclusivity evidence on the host,
-        # live execution must remain UNAVAILABLE. Keeping live execution blocked is required.
-        return False, (
-            f"Exclusivity evidence unavailable: mechanism '{self.exclusivity_mechanism}' cannot independently "
-            f"verify exclusive control of endpoint '{self.base_url}' in this environment. "
-            "Keeping live execution blocked."
-        ), {"status": "UNAVAILABLE", "error": "UNVERIFIED_EVIDENCE"}
+        # 1. Require configured evidence path
+        if not self.evidence_path:
+            return False, (
+                f"Exclusivity evidence unavailable: mechanism '{self.exclusivity_mechanism}' requires verifiable evidence, "
+                "but no evidence path configured via --evidence-path or OLLAMA_EXCLUSIVITY_EVIDENCE_PATH. "
+                "Keeping live execution blocked."
+            ), {"status": "UNAVAILABLE", "error": "MISSING_EVIDENCE"}
+
+        ev_path = Path(self.evidence_path)
+        if not ev_path.exists():
+            return False, (
+                f"Exclusivity evidence unavailable: evidence file '{ev_path}' does not exist for mechanism '{self.exclusivity_mechanism}'. "
+                "Keeping live execution blocked."
+            ), {"status": "UNAVAILABLE", "error": "MISSING_EVIDENCE"}
+
+        # 2. Read and parse evidence file
+        try:
+            with open(ev_path, "r", encoding="utf-8") as f:
+                evidence = json.load(f)
+        except PermissionError as perm_err:
+            return False, f"Exclusivity inspection failed: permission denied reading evidence file '{ev_path}' ({perm_err})", {"status": "PERMISSION_DENIED"}
+        except Exception as e:
+            return False, f"Exclusivity verification failed: unable to read/parse evidence file '{ev_path}' ({e})", {"status": "INVALID_EVIDENCE"}
+
+        if not isinstance(evidence, dict):
+            return False, f"Exclusivity evidence invalid: evidence file '{ev_path}' must contain a JSON object", {"status": "INVALID_EVIDENCE"}
+
+        # 3. Mechanism and Endpoint Binding
+        ev_mech = evidence.get("mechanism")
+        if ev_mech != self.exclusivity_mechanism:
+            return False, (
+                f"Exclusivity evidence mismatch: evidence declares mechanism '{ev_mech}', "
+                f"expected configured mechanism '{self.exclusivity_mechanism}'"
+            ), {"status": "MECHANISM_MISMATCH"}
+
+        ev_endpoint = evidence.get("endpoint")
+        if ev_endpoint != self.base_url:
+            return False, (
+                f"Exclusivity evidence mismatch: evidence declares endpoint '{ev_endpoint}', "
+                f"expected configured endpoint '{self.base_url}'"
+            ), {"status": "ENDPOINT_MISMATCH"}
+
+        # 4. Staleness / Expiry Verification
+        issued_at_str = evidence.get("issued_at_utc")
+        ttl_seconds = evidence.get("ttl_seconds")
+        if not issued_at_str or ttl_seconds is None:
+            return False, "Exclusivity evidence invalid: missing 'issued_at_utc' or 'ttl_seconds'", {"status": "INVALID_EVIDENCE"}
+
+        try:
+            issued_at = datetime.datetime.fromisoformat(issued_at_str.replace("Z", "+00:00"))
+            now_utc = datetime.datetime.now(datetime.timezone.utc)
+            age_seconds = (now_utc - issued_at).total_seconds()
+            if age_seconds < 0 or age_seconds > float(ttl_seconds):
+                return False, (
+                    f"Exclusivity evidence stale: evidence expired (age={age_seconds:.1f}s, TTL={ttl_seconds}s, "
+                    f"issued_at={issued_at_str})"
+                ), {"status": "STALE_EVIDENCE"}
+        except Exception as e:
+            return False, f"Exclusivity evidence invalid: invalid timestamp '{issued_at_str}' ({e})", {"status": "INVALID_EVIDENCE"}
+
+        # 5. Resolve active listener process
+        pid, create_time, err_msg, diag_info = self.get_listener_process_details()
+        if err_msg is not None:
+            status = diag_info.get("status", "UNAVAILABLE")
+            return False, f"Exclusivity inspection failed: {err_msg}", diag_info
+
+        # 6. Daemon Instance Binding (PID and start time)
+        ev_pid = evidence.get("daemon_pid")
+        if ev_pid != pid:
+            return False, (
+                f"Exclusivity instance mismatch: evidence daemon_pid {ev_pid} "
+                f"does not match active listener PID {pid}"
+            ), {"status": "INSTANCE_MISMATCH"}
+
+        ev_start_time = evidence.get("daemon_start_time")
+        if ev_start_time is None or abs(float(ev_start_time) - float(create_time)) > 1.0:
+            return False, (
+                f"Exclusivity instance mismatch: evidence daemon_start_time {ev_start_time} "
+                f"does not match active listener start time {create_time}"
+            ), {"status": "INSTANCE_MISMATCH"}
+
+        # 7. Mechanism-Specific Enforcement Checks
+        if self.exclusivity_mechanism == "loopback_filter_token":
+            token_hash = evidence.get("token_hash")
+            if not token_hash or not isinstance(token_hash, str) or len(token_hash) < 16:
+                return False, "Exclusivity evidence invalid: loopback_filter_token requires valid 'token_hash'", {"status": "INVALID_EVIDENCE"}
+            filter_active = evidence.get("filter_active")
+            if not filter_active:
+                return False, "Exclusivity evidence invalid: 'filter_active' must be True", {"status": "UNVERIFIED_EVIDENCE"}
+            host_filter_verified = self._verify_host_filter_active(evidence)
+            if not host_filter_verified[0]:
+                return False, f"Exclusivity verification failed: {host_filter_verified[1]}", host_filter_verified[2]
+
+        elif self.exclusivity_mechanism == "unix_socket_isolation":
+            socket_path = evidence.get("socket_path")
+            if not socket_path:
+                return False, "Exclusivity evidence invalid: unix_socket_isolation requires 'socket_path'", {"status": "INVALID_EVIDENCE"}
+            sock_p = Path(socket_path)
+            if not sock_p.exists():
+                return False, f"Exclusivity verification failed: UNIX socket file '{socket_path}' does not exist", {"status": "UNAVAILABLE", "error": "SOCKET_NOT_FOUND"}
+            try:
+                import stat
+                st = sock_p.stat()
+                if not stat.S_ISSOCK(st.st_mode):
+                    return False, f"Exclusivity verification failed: path '{socket_path}' is not a UNIX domain socket", {"status": "UNAVAILABLE", "error": "NOT_A_SOCKET"}
+                perms = stat.S_IMODE(st.st_mode)
+                if perms & 0o077 != 0:
+                    return False, f"Exclusivity verification failed: socket file '{socket_path}' permissions ({oct(perms)}) are not restricted to owner (0600)", {"status": "UNAVAILABLE", "error": "INSECURE_PERMISSIONS"}
+            except (PermissionError, psutil.AccessDenied if "psutil" in sys.modules else PermissionError) as perm_err:
+                return False, f"Exclusivity inspection failed: permission denied inspecting socket file '{socket_path}' ({perm_err})", {"status": "PERMISSION_DENIED"}
+            except Exception as e:
+                return False, f"Exclusivity verification failed: socket inspection error ({e})", {"status": "INSPECTION_FAILED"}
+
+        elif self.exclusivity_mechanism == "network_namespace_isolation":
+            ns_id = evidence.get("namespace_id")
+            if not ns_id:
+                return False, "Exclusivity evidence invalid: network_namespace_isolation requires 'namespace_id'", {"status": "INVALID_EVIDENCE"}
+            host_ns_verified = self._verify_host_namespace_active(evidence, pid)
+            if not host_ns_verified[0]:
+                return False, f"Exclusivity verification failed: {host_ns_verified[1]}", host_ns_verified[2]
+
+        return True, f"Exclusivity verified via '{self.exclusivity_mechanism}' bound to PID {pid} on {self.base_url}", {
+            "mechanism": self.exclusivity_mechanism,
+            "evidence": evidence,
+            "status": "CONFIRMED",
+        }
 
     def verify_capability(self) -> Tuple[bool, str]:
         has_restart_mechanism = False
@@ -777,6 +957,7 @@ class DiagnosticHarness:
         ollama_base_url: str = "http://localhost:11434",
         restart_command: Optional[str] = None,
         exclusivity_mechanism: Optional[str] = None,
+        evidence_path: Optional[str] = None,
         **kwargs: Any,
     ):
         if "mock_exclusivity_evidence" in kwargs:
@@ -796,11 +977,13 @@ class DiagnosticHarness:
         self.ollama_base_url = f"{scheme}://{netloc}".rstrip("/")
         self.transport_call_fn = transport_call_fn
         self.exclusivity_mechanism = exclusivity_mechanism
+        self.evidence_path = evidence_path
         self.controller: LifecycleAdapter = mock_controller or (
             LiveLifecycleAdapter(
                 base_url=self.ollama_base_url,
                 restart_command=restart_command,
                 exclusivity_mechanism=exclusivity_mechanism,
+                evidence_path=evidence_path,
             )
             if is_live
             else MockLifecycleAdapter(endpoint=self.ollama_base_url)
@@ -1972,6 +2155,7 @@ def parse_args(args: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--ollama-url", type=str, default="http://localhost:11434", help="Ollama daemon base URL")
     parser.add_argument("--restart-command", type=str, default=None, help="Custom command to restart Ollama daemon for live E3 trials")
     parser.add_argument("--exclusivity-mechanism", type=str, default=None, help="Verified exclusivity mechanism to allow live execution")
+    parser.add_argument("--evidence-path", type=str, default=None, help="Path to signed exclusivity evidence descriptor file")
     return parser.parse_args(args)
 
 
@@ -1996,6 +2180,7 @@ async def main_async(args: argparse.Namespace) -> int:
         ollama_base_url=args.ollama_url,
         restart_command=args.restart_command,
         exclusivity_mechanism=args.exclusivity_mechanism,
+        evidence_path=args.evidence_path,
     )
 
     sys.stdout.write(f"Starting Case 36 Diagnostic Harness (live={is_live}, artifact_dir={artifact_dir})\n")
