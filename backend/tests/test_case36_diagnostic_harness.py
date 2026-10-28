@@ -1354,12 +1354,12 @@ async def test_endpoint_routing_all_destinations_target_verified_diagnostic_endp
         is_live=True,
         transport_call_fn=mock_transport,
         exclusivity_mechanism="unix_socket_isolation",
-        mock_exclusivity_evidence={"token": "mock_verified"},
     )
 
     try:
         with patch("httpx.get", side_effect=mock_httpx_get), \
              patch("httpx.AsyncClient.get", side_effect=mock_async_get), \
+             patch.object(harness.controller, "verify_exclusivity_evidence", return_value=(True, "Simulated evidence", {"status": "CONFIRMED"})), \
              patch("psutil.net_connections", return_value=[]):
             harness.controller.check_health()
             await harness.check_model_drift()
@@ -2182,7 +2182,6 @@ def test_live_lifecycle_check_exclusive_access_socket_inspection():
     adapter = LiveLifecycleAdapter(
         base_url="http://localhost:11434",
         exclusivity_mechanism="unix_socket_isolation",
-        mock_exclusivity_evidence={"token": "mock_verified"},
     )
 
     # 1. Only our own process has client sockets connected to daemon port
@@ -2190,7 +2189,8 @@ def test_live_lifecycle_check_exclusive_access_socket_inspection():
         DummyConn(50001, 11434, current_pid),
         DummyConn(11434, 50001, 1234),  # daemon side socket accepted from our client port
     ]
-    with patch("psutil.net_connections", return_value=self_conns):
+    with patch.object(adapter, "verify_exclusivity_evidence", return_value=(True, "Simulated evidence", {"status": "CONFIRMED"})), \
+         patch("psutil.net_connections", return_value=self_conns):
         ok, msg, data = adapter.check_exclusive_access()
         assert ok is True
         assert "Exclusive access confirmed" in msg
@@ -2200,7 +2200,8 @@ def test_live_lifecycle_check_exclusive_access_socket_inspection():
         DummyConn(50001, 11434, current_pid),
         DummyConn(50002, 11434, 9999),  # Foreign PID 9999
     ]
-    with patch("psutil.net_connections", return_value=foreign_client_conns):
+    with patch.object(adapter, "verify_exclusivity_evidence", return_value=(True, "Simulated evidence", {"status": "CONFIRMED"})), \
+         patch("psutil.net_connections", return_value=foreign_client_conns):
         ok, msg, data = adapter.check_exclusive_access()
         assert ok is False
         assert "foreign client connection detected" in msg
@@ -2209,7 +2210,8 @@ def test_live_lifecycle_check_exclusive_access_socket_inspection():
     foreign_inbound_conns = [
         DummyConn(11434, 59999, 1234),  # daemon side socket with remote port not owned by current_pid
     ]
-    with patch("psutil.net_connections", return_value=foreign_inbound_conns):
+    with patch.object(adapter, "verify_exclusivity_evidence", return_value=(True, "Simulated evidence", {"status": "CONFIRMED"})), \
+         patch("psutil.net_connections", return_value=foreign_inbound_conns):
         ok, msg, data = adapter.check_exclusive_access()
         assert ok is False
         assert "foreign client connection detected" in msg
@@ -2220,9 +2222,9 @@ def test_exclusivity_check_fails_closed_when_inspection_denied():
     adapter = LiveLifecycleAdapter(
         base_url="http://localhost:11434",
         exclusivity_mechanism="unix_socket_isolation",
-        mock_exclusivity_evidence={"token": "mock_verified"},
     )
-    with patch("psutil.net_connections", side_effect=PermissionError("Permission denied [Errno 13]")):
+    with patch.object(adapter, "verify_exclusivity_evidence", return_value=(True, "Simulated evidence", {"status": "CONFIRMED"})), \
+         patch("psutil.net_connections", side_effect=PermissionError("Permission denied [Errno 13]")):
         ok, msg, data = adapter.check_exclusive_access()
         assert ok is False
         assert "permission denied" in msg
@@ -2234,9 +2236,9 @@ def test_exclusivity_check_fails_closed_when_inspection_unavailable():
     adapter = LiveLifecycleAdapter(
         base_url="http://localhost:11434",
         exclusivity_mechanism="unix_socket_isolation",
-        mock_exclusivity_evidence={"token": "mock_verified"},
     )
-    with patch("psutil.net_connections", side_effect=RuntimeError("psutil net_connections unavailable")):
+    with patch.object(adapter, "verify_exclusivity_evidence", return_value=(True, "Simulated evidence", {"status": "CONFIRMED"})), \
+         patch("psutil.net_connections", side_effect=RuntimeError("psutil net_connections unavailable")):
         ok, msg, data = adapter.check_exclusive_access()
         assert ok is False
         assert "inspection failed" in msg
@@ -2263,7 +2265,6 @@ async def test_diagnostic_harness_check_exclusive_access_combines_socket_and_tra
     adapter = LiveLifecycleAdapter(
         base_url="http://localhost:11434",
         exclusivity_mechanism="unix_socket_isolation",
-        mock_exclusivity_evidence={"token": "mock_verified"},
     )
     harness = DiagnosticHarness(temp_artifact_dir, is_live=True, mock_controller=adapter)
 
@@ -2441,8 +2442,8 @@ def test_exclusivity_check_rejects_plausible_but_unverified_mechanism(temp_artif
     assert adapter.restart_count == 0
 
 
-def test_exclusivity_check_succeeds_only_with_explicitly_mocked_evidence():
-    """Verify that exclusivity succeeds only when positive evidence is explicitly verified
+def test_exclusivity_check_succeeds_with_explicit_test_patch():
+    """Verify that exclusivity succeeds only when positive evidence is explicitly patched in tests
     and socket inspection confirms zero foreign connections.
     """
     current_pid = os.getpid()
@@ -2459,9 +2460,9 @@ def test_exclusivity_check_succeeds_only_with_explicitly_mocked_evidence():
     adapter = LiveLifecycleAdapter(
         base_url="http://localhost:11434",
         exclusivity_mechanism="unix_socket_isolation",
-        mock_exclusivity_evidence={"token": "verified_dacl_0x123", "mechanism": "unix_socket_isolation"},
     )
-    with patch("psutil.net_connections", return_value=[DummyConn()]):
+    with patch.object(adapter, "verify_exclusivity_evidence", return_value=(True, "Verified via test patch", {"status": "CONFIRMED"})), \
+         patch("psutil.net_connections", return_value=[DummyConn()]):
         ok, msg, data = adapter.check_exclusive_access()
         assert ok is True
         assert data.get("status") == "CONFIRMED"
@@ -2510,38 +2511,130 @@ async def test_loss_of_previously_verified_control_latches_abort_and_dispatches_
 @pytest.mark.asyncio
 async def test_rejected_exclusivity_paths_dispatch_zero_inference_and_zero_restarts(temp_artifact_dir):
     """Verify across all rejected exclusivity conditions (missing, arbitrary, unverified plausible,
-    inspection denied, inspection unavailable) that 0 inference requests and 0 restarts are executed.
+    inspection denied) that 0 inference requests and 0 restarts are executed.
     """
+    import contextlib
+
     rejected_configs = [
-        ("missing", None, None),
-        ("arbitrary", "magic_namespace_99", None),
-        ("plausible_unverified", "network_namespace_isolation", None),
-        ("inspection_denied", "unix_socket_isolation", {"token": "dacl_ok"}),
+        ("missing", None, False),
+        ("arbitrary", "magic_namespace_99", False),
+        ("plausible_unverified", "network_namespace_isolation", False),
+        ("inspection_denied", "unix_socket_isolation", True),
     ]
 
-    for label, mech, evidence in rejected_configs:
+    for label, mech, patch_evidence in rejected_configs:
         art_dir = temp_artifact_dir / f"art_{label}"
         art_dir.mkdir(parents=True, exist_ok=True)
         adapter = LiveLifecycleAdapter(
             base_url="http://localhost:11434",
             exclusivity_mechanism=mech,
-            mock_exclusivity_evidence=evidence,
         )
         harness = DiagnosticHarness(art_dir, is_live=True, mock_controller=adapter)
 
-        if label == "inspection_denied":
-            ctx_mgr = patch("psutil.net_connections", side_effect=PermissionError("Permission denied"))
+        patches = [
+            patch.object(adapter, "verify_capability", return_value=(True, "mock_cap_ok")),
+            patch.object(adapter, "check_health", return_value=True),
+        ]
+        if patch_evidence:
+            patches.append(patch.object(adapter, "verify_exclusivity_evidence", return_value=(True, "Simulated evidence", {"status": "CONFIRMED"})))
+            patches.append(patch("psutil.net_connections", side_effect=PermissionError("Permission denied")))
         else:
-            ctx_mgr = patch("psutil.net_connections", return_value=[])
+            patches.append(patch("psutil.net_connections", return_value=[]))
 
-        with ctx_mgr, \
-             patch.object(adapter, "verify_capability", return_value=(True, "mock_cap_ok")), \
-             patch.object(adapter, "check_health", return_value=True):
+        with contextlib.ExitStack() as stack:
+            for p in patches:
+                stack.enter_context(p)
             with pytest.raises(PreflightError):
                 await harness.run_preflight()
 
         assert harness.total_dispatched_calls == 0, f"Condition {label} dispatched calls"
         assert adapter.restart_count == 0, f"Condition {label} executed restarts"
+
+
+def test_live_adapter_and_harness_construction_rejects_mock_evidence(temp_artifact_dir):
+    """Verify that both LiveLifecycleAdapter and DiagnosticHarness strictly reject
+    mock_exclusivity_evidence argument during construction, including:
+    - Empty dict {}
+    - Dict with verified=False
+    - Fabricated positive evidence dict
+    And verify that rejected construction performs 0 inference requests and 0 restarts.
+    """
+    forbidden_payloads = [
+        {},
+        {"verified": False},
+        {"token": "fabricated_token", "verified": True},
+    ]
+
+    for payload in forbidden_payloads:
+        with pytest.raises(ValueError, match="mock_exclusivity_evidence is obsolete and strictly prohibited"):
+            LiveLifecycleAdapter(
+                base_url="http://localhost:11434",
+                exclusivity_mechanism="unix_socket_isolation",
+                mock_exclusivity_evidence=payload,
+            )
+
+        with pytest.raises(ValueError, match="mock_exclusivity_evidence is obsolete and strictly prohibited"):
+            DiagnosticHarness(
+                temp_artifact_dir / "rej_dir",
+                is_live=True,
+                exclusivity_mechanism="unix_socket_isolation",
+                mock_exclusivity_evidence=payload,
+            )
+
+
+@pytest.mark.asyncio
+async def test_loss_of_simulated_verification_latches_abort_and_stops_subsequent_calls(temp_artifact_dir):
+    """Verify that when simulated exclusivity verification is lost mid-run:
+    - The whole-run abort is permanently latched
+    - Subsequent inference calls and daemon restarts are strictly prevented
+    - Summary status is recorded as ABORTED
+    """
+    adapter = LiveLifecycleAdapter(base_url="http://localhost:11434", exclusivity_mechanism="unix_socket_isolation")
+
+    call_count = 0
+    def mock_verify_with_loss():
+        nonlocal call_count
+        call_count += 1
+        if call_count <= 2:  # preflight check and warmup pre-dispatch check pass
+            return True, "Simulated evidence", {"status": "CONFIRMED"}
+        return False, "Simulated exclusivity evidence lost mid-run", {"status": "LOST"}
+
+    async def mock_transport(payload, **kwargs):
+        content = {
+            "supported": [False],
+            "field_support": {"hazard_class": []},
+            "entities_complete": [True],
+            "entity_mentions": [["CardioPulse"]],
+            "items_supported": [],
+            "auxiliary_claims": [],
+            "auxiliary_drops": [],
+        }
+        return {
+            "status": 200,
+            "raw_text": json.dumps({
+                "model": "qwen3.5:9b",
+                "message": {"role": "assistant", "content": json.dumps(content)},
+                "done": True,
+            }),
+        }
+
+    harness = DiagnosticHarness(temp_artifact_dir, is_live=True, mock_controller=adapter, transport_call_fn=mock_transport)
+
+    with patch.object(adapter, "verify_capability", return_value=(True, "ok")), \
+         patch.object(adapter, "check_health", return_value=True), \
+         patch.object(adapter, "verify_exclusivity_evidence", side_effect=mock_verify_with_loss), \
+         patch.object(harness, "check_traffic_isolation", return_value=(True, "Traffic isolated", {})), \
+         patch.object(harness, "check_model_drift", return_value=(True, "Drift ok", {"status": "OFFLINE_MOCK"})), \
+         patch("psutil.net_connections", return_value=[]):
+        summary = await harness.run_full_protocol()
+
+    assert summary["aborted"] is True
+    assert summary["run_status"] == "ABORTED"
+    assert harness.total_dispatched_calls == 1  # exactly 1 warmup call before loss stopped execution
+    assert adapter.restart_count == 0  # 0 restarts
+    assert summary["e1"]["status"] == "NOT_RUN"
+    assert summary["e2"]["status"] == "NOT_RUN"
+    assert summary["e3"]["status"] == "NOT_RUN"
 
 
 # ==============================================================================

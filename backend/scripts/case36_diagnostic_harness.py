@@ -448,9 +448,17 @@ class LiveLifecycleAdapter(LifecycleAdapter):
         timeout_seconds: float = 30.0,
         poll_interval: float = 1.0,
         exclusivity_mechanism: Optional[str] = None,
-        mock_exclusivity_evidence: Optional[Dict[str, Any]] = None,
-        exclusivity_verifier: Optional[Callable[[], Tuple[bool, str, Dict[str, Any]]]] = None,
+        **kwargs: Any,
     ):
+        if "mock_exclusivity_evidence" in kwargs:
+            raise ValueError(
+                "mock_exclusivity_evidence is obsolete and strictly prohibited in LiveLifecycleAdapter. "
+                "Live execution requires authentic evidence verification; mock evidence must not be injected via constructor."
+            )
+        if kwargs:
+            unexpected = ", ".join(kwargs.keys())
+            raise TypeError(f"Unexpected keyword argument(s) for LiveLifecycleAdapter: {unexpected}")
+
         parsed = urlparse(base_url)
         scheme = parsed.scheme or "http"
         netloc = parsed.netloc or parsed.path or "localhost:11434"
@@ -460,8 +468,6 @@ class LiveLifecycleAdapter(LifecycleAdapter):
         self.timeout_seconds = timeout_seconds
         self.poll_interval = poll_interval
         self.exclusivity_mechanism = exclusivity_mechanism or os.getenv("OLLAMA_EXCLUSIVITY_MECHANISM")
-        self.mock_exclusivity_evidence = mock_exclusivity_evidence
-        self.exclusivity_verifier = exclusivity_verifier
         self.restart_count = 0
         self.inference_call_history: List[str] = []
         self.total_calls_dispatched: int = 0
@@ -485,18 +491,8 @@ class LiveLifecycleAdapter(LifecycleAdapter):
                 f"exclusivity verification mechanism. Supported mechanisms: {list(SUPPORTED_EXCLUSIVITY_MECHANISMS.keys())}"
             ), {"status": "UNAVAILABLE", "error": "UNSUPPORTED_MECHANISM"}
 
-        if self.exclusivity_verifier:
-            return self.exclusivity_verifier()
-
-        if self.mock_exclusivity_evidence is not None:
-            return True, f"Exclusivity verified via mocked evidence for '{self.exclusivity_mechanism}'", {
-                "mechanism": self.exclusivity_mechanism,
-                "evidence": self.mock_exclusivity_evidence,
-                "status": "CONFIRMED",
-            }
-
-        # In live execution without an active, verified environment providing concrete evidence:
-        # Return UNAVAILABLE and stop before inference or restart.
+        # Without an implemented verifier providing actual exclusivity evidence on the host,
+        # live execution must remain UNAVAILABLE. Keeping live execution blocked is required.
         return False, (
             f"Exclusivity evidence unavailable: mechanism '{self.exclusivity_mechanism}' cannot independently "
             f"verify exclusive control of endpoint '{self.base_url}' in this environment. "
@@ -781,9 +777,17 @@ class DiagnosticHarness:
         ollama_base_url: str = "http://localhost:11434",
         restart_command: Optional[str] = None,
         exclusivity_mechanism: Optional[str] = None,
-        mock_exclusivity_evidence: Optional[Dict[str, Any]] = None,
-        exclusivity_verifier: Optional[Callable[[], Tuple[bool, str, Dict[str, Any]]]] = None,
+        **kwargs: Any,
     ):
+        if "mock_exclusivity_evidence" in kwargs:
+            raise ValueError(
+                "mock_exclusivity_evidence is obsolete and strictly prohibited in DiagnosticHarness. "
+                "Live execution requires authentic evidence verification; mock evidence must not be injected via constructor."
+            )
+        if kwargs:
+            unexpected = ", ".join(kwargs.keys())
+            raise TypeError(f"Unexpected keyword argument(s) for DiagnosticHarness: {unexpected}")
+
         self.artifact_dir = Path(artifact_dir)
         self.is_live = is_live
         parsed = urlparse(ollama_base_url)
@@ -797,8 +801,6 @@ class DiagnosticHarness:
                 base_url=self.ollama_base_url,
                 restart_command=restart_command,
                 exclusivity_mechanism=exclusivity_mechanism,
-                mock_exclusivity_evidence=mock_exclusivity_evidence,
-                exclusivity_verifier=exclusivity_verifier,
             )
             if is_live
             else MockLifecycleAdapter(endpoint=self.ollama_base_url)
