@@ -62,6 +62,26 @@ backend/evaluation/heterogeneous_v1_1/live-traces/
 backend/evaluation/qualification/
 backend/evaluation/rag_completion/
 backend/evaluation/reports/**/raw.json
+backend/evaluation/reports/
+backend/evaluation/notes/
+backend/evaluation/benchmarks/
+backend/evaluation/datasets/*holdout*
+backend/evaluation/datasets/*master*
+backend/evaluation/datasets/golden_qa_real_documents.json
+backend/evaluation/datasets/extracted_raw_text.json
+backend/evaluation/test_docs/*.pdf
+!backend/evaluation/test_docs/slide-deck.pdf
+backend/evaluation/*.json
+backend/evaluation/run_*.py
+backend/evaluation/generate_*.py
+backend/evaluation/deepeval_runner_integrity.py
+backend/t9-input-*/
+backend/scripts/case36_*
+!backend/scripts/case36_diagnostic_harness.py
+backend/tests/test_case36_*
+!backend/tests/test_case36_diagnostic_harness.py
+backend/tests/test_deepeval_*
+backend/scripts/ingest_real_benchmark_documents.py
 
 # ── Node / Frontend ──────────────────────────────────────────────
 node_modules/
