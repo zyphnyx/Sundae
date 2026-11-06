@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from typing import List, Optional, Sequence
+from typing import Any, List, Mapping, Optional, Sequence
 
 from supabase import AsyncClient
 
@@ -228,11 +228,114 @@ async def search_child_chunks_hybrid(
     return [_parse_child_row(row) for row in response.data]
 
 
+class RetrievalScopeFilterError(RuntimeError):
+    """Raised when retrieval cannot enforce the requested (document_id, ingestion_run_id) scope."""
+
+    def __init__(self, reason: str, message: str | None = None):
+        super().__init__(message or reason)
+        self.reason = reason
+
+
+def _normalize_document_runs(
+    document_runs: Optional[Sequence[Any]] = None,
+    document_ids: Optional[Sequence[str]] = None,
+    target_run_id: Optional[str] = None,
+) -> tuple[tuple[str, str], ...]:
+    """Normalize planner-selected (document_id, ingestion_run_id) pairs."""
+    pairs: list[tuple[str, str]] = []
+    if document_runs is not None:
+        for item in document_runs:
+            if isinstance(item, ActiveDocumentRun):
+                doc_id, run_id = item.document_id, item.ingestion_run_id
+            elif isinstance(item, Mapping):
+                doc_id = str(item.get("document_id") or "").strip()
+                run_id = str(item.get("ingestion_run_id") or "").strip()
+            elif isinstance(item, (tuple, list)) and len(item) == 2:
+                doc_id = str(item[0] or "").strip()
+                run_id = str(item[1] or "").strip()
+            else:
+                doc_id = str(
+                    getattr(item, "id", None) or getattr(item, "document_id", "") or ""
+                ).strip()
+                run_id = str(
+                    getattr(item, "active_ingestion_run_id", None)
+                    or getattr(item, "ingestion_run_id", "")
+                    or ""
+                ).strip()
+            if not doc_id or not run_id:
+                raise RetrievalScopeFilterError(
+                    "lean_revision_drift_detected",
+                    f"Scoped retrieval requires both document_id and ingestion_run_id (got document_id={doc_id!r}, ingestion_run_id={run_id!r})",
+                )
+            pairs.append((doc_id, run_id))
+        return tuple(dict.fromkeys(pairs))
+
+    if document_ids and target_run_id:
+        run_str = str(target_run_id).strip()
+        if not run_str:
+            raise RetrievalScopeFilterError(
+                "lean_revision_drift_detected",
+                "target_run_id cannot be empty when scoping retrieval",
+            )
+        for d_id in document_ids:
+            doc_str = str(d_id or "").strip()
+            if doc_str:
+                pairs.append((doc_str, run_str))
+        return tuple(dict.fromkeys(pairs))
+
+    return ()
+
+
+def _verify_and_filter_scoped_rows(
+    rows: List[MatchedChildChunk],
+    *,
+    normalized_runs: tuple[tuple[str, str], ...],
+    document_ids: Optional[Sequence[str]],
+    target_run_id: Optional[str],
+) -> List[MatchedChildChunk]:
+    if normalized_runs:
+        expected_runs = dict(normalized_runs)
+        allowed_pairs = set(normalized_runs)
+        for row in rows:
+            if row.document_id not in expected_runs:
+                raise RetrievalScopeFilterError(
+                    "lean_retrieval_scope_filter_unavailable",
+                    f"RPC returned out-of-scope document_id={row.document_id!r}",
+                )
+            if row.ingestion_run_id != expected_runs[row.document_id]:
+                raise RetrievalScopeFilterError(
+                    "lean_revision_drift_detected",
+                    f"RPC returned mismatched ingestion_run_id={row.ingestion_run_id!r} "
+                    f"for document_id={row.document_id!r} (expected {expected_runs[row.document_id]!r})",
+                )
+        return [r for r in rows if (r.document_id, r.ingestion_run_id) in allowed_pairs]
+
+    if document_ids:
+        allowed = set(document_ids)
+        if any(r.document_id not in allowed for r in rows):
+            raise RetrievalScopeFilterError(
+                "lean_retrieval_scope_filter_unavailable",
+                "RPC returned document outside target_document_ids",
+            )
+        rows = [r for r in rows if r.document_id in allowed]
+    if target_run_id:
+        if any(r.ingestion_run_id != target_run_id for r in rows):
+            raise RetrievalScopeFilterError(
+                "lean_revision_drift_detected",
+                f"RPC returned mismatched ingestion_run_id (expected {target_run_id!r})",
+            )
+        rows = [r for r in rows if r.ingestion_run_id == target_run_id]
+    return rows
+
+
 async def search_child_chunks_parent_aware(
     query_embedding: List[float],
     organization_id: str,
     *,
     bot_id: Optional[str] = None,
+    document_ids: Optional[Sequence[str]] = None,
+    target_run_id: Optional[str] = None,
+    document_runs: Optional[Sequence[Any]] = None,
     top_k: int = 20,
     supabase: Optional[AsyncClient] = None,
 ) -> List[MatchedChildChunk]:
@@ -240,6 +343,7 @@ async def search_child_chunks_parent_aware(
 
     client = supabase or get_supabase()
     settings = get_settings()
+    normalized_runs = _normalize_document_runs(document_runs, document_ids, target_run_id)
     rpc_params: dict = {
         "query_embedding": query_embedding,
         "target_org_id": organization_id,
@@ -248,19 +352,52 @@ async def search_child_chunks_parent_aware(
         "per_parent_child_limit": settings.retrieval_children_per_parent,
         "target_bot_id": bot_id,
     }
+    if normalized_runs:
+        rpc_params["target_document_ids"] = [doc_id for doc_id, _ in normalized_runs]
+        rpc_params["target_document_runs"] = [
+            {"document_id": doc_id, "ingestion_run_id": run_id}
+            for doc_id, run_id in normalized_runs
+        ]
+    elif document_ids:
+        rpc_params["target_document_ids"] = list(document_ids)
     try:
         response = await client.rpc(
             "match_child_chunks_parent_aware_v2",
             rpc_params,
         ).execute()
+    except RetrievalScopeFilterError:
+        raise
     except Exception as exc:
+        msg = str(exc)
+        if "revision_drift" in msg or "active_ingestion_run_id" in msg:
+            raise RetrievalScopeFilterError(
+                "lean_revision_drift_detected",
+                f"Active revision changed during dense retrieval: {exc}",
+            ) from exc
+        if (normalized_runs or document_ids) and (
+            "target_document_runs" in msg
+            or "target_document_ids" in msg
+            or "scope_filter" in msg
+            or "pgrst202" in msg.lower()
+            or "could not find" in msg.lower()
+        ):
+            raise RetrievalScopeFilterError(
+                "lean_retrieval_scope_filter_unavailable",
+                f"Dense RPC cannot enforce document/revision scope filter: {exc}",
+            ) from exc
         logger.error(
             "Parent-aware dense search RPC failed (org=%s): %s",
             organization_id,
             exc,
         )
         raise RuntimeError(f"Parent-aware dense search failed: {exc}") from exc
-    return [_parse_child_row(row) for row in (response.data or [])]
+    rows = [_parse_child_row(row) for row in (response.data or [])]
+    return _verify_and_filter_scoped_rows(
+        rows,
+        normalized_runs=normalized_runs,
+        document_ids=document_ids,
+        target_run_id=target_run_id,
+    )
 
 
 async def search_child_chunks_hybrid_parent_aware(
@@ -269,6 +406,9 @@ async def search_child_chunks_hybrid_parent_aware(
     organization_id: str,
     *,
     bot_id: Optional[str] = None,
+    document_ids: Optional[Sequence[str]] = None,
+    target_run_id: Optional[str] = None,
+    document_runs: Optional[Sequence[Any]] = None,
     top_k: int = 20,
     supabase: Optional[AsyncClient] = None,
 ) -> List[MatchedChildChunk]:
@@ -276,6 +416,7 @@ async def search_child_chunks_hybrid_parent_aware(
 
     client = supabase or get_supabase()
     settings = get_settings()
+    normalized_runs = _normalize_document_runs(document_runs, document_ids, target_run_id)
     rpc_params: dict = {
         "query_embedding": query_embedding,
         "query_text": query_text,
@@ -285,19 +426,52 @@ async def search_child_chunks_hybrid_parent_aware(
         "per_parent_child_limit": settings.retrieval_children_per_parent,
         "target_bot_id": bot_id,
     }
+    if normalized_runs:
+        rpc_params["target_document_ids"] = [doc_id for doc_id, _ in normalized_runs]
+        rpc_params["target_document_runs"] = [
+            {"document_id": doc_id, "ingestion_run_id": run_id}
+            for doc_id, run_id in normalized_runs
+        ]
+    elif document_ids:
+        rpc_params["target_document_ids"] = list(document_ids)
     try:
         response = await client.rpc(
             "match_child_chunks_hybrid_parent_aware_v2",
             rpc_params,
         ).execute()
+    except RetrievalScopeFilterError:
+        raise
     except Exception as exc:
+        msg = str(exc)
+        if "revision_drift" in msg or "active_ingestion_run_id" in msg:
+            raise RetrievalScopeFilterError(
+                "lean_revision_drift_detected",
+                f"Active revision changed during hybrid retrieval: {exc}",
+            ) from exc
+        if (normalized_runs or document_ids) and (
+            "target_document_runs" in msg
+            or "target_document_ids" in msg
+            or "scope_filter" in msg
+            or "pgrst202" in msg.lower()
+            or "could not find" in msg.lower()
+        ):
+            raise RetrievalScopeFilterError(
+                "lean_retrieval_scope_filter_unavailable",
+                f"Hybrid RPC cannot enforce document/revision scope filter: {exc}",
+            ) from exc
         logger.error(
             "Parent-aware hybrid search RPC failed (org=%s): %s",
             organization_id,
             exc,
         )
         raise RuntimeError(f"Parent-aware hybrid search failed: {exc}") from exc
-    return [_parse_child_row(row) for row in (response.data or [])]
+    rows = [_parse_child_row(row) for row in (response.data or [])]
+    return _verify_and_filter_scoped_rows(
+        rows,
+        normalized_runs=normalized_runs,
+        document_ids=document_ids,
+        target_run_id=target_run_id,
+    )
 
 
 async def fetch_parent_chunks(
@@ -741,6 +915,9 @@ async def search_parent_chunks(
     organization_id: str,
     *,
     bot_id: Optional[str] = None,
+    document_ids: Optional[Sequence[str]] = None,
+    target_run_id: Optional[str] = None,
+    document_runs: Optional[Sequence[Any]] = None,
     top_k: int = 20,
     supabase: Optional[AsyncClient] = None,
 ) -> List[RetrievedParentChunk]:
@@ -755,6 +932,9 @@ async def search_parent_chunks(
         query_embedding:  The query vector (1024-dim).
         organization_id:  Tenant ID — **required** for data isolation.
         bot_id:           Optional bot ID — only search that bot's documents.
+        document_ids:     Optional document ID whitelist.
+        target_run_id:    Optional active ingestion run ID constraint.
+        document_runs:    Optional (document_id, ingestion_run_id) pairs enforced before top_k.
         top_k:            Maximum unique parent candidates (default 20).
         supabase:         Optional client override (for testing).
 
@@ -766,6 +946,9 @@ async def search_parent_chunks(
         query_embedding=query_embedding,
         organization_id=organization_id,
         bot_id=bot_id,
+        document_ids=document_ids,
+        target_run_id=target_run_id,
+        document_runs=document_runs,
         top_k=top_k,
         supabase=supabase,
     )
@@ -776,6 +959,9 @@ async def search_parent_chunks(
         supabase=supabase,
         limit=top_k,
         max_children_per_parent=get_settings().retrieval_children_per_parent,
+        document_ids=document_ids,
+        target_run_id=target_run_id,
+        document_runs=document_runs,
     )
 
 
@@ -785,6 +971,9 @@ async def search_parent_chunks_hybrid(
     organization_id: str,
     *,
     bot_id: Optional[str] = None,
+    document_ids: Optional[Sequence[str]] = None,
+    target_run_id: Optional[str] = None,
+    document_runs: Optional[Sequence[Any]] = None,
     top_k: int = 20,
     supabase: Optional[AsyncClient] = None,
 ) -> List[RetrievedParentChunk]:
@@ -798,6 +987,9 @@ async def search_parent_chunks_hybrid(
         query_text=query_text,
         organization_id=organization_id,
         bot_id=bot_id,
+        document_ids=document_ids,
+        target_run_id=target_run_id,
+        document_runs=document_runs,
         top_k=top_k,
         supabase=supabase,
     )
@@ -808,6 +1000,9 @@ async def search_parent_chunks_hybrid(
         supabase=supabase,
         limit=top_k,
         max_children_per_parent=get_settings().retrieval_children_per_parent,
+        document_ids=document_ids,
+        target_run_id=target_run_id,
+        document_runs=document_runs,
     )
 
 
@@ -818,11 +1013,20 @@ async def _parents_from_matched_children(
     supabase: Optional[AsyncClient] = None,
     limit: int | None = None,
     max_children_per_parent: int | None = None,
+    document_ids: Optional[Sequence[str]] = None,
+    target_run_id: Optional[str] = None,
+    document_runs: Optional[Sequence[Any]] = None,
 ) -> List[RetrievedParentChunk]:
     """Map matched child chunks to parent chunks and aggregate scores."""
 
     if not matched_children:
         return []
+
+    normalized_runs = _normalize_document_runs(
+        document_runs=document_runs,
+        document_ids=document_ids,
+        target_run_id=target_run_id,
+    )
 
     # Step 2 — Extract unique parent_ids
     parent_ids = list({child.parent_id for child in matched_children})
@@ -900,6 +1104,29 @@ async def _parents_from_matched_children(
                 source_children=source_children.get(parent_id, []),
             )
         )
+
+    if normalized_runs:
+        expected_runs = dict(normalized_runs)
+        allowed_pairs = set(normalized_runs)
+        for p in results:
+            if p.document_id not in expected_runs:
+                raise RetrievalScopeFilterError(
+                    "lean_retrieval_scope_filter_unavailable",
+                    f"Parent chunk {p.id!r} belongs to out-of-scope document_id={p.document_id!r}",
+                )
+            if p.ingestion_run_id != expected_runs[p.document_id]:
+                raise RetrievalScopeFilterError(
+                    "lean_revision_drift_detected",
+                    f"Parent chunk {p.id!r} has ingestion_run_id={p.ingestion_run_id!r} "
+                    f"(expected {expected_runs[p.document_id]!r})",
+                )
+        results = [p for p in results if (p.document_id, p.ingestion_run_id) in allowed_pairs]
+    else:
+        if document_ids:
+            allowed = set(document_ids)
+            results = [p for p in results if p.document_id in allowed]
+        if target_run_id:
+            results = [p for p in results if p.ingestion_run_id == target_run_id]
 
     # Sort by best child similarity (descending)
     results.sort(key=lambda r: r.best_child_similarity, reverse=True)
@@ -995,12 +1222,21 @@ async def store_child_chunks(
     ]
 
     # Batch insert to avoid payload limits on large documents
-    BATCH_SIZE = get_settings().child_chunk_batch_size  # smaller batch for child chunks (includes embedding vectors)
+    BATCH_SIZE = min(get_settings().child_chunk_batch_size, 8)  # smaller batch for child chunks (includes embedding vectors)
     try:
         for i in range(0, len(rows), BATCH_SIZE):
             batch = rows[i : i + BATCH_SIZE]
-            query = client.table("document_child_chunks").insert(batch)
-            await query.execute()
+            for attempt in range(3):
+                try:
+                    query = client.table("document_child_chunks").insert(batch)
+                    await query.execute()
+                    break
+                except Exception as exc:
+                    if ("57014" in str(exc) or "statement timeout" in str(exc).lower()) and attempt < 2:
+                        import asyncio
+                        await asyncio.sleep(1.0 * (attempt + 1))
+                        continue
+                    raise
     except Exception as exc:
         logger.error("Failed to store %d child chunks (org=%s): %s", len(rows), organization_id, exc)
         raise RuntimeError(f"Failed to store child chunks: {exc}") from exc

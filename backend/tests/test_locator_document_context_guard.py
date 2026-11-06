@@ -4,11 +4,22 @@ from types import SimpleNamespace
 import pytest
 
 from app.services.answer_spec import AnswerShape, AnswerSpecification
-from app.services.lean_retrieval import _locator_document_context, _narrow_locator_by_ownership
+from app.services.lean_retrieval import _locator_document_context, _narrow_locator_by_ownership, _matches_context
 from app.services.semantic_query_planner import AuthorizedDocument
 from app.services.title_identity import SourceTitleIdentity
 from app.services.vector_search import RetrievedParentChunk
 from app.utils.document_structure import LocatorMention, LocatorResolution, LocatorResolutionStatus, StructuralAnchor
+
+
+@pytest.mark.parametrize('title,context,expected', [
+    ('ระเบียบนโยบายการจัดเก็บเครื่องมือของโรงซ่อม', 'ระเบียบการจัดเก็บเครื่องมือโรงซ่อม', True),
+    ('ประกาศนโยบายการดูแลต้นกล้าของสวนเพาะชำ', 'ประกาศการดูแลต้นกล้าสวนเพาะชำ', True),
+    ('ระเบียบนโยบายการจัดเก็บอุปกรณ์ของโรงซ่อม', 'ระเบียบการจัดเก็บเครื่องมือโรงซ่อม', False),
+    ('ระเบียบนโยบายการจัดเก็บเครื่องมือของโรงซ่อม ปี 2032', 'ระเบียบการจัดเก็บเครื่องมือโรงซ่อม ปี 2031', False),
+    ('ระเบียบนโยบายการจัดเก็บเครื่องมือของโรงซ่อม ฉบับที่ 3', 'ระเบียบการจัดเก็บเครื่องมือโรงซ่อม ฉบับที่ 4', False),
+])
+def test_compound_context_matching_preserves_qualifiers(title, context, expected):
+    assert _matches_context(title, context) is expected
 
 
 @pytest.mark.parametrize("query", [
@@ -17,6 +28,11 @@ from app.utils.document_structure import LocatorMention, LocatorResolution, Loca
     "ตามข้อ ๒๐ กองทุนมีข้อกำหนดอย่างไร",
     "Under article 5, what is required?",
     "According to section 12, what are the restrictions?",
+    "ตามหลักเกณฑ์ในข้อ ๕ ของคู่มือโรงกลึง กำหนดระยะปลอดภัยไว้อย่างไร",
+    "ตามเงื่อนไขในข้อ ๓ ของแนวทางเรือนเพาะชำ ต้องรดน้ำวันละกี่ครั้ง",
+    "ตามประกาศนี้ ข้อ ๔ กำหนดหน้าที่ของช่างซ่อมบำรุงไว้อย่างไร",
+    "ตามระเบียบฉบับนี้ ข้อ ๒ กำหนดการคัดแยกเมล็ดพันธุ์ไว้อย่างไร",
+    "ตามหัวข้อที่ ๓.๒ กำหนดอุณหภูมิเตาอบไม้อย่างไร",
 ])
 def test_explicit_locator_preposition_does_not_conflate_marker_with_document_name(query):
     assert _locator_document_context(query) == ""
@@ -29,6 +45,9 @@ def test_explicit_locator_preposition_does_not_conflate_marker_with_document_nam
     ("Under article 5 of the Equipment Manual, what is required?", "Equipment Manual"),
     ("ตามข้อ ๑๕ ของ ระเบียบความปลอดภัย กำหนดหน้าที่อะไรบ้าง", "ระเบียบความปลอดภัย"),
     ("Does Article 100 of the GDPR state that all personal data processed within the European Union must be stored physically inside the Eiffel Tower?", "GDPR"),
+    ("ตามหัวข้อที่ ๓.๒ ของ คู่มือโรงกลึงไม้สน กำหนดแรงดันลมเท่าใด", "คู่มือโรงกลึงไม้สน"),
+    ("ตามข้อกำหนดที่ ๔ ของ ระเบียบเรือนเพาะชำกล้วยไม้ กำหนดความชื้นเท่าใด", "ระเบียบเรือนเพาะชำกล้วยไม้"),
+    ("ตามระเบียบความปลอดภัยโรงกลึงในข้อ ๕ กำหนดอะไรบ้าง", "ระเบียบความปลอดภัยโรงกลึง"),
 ])
 def test_legitimate_document_preposition_is_preserved(query, expected_doc):
     assert _locator_document_context(query) == expected_doc

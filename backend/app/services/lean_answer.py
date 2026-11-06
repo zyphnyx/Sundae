@@ -95,6 +95,9 @@ _GENERATION_PROMPT = (
     "Use exact source forms in text and entities; expansion needs an exact full name in cited units. "
     "Cite both the defining unit and relation unit. If names, abbreviations and action verb span units, "
     "cite all those units together, including adjacent sources. "
+    "When the requested fact is established jointly by multiple supplied units, combine the matching "
+    "units into an atomic claim and cite every necessary span ID, even when no single unit proves it alone. "
+    "Combine units only when their subject, context and relationships are supported; proximity alone is not proof. "
     "Answer the request only. Exclude unrequested document disclaimers, metadata notices, copyright statements, "
     "sample-data labels and testing boilerplate; quote or explain them only when explicitly requested. "
     "entities: only specific proper names of people, organizations, products, places, acronyms and named technical terms "
@@ -146,6 +149,8 @@ _TABLE_GENERATION_PROMPT = _GENERATION_PROMPT + (
     "contain multiple unit IDs together. Never cite only the entity row span without the value span, "
     "or the value span without the entity row span. Do not infer a unit from a bare "
     "number. Keep the question's subject, property and period aligned with the chosen cell. Answer "
+    "When a matching table heading and row or cell jointly establish the requested fact, use those units "
+    "together rather than treating the split as missing evidence. "
     "the requested fields concisely; avoid duplicated claims and unsolicited comparisons. In entities, "
     "list exact proper names and named technical terms only, without descriptive labels or role prefixes. "
     "Dates, measurement values and unit expressions are facts, not named entities."
@@ -277,7 +282,7 @@ def _partial_allowed(planned: Any) -> bool:
     ):
         return False
     if planned.locator_plan.mentions and not locator_fallback:
-        return spec.allow_partial or cardinality in {"many", "one"}
+        return spec.allow_partial or (spec.answer_shape.value in {"scalar", "summary"} and cardinality in {"many", "one"})
     return spec.allow_partial or spec.answer_shape.value in {"scalar", "summary"}
 
 
@@ -1233,7 +1238,7 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
         # Parent chunks are retrieval context, not claim evidence. Giving their
         # full text to the support reviewer lets an uncited sibling unit prove
         # a mis-addressed claim. Preserve only source identity here and bind the
-        # exact resolved unit quotes to each claim below.
+        # bind each claim to the shared resolved unit quotes below.
         request["sources"] = [
             {key: value for key, value in source.items()
              if key in {"source", "document_name", "chunk_index"}}
@@ -1242,11 +1247,7 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
         claim_evidence = [
             {
                 "claim": claim_index,
-                "text": claim.text,
-                "evidence": [
-                    {"evidence": evidence_index, **draft_view["evidence"][evidence_index - 1]}
-                    for evidence_index in claim.evidence
-                ],
+                "evidence": list(claim.evidence),
             }
             for claim_index, claim in enumerate(draft.claims, 1)
         ]
@@ -1337,9 +1338,11 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
                    'only when the request explicitly asks for that notice itself. '
                    'Field references never override a failed entity, item, subject or condition check.')
     if unit_citations:
-        prompt += ('\nFor each supported and field_support verdict, use ONLY the evidence objects inside '
-                   'claim_evidence for that same claim index. Those objects are the complete factual support '
-                   'boundary. Never borrow an uncited unit, evidence linked to another claim, adjacent text, '
+        prompt += ('\nFor each supported and field_support verdict, use ONLY the evidence IDs listed in '
+                   'claim_evidence for that same claim index. Each ID is a 1-based index into draft.evidence, '
+                   'which contains the shared evidence text. Resolve only that claim’s IDs. Those units are the complete factual support '
+                   'boundary. Never use an ID that is not listed for this claim, even if another claim lists it. '
+                   'A shared ID is valid only when it is listed for this claim. Never borrow an uncited unit, adjacent text, '
                    'or general document context. If the bound evidence does not itself prove every asserted '
                    'fact and relationship, mark supported=false and do not map the claim to a required field.')
         prompt += ('\nReturn entity_mentions: one array per claim listing EVERY named person, organization, '
@@ -1409,15 +1412,6 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
                     and all(quote._unit_citation for quote in draft.evidence
                             if quote.source == source['source'])):
                 removed_readings += int(source.pop('ocr_normalized_text', None) is not None)
-        if claim_evidence is not None and sum(len(c.evidence) for c in draft.claims) > len(draft.evidence):
-            for ev in draft_view.get('evidence', []):
-                if 'quote' in ev:
-                    ev.pop('quote', None)
-                    removed_readings += 1
-                ev.pop('ocr_normalized_quote', None)
-            for item in claim_evidence:
-                for ev in item.get('evidence', []):
-                    removed_readings += int(ev.pop('ocr_normalized_quote', None) is not None)
         if removed_readings:
             messages[-1]['content'] = json.dumps(review_payload, ensure_ascii=False)
         available = get_settings().ollama_num_ctx - _estimated_prompt_tokens(messages)
@@ -1499,7 +1493,12 @@ def _is_formula_mention(value: str) -> bool:
         re.search(r'[=^√*/]|\\sqrt', body) or (function and re.search(r',', body)))
 
 
-_ENTITY_TYPE_LABELS = frozenset({'organization', 'person', 'location', 'place', 'product', 'gpe', 'date', 'entity', 'name'})
+_ENTITY_TYPE_LABELS = frozenset({'organization', 'person', 'location', 'place', 'product', 'gpe', 'date', 'entity', 'name', 'currency', 'องค์กร', 'สกุลเงิน'})
+
+
+def _is_entity_type_label(value: str) -> bool:
+    parts = [part.strip().casefold() for part in value.split('/')]
+    return bool(parts) and all(part in _ENTITY_TYPE_LABELS for part in parts)
 
 
 async def _sanitize_entity_mentions(
@@ -1570,26 +1569,34 @@ async def _sanitize_entity_mentions(
             parsed = json.loads(raw)
             if not isinstance(parsed, dict) or set(parsed) != {'entity_mentions'}:
                 raise ValueError('invalid_entity_extraction')
-            extracted = SupportReview(supported=[False] * len(pending), entity_mentions=parsed['entity_mentions']).entity_mentions
-            if extracted is None or len(extracted) != len(pending):
+            extracted = parsed['entity_mentions']
+            if (not isinstance(extracted, list) or len(extracted) != len(pending)
+                    or any(not isinstance(names, list) for names in extracted)
+                    or any(not isinstance(name, str) or not 1 <= len(name) <= 160
+                           for names in extracted for name in names)):
                 raise ValueError('invalid_entity_extraction')
             extracted = [
+                [name for name in names
+                 if not (_is_entity_type_label(name) and _quote_match_key(name) not in _quote_match_key(claim.text))]
+                for names, (_, claim, _) in zip(extracted, pending)
+            ]
+            if any(_quote_match_key(name) not in _quote_match_key(claim.text)
+                   for names, (_, claim, _) in zip(extracted, pending) for name in names):
+                raise ValueError('invalid_entity_extraction')
+            filtered = [
                 [name for name in names
                  if not is_span_address_mention(name)
                  and not _is_formula_mention(name)
                  and not is_generic_noun_entity(name)
+                 and not is_entity_clause_echo(name, claim.text)
+                 and _quote_match_key(name) in _quote_match_key(claim.text)
                  and not (name.lower() in _ENTITY_TYPE_LABELS and _quote_match_key(name) not in _quote_match_key(claim.text))]
                 for names, (_, claim, _) in zip(extracted, pending)
             ]
-            if any(
-                    is_entity_clause_echo(name, claim.text)
-                    or _quote_match_key(name) not in _quote_match_key(claim.text)
-                    for names, (_, claim, _) in zip(extracted, pending) for name in names):
+            if any(names and not kept for names, kept in zip(extracted, filtered)):
                 raise ValueError('invalid_entity_extraction')
-            merged = [list(dict.fromkeys([entry for entry in clean[index] if entry not in echoes] + names))
-                      for names, (index, _, echoes) in zip(extracted, pending)]
-            if any(len(names) > 32 for names in merged):
-                raise ValueError('invalid_entity_extraction')
+            merged = [list(dict.fromkeys([entry for entry in clean[index] if entry not in echoes] + names))[:32]
+                      for names, (index, _, echoes) in zip(filtered, pending)]
             for names, (index, _, echoes) in zip(merged, pending):
                 clean[index] = names
                 ignored[index].extend(echoes)
@@ -1648,9 +1655,12 @@ def _link_locator_heading_units(draft: LeanDraft, planned: Any, spans: list[dict
                 continue
             anchor, scope = resolution.selected[0], resolution.selected_scopes[0]
             if (not scope.boundary_complete or not anchor.scope_id
+                    or scope.scope_id != anchor.scope_id
                     or scope.anchor.anchor_id != anchor.anchor_id
                     or (authorized_runs and authorized_runs.get(anchor.document_id) != anchor.ingestion_run_id)
-                    or not any(m.kind == anchor.kind and m.ordinal == anchor.ordinal for m in mentions)
+                    or (mentions and not any(m.kind == anchor.kind and m.ordinal == anchor.ordinal for m in mentions))
+                    or (not mentions and len(planned.locator_plan.resolutions) != 1)
+                    or not cited
                     or not all(p.structural_scope_id == anchor.scope_id and p.structurally_required
                                and p.document_id == anchor.document_id
                                and p.ingestion_run_id == anchor.ingestion_run_id for p in cited)):
@@ -1707,13 +1717,10 @@ def _link_sibling_heading_units(
 ) -> LeanDraft:
     """Recover omitted sibling section heading and intra-parent spans within cited parents.
 
-    Only server-owned spans in the exact same parent chunk whose heading/item text,
-    missing scalar/identifier, or shared bullet-list intro is already asserted in
-    the claim may be linked.
+    Only server-owned headings or shared bullet-list context within cited parents
+    may be linked when their content is associated with the claim.
     """
-    from app.utils.text_normalization import semantic_terms
-
-    if not any(q._unit_citation for q in draft.evidence):
+    if build_locator_plan(question).mentions or not any(q._unit_citation for q in draft.evidence):
         return draft
 
     spans_by_source: dict[int, list[dict]] = {}
@@ -1766,16 +1773,6 @@ def _link_sibling_heading_units(
         cited_quotes_text = "\n".join(
             evidence[i - 1].quote or "" for i in links if 1 <= i <= len(evidence) and i in valid_quotes
         )
-        claim_nums = _numbers(claim.text) | _thai_word_numbers(claim.text) | _english_word_numbers(claim.text)
-        cited_nums = _numbers(cited_quotes_text) | _thai_word_numbers(cited_quotes_text) | _english_word_numbers(cited_quotes_text)
-        missing_nums = claim_nums - cited_nums
-        claim_latin_tokens = {
-            m.group(0)
-            for m in re.finditer(r"[A-Za-z][A-Za-z0-9._-]{2,}", claim.text)
-            if not _is_entity_in_text(m.group(0), cited_quotes_text)
-        }
-        claim_terms = {t for t in semantic_terms(claim.text) if len(t) >= 3 and not t.isdigit()}
-
         for src in list(cited_sources):
             if src > len(parents):
                 continue
@@ -1821,13 +1818,14 @@ def _link_sibling_heading_units(
                     sub_titles.append(unit_match.group(1).strip())
 
                 should_link = any(len(p_part) >= 5 and _heading_in_claim(p_part, claim.text) for p_part in sub_titles)
-                if not should_link and not is_quote_req and claim.derivation is None and not s.get("role"):
-                    s_nums = _numbers(stext) | _thai_word_numbers(stext) | _english_word_numbers(stext)
-                    s_terms = {t for t in semantic_terms(stext) if len(t) >= 3 and not t.isdigit()}
-                    if missing_nums and (missing_nums & s_nums) and (claim_terms & s_terms):
-                        should_link = True
-                    elif claim_latin_tokens and any(_is_entity_in_text(tok, stext) for tok in claim_latin_tokens) and (claim_terms & s_terms):
-                        should_link = True
+                if should_link:
+                    from app.services.lean_verification import _COLLABORATION_ASSERTION, _COLLABORATION_EVIDENCE
+                    if (
+                        _COLLABORATION_ASSERTION.search(claim.text)
+                        and _COLLABORATION_EVIDENCE.search(stext)
+                        and not _COLLABORATION_EVIDENCE.search(cited_quotes_text)
+                    ):
+                        should_link = False
 
                 if should_link:
                     ref = _ensure_span_ref(src, s["span_id"], stext, links)

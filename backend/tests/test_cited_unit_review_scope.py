@@ -47,15 +47,12 @@ async def test_uncited_sibling_fact_cannot_enter_claim_support_context(
         ]
         assert payload["claim_evidence"] == [{
             "claim": 1,
-            "text": fact,
-            "evidence": [{
-                "evidence": 1,
-                "source": 1,
-                "span_id": "s1.b1",
-                "quote": unrelated,
-            }],
+            "evidence": [1],
         }]
-        assert "use ONLY the evidence objects inside claim_evidence" in messages[0]["content"]
+        assert payload["draft"]["evidence"][0]["quote"] == unrelated
+        assert "Resolve only that claim’s IDs" in messages[0]["content"]
+        assert "Never use an ID that is not listed for this claim" in messages[0]["content"]
+        assert "A shared ID is valid only when it is listed for this claim" in messages[0]["content"]
         return json.dumps({"supported": [False], "entity_mentions": [[]]})
 
     chat = AsyncMock(side_effect=review)
@@ -79,7 +76,7 @@ async def test_exact_cited_unit_remains_available_to_support_reviewer(
     async def review(messages, _schema, **_kwargs):
         payload = json.loads(messages[-1]["content"])
         bound = payload["claim_evidence"][0]["evidence"]
-        assert [item["quote"] for item in bound] == [fact]
+        assert [payload["draft"]["evidence"][item - 1]["quote"] for item in bound] == [fact]
         assert unrelated not in json.dumps(payload, ensure_ascii=False)
         return json.dumps({"supported": [True], "entity_mentions": [[]]})
 
@@ -95,8 +92,7 @@ async def test_exact_cited_unit_remains_available_to_support_reviewer(
 
 
 @pytest.mark.asyncio
-async def test_shared_unit_citations_prune_duplicate_draft_evidence_when_tight(monkeypatch):
-    """When multiple claims cite shared units and budget is tight, prune duplicate draft evidence."""
+async def test_shared_unit_citations_use_one_copy_of_evidence(monkeypatch):
     fact1 = "Pump A operates at 12 bar in the primary loop."
     fact2 = "Pump A temperature threshold is 85 degrees Celsius."
     quote = lean.LeanQuote(source=1, span_id="s1.b1", quote=f"{fact1} {fact2}")
@@ -112,32 +108,37 @@ async def test_shared_unit_citations_prune_duplicate_draft_evidence_when_tight(m
     )
     p = planned(f"{fact1} {fact2}")
 
-    # Measure unpruned prompt tokens with plenty of headroom
-    captured_messages = []
-    async def capture(messages, _schema, **_kwargs):
-        captured_messages.append(messages)
-        return json.dumps({"supported": [True, True], "entity_mentions": [[], []]})
-
-    monkeypatch.setattr(lean, "_chat", AsyncMock(side_effect=capture))
-    await lean.review_lean_claims(p, draft)
-    roomy_tokens = lean._estimated_prompt_tokens(captured_messages[0])
-
-    # Now constrain context window so unpruned prompt would fail min_review_tokens
-    min_review = 256 + 40 * 2  # 336
-    # Set context limit tighter than unpruned prompt + min_review, but spacious enough once duplicate quote is pruned
-    from types import SimpleNamespace
-    tight_limit = roomy_tokens + min_review - 10
-    monkeypatch.setattr(lean, "get_settings", lambda: SimpleNamespace(ollama_num_ctx=tight_limit))
-
     async def verify_tight(messages, _schema, **_kwargs):
         payload = json.loads(messages[-1]["content"])
-        # In draft view evidence, quote was pruned as derived duplicate
-        assert "quote" not in payload["draft"]["evidence"][0]
-        # In claim_evidence, both claims preserve the complete quote
-        assert payload["claim_evidence"][0]["evidence"][0]["quote"] == f"{fact1} {fact2}"
-        assert payload["claim_evidence"][1]["evidence"][0]["quote"] == f"{fact1} {fact2}"
+        assert payload["draft"]["evidence"][0]["quote"] == f"{fact1} {fact2}"
+        assert [item["evidence"] for item in payload["claim_evidence"]] == [[1], [1]]
+        assert messages[-1]["content"].count(f"{fact1} {fact2}") == 1
         return json.dumps({"supported": [True, True], "entity_mentions": [[], []]})
 
     monkeypatch.setattr(lean, "_chat", AsyncMock(side_effect=verify_tight))
     result = await lean.review_lean_claims(p, draft)
     assert result.supported == [True, True]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("domain", ["Harbor", "Orchard"])
+async def test_review_preserves_later_evidence_ids(monkeypatch, domain):
+    quotes = [lean.LeanQuote(source=1, span_id=f"s1.b{index}",
+                             quote=f"{domain} inspection record number {index}.")
+              for index in range(1, 16)]
+    for quote in quotes:
+        quote._unit_citation = True
+    draft = lean.LeanDraft(status="answered", missing_fields=[], evidence=quotes,
+                           claims=[lean.LeanClaim(text=f"{domain} has inspection records.",
+                                                 evidence=[9, 10, 15], entities=[])])
+
+    async def verify(messages, _schema, **_kwargs):
+        payload = json.loads(messages[-1]["content"])
+        ids = payload["claim_evidence"][0]["evidence"]
+        assert ids == [9, 10, 15]
+        assert [payload["draft"]["evidence"][i - 1]["span_id"] for i in ids] == [
+            "s1.b9", "s1.b10", "s1.b15"]
+        return json.dumps({"supported": [True], "entity_mentions": [[]]})
+
+    monkeypatch.setattr(lean, "_chat", AsyncMock(side_effect=verify))
+    assert (await lean.review_lean_claims(planned("Synthetic inspection records."), draft)).supported == [True]

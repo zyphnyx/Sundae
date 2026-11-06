@@ -24,13 +24,18 @@ from app.services.rag_pipeline import RerankedResult, retrieve_and_rerank
 from app.services.title_identity import (
     _distinctive,
     _UPPER_ACRONYM_RE,
+    filename_identity_surfaces,
     is_page_furniture_title,
     is_title_preamble,
     matching_document_ids,
+    _PERIOD_TOKEN,
+    _period_surface,
+    _period_values,
     source_title_lines,
     title_phrase_in_query,
 )
 from app.services.vector_search import (
+    RetrievalScopeFilterError,
     RetrievedParentChunk,
     fetch_active_parent_page,
     fetch_document_overview_chunks,
@@ -40,6 +45,7 @@ from app.services.vector_search import (
 from app.utils.document_structure import (
     LocatorResolutionStatus,
     _EXPLICIT_LOCATOR_PATTERN,
+    _UNDERSPECIFIED_ORDINAL_PATTERN,
     is_navigational_toc_chunk,
 )
 
@@ -80,6 +86,49 @@ def _active_document_titles(document: Any) -> tuple[str, ...]:
         and not is_page_furniture_title(title)
         and not is_title_preamble(title)
     )
+
+
+def _candidate_document_titles(document: Any) -> tuple[str, ...]:
+    active = _active_document_titles(document)
+    if active:
+        return active
+    return tuple(
+        title
+        for identity in (getattr(document, "title_identities", ()) or ())
+        if (title := str(getattr(identity, "title", "") or "").strip())
+        and not is_page_furniture_title(title)
+        and not is_title_preamble(title)
+    )
+
+
+def _is_ready_active_document(document: Any) -> bool:
+    if hasattr(document, "ready"):
+        return bool(document.ready)
+    status = str(getattr(document, "status", "ready") or "ready").strip().lower()
+    if hasattr(document, "active_ingestion_run_id") or hasattr(document, "status"):
+        run_id = str(getattr(document, "active_ingestion_run_id", "") or "").strip()
+        return status == "ready" and bool(run_id)
+    return status == "ready"
+
+
+def _query_mentioned_document_ids(plan: Any, resolved_docs: Sequence[Any]) -> tuple[str, ...]:
+    query_text = str(
+        getattr(plan, "standalone_query", "") or getattr(plan, "original_query", "") or ""
+    )
+    if not query_text.strip():
+        return ()
+    matched: list[str] = []
+    for doc in resolved_docs:
+        doc_id = str(getattr(doc, "id", "") or "").strip()
+        if not doc_id:
+            continue
+        surfaces = (
+            *filename_identity_surfaces(str(getattr(doc, "name", "") or "")),
+            *_candidate_document_titles(doc),
+        )
+        if any(surface and title_phrase_in_query(surface, query_text) for surface in surfaces):
+            matched.append(doc_id)
+    return tuple(dict.fromkeys(matched))
 
 
 def _retrieval_metadata(parent: Any) -> dict[str, Any]:
@@ -288,13 +337,26 @@ def _merge_parent_chunks(
 
 
 _ANAPHORIC_DOC_WORD_RE = re.compile(
-    r"^(?:ระเบียบ|ประกาศ|ข้อบังคับ|แนวทาง|แนวปฏิบัติ|รายงาน|พระราชบัญญัติ|พระราชกฤษฎีกา|กฎกระทรวง|กฎหมาย|หลักเกณฑ์|เกณฑ์|คู่มือ|เอกสาร|สัญญา|ข้อตกลง|แผน|มาตรฐาน|ข้อกำหนด)\s*ฯ?$",
+    r"^(?:ระเบียบ|ประกาศ|ข้อบังคับ|แนวทาง|แนวปฏิบัติ|รายงาน|พระราชบัญญัติ|พ\.?\s*ร\.?\s*บ\.?|พระราชกฤษฎีกา|พ\.?\s*ร\.?\s*ฎ\.?|กฎกระทรวง|กฎหมาย|หลักเกณฑ์|เกณฑ์|คู่มือ|เอกสาร|สัญญา|ข้อตกลง|แผน|มาตรฐาน|ข้อกำหนด|คำสั่ง|มติ|หนังสือ|นโยบาย|บันทึก)(?:\s*ฯ|\s*(?:ฉบับ|เล่ม|ชุด)?(?:นี้|นั้น|ดังกล่าว|ข้างต้น))?$",
     re.IGNORECASE,
 )
 _NON_DOC_THAI_CLAUSE_PREFIX_RE = re.compile(
-    r"^(?:กรณี|การ|ส่วน|เรื่อง|ข้อ|มาตรา|หมวด|บท|ตาราง|วรรค|อนุมาตรา|ปี|พ\.?\s*ศ\.?|วันที่|เดือน|ไตรมาส|ช่วง|ภาวะ|สถานการณ์|ผู้|คณะ|หน่วยงาน|ธนาคาร|บริษัท|สำนักงาน)",
+    r"^(?:กรณี|การ|ส่วน|เรื่อง|ข้อ|มาตรา|หมวด|บท|ตาราง|วรรค|อนุมาตรา|หัวข้อ|รายการ|ลำดับ|ภาค|ผนวก|เงื่อนไข|วิธีการ|ขั้นตอน|รายละเอียด|สิทธิ|หน้าที่|ความ|บทบัญญัติ|เนื้อหา|ข้อมูล|สาระสำคัญ|อัตรา|ที่กำหนด|ที่ระบุ|ที่กล่าว|ที่ปรากฏ|ที่ได้|ที่ต้อง|ที่ให้|ปี|พ\.?\s*ศ\.?|วันที่|เดือน|ไตรมาส|ช่วง|ภาวะ|สถานการณ์|ผู้|คณะ|หน่วยงาน|ธนาคาร|บริษัท|สำนักงาน)",
     re.IGNORECASE,
 )
+_TRAILING_ATTACHED_THAI_LOCATOR_RE = re.compile(
+    r"(?:ที่กำหนด(?:ไว้)?|ที่ระบุ(?:ไว้)?|ที่กล่าว(?:ไว้)?|ที่ปรากฏ|ที่ได้กำหนด|ที่ต้องปฏิบัติ)?"
+    r"(?:(?:ใน|ตาม|แห่ง|ของ)?(?:ข้อ(?:\s*ที่)?|มาตรา(?:\s*ที่)?|หมวด(?:\s*ที่)?|ส่วน(?:\s*ที่)?|บท(?:\s*ที่)?|ตาราง(?:\s*ที่)?|หัวข้อ(?:\s*ที่)?|วรรค(?:\s*ที่)?|อนุมาตรา(?:\s*ที่)?|รายการ(?:\s*ที่)?|ลำดับ(?:\s*ที่)?))$",
+    re.IGNORECASE,
+)
+_THAI_DIGIT_TABLE = str.maketrans("๐๑๒๓๔๕๖๗๘๙", "0123456789")
+
+
+def _normalize_doc_context_surface(text: str) -> str:
+    value = str(text or "").translate(_THAI_DIGIT_TABLE)
+    value = re.sub(r"พ\.?\s*ร\.?\s*บ\.?\s*", "พระราชบัญญัติ", value)
+    value = re.sub(r"พ\.?\s*ร\.?\s*ฎ\.?\s*", "พระราชกฤษฎีกา", value)
+    return value
 
 
 def _locator_document_context(query: str) -> str:
@@ -310,7 +372,11 @@ def _locator_document_context(query: str) -> str:
         source,
         re.IGNORECASE,
     )
-    locator = _EXPLICIT_LOCATOR_PATTERN.match(source, lead.end()) if lead else None
+    locator = (
+        (_EXPLICIT_LOCATOR_PATTERN.match(source, lead.end()) or _UNDERSPECIFIED_ORDINAL_PATTERN.match(source, lead.end()))
+        if lead
+        else None
+    )
     if locator is not None:
         position = locator.end()
         # Subsection qualifiers and coordinated sibling subsections belong to
@@ -350,6 +416,8 @@ def _locator_document_context(query: str) -> str:
     )
     if match:
         candidate = (match.group("latin") or match.group("thai")).strip()
+        if match.group("thai"):
+            candidate = _TRAILING_ATTACHED_THAI_LOCATOR_RE.sub("", candidate).strip()
         if (
             candidate
             and not _ANAPHORIC_DOC_WORD_RE.fullmatch(candidate)
@@ -360,19 +428,27 @@ def _locator_document_context(query: str) -> str:
     return ""
 
 
-_DOC_TYPE_PREFIXES = ('ระเบียบ', 'ประกาศ', 'ข้อบังคับ', 'แนวทาง', 'คู่มือ', 'รายงาน', 'มาตรฐาน', 'นโยบาย', 'พระราชบัญญัติ')
+_DOC_TYPE_PREFIXES = ('ระเบียบ', 'ประกาศ', 'ข้อบังคับ', 'แนวทาง', 'คู่มือ', 'รายงาน', 'มาตรฐาน', 'นโยบาย', 'พระราชบัญญัติ', 'พระราชกฤษฎีกา', 'กฎกระทรวง', 'คำสั่ง')
 
 
 def _matches_context(title: str, context: str) -> bool:
     if not title or not context:
         return False
-    if title_phrase_in_query(title, context) or title_phrase_in_query(context, title):
+    requested_periods = {value for match in _PERIOD_TOKEN.finditer(_period_surface(context))
+                         for value in _period_values(match)}
+    title_periods = {value for match in _PERIOD_TOKEN.finditer(_period_surface(title))
+                     for value in _period_values(match)}
+    if not requested_periods.issubset(title_periods):
+        return False
+    norm_title = _normalize_doc_context_surface(title)
+    norm_ctx = _normalize_doc_context_surface(context)
+    if title_phrase_in_query(norm_title, norm_ctx) or title_phrase_in_query(norm_ctx, norm_title):
         return True
-    clean_ctx = re.sub(r'[\sฯ]+$', '', context)
-    if clean_ctx and (title_phrase_in_query(title, clean_ctx) or title_phrase_in_query(clean_ctx, title)):
+    clean_ctx = re.sub(r'[\sฯ]+$', '', norm_ctx)
+    if clean_ctx and (title_phrase_in_query(norm_title, clean_ctx) or title_phrase_in_query(clean_ctx, norm_title)):
         return True
     c_nosp = re.sub(r'\s+', '', clean_ctx)
-    t_nosp = re.sub(r'\s+', '', title)
+    t_nosp = re.sub(r'\s+', '', norm_title)
     if len(c_nosp) >= 12 and (c_nosp in t_nosp or t_nosp.startswith(c_nosp)):
         return True
     for prefix in _DOC_TYPE_PREFIXES:
@@ -380,6 +456,10 @@ def _matches_context(title: str, context: str) -> bool:
             core = clean_ctx.replace(prefix, '').strip()
             core_nosp = re.sub(r'\s+', '', core)
             if len(core_nosp) >= 6 and (core_nosp in t_nosp or any(term in t_nosp for term in core.split() if len(term) >= 6)):
+                return True
+            from app.utils.text_normalization import semantic_terms
+            terms = {term for term in semantic_terms(core) if len(term) >= 4 and not any(ch.isdigit() for ch in term)}
+            if len(terms) >= 2 and all(term in t_nosp for term in terms):
                 return True
     return False
 
@@ -391,26 +471,24 @@ def _opening_document_titles(parent: RetrievedParentChunk) -> tuple[str, ...]:
     lines = source_title_lines(parent.text)
     if not lines:
         return ()
-    titles = [
-        line for line in lines[:8]
-        if 8 <= len(line) <= 240
-        and not line.endswith((".", "?", "!", "。"))
-        and not re.search('["“”]', line)
-    ]
-    for i in range(min(7, len(lines) - 1)):
-        combined = f"{lines[i]} {lines[i+1]}".strip()
-        if 15 <= len(combined) <= 240:
-            titles.append(combined)
-        combined_nospace = f"{lines[i]}{lines[i+1]}".strip()
-        if 15 <= len(combined_nospace) <= 240:
-            titles.append(combined_nospace)
-    for i in range(min(6, len(lines) - 2)):
-        combined3 = f"{lines[i]} {lines[i+1]} {lines[i+2]}".strip()
-        if 18 <= len(combined3) <= 240:
-            titles.append(combined3)
-        combined3_nospace = f"{lines[i]}{lines[i+1]}{lines[i+2]}".strip()
-        if 18 <= len(combined3_nospace) <= 240:
-            titles.append(combined3_nospace)
+    titles = []
+    if not lines[0].endswith((".", "?", "!", "。")) and not re.search('["“”]', lines[0]):
+        if 8 <= len(lines[0]) <= 240:
+            titles.append(lines[0])
+        for i in range(min(4, len(lines) - 1)):
+            combined = f"{lines[0]} {lines[i+1]}".strip()
+            if 15 <= len(combined) <= 240:
+                titles.append(combined)
+            combined_nospace = f"{lines[0]}{lines[i+1]}".strip()
+            if 15 <= len(combined_nospace) <= 240:
+                titles.append(combined_nospace)
+        if len(lines) >= 3:
+            combined3 = f"{lines[0]} {lines[1]} {lines[2]}".strip()
+            if 18 <= len(combined3) <= 240:
+                titles.append(combined3)
+            combined3_nospace = f"{lines[0]}{lines[1]}{lines[2]}".strip()
+            if 18 <= len(combined3_nospace) <= 240:
+                titles.append(combined3_nospace)
     titles.extend(re.sub(r"^#{1,6}\s+", "", line)
                   for line in lines if re.match(r"^#{1,6}\s+", line))
     titles.extend(match.group(1) for match in re.finditer(
@@ -488,7 +566,7 @@ async def _narrow_locator_by_ownership(
                     and anchor.document_id in authorized_document_ids):
                 context_title = next((title for title in titles
                                       if _matches_context(title, context)), None)
-                if context_title is None:
+                if context_title is None and not titles:
                     pair = (anchor.document_id, anchor.ingestion_run_id)
                     if pair not in opening_pages:
                         try:
@@ -806,7 +884,7 @@ def _inventory_document_proof(
             scope=document_scope,
             document_id=str(document.id),
             document_name=str(getattr(document, "name", "") or ""),
-            verified_document_titles=_active_document_titles(document),
+            verified_document_titles=_candidate_document_titles(document),
             query_text=plan.standalone_query,
             resolved_document_ids=authorized_document_ids,
             require_document=require_document and not document_scope,
@@ -866,14 +944,19 @@ async def _retrieve_missing_slots(
         elif len(target_ids) > 1:
             from app.utils.text_normalization import semantic_terms
 
-            subject = str(_scope(plan).get('subject') or '').strip()
+            subject = str(
+                _scope(plan).get('subject')
+                or getattr(getattr(plan, 'effective_classification', None), 'answer_subject', None)
+                or ''
+            ).strip()
+            documents_by_id = {str(d.id): d for d in getattr(plan, "resolved_documents", ())}
             terms = {term for term in semantic_terms(subject) if len(term) >= 3}
             # Require the whole phrase, or every substantive term together in
             # one surface. A common word or dominant rank cannot pick a scope.
             matches = [parent for parent in parents if subject and any(
                 _full_phrase_in(subject, surface) or (len(terms) >= 2
                     and terms.issubset(set(semantic_terms(surface))))
-                for surface in _parent_surfaces(parent))]
+                for surface in (*_parent_surfaces(parent), *_active_document_titles(documents_by_id.get(parent.document_id))))]
             matched_ids = {parent.document_id for parent in matches}
             if len(matched_ids) == 1:
                 target_ids = matched_ids
@@ -997,12 +1080,13 @@ def _select_with_required_slot_coverage(
     context_budget_chars: int = 0,
     fits_fn: Callable[[Sequence[RetrievedParentChunk]], bool] | None = None,
     is_toc_query: bool = False,
+    require_scored: bool = False,
 ) -> list[RetrievedParentChunk]:
     """Reserve each property, balance secondary candidates, then fill by rank."""
 
     if limit <= 0:
         return []
-    ordered = _merge_parent_chunks(ranked, parents)
+    ordered = list(ranked) if require_scored else _merge_parent_chunks(ranked, parents)
     if not is_toc_query and ordered:
         body_ord = [p for p in ordered if not _is_navigational_toc_chunk(p.text)]
         toc_ord = [p for p in ordered if _is_navigational_toc_chunk(p.text)]
@@ -1111,7 +1195,12 @@ async def _include_boundary_continuations(
     decisions = trace.setdefault('boundary_continuations', [])
     authorized = _authorized_document_ids(plan)
     _dangling_heading_re = re.compile(
-        r"(?:^|\n)\s*(?:article|section|rule|clause|มาตรา|ข้อ)\s+[0-9๐-๙]+\b[^\n]*(?:\n\s*[^\n.:;?!]{1,120})?\s*$",
+        r"(?:(?:^|\n)\s*(?:article|section|rule|clause|chapter|part|table|มาตรา(?:\s*ที่)?|ข้อ(?:\s*ที่)?|หมวด(?:\s*ที่)?|ส่วน(?:\s*ที่)?|บท(?:\s*ที่)?|หัวข้อ(?:\s*ที่)?|ตาราง(?:\s*ที่)?)\s+[0-9๐-๙]+\b[^\n]*(?:\n\s*[^\n.:;?!]{1,120})?\s*$)"
+        r"|(?:\[/Table header\s+[^\]]+\]\s*$)",
+        re.IGNORECASE,
+    )
+    _orphan_table_row_re = re.compile(
+        r"\[Table row\s+(?P<table_id>[A-Za-z0-9_.-]+?)\.r\d+\]",
         re.IGNORECASE,
     )
     anchors = [
@@ -1167,6 +1256,44 @@ async def _include_boundary_continuations(
         result.insert(next(i for i, parent in enumerate(result) if parent.id == anchor.id) + 1, sibling)
         seen.add(sibling.id)
         decision.update(included=True, reason='adjacent_source_included')
+    for anchor in selected:
+        if len(result) >= max_chunks or not anchor.ingestion_run_id or (anchor.chunk_index or 0) <= 0:
+            continue
+        row_match = _orphan_table_row_re.search(anchor.text or "")
+        if row_match is None:
+            continue
+        table_id = row_match.group("table_id").strip()
+        header_tag = f"[Table header {table_id}]".casefold()
+        if any(header_tag in (p.text or "").casefold() for p in result):
+            continue
+        def prev_adjacent(parent):
+            return (parent.document_id == anchor.document_id
+                and parent.ingestion_run_id == anchor.ingestion_run_id
+                and parent.chunk_index == anchor.chunk_index - 1)
+        prev_sibling = next((parent for parent in available if prev_adjacent(parent)), None)
+        if prev_sibling is None and supabase is not None:
+            try:
+                page = await fetch_active_parent_page(document_id=anchor.document_id,
+                    ingestion_run_id=anchor.ingestion_run_id, organization_id=organization_id,
+                    bot_id=bot_id, start_chunk_index=anchor.chunk_index - 1, limit=1, supabase=supabase)
+                if page.status == 'ok':
+                    prev_sibling = next((parent for parent in page.parents if prev_adjacent(parent)), None)
+            except Exception:
+                prev_sibling = None
+        if prev_sibling is None or header_tag not in (prev_sibling.text or "").casefold():
+            continue
+        if (authorized and prev_sibling.document_id not in authorized) or prev_sibling.id in seen:
+            continue
+        if context_budget_chars > 0 and sum(len(p.text) for p in result) + len(prev_sibling.text) > context_budget_chars:
+            continue
+        result.insert(next(i for i, parent in enumerate(result) if parent.id == anchor.id), prev_sibling)
+        seen.add(prev_sibling.id)
+        decisions.append({
+            'anchor_id': anchor.id,
+            'continuation_id': prev_sibling.id,
+            'included': True,
+            'reason': 'preceding_table_header_included',
+        })
     return result
 
 
@@ -1187,6 +1314,9 @@ def _parent_matches_document_context(parent: RetrievedParentChunk, context: str,
         if stem and _matches_context(stem, context):
             return True
     if parent.text:
+        for title in _opening_document_titles(parent):
+            if _matches_context(title, context):
+                return True
         preview = parent.text[:500]
         if _matches_context(preview, context):
             return True
@@ -1215,7 +1345,11 @@ async def plan_lean_retrieval(
         raise ValueError("lean retrieval requires an organization and bot")
     documents = {str(d.id): d for d in getattr(plan, "resolved_documents", ())}
     settings = get_settings()
-    rerank_top_k = settings.rag_lean_top_k
+    rerank_top_k = (
+        min(max(1, int(rerank_top_k)), settings.rag_lean_top_k)
+        if 0 < int(rerank_top_k) < 5
+        else settings.rag_lean_top_k
+    )
     relevance_floor = settings.rag_lean_min_rerank_score
     started = perf_counter()
     query = plan.retrieval_query or plan.standalone_query
@@ -1264,6 +1398,20 @@ async def plan_lean_retrieval(
             parent for parent in parents
             if not authorized_document_id_set or parent.document_id in authorized_document_id_set
         ]
+        # Check that no stale or conflicting revisions are included
+        doc_revisions: dict[str, str] = {}
+        for parent in filtered:
+            if parent.ingestion_run_id:
+                doc = documents.get(parent.document_id)
+                if doc and getattr(doc, "active_ingestion_run_id", None) and parent.ingestion_run_id != doc.active_ingestion_run_id:
+                    filtered = []
+                    decision = "lean_revision_drift_detected"
+                    break
+                if parent.document_id in doc_revisions and doc_revisions[parent.document_id] != parent.ingestion_run_id:
+                    filtered = []
+                    decision = "lean_revision_drift_detected"
+                    break
+                doc_revisions[parent.document_id] = parent.ingestion_run_id
         generated_proofs = _ownership_proofs_for_parents(
             parents=filtered,
             plan=plan,
@@ -1308,8 +1456,14 @@ async def plan_lean_retrieval(
             answer_path="lean",
         )
 
-    if explicit_document and not authorized_document_ids:
+    if getattr(plan, "clarification_reason", None) in {
+        "document_not_found",
+        "document_reference_unproven",
+    }:
         return result([], "lean_document_scope_unresolved")
+
+    if not authorized_document_ids:
+        return result([], "lean_no_ready_documents")
 
     inventory_owned_ids = _inventory_document_proof(
         plan=plan,
@@ -1320,6 +1474,40 @@ async def plan_lean_retrieval(
     if explicit_document and len(inventory_owned_ids) != 1:
         return result([], "lean_document_ownership_unproven")
 
+    resolved_docs = tuple(getattr(plan, "resolved_documents", ()) or ())
+    mentioned_doc_ids = _query_mentioned_document_ids(plan, resolved_docs)
+    selected_document_ids: tuple[str, ...] = ()
+    if explicit_document:
+        selected_document_ids = tuple(inventory_owned_ids)
+    elif getattr(plan, "verified_document_ids", ()):
+        selected_document_ids = tuple(
+            str(doc_id)
+            for doc_id in getattr(plan, "verified_document_ids", ())
+            if str(doc_id) in documents
+        )
+    elif len(inventory_owned_ids) == 1:
+        selected_document_ids = tuple(inventory_owned_ids)
+    elif mentioned_doc_ids:
+        selected_document_ids = mentioned_doc_ids
+
+    if selected_document_ids:
+        if any(
+            doc_id not in documents or not _is_ready_active_document(documents[doc_id])
+            for doc_id in selected_document_ids
+        ):
+            return result([], "lean_document_not_ready")
+        authorized_document_ids = selected_document_ids
+        authorized_document_id_set = set(authorized_document_ids)
+    elif resolved_docs:
+        ready_doc_ids = tuple(
+            str(doc.id)
+            for doc in resolved_docs
+            if getattr(doc, "id", None) and _is_ready_active_document(doc)
+        )
+        if not ready_doc_ids:
+            return result([], "lean_no_ready_documents")
+        authorized_document_ids = ready_doc_ids
+        authorized_document_id_set = set(authorized_document_ids)
     if locator.mentions:
         await _status(status_callback, "navigating_structure")
         try:
@@ -1387,23 +1575,58 @@ async def plan_lean_retrieval(
         )
         raw_parents = list(candidates.parent_chunks)
     else:
-        effective_retrieval_top_k = max(1, retrieval_top_k, settings.vector_search_top_k)
+        effective_retrieval_top_k = (
+            max(1, int(retrieval_top_k))
+            if 0 < int(retrieval_top_k) < 10
+            else max(1, int(retrieval_top_k), settings.vector_search_top_k)
+        )
         effective_lexical_query = (
             transformed.canonical_query
             if locator.mentions and transformed.lexical_query != transformed.canonical_query
             else transformed.lexical_query
         )
+        scoped_doc_ids = (
+            tuple(inventory_owned_ids)
+            if len(inventory_owned_ids) == 1
+            else (tuple(authorized_document_ids) if authorized_document_ids else None)
+        )
+        target_doc_ids = (
+            scoped_doc_ids
+            if (explicit_document or (scoped_doc_ids and len(scoped_doc_ids) == 1) or bool(scoped_doc_ids))
+            else None
+        )
+        target_doc_runs: tuple[tuple[str, str], ...] | None = None
+        if target_doc_ids:
+            run_pairs: list[tuple[str, str]] = []
+            for doc_id in target_doc_ids:
+                doc = documents.get(doc_id)
+                if doc is not None and hasattr(doc, "active_ingestion_run_id"):
+                    run_id = str(getattr(doc, "active_ingestion_run_id", "") or "").strip()
+                    if not run_id:
+                        return result([], "lean_revision_drift_detected", embedding=embedding)
+                    run_pairs.append((doc_id, run_id))
+            if run_pairs:
+                target_doc_runs = tuple(run_pairs)
         try:
             raw_parents = await search_parent_chunks_hybrid(
                 query_embedding=embedding, query_text=effective_lexical_query,
                 organization_id=organization_id, bot_id=bot_id,
+                document_ids=target_doc_ids,
+                document_runs=target_doc_runs,
                 top_k=effective_retrieval_top_k, supabase=supabase,
             )
+        except RetrievalScopeFilterError as exc:
+            return result([], exc.reason, embedding=embedding)
         except RuntimeError:
-            raw_parents = await search_parent_chunks(
-                query_embedding=embedding, organization_id=organization_id, bot_id=bot_id,
-                top_k=effective_retrieval_top_k, supabase=supabase,
-            )
+            try:
+                raw_parents = await search_parent_chunks(
+                    query_embedding=embedding, organization_id=organization_id, bot_id=bot_id,
+                    document_ids=target_doc_ids,
+                    document_runs=target_doc_runs,
+                    top_k=effective_retrieval_top_k, supabase=supabase,
+                )
+            except RetrievalScopeFilterError as exc:
+                return result([], exc.reason, embedding=embedding)
     retrieved = len(raw_parents)
     trace["preselection_parent_ids"] = [parent.id for parent in raw_parents]
     trace["preselection_metadata"] = [_retrieval_metadata(parent) for parent in raw_parents]
@@ -1783,6 +2006,7 @@ async def plan_lean_retrieval(
         per_slot_candidates=trace['per_slot_candidate_ids'],
         context_budget_chars=context_budget_chars,
         is_toc_query=is_toc_query,
+        require_scored=(relevance_floor > 0),
     )
     trace["per_slot_selected_parent_ids"] = {
         slot.slot_id: [

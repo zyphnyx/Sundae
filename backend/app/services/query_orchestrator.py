@@ -101,7 +101,16 @@ from app.services.semantic_query_planner import (
     SemanticPlannerError,
     plan_semantic_query,
 )
-from app.services.title_identity import TITLE_IDENTITY_VERSION, SourceTitleIdentity, is_page_furniture_title, literal_reference_in_query, matching_document_ids, normalize_title_identity, title_phrase_in_query
+from app.services.title_identity import (
+    TITLE_IDENTITY_VERSION,
+    SourceTitleIdentity,
+    document_edition_reference_in_query,
+    is_page_furniture_title,
+    literal_reference_in_query,
+    matching_document_ids,
+    normalize_title_identity,
+    title_phrase_in_query,
+)
 from app.utils.overview_evidence import extract_overview_topics, overview_topic_key
 
 logger = logging.getLogger(__name__)
@@ -1704,6 +1713,27 @@ async def build_semantic_query_plan(
             evidence_domains=("document_content",),
             clarification_reason=None,
         )
+    edition_req = document_edition_reference_in_query(
+        user_query,
+        documents,
+        reference_text=decision.document_reference_text,
+    )
+    if edition_req is not None:
+        edition_base, edition_periods = edition_req
+        if decision.document_reference_kind in {"topical", "none"}:
+            decision = replace(decision, document_reference_kind="named")
+        if not decision.document_reference_text:
+            decision = replace(decision, document_reference_text=edition_base)
+        period_str = f"{edition_base} " + " ".join(f"{k} {v}" for k, v in edition_periods)
+        decision = replace(
+            decision,
+            scope={
+                **{k: v for k, v in decision.scope.items() if str(k).casefold() not in {"document", "document_name", "file", "file_name"}},
+                "document": edition_base,
+                "document_edition_reference": period_str,
+            },
+        )
+
     # Summaries described by content do not require an exact inventory name.
     # Explicit quoted identities/filenames and bare deictic ambiguity retain
     # their identity checks. No inferred title grants ownership.
@@ -1719,7 +1749,7 @@ async def build_semantic_query_plan(
         proven_identity = matching_document_ids(user_query, documents,
             reference_text=(decision.document_reference_text
                             if decision.document_reference_kind == "named" else None))
-        if not explicit_identity and not proven_identity:
+        if not explicit_identity and not proven_identity and not edition_req:
             proposed_names = {normalize_title_identity(name)
                 for document in documents
                 for name in (document.name, re.sub(r"\.[^./\\]+$", "", document.name),
@@ -1735,7 +1765,7 @@ async def build_semantic_query_plan(
                                  else decision.retrieval_query))
     identity_matches = matching_document_ids(user_query, documents,
         reference_text=(decision.document_reference_text if decision.document_reference_kind == "named" else None))
-    if decision.document_reference_kind == "topical" and not identity_matches:
+    if decision.document_reference_kind == "topical" and not identity_matches and not edition_req:
         # A document name proposed from inventory is not identity evidence for
         # a topical request. Retain any name the user actually wrote so an
         # unproven explicit reference still clarifies instead of broadening.
@@ -1746,10 +1776,14 @@ async def build_semantic_query_plan(
         str(key).casefold() in {"document", "document_name", "file", "file_name"} for key in decision.scope
     ):
         decision = replace(decision, scope={**decision.scope, "document": decision.document_reference_text})
-    explicit_document_scope = decision.document_reference_kind == "named" or any(
-        str(value).strip()
-        for key, value in decision.scope.items()
-        if str(key).casefold() in {"document", "document_name", "file", "file_name"}
+    explicit_document_scope = (
+        decision.document_reference_kind == "named"
+        or edition_req is not None
+        or any(
+            str(value).strip()
+            for key, value in decision.scope.items()
+            if str(key).casefold() in {"document", "document_name", "file", "file_name"}
+        )
     )
     if len(identity_matches) == 1:
         decision = replace(decision, document_ids=identity_matches)
@@ -1762,13 +1796,19 @@ async def build_semantic_query_plan(
         # retain the written edition reference without requiring every chunk to
         # repeat it as part of the lexical document title.
         from app.services.title_identity import split_title_period
-        if decision.document_reference_text:
-            base_title, periods = split_title_period(decision.document_reference_text)
+        base_ref = decision.document_reference_text or (edition_req[0] if edition_req else None)
+        if base_ref:
+            base_title, periods = split_title_period(base_ref)
+            if not periods and edition_req and edition_req[1]:
+                periods = edition_req[1]
+                edition_str = f"{base_title} " + " ".join(f"{k} {v}" for k, v in periods)
+            else:
+                edition_str = base_ref
             if periods:
                 decision = replace(decision, scope={
                     **{key: value for key, value in decision.scope.items()
                        if str(key).casefold() not in {'document', 'document_name', 'file', 'file_name'}},
-                    'document': base_title, 'document_edition_reference': decision.document_reference_text})
+                    'document': base_title, 'document_edition_reference': edition_str})
     elif len(identity_matches) > 1:
         decision = replace(
             decision,
@@ -1844,10 +1884,15 @@ async def build_semantic_query_plan(
         else:
             selected_ids.clear()
             decision = replace(decision, document_ids=())
-    resolved_documents = tuple(
-        document for document in documents
-        if not selected_ids or document.id in selected_ids
-    )
+    if decision.intent == "clarify" and decision.clarification_reason in {
+        "document_not_found", "document_reference_unproven"
+    }:
+        resolved_documents = ()
+    else:
+        resolved_documents = tuple(
+            document for document in documents
+            if not selected_ids or document.id in selected_ids
+        )
     verified_document_ids = tuple(
         document.id for document in resolved_documents
         if document.id in set(identity_matches)
@@ -1857,10 +1902,11 @@ async def build_semantic_query_plan(
     direct_answer = None
     no_content_answer = None
     if decision.intent == "clarify":
+        clarify_docs = documents if decision.clarification_reason == "document_not_found" else resolved_documents
         direct_answer = _clarification_answer(
             user_query,
             decision.clarification_reason,
-            resolved_documents,
+            clarify_docs,
         )
     elif decision.intent == "document_metadata" and decision.evidence_domains == ("document_metadata",):
         direct_answer = _document_inventory_answer(user_query, resolved_documents)

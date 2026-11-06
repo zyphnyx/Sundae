@@ -33,12 +33,21 @@ _ACRONYM_STOP_WORDS = frozenset({
 # a topic; ฉบับ introduces an edition/document. These are grammar, not aliases.
 # The prefix itself must start at a separator so a suffix inside another word
 # cannot grant identity (for example, ตาม inside ติดตาม).
-_THAI_TITLE_PREFIX = r"(?:ตาม|จาก|ใน|เกี่ยวกับ|เรื่อง|ฉบับ)"
+_THAI_TITLE_PREFIX = r"(?:ตาม|จาก|ใน|เกี่ยวกับ|เรื่อง|ฉบับ|สรุป|ขอ|ดู|อ่าน|ค้นหา?|เปิด)"
 _LAYOUT_MARKER_RE = re.compile(r"^\s*\[/?(?:table|row|column)(?:\s[^\]]*)?\]\s*$", re.IGNORECASE)
 _TABLE_UNIT_RE = re.compile(r"^\s*\[(?:table|row)(?:\s[^\]]*)?\]", re.IGNORECASE)
 _HEADING_LINE_RE = re.compile(r"^\s*#{1,6}\s+\S")
+_STANDALONE_PAGE_COUNTER_RE = re.compile(
+    r"^\s*(?:#{1,6}\s*)?(?:page|หน้า|้หนา)\s+[0-9๐-๙ivxlcdm]+\s*$",
+    re.IGNORECASE,
+)
 _PAGE_FURNITURE_CUE_RE = re.compile(
-    r"^\s*(?:#{1,6}\s*)?(?:page(?=\s)|หน้า(?=\s))",
+    r"^\s*(?:#{1,6}\s*)?(?:page(?=\s)|หน้า(?=\s)|้หนา(?=\s)|ราชกิจจานุเบกษา\b|official journal of the european union\b)",
+    re.IGNORECASE,
+)
+_GAZETTE_HEADER_RE = re.compile(
+    r"ราชกิจจานุเบกษา|official journal of the european union|"
+    r"เล่ม\s+[0-9๐-๙]+\s+ตอน|่เลม\s+[0-9๐-๙]+\s+ตอน|\bL\s+\d+/\d+\b",
     re.IGNORECASE,
 )
 # Cover metadata syntax, not document-name aliases. Only explicitly labelled
@@ -46,19 +55,49 @@ _PAGE_FURNITURE_CUE_RE = re.compile(
 # title position. Ordinary prose still consumes it.
 _TITLE_PREAMBLE_RE = re.compile(
     r'^(?:©|copyright\b|all rights reserved\b|สงวนลิขสิทธิ์|'
+    r'provided proper attribution\b|permission to reproduce\b|grants permission\b|'
+    r'(?:scholarly|journalistic)\s+works\.?|'
+    r'ห้ามใช้หรือยึด(?:ร่าง)?นี้เป็นมาตรฐาน|อยู่ระหว่างการ(?:จัดทำ|พิจารณา|ปรับปรุง)|'
+    r'มาตรฐาน.*?ฉบับสมบูรณ์จะมีประกาศโดย|'
+    r'arxiv:\s*[0-9]{4}\.[0-9]{4,5}|'
     r'(?:document (?:id|number|code)|publication date|published(?: on)?|issued(?: on)?|'
     r'date|revision|version|วันที่|รหัสเอกสาร)\s*[:：])', re.IGNORECASE,
 )
-_MONTHS = '|'.join(re.escape(name) for name in (*calendar.month_name[1:], *calendar.month_abbr[1:]))
+_THAI_MONTHS = (
+    "มกราคม", "กุมภาพันธ์", "มีนาคม", "เมษายน", "พฤษภาคม", "มิถุนายน",
+    "กรกฎาคม", "สิงหาคม", "กันยายน", "ตุลาคม", "พฤศจิกายน", "ธันวาคม",
+    "ม.ค.", "ก.พ.", "มี.ค.", "เม.ย.", "พ.ค.", "มิ.ย.",
+    "ก.ค.", "ส.ค.", "ก.ย.", "ต.ค.", "พ.ย.", "ธ.ค.",
+)
+_ALL_MONTHS = '|'.join(re.escape(name) for name in (*calendar.month_name[1:], *calendar.month_abbr[1:], *_THAI_MONTHS))
 _COVER_DATE_RE = re.compile(
-    rf'(?:\d{{4}}(?:[-/.]\d{{1,2}}){{2}}|\d{{1,2}}(?:[-/.]\d{{1,2}})[-/.]\d{{4}}|'
-    rf'(?:\d{{1,2}}\s+)?(?:{_MONTHS})(?:\s+\d{{1,2}},?)?\s+\d{{4}})', re.IGNORECASE,
+    rf'^(?:of\s+)?(?:\d{{4}}(?:[-/.]\d{{1,2}}){{2}}|\d{{1,2}}(?:[-/.]\d{{1,2}})[-/.]\d{{4}}|'
+    rf'(?:[0-9๐-๙]{{1,2}}\s+)?(?:{_ALL_MONTHS})(?:\s+[0-9๐-๙]{{1,2}},?)?\s+[0-9๐-๙]{{4}}|'
+    rf'(?:[0-9๐-๙]{{1,2}}\s+)?(?:{_ALL_MONTHS})\s+[0-9๐-๙]{{2,4}}|'
+    rf'[0-9๐-๙]{{1,2}}\.[0-9๐-๙]{{1,2}}\.[0-9๐-๙]{{4}}|'
+    rf'[A-Za-z0-9\u0e00-\u0e7f./_-]+\s+(?:{_ALL_MONTHS})\s+[0-9๐-๙]{{2,4}})$',
+    re.IGNORECASE,
+)
+_CATEGORY_OR_STATUS_RE = re.compile(
+    r'^(?:ร่าง|draft|regulations?|directives?|decisions?|\(legislative acts\)|\(non-legislative acts\)|\(text with eea relevance\))$',
+    re.IGNORECASE,
+)
+_ROYAL_COMMAND_RE = re.compile(
+    r'^(?:พระบาทสมเด็จ|สมเด็จพระ|มีพระบรมราชโองการ|ให้ไว้\s*ณ\s*วันที่|เป็นปีที่\s*[0-9๐-๙]|โดยที่เป็นการสมควรมี)',
+    re.IGNORECASE,
 )
 
 
 def is_title_preamble(value: str) -> bool:
     line = re.sub(r'^\s*#{1,6}\s*', '', value).strip()
-    return bool(_TITLE_PREAMBLE_RE.match(line) or _COVER_DATE_RE.fullmatch(line))
+    return bool(
+        _TITLE_PREAMBLE_RE.match(line)
+        or _COVER_DATE_RE.fullmatch(line)
+        or _CATEGORY_OR_STATUS_RE.fullmatch(line)
+        or _ROYAL_COMMAND_RE.match(line)
+        or "อยู่ระหว่างการจัดทำ" in line
+        or "ห้ามใช้หรือยึดร่างนี้" in line
+    )
 
 
 # Preserve existing offline audit imports while sharing the public predicate.
@@ -113,11 +152,15 @@ def filename_identity_surfaces(filename: str) -> tuple[str, ...]:
 
 def _candidate_line(value: str) -> str | None:
     text = " ".join(str(value or "").split()).strip()
+    if text.startswith("<!--") and text.endswith("-->"):
+        return None
     if not 3 <= len(text) <= 180:
         return None
     if len(text.split()) > 24:
         return None
     if text.endswith((".", "?", "!", "。")):
+        return None
+    if re.fullmatch(r"^\(?[ivxlcdm]+\)?$", text, re.IGNORECASE):
         return None
     normalized = normalize_title_identity(text)
     if len(normalized.replace(" ", "")) < 3:
@@ -125,19 +168,14 @@ def _candidate_line(value: str) -> str | None:
     return text
 
 
-_STANDALONE_PAGE_COUNTER_RE = re.compile(
-    r"^\s*(?:#{1,6}\s*)?(?:page|หน้า)\s+[0-9๐-๙ivxlcdm]+\s*$",
-    re.IGNORECASE,
-)
-
-
 def is_page_furniture_title(value: str) -> bool:
-    """Recognize page counters through the shared document-artifact rule."""
-
+    """Recognize page counters and gazette publication furniture."""
     text = " ".join(str(value or "").split())
     undecorated = re.sub(r"^#{1,6}\s*", "", text)
     return bool(
         _STANDALONE_PAGE_COUNTER_RE.match(text)
+        or _GAZETTE_HEADER_RE.search(text)
+        or re.match(r"^(?:หน้า|้หนา)\s+[0-9๐-๙ivxlcdm]+", undecorated, flags=re.IGNORECASE)
         or (
             _PAGE_FURNITURE_CUE_RE.match(text)
             and _DOCUMENT_ARTIFACT_RE.search(undecorated)
@@ -149,10 +187,61 @@ def source_title_lines(text: str) -> tuple[str, ...]:
     """Apply one opening-title filter to extraction and locator page recovery."""
     if _TABLE_UNIT_RE.match(text):
         return ()
-    return tuple(line.strip() for line in text.splitlines()
-        if line.strip() and not _LAYOUT_MARKER_RE.fullmatch(line)
-        and not line.lstrip().startswith('|')
-        and not is_page_furniture_title(line) and not is_title_preamble(line))
+    result = []
+    prev_was_open_notice = False
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or _LAYOUT_MARKER_RE.fullmatch(line) or line.lstrip().startswith("|"):
+            continue
+        if line.startswith("<!--") and line.endswith("-->"):
+            continue
+        if any(line.count(m.group(0)) >= 3 for m in re.finditer(r"[\u0e00-\u0e7fa-zA-Z0-9]{4,}", line)):
+            continue
+        if is_page_furniture_title(line):
+            continue
+        if prev_was_open_notice:
+            prev_was_open_notice = False
+            continue
+        if is_title_preamble(line):
+            if re.search(r"(?:โดย|by|of|from)\s*$", line, re.IGNORECASE):
+                prev_was_open_notice = True
+            continue
+        if re.fullmatch(r"^\(?[ivxlcdm]+\)?$", line, re.IGNORECASE):
+            continue
+        if re.fullmatch(r"^[A-Z]{2}$", line):
+            continue
+        result.append(line)
+    return tuple(result)
+
+
+_TITLE_CONTINUATION_THAI = re.compile(
+    r"^(?:ว่าด้วย|เรื่อง|ประจำ|พ\.?\s*ศ\.?|คุ้มครอง|การ|เพื่อ|สำหรับ|ฉบับ|รุ่น|แบบ\s*[0-9])",
+    re.IGNORECASE,
+)
+_FORMAL_PREFIX_THAI = re.compile(
+    r"^(?:พระราชบัญญัติ|พระราชกำหนด|พระราชกฤษฎีกา|ระเบียบ|ข้อบังคับ|ประกาศ|คำสั่ง|กฎกระทรวง|รายงาน|แนวทาง|คู่มือ|มาตรฐาน|แบบ\s*[0-9])",
+    re.IGNORECASE,
+)
+_PARENTHESIZED_TITLE_RE = re.compile(
+    r"\(([A-Z][A-Za-z0-9\s'-]{5,80}|[\u0e00-\u0e7f\s]{5,80})\)",
+)
+
+
+def _is_title_continuation_line(prev_line: str, next_line: str) -> bool:
+    prev_s = prev_line.strip()
+    next_s = next_line.strip()
+    if not prev_s or not next_s:
+        return False
+    if prev_s.endswith((":", " -", " –")):
+        return True
+    if "\u0e00" <= prev_s[0] <= "\u0e7f" or "\u0e00" <= next_s[0] <= "\u0e7f":
+        if _FORMAL_PREFIX_THAI.match(prev_s) and len(prev_s) <= 45:
+            return True
+        if _TITLE_CONTINUATION_THAI.match(next_s):
+            return True
+        if any(w in prev_s.casefold() for w in ("standard", "guideline", "report")):
+            return True
+    return False
 
 
 def extract_source_title_identities(
@@ -160,9 +249,7 @@ def extract_source_title_identities(
 ) -> tuple[SourceTitleIdentity, ...]:
     """Capture bounded first-page title/heading candidates with provenance."""
 
-    candidates: list[SourceTitleIdentity] = []
-    seen: set[str] = set()
-    first_page_segment_seen = False
+    raw_lines_provenance: list[tuple[str, tuple[str, ...]]] = []
     for segment in segments:
         if int(getattr(segment, "page_start", 0) or 0) != 1:
             continue
@@ -171,42 +258,95 @@ def extract_source_title_identities(
             for value in (getattr(segment, "source_block_ids", ()) or ())
             if str(value)
         )
-        text = str(getattr(segment, "text", "") or "")
-        # Layout ownership denotes a table/column boundary, not a heading.
-        # A generated table unit cannot supply a title or consume the opening
-        # position. Column wrappers may surround a real printed title.
         if not block_ids:
             continue
+        text = str(getattr(segment, "text", "") or "")
         lines = source_title_lines(text)
-        if not lines:
-            continue
-        opening = not first_page_segment_seen
-        first_page_segment_seen = True
-        for index, raw_line in enumerate(lines):
-            # Only the first printed opening line is a title candidate. Later
-            # lines need explicit heading syntax; rejecting opening prose must
-            # not promote its next body line into an identity.
-            if not (opening and index == 0) and not _HEADING_LINE_RE.match(raw_line):
-                continue
-            title = _candidate_line(raw_line)
-            if title is None:
-                continue
-            normalized = normalize_title_identity(title)
-            if normalized in seen:
-                continue
-            seen.add(normalized)
-            order = len(candidates)
+        for raw in lines:
+            raw_lines_provenance.append((raw, block_ids))
+
+    if not raw_lines_provenance:
+        return ()
+
+    candidates: list[SourceTitleIdentity] = []
+    seen: set[str] = set()
+
+    def _add_candidate(title_str: str, b_ids: tuple[str, ...]) -> None:
+        cand_norm = normalize_title_identity(title_str)
+        if cand_norm not in seen and len(candidates) < MAX_TITLE_CANDIDATES:
+            seen.add(cand_norm)
             candidates.append(
                 SourceTitleIdentity(
-                    title=title,
+                    title=title_str,
                     identity_kind="first_page_heading",
                     page_number=1,
-                    source_block_ids=block_ids,
-                    candidate_order=order,
+                    source_block_ids=b_ids,
+                    candidate_order=len(candidates),
                 )
             )
-            if len(candidates) >= MAX_TITLE_CANDIDATES:
-                return tuple(candidates)
+
+    opening_consumed = False
+    idx = 0
+    while idx < min(len(raw_lines_provenance), 8) and len(candidates) < MAX_TITLE_CANDIDATES:
+        raw, b_ids = raw_lines_provenance[idx]
+        is_opening = not opening_consumed
+        opening_consumed = True
+
+        cand = _candidate_line(raw)
+        if not cand:
+            idx += 1
+            continue
+
+        is_formal = bool(_FORMAL_PREFIX_THAI.match(cand))
+        is_heading = bool(_HEADING_LINE_RE.match(raw))
+        is_all_caps = bool(re.match(r"^[A-Z0-9\s/_-]{5,80}$", cand))
+
+        if not (is_opening or is_formal or is_heading or is_all_caps):
+            idx += 1
+            continue
+
+        chain = [(cand, b_ids)]
+        idx += 1
+        while idx < len(raw_lines_provenance) and len(chain) < 4:
+            nxt_raw, nxt_bids = raw_lines_provenance[idx]
+            nxt_cand = _candidate_line(nxt_raw)
+            if not nxt_cand:
+                break
+            prev_cand = chain[-1][0]
+            if _is_title_continuation_line(prev_cand, nxt_cand):
+                chain.append((nxt_cand, nxt_bids))
+                idx += 1
+            else:
+                break
+
+        for i in range(len(chain)):
+            curr_text = chain[i][0]
+            curr_bids = list(chain[i][1])
+            _add_candidate(curr_text, tuple(curr_bids))
+            sub_match = re.match(r"^(?:ข้อมูลเพิ่มเติม|เอกสารประกอบ|คู่มือ|รายงาน)?สำหรับ\s*(.+)", curr_text)
+            if sub_match:
+                sub_title = _candidate_line(sub_match.group(1))
+                if sub_title:
+                    _add_candidate(sub_title, tuple(curr_bids))
+            for j in range(i + 1, min(i + 3, len(chain))):
+                nxt_text = chain[j][0]
+                nxt_bids = chain[j][1]
+                comb = f"{curr_text} {nxt_text}".strip()
+                if _candidate_line(comb) and len(comb) <= 180:
+                    _add_candidate(comb, tuple(dict.fromkeys(curr_bids + list(nxt_bids))))
+                comb_nosp = f"{curr_text}{nxt_text}".strip()
+                if _candidate_line(comb_nosp) and len(comb_nosp) <= 180:
+                    _add_candidate(comb_nosp, tuple(dict.fromkeys(curr_bids + list(nxt_bids))))
+                curr_text = comb
+                curr_bids.extend(nxt_bids)
+
+    for raw, b_ids in raw_lines_provenance[:8]:
+        match = _PARENTHESIZED_TITLE_RE.search(raw)
+        if match:
+            paren_title = _candidate_line(match.group(1))
+            if paren_title:
+                _add_candidate(paren_title, b_ids)
+
     return tuple(candidates)
 
 
@@ -252,7 +392,7 @@ def _phrase_in_query(title: str, query: str, *, require_distinctive: bool) -> bo
     available = _presentation_phrase(query)
     if not wanted or not available or (require_distinctive and not _distinctive(title)):
         return False
-    if require_distinctive and _title_acronym_in_query(title, str(query or "")):
+    if (require_distinctive or _distinctive(title)) and _title_acronym_in_query(title, str(query or "")):
         return True
     escaped = "".join(
         (r"\s+" if char == " " else re.escape(char))
@@ -264,20 +404,22 @@ def _phrase_in_query(title: str, query: str, *, require_distinctive: bool) -> bo
     if "\u0e00" <= wanted[0] <= "\u0e7f":
         # Keep the lexical boundary before the optional functional prefix;
         # never permit an arbitrary Thai substring on either side of a title.
-        left += rf"(?:{_THAI_TITLE_PREFIX})?"
+        left = rf"(?:{left}(?:{_THAI_TITLE_PREFIX})?|(?<=[0-9])\s*)"
     right = r"(?![a-z0-9\u0e00-\u0e7f])" if _IDENTITY_CHARACTER_RE.search(wanted[-1:]) else ""
     if right:
-        # A demonstrative edition classifier can adjoin a full written title.
-        # Only this grammatical suffix releases the lexical right boundary.
-        right = rf'(?:{right}|(?=ฉบับ(?:นี้|นั้น|ดังกล่าว)))'
+        # A demonstrative edition classifier or period/edition qualifier can adjoin a full written title.
+        right = rf'(?:{right}|(?=(?:ฉบับ(?:นี้|นั้น|ดังกล่าว)?|ปี|ประจำปี|พ\.?ศ\.?|ค\.?ศ\.?|ไตรมาส|เล่ม|รุ่น|\d{{4}})))'
     return re.search(f"{left}{escaped}{right}", available) is not None
 
 
 _PERIOD_TOKEN = re.compile(
-    r'(?<![a-z0-9])(?:(?:q|quarter|ไตรมาส(?:\s*ที่)?)\s*(?P<quarter>[1-4])(?:\s*(?P<q_year>[12]\d{3}|\d{2}))?(?!\d)|'
-    r'(?:(?:year|ปี|พ\.?\s*ศ\.?|fy)\s*)(?P<year_labeled>[12]\d{3}|\d{2})(?!\d)|'
-    r'(?P<year_standalone>[12]\d{3})(?!\d)|'
-    r'(?P<label>edition|issue|volume|ฉบับ(?:ที่)?|รุ่น)\s*(?P<edition>\d+)(?!\d))', re.IGNORECASE,
+    unicodedata.normalize("NFKC",
+        r'(?<![a-z0-9])(?:(?:q|quarter|ไตรมาส(?:\s*ที่)?)\s*(?P<quarter>[1-4])(?:\s*(?P<q_year>[12]\d{3}|\d{2}))?(?!\d)|'
+        r'(?:(?:year|fy|(?:ประจำ)?(?:ปี)?งบประมาณ\s*(?:พ\.?\s*ศ\.?)?|(?:ประจำ)?ปี\s*(?:พ\.?\s*ศ\.?)?|พ\.?\s*ศ\.?)\s*)(?P<year_labeled>[12]\d{3}|\d{2})(?!\d)|'
+        r'(?P<year_standalone>[12]\d{3})(?!\d|\.)|'
+        r'(?P<label>edition|issue|volume|version|ver|v\.?|ฉบับ(?:ที่)?|รุ่น)\s*(?P<edition>\d+)(?!\d))'
+    ),
+    re.IGNORECASE,
 )
 
 
@@ -295,7 +437,7 @@ def _period_values(match: Any) -> list[tuple[str, str]]:
         results.append(('year', year))
     if match['label'] and match['edition']:
         label = match['label'].casefold()
-        kind = 'issue' if label == 'issue' else 'volume' if label == 'volume' else 'edition'
+        kind = 'issue' if label == 'issue' else 'volume' if label == 'volume' else 'version' if label.startswith('v') else 'edition'
         results.append((kind, str(int(match['edition']))))
     return results
 
@@ -313,17 +455,146 @@ def split_title_period(value: str) -> tuple[str, tuple[tuple[str, str], ...]]:
     return text[:end].strip(), tuple(reversed(qualifiers))
 
 
-def _period_after_title(query: str, base: str) -> tuple[tuple[str, str], ...]:
-    query_key, base_key = normalize_title_identity(query), normalize_title_identity(base)
-    position = query_key.find(base_key)
-    if position < 0:
-        return ()
-    tail = query_key[position + len(base_key):].lstrip()
-    qualifiers = []
-    while (match := _PERIOD_TOKEN.match(tail)) is not None:
-        qualifiers.append(_period_value(match))
+_EDITION_CONJUNCTION_RE = re.compile(
+    r"^\s*(?:กับ|และ|หรือ|vs\.?|v\.?|and|or|,|/)\s*",
+    re.IGNORECASE,
+)
+
+
+def _extract_period_sets(tail: str) -> list[tuple[tuple[str, str], ...]]:
+    period_sets: list[tuple[tuple[str, str], ...]] = []
+    current_set: list[tuple[str, str]] = []
+    while tail:
+        match = _PERIOD_TOKEN.match(tail)
+        if match is None:
+            break
+        vals = _period_values(match)
+        if vals:
+            current_set.extend(vals)
         tail = tail[match.end():].lstrip()
-    return tuple(qualifiers)
+        conj = _EDITION_CONJUNCTION_RE.match(tail)
+        if conj:
+            if current_set:
+                period_sets.append(tuple(current_set))
+                current_set = []
+            tail = tail[conj.end():].lstrip()
+    if current_set:
+        period_sets.append(tuple(current_set))
+    return period_sets
+
+
+def _all_period_sets_for_title(query: str, base: str) -> list[tuple[tuple[str, str], ...]]:
+    """Extract all alternative period sets contiguous to title mentions or acronyms in query."""
+    query_key, base_key = normalize_title_identity(query), normalize_title_identity(base)
+    all_sets: list[tuple[tuple[str, str], ...]] = []
+    start = 0
+    while True:
+        pos = query_key.find(base_key, start)
+        if pos < 0:
+            break
+        tail = _period_surface(query_key[pos + len(base_key):].lstrip())
+        tail_sets = _extract_period_sets(tail)
+        head = _period_surface(query_key[:pos].rstrip())
+        end = len(head)
+        head_qualifiers = []
+        for match in reversed(list(_PERIOD_TOKEN.finditer(head))):
+            if head[match.end():end].strip():
+                break
+            head_qualifiers.extend(reversed(_period_values(match)))
+            end = match.start()
+        head_set = tuple(reversed(head_qualifiers)) if head_qualifiers else ()
+        if head_set and tail_sets:
+            # When period qualifiers surround the title (e.g. year before, edition after),
+            # both constraints must be satisfied conjunctively for the same document.
+            for t_set in tail_sets:
+                all_sets.append(tuple(dict.fromkeys(head_set + t_set)))
+        elif tail_sets:
+            all_sets.extend(tail_sets)
+        elif head_set:
+            all_sets.append(head_set)
+        start = pos + len(base_key)
+
+    for acronym in _computed_title_acronyms(base):
+        for m in re.finditer(rf"(?<![A-Za-z0-9]){re.escape(acronym)}(?![A-Za-z0-9])", query, re.IGNORECASE):
+            tail = _period_surface(query[m.end():].lstrip())
+            tail_sets = _extract_period_sets(tail)
+            head = _period_surface(query[:m.start()].rstrip())
+            end = len(head)
+            head_qualifiers = []
+            for match in reversed(list(_PERIOD_TOKEN.finditer(head))):
+                if head[match.end():end].strip():
+                    break
+                head_qualifiers.extend(reversed(_period_values(match)))
+                end = match.start()
+            head_set = tuple(reversed(head_qualifiers)) if head_qualifiers else ()
+            if head_set and tail_sets:
+                for t_set in tail_sets:
+                    all_sets.append(tuple(dict.fromkeys(head_set + t_set)))
+            elif tail_sets:
+                all_sets.extend(tail_sets)
+            elif head_set:
+                all_sets.append(head_set)
+
+    return all_sets
+
+
+def _period_for_title_mention(query: str, base: str) -> tuple[tuple[str, str], ...]:
+    """Extract period qualifiers contiguous to a title mention or acronym in query."""
+    sets = _all_period_sets_for_title(query, base)
+    if not sets:
+        return ()
+    flat: list[tuple[str, str]] = []
+    for s in sets:
+        for item in s:
+            if item not in flat:
+                flat.append(item)
+    return tuple(flat)
+
+
+def _period_after_title(query: str, base: str) -> tuple[tuple[str, str], ...]:
+    return _period_for_title_mention(query, base)
+
+
+def document_edition_reference_in_query(
+    query: str,
+    documents: Sequence[Any],
+    *,
+    reference_text: str | None = None,
+) -> tuple[str, tuple[tuple[str, str], ...]] | None:
+    """Return (base_title, requested_qualifiers) if the query specifies an edition/period of an authorized document."""
+    if reference_text:
+        ref_base, req = split_title_period(reference_text)
+        if req:
+            return ref_base, req
+        q_req = _period_for_title_mention(query, ref_base)
+        if q_req:
+            return ref_base, q_req
+
+    for document in documents:
+        surfaces = [*filename_identity_surfaces(str(getattr(document, "name", "")))]
+        surfaces.extend(
+            str(getattr(identity, "title", "") or "")
+            for identity in (getattr(document, "title_identities", ()) or ())
+            if getattr(identity, "ingestion_run_id", None) == getattr(document, "active_ingestion_run_id", None)
+            and getattr(document, "active_ingestion_run_id", None)
+            and getattr(identity, "extractor_version", None) == TITLE_IDENTITY_VERSION
+            and not is_page_furniture_title(str(getattr(identity, "title", "") or ""))
+            and not is_title_preamble(str(getattr(identity, 'title', '') or ''))
+        )
+        for surface in surfaces:
+            base, _ = split_title_period(surface)
+            if not base or not _distinctive(base):
+                continue
+            if title_phrase_in_query(base, query):
+                requested = _period_for_title_mention(query, base)
+                if requested:
+                    return base, requested
+            for acronym in _computed_title_acronyms(base):
+                if re.search(rf"(?<![A-Za-z0-9]){re.escape(acronym)}(?![A-Za-z0-9])", query, re.IGNORECASE):
+                    requested = _period_for_title_mention(query, base)
+                    if requested:
+                        return base, requested
+    return None
 
 
 def matching_document_ids(query: str, documents: Sequence[Any], *, reference_text: str | None = None) -> tuple[str, ...]:
@@ -361,7 +632,7 @@ def matching_document_ids(query: str, documents: Sequence[Any], *, reference_tex
                 continue
             if reference_text and not literal_reference_in_query(reference_text, query):
                 continue
-            requested = requested or _period_after_title(query, base)
+
             def _period_match(k: str, v: str) -> bool:
                 obs_set = observed.get(k, set())
                 if obs_set == {v}:
@@ -370,8 +641,25 @@ def matching_document_ids(query: str, documents: Sequence[Any], *, reference_tex
                     return True
                 return False
 
-            if all(_period_match(key, value) for key, value in requested):
-                matches.append(str(document.id))
-                break
+            req_sets = _all_period_sets_for_title(query, base)
+            if not req_sets and reference_text:
+                ref_base, ref_req = split_title_period(reference_text)
+                if ref_req:
+                    req_sets = [ref_req]
+                else:
+                    req_sets = _all_period_sets_for_title(query, ref_base)
+
+            if req_sets:
+                if any(all(_period_match(key, value) for key, value in p_set) for p_set in req_sets):
+                    matches.append(str(document.id))
+                    break
+            else:
+                if requested:
+                    if all(_period_match(key, value) for key, value in requested):
+                        matches.append(str(document.id))
+                        break
+                else:
+                    matches.append(str(document.id))
+                    break
     return tuple(dict.fromkeys(matches))
 

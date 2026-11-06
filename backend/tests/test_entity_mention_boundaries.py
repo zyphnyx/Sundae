@@ -21,6 +21,82 @@ EXAMPLES = [
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('claim,valid,invalid', [
+    ('ศูนย์ท่าเรือเปิดวันจันทร์', 'ศูนย์ท่าเรือ', 'ศูนย์ท่าเรือกรุงเทพ'),
+    ('สภาสวนเปิดวันอังคาร', 'สภาสวน', 'สภาสวนเชียงใหม่'),
+])
+async def test_repair_rejects_invented_candidate_even_with_valid_name(monkeypatch, claim, valid, invalid):
+    quote = lean.LeanQuote(source=1, quote=claim)
+    draft = lean.LeanDraft(status='answered', missing_fields=[], evidence=[quote],
+                           claims=[lean.LeanClaim(text=claim, evidence=[1], entities=[])])
+    candidates = [invalid, valid]
+    monkeypatch.setattr(lean, '_chat', AsyncMock(return_value=json.dumps({'entity_mentions': [candidates]})))
+    trace = {}
+    with pytest.raises(ValueError, match='lean_review_malformed_response'):
+        await lean._sanitize_entity_mentions(draft, [[invalid]], trace=trace)
+    assert trace['lean_entity_mention_repair']['status'] == 'failed_closed'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('name,claim', [
+    ('Iris', 'Iris is the orchard manager every Tuesday.'),
+    ('Owen', 'Owen is the harbor inspector every Thursday.'),
+])
+async def test_repair_keeps_valid_name_alongside_clause_echo(monkeypatch, name, claim):
+    quote = lean.LeanQuote(source=1, quote=claim)
+    draft = lean.LeanDraft(status='answered', missing_fields=[], evidence=[quote],
+                           claims=[lean.LeanClaim(text=claim, evidence=[1], entities=[])])
+    monkeypatch.setattr(lean, '_chat', AsyncMock(return_value=json.dumps({'entity_mentions': [[claim, name]]})))
+    trace = {}
+    clean, _ = await lean._sanitize_entity_mentions(draft, [['InventedName']], trace=trace)
+    assert clean == [[name]]
+    assert trace['lean_entity_mention_repair']['status'] == 'extracted'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('name,source', [('Mira', 'Lena manages the harbor.'),
+                                         ('Orin', 'Nora manages the nursery.')])
+async def test_failed_repair_records_protocol_error(monkeypatch, name, source):
+    claim = f'{name} manages the facility.'
+    monkeypatch.setattr(lean, '_chat', AsyncMock(return_value=json.dumps({'entity_mentions': [['Invented Name']]})))
+    trace = {}
+    result = await lean.finalize_lean_response(response(claim), planned(source), trace=trace,
+        review_fn=AsyncMock(return_value=lean.SupportReview(supported=[True], entity_mentions=[['Outside Name']])))
+    assert result.rejection_reason == 'lean_support_review_failed'
+    assert trace['lean_final_error']['code'] == 'lean_review_malformed_response'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('name,claim,label', [
+    ('Iris', 'Iris is the orchard manager.', 'person/organization'),
+    ('Owen', 'Owen is the harbor inspector.', 'องค์กร/สกุลเงิน'),
+])
+async def test_repair_discards_entity_type_labels_before_claim_check(monkeypatch, name, claim, label):
+    quote = lean.LeanQuote(source=1, quote=claim)
+    draft = lean.LeanDraft(status='answered', missing_fields=[], evidence=[quote],
+                           claims=[lean.LeanClaim(text=claim, evidence=[1], entities=[])])
+    monkeypatch.setattr(lean, '_chat', AsyncMock(return_value=json.dumps({'entity_mentions': [[label, name]]})))
+    clean, _ = await lean._sanitize_entity_mentions(draft, [['Outside Name']])
+    assert clean == [[name]]
+
+
+def test_slash_in_proper_name_is_not_a_category_label():
+    assert not lean._is_entity_type_label('AC/DC')
+
+
+@pytest.mark.asyncio
+async def test_repair_caps_merged_entities_at_32(monkeypatch):
+    names = [f'Name{index:02d}' for index in range(33)]
+    claim = ' '.join(names)
+    quote = lean.LeanQuote(source=1, quote=claim)
+    draft = lean.LeanDraft(status='answered', missing_fields=[], evidence=[quote],
+                           claims=[lean.LeanClaim(text=claim, evidence=[1], entities=[])])
+    monkeypatch.setattr(lean, '_chat', AsyncMock(return_value=json.dumps({'entity_mentions': [names]})))
+    clean, _ = await lean._sanitize_entity_mentions(draft, [['AbsentName']])
+    assert clean == [names[:32]]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('name,source,claim', EXAMPLES)
 @pytest.mark.parametrize('repair', [False, True])
 async def test_exact_name_boundaries_survive_main_review_and_bounded_repair(monkeypatch, name, source, claim, repair):

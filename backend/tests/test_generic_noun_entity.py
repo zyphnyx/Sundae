@@ -9,8 +9,31 @@ from app.services.lean_verification import (
     check_claim,
     is_generic_noun_entity,
     numbers,
+    _is_entity_in_text,
 )
 from app.services.vector_search import RetrievedParentChunk
+
+
+@pytest.mark.parametrize('entity,source,expected', [
+    ('flow_rate', 'The flowrate is 12 units.', True),
+    ('pump_speed', 'The pump speed is 8 units.', True),
+    ('flowrate', 'The flow_rate is 12 units.', True),
+    ('flow_rate', 'The overflowrate is 12 units.', False),
+    ('flow_rate', 'The flowmeter is 12 units.', False),
+])
+def test_parameter_delimiters_respect_entity_boundaries(entity, source, expected):
+    assert _is_entity_in_text(entity, source) is expected
+
+
+@pytest.mark.parametrize('term', ['เกณฑ์', 'แนวทาง', 'ระดับ', 'หมวด', 'ขั้นตอน',
+                                  'หลักเกณฑ์', 'criterion', 'criteria', 'stage', 'threshold'])
+def test_generic_assessment_terms(term):
+    assert is_generic_noun_entity(term)
+
+
+@pytest.mark.parametrize('name', ['เกณฑ์ มาลี', 'ระดับ สายธาร'])
+def test_generic_prefix_does_not_erase_proper_name(name):
+    assert not is_generic_noun_entity(name)
 
 
 @pytest.mark.parametrize(

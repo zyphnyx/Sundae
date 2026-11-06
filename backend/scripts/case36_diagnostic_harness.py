@@ -36,6 +36,7 @@ import dataclasses
 import datetime
 import hashlib
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -184,6 +185,20 @@ class FinalizerDelivery(str, Enum):
     UNPROCESSED = "UNPROCESSED"
 
 
+def redact_exclusivity_evidence(value: Any) -> Dict[str, Any]:
+    """Keep auditable identity and provenance fields without persisting credentials."""
+    allowed = {"status", "error", "mechanism", "evidence_id", "endpoint", "daemon_pid",
+               "daemon_start_time", "pid", "create_time", "port", "issued_at_utc",
+               "ttl_seconds", "verified_at_utc", "provenance", "controller", "evidence", "traffic"}
+    def clean(item: Any) -> Any:
+        if isinstance(item, dict):
+            return {str(k): clean(v) for k, v in item.items() if k in allowed}
+        if isinstance(item, list):
+            return [clean(v) for v in item]
+        return item if isinstance(item, (str, int, float, bool)) or item is None else "UNKNOWN"
+    return clean(value) if isinstance(value, dict) else {"status": "UNKNOWN"}
+
+
 @dataclass
 class AttemptRecord:
     attempt_id: str
@@ -211,6 +226,7 @@ class AttemptRecord:
     auxiliary_requests: List[Dict[str, Any]] = field(default_factory=list)
     error_message: Optional[str] = None
     normalized_request_sha256: Optional[str] = None
+    exclusivity_evidence: Dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -449,6 +465,8 @@ class LiveLifecycleAdapter(LifecycleAdapter):
         poll_interval: float = 1.0,
         exclusivity_mechanism: Optional[str] = None,
         evidence_path: Optional[str] = None,
+        operator_signoff: bool = False,
+        windows_ollama_restart: bool = False,
         **kwargs: Any,
     ):
         if "mock_exclusivity_evidence" in kwargs:
@@ -470,10 +488,14 @@ class LiveLifecycleAdapter(LifecycleAdapter):
         self.poll_interval = poll_interval
         self.exclusivity_mechanism = exclusivity_mechanism or os.getenv("OLLAMA_EXCLUSIVITY_MECHANISM")
         self.evidence_path = evidence_path or os.getenv("OLLAMA_EXCLUSIVITY_EVIDENCE_PATH")
+        self.operator_signoff = operator_signoff
+        self.windows_ollama_restart = windows_ollama_restart
         self.restart_count = 0
         self.inference_call_history: List[str] = []
         self.total_calls_dispatched: int = 0
         self._last_verified_token: Optional[str] = None
+        self.restart_log_dir: Optional[Path] = None
+        self.last_restart_error: Optional[str] = None
 
     def get_listener_process_details(self) -> Tuple[Optional[int], Optional[float], Optional[str], Dict[str, Any]]:
         """Resolves the process listening on the configured base_url port.
@@ -517,11 +539,11 @@ class LiveLifecycleAdapter(LifecycleAdapter):
             return None, None, f"unable to inspect listener process {pid} ({e})", {"status": "INSPECTION_FAILED"}
 
     def _verify_host_filter_active(self, evidence: Dict[str, Any]) -> Tuple[bool, str, Dict[str, Any]]:
-        """Verify that the host filter proxy is running and enforcing access control."""
+        """A descriptor cannot establish that a host filter is enforcing access."""
         filter_status = evidence.get("filter_status")
         if filter_status != "ENFORCING":
             return False, f"loopback filter status is '{filter_status}', expected 'ENFORCING'", {"status": "UNVERIFIED_EVIDENCE"}
-        return True, "host filter verified", {"status": "CONFIRMED"}
+        return False, "independent host filter verification is not implemented", {"status": "UNAVAILABLE", "error": "UNVERIFIED_HOST_FILTER"}
 
     def _verify_host_namespace_active(self, evidence: Dict[str, Any], listener_pid: int) -> Tuple[bool, str, Dict[str, Any]]:
         """Verify that the process runs in an isolated network namespace."""
@@ -530,14 +552,14 @@ class LiveLifecycleAdapter(LifecycleAdapter):
         ns_path = Path(f"/proc/{listener_pid}/ns/net")
         if not ns_path.exists():
             return False, f"network namespace path '{ns_path}' not found", {"status": "UNAVAILABLE"}
-        return True, "network namespace verified", {"status": "CONFIRMED"}
+        return False, "independent namespace isolation verification is not implemented", {"status": "UNAVAILABLE", "error": "UNVERIFIED_NAMESPACE"}
 
     def verify_exclusivity_evidence(self) -> Tuple[bool, str, Dict[str, Any]]:
         """Independently verifies that the configured exclusivity mechanism provides positive,
         concrete evidence of exclusive control of the diagnostic endpoint.
         A nonempty CLI argument or environment variable is configuration, NOT evidence.
         A clean socket snapshot alone is also insufficient.
-        Binds verification to endpoint, listener PID, start time, and authentic evidence TTL.
+        Descriptor fields are checked for consistency but do not establish authenticity or isolation.
         """
         if not self.exclusivity_mechanism:
             return False, (
@@ -604,6 +626,8 @@ class LiveLifecycleAdapter(LifecycleAdapter):
             issued_at = datetime.datetime.fromisoformat(issued_at_str.replace("Z", "+00:00"))
             now_utc = datetime.datetime.now(datetime.timezone.utc)
             age_seconds = (now_utc - issued_at).total_seconds()
+            if isinstance(ttl_seconds, bool) or not math.isfinite(float(ttl_seconds)) or float(ttl_seconds) <= 0:
+                return False, "Exclusivity evidence invalid: TTL must be a finite positive number", {"status": "INVALID_EVIDENCE"}
             if age_seconds < 0 or age_seconds > float(ttl_seconds):
                 return False, (
                     f"Exclusivity evidence stale: evidence expired (age={age_seconds:.1f}s, TTL={ttl_seconds}s, "
@@ -620,6 +644,8 @@ class LiveLifecycleAdapter(LifecycleAdapter):
 
         # 6. Daemon Instance Binding (PID and start time)
         ev_pid = evidence.get("daemon_pid")
+        if isinstance(ev_pid, bool) or not isinstance(ev_pid, int) or ev_pid <= 0:
+            return False, "Exclusivity evidence invalid: daemon_pid must be a positive integer", {"status": "INVALID_EVIDENCE"}
         if ev_pid != pid:
             return False, (
                 f"Exclusivity instance mismatch: evidence daemon_pid {ev_pid} "
@@ -627,7 +653,15 @@ class LiveLifecycleAdapter(LifecycleAdapter):
             ), {"status": "INSTANCE_MISMATCH"}
 
         ev_start_time = evidence.get("daemon_start_time")
-        if ev_start_time is None or abs(float(ev_start_time) - float(create_time)) > 1.0:
+        try:
+            if isinstance(ev_start_time, bool) or isinstance(create_time, bool):
+                raise ValueError("boolean time")
+            recorded_time, actual_time = float(ev_start_time), float(create_time)
+            if not math.isfinite(recorded_time) or not math.isfinite(actual_time) or recorded_time <= 0 or actual_time <= 0:
+                raise ValueError("non-finite or non-positive time")
+        except (TypeError, ValueError, OverflowError):
+            return False, "Exclusivity evidence invalid: daemon start time must be finite and positive", {"status": "INVALID_EVIDENCE"}
+        if abs(recorded_time - actual_time) > 1.0:
             return False, (
                 f"Exclusivity instance mismatch: evidence daemon_start_time {ev_start_time} "
                 f"does not match active listener start time {create_time}"
@@ -660,6 +694,7 @@ class LiveLifecycleAdapter(LifecycleAdapter):
                 perms = stat.S_IMODE(st.st_mode)
                 if perms & 0o077 != 0:
                     return False, f"Exclusivity verification failed: socket file '{socket_path}' permissions ({oct(perms)}) are not restricted to owner (0600)", {"status": "UNAVAILABLE", "error": "INSECURE_PERMISSIONS"}
+                return False, "socket permissions do not prove that the configured endpoint is exclusively controlled", {"status": "UNAVAILABLE", "error": "UNVERIFIED_SOCKET_ENDPOINT"}
             except (PermissionError, psutil.AccessDenied if "psutil" in sys.modules else PermissionError) as perm_err:
                 return False, f"Exclusivity inspection failed: permission denied inspecting socket file '{socket_path}' ({perm_err})", {"status": "PERMISSION_DENIED"}
             except Exception as e:
@@ -683,7 +718,22 @@ class LiveLifecycleAdapter(LifecycleAdapter):
         has_restart_mechanism = False
         mechanism_detail = ""
 
-        if self.restart_command:
+        if self.windows_ollama_restart:
+            if os.name != "nt" or not self.operator_signoff:
+                return False, "Windows Ollama restart requires Windows and operator sign-off"
+            pid, _, err, _ = self.get_listener_process_details()
+            if err or pid is None:
+                return False, f"Windows Ollama listener unavailable: {err}"
+            try:
+                import psutil
+                process = psutil.Process(pid)
+                if Path(process.exe()).name.lower() != "ollama.exe" or "serve" not in process.cmdline()[1:]:
+                    return False, "Listener is not an Ollama serve process"
+            except Exception as exc:
+                return False, f"Cannot verify Ollama process: {exc}"
+            has_restart_mechanism = True
+            mechanism_detail = "Windows Ollama serve process restart"
+        elif self.restart_command:
             cmd_part = self.restart_command.split()[0]
             if shutil.which(cmd_part) is None and not os.path.exists(cmd_part):
                 return False, f"Configured restart command executable not found: {cmd_part}"
@@ -814,6 +864,9 @@ class LiveLifecycleAdapter(LifecycleAdapter):
         if token_before in ("UNAVAILABLE", "AMBIGUOUS"):
             return False
 
+        if self.windows_ollama_restart:
+            return self._restart_windows_ollama(token_before)
+
         # Execute restart
         cmd = self.restart_command or f"systemctl restart {self.service_name}"
         try:
@@ -837,6 +890,101 @@ class LiveLifecycleAdapter(LifecycleAdapter):
 
         return False
 
+    def _restart_windows_ollama(self, token_before: str) -> bool:
+        """Restart the daemon and known runners; record every stage and failure."""
+        import time
+        info: Dict[str, Any] = {"before_token": token_before, "status": "FAILED", "stage": "inspect",
+                                "started_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat()}
+        success = False
+        try:
+            import psutil
+            pid, created, err, _ = self.get_listener_process_details()
+            if err or pid is None or created is None or token_before != f"pid_{pid}_started_{created}":
+                raise RuntimeError(f"listener identity mismatch: {err}")
+            old = psutil.Process(pid)
+            exe = old.exe()
+            if Path(exe).name.lower() != "ollama.exe" or "serve" not in old.cmdline()[1:]:
+                raise RuntimeError("listener is not Ollama serve")
+            supervisor = old.parent()
+            desktop_managed = bool(supervisor and supervisor.name().lower() == "ollama app.exe")
+            children = old.children(recursive=True)
+            runners = []
+            for child in children:
+                try:
+                    name = child.name().lower()
+                    if name == "conhost.exe":
+                        continue  # console helper is not an inference runner
+                    child_exe = Path(child.exe()).resolve()
+                    is_ollama_runner = os.path.normcase(str(child_exe)) == os.path.normcase(exe) and "runner" in child.cmdline()[1:]
+                    is_llama_runner = (name == "llama-server.exe" and child_exe.is_relative_to(Path(exe).resolve().parent)
+                                       and "--model" in child.cmdline()[1:])
+                    if is_ollama_runner or is_llama_runner:
+                        runners.append(child)
+                    else:
+                        raise RuntimeError(f"unrecognized daemon child: pid={child.pid}, name={name}")
+                except psutil.NoSuchProcess:
+                    continue
+            info.update({"old_pid": pid, "old_created": created, "desktop_managed": desktop_managed,
+                         "runner_pids": [p.pid for p in runners], "stage": "terminate_daemon"})
+            old.terminate()
+            old.wait(timeout=15)
+            info["stage"] = "terminate_runners"
+            for child in runners:
+                try:
+                    if child.is_running():
+                        child.terminate()
+                except psutil.NoSuchProcess:
+                    pass
+            _, alive = psutil.wait_procs(runners, timeout=10)
+            if alive:
+                raise RuntimeError(f"old runners remain: {[p.pid for p in alive]}")
+            info["stage"] = "await_replacement"
+            # A running desktop supervisor owns restart. Never race it by spawning
+            # another server. Only launch if the original daemon was unmanaged.
+            if not desktop_managed:
+                if self.get_listener_process_details()[0] is not None:
+                    raise RuntimeError("listener already exists before unmanaged restart")
+                env = os.environ.copy()
+                env["OLLAMA_HOST"] = urlparse(self.base_url).netloc
+                subprocess.Popen([exe, "serve"], env=env, stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 creationflags=subprocess.CREATE_NO_WINDOW)
+            for _ in range(max(1, int(self.timeout_seconds / max(self.poll_interval, .001)))):
+                time.sleep(self.poll_interval)
+                if not self.check_health():
+                    continue
+                new_token = self.get_instance_token()
+                new_pid, new_started, new_err, _ = self.get_listener_process_details()
+                if new_err or new_pid is None or new_started is None or new_token == token_before:
+                    continue
+                if new_token != f"pid_{new_pid}_started_{new_started}":
+                    raise RuntimeError("replacement listener token mismatch")
+                replacement = psutil.Process(new_pid)
+                if os.path.normcase(replacement.exe()) != os.path.normcase(exe) or "serve" not in replacement.cmdline()[1:]:
+                    raise RuntimeError("replacement listener is not the original Ollama executable")
+                self.restart_count += 1
+                self.inference_call_history.clear()
+                self._last_verified_token = new_token
+                info.update({"status": "VERIFIED", "stage": "complete", "after_token": new_token,
+                             "new_pid": new_pid, "new_created": new_started})
+                success = True
+                break
+            if not success:
+                raise TimeoutError("replacement daemon did not become healthy and identifiable")
+        except Exception as exc:
+            self.last_restart_error = f"{info['stage']}: {type(exc).__name__}: {exc}"
+            info["error"] = self.last_restart_error
+        info["finished_at_utc"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        if self.restart_log_dir is not None:
+            try:
+                self.restart_log_dir.mkdir(parents=True, exist_ok=True)
+                with (self.restart_log_dir / f"restart_{uuid.uuid4().hex}.json").open("x", encoding="utf-8") as handle:
+                    json.dump(info, handle, indent=2)
+            except Exception as exc:
+                self.last_restart_error = f"restart evidence capture failed: {type(exc).__name__}: {exc}"
+                return False
+        return success
+
     def check_health(self) -> bool:
         try:
             resp = httpx.get(f"{self.base_url}/api/version", timeout=5.0)
@@ -851,6 +999,13 @@ class LiveLifecycleAdapter(LifecycleAdapter):
         is also insufficient. Fails closed on unverified evidence, inspection failure,
         permission denial, or foreign connection detection.
         """
+        if self.operator_signoff:
+            return True, "Operator accepts local single-user trust boundary", {
+                "status": "OPERATOR_ATTESTED_NOT_INDEPENDENTLY_VERIFIED",
+                "mechanism": "explicit_operator_signoff",
+                "provenance": "user_authorization_2026-10-29",
+                "endpoint": self.base_url,
+            }
         # 1. Independent mechanism verification (must provide positive evidence)
         mech_ok, mech_msg, mech_data = self.verify_exclusivity_evidence()
         if not mech_ok:
@@ -958,6 +1113,8 @@ class DiagnosticHarness:
         restart_command: Optional[str] = None,
         exclusivity_mechanism: Optional[str] = None,
         evidence_path: Optional[str] = None,
+        operator_signoff: bool = False,
+        windows_ollama_restart: bool = False,
         **kwargs: Any,
     ):
         if "mock_exclusivity_evidence" in kwargs:
@@ -984,6 +1141,8 @@ class DiagnosticHarness:
                 restart_command=restart_command,
                 exclusivity_mechanism=exclusivity_mechanism,
                 evidence_path=evidence_path,
+                operator_signoff=operator_signoff,
+                windows_ollama_restart=windows_ollama_restart,
             )
             if is_live
             else MockLifecycleAdapter(endpoint=self.ollama_base_url)
@@ -992,6 +1151,8 @@ class DiagnosticHarness:
             self.controller.base_url = self.ollama_base_url
         if hasattr(self.controller, "endpoint"):
             self.controller.endpoint = self.ollama_base_url
+        if isinstance(self.controller, LiveLifecycleAdapter):
+            self.controller.restart_log_dir = self.artifact_dir / "restart_evidence"
         self.total_dispatched_calls = 0
         self.total_retry_count = 0
         self.attempts: List[AttemptRecord] = []
@@ -1040,18 +1201,22 @@ class DiagnosticHarness:
         """Verify that exclusive control of the diagnostic instance is established and maintained.
         Neither a model-name check nor an internal script lock excludes other clients.
         """
+        ctrl_data: Dict[str, Any] = {"status": "UNKNOWN"}
         if hasattr(self.controller, "check_exclusive_access"):
             ctrl_ok, ctrl_msg, ctrl_data = self.controller.check_exclusive_access()
             if not ctrl_ok:
                 return ctrl_ok, ctrl_msg, ctrl_data
+        elif self.is_live:
+            return False, "exclusive access verifier unavailable", {"status": "UNAVAILABLE"}
 
         if self.is_live:
             iso_ok, iso_msg, iso_data = await self.check_traffic_isolation()
             if not iso_ok:
                 return False, f"Exclusive access violation: {iso_msg}", iso_data
-            return True, "Exclusive access confirmed", {}
+            description = "Operator-attested boundary; not independently verified" if ctrl_data.get("status") == "OPERATOR_ATTESTED_NOT_INDEPENDENTLY_VERIFIED" else "Exclusive access confirmed"
+            return True, description, {"verified_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(), "endpoint": self.ollama_base_url, "controller": ctrl_data, "traffic": iso_data}
         else:
-            return True, "Mock exclusive access confirmed", {"status": "OFFLINE_MOCK"}
+            return True, "Mock exclusive access confirmed", {"verified_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(), "endpoint": self.ollama_base_url, "controller": ctrl_data, "status": "OFFLINE_MOCK"}
 
     async def check_traffic_isolation(self) -> Tuple[bool, str, Dict[str, Any]]:
         """Verify that no concurrent inference workloads or foreign models are running."""
@@ -1138,6 +1303,7 @@ class DiagnosticHarness:
         self,
         isolation_evidence: Optional[Dict[str, Any]] = None,
         model_evidence: Optional[Dict[str, Any]] = None,
+        exclusivity_evidence: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         commit, dirty = get_git_provenance()
         return {
@@ -1155,6 +1321,7 @@ class DiagnosticHarness:
             "traffic_isolation_evidence": isolation_evidence or (
                 {"status": "CONFIRMED_ISOLATED"} if not self.is_live else {"status": "UNAVAILABLE"}
             ),
+            "exclusivity_evidence": redact_exclusivity_evidence(exclusivity_evidence),
             "drift_baseline_digest": self._baseline_model_digest or "sha256:mock_qwen3.5_9b_frozen_digest",
             "target_fixture_sha256": compute_sha256(json.dumps(FROZEN_HAZARD_TARGET, sort_keys=True)),
             "positive_control_sha256": compute_sha256(json.dumps(FROZEN_HAZARD_POSITIVE_CONTROL, sort_keys=True)),
@@ -1166,10 +1333,11 @@ class DiagnosticHarness:
         self,
         isolation_evidence: Optional[Dict[str, Any]] = None,
         model_evidence: Optional[Dict[str, Any]] = None,
+        exclusivity_evidence: Optional[Dict[str, Any]] = None,
     ) -> Path:
         self.artifact_dir.mkdir(parents=True, exist_ok=True)
         manifest_path = self.artifact_dir / "manifest_provenance.json"
-        manifest_data = self.get_provenance_manifest(isolation_evidence, model_evidence)
+        manifest_data = self.get_provenance_manifest(isolation_evidence, model_evidence, exclusivity_evidence)
         try:
             with open(manifest_path, "x", encoding="utf-8", newline="\n") as f:
                 f.write(json.dumps(manifest_data, indent=2))
@@ -1221,7 +1389,7 @@ class DiagnosticHarness:
             raise PreflightError(f"Model drift preflight check failed: {drift_msg}")
 
         # 7. Persist provenance manifest (mandatory capture)
-        self.persist_provenance_manifest(iso_data, drift_data)
+        self.persist_provenance_manifest(iso_data, drift_data, excl_data)
         self._preflight_passed = True
 
     def _build_production_planned_and_raw(self, fixture: Dict[str, Any]) -> Tuple[Any, str]:
@@ -1599,6 +1767,7 @@ class DiagnosticHarness:
             auxiliary_requests=ctx.auxiliary_requests,
             error_message=error_msg,
             normalized_request_sha256=norm_sha256,
+            exclusivity_evidence=redact_exclusivity_evidence(excl_data),
         )
 
         # Immutable Artifact Persistence with strict capture failure handling
@@ -1768,6 +1937,8 @@ class DiagnosticHarness:
         for seed_val, rep_num in interleaved_seeds:
             if self._runtime_aborted:
                 break
+            if self.is_live and attempts:
+                await asyncio.sleep(2)
             seed_label = "unset" if seed_val is None else str(seed_val)
             try:
                 att = await self._execute_single_attempt("E2", f"seed_{seed_label}_rep{rep_num}", FROZEN_HAZARD_TARGET, seed_setting=seed_val)
@@ -1787,6 +1958,8 @@ class DiagnosticHarness:
                     self.total_retry_count += 1
                     retry_count += 1
                     try:
+                        if self.is_live:
+                            await asyncio.sleep(2)
                         retry_att = await self._execute_single_attempt(
                             "E2", f"retry_seed_{seed_label}_rep{rep_num}", FROZEN_HAZARD_TARGET, seed_setting=seed_val, is_retry=True
                         )
@@ -1828,7 +2001,7 @@ class DiagnosticHarness:
             findings=findings,
         )
 
-    async def execute_e3_composite_conditions(self) -> ExperimentResult:
+    async def execute_e3_composite_conditions(self, *, resume_after_b1: bool = False) -> ExperimentResult:
         """Executes E3: 8 trials in frozen order B1 -> A1 -> A2 -> B2 -> B3 -> A3 -> A4 -> B4.
         Restart occurs and MUST BE VERIFIED before EVERY trial. E3 permits NO retries.
         """
@@ -1845,8 +2018,10 @@ class DiagnosticHarness:
             )
 
         trial_order = ["B1", "A1", "A2", "B2", "B3", "A3", "A4", "B4"]
+        if resume_after_b1:
+            trial_order = trial_order[1:]
         attempts: List[AttemptRecord] = []
-        valid_targets = 0
+        valid_targets = 1 if resume_after_b1 else 0
         error_count = 0
         aborted = False
         abort_reason: Optional[str] = None
@@ -1879,7 +2054,7 @@ class DiagnosticHarness:
             if not restart_confirmed:
                 aborted = True
                 error_count += 1
-                abort_reason = f"Restart confirmation failed before trial {trial_name}"
+                abort_reason = f"Restart confirmation failed before trial {trial_name}: {getattr(self.controller, 'last_restart_error', None) or 'identity unavailable'}"
                 self._latch_abort(abort_reason, "E3")
                 break
 
@@ -2155,7 +2330,9 @@ def parse_args(args: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--ollama-url", type=str, default="http://localhost:11434", help="Ollama daemon base URL")
     parser.add_argument("--restart-command", type=str, default=None, help="Custom command to restart Ollama daemon for live E3 trials")
     parser.add_argument("--exclusivity-mechanism", type=str, default=None, help="Verified exclusivity mechanism to allow live execution")
-    parser.add_argument("--evidence-path", type=str, default=None, help="Path to signed exclusivity evidence descriptor file")
+    parser.add_argument("--evidence-path", type=str, default=None, help="Path to an untrusted exclusivity descriptor; independent host verification is still required")
+    parser.add_argument("--operator-signoff", action="store_true", help="Record operator acceptance of local exclusivity; not independent verification")
+    parser.add_argument("--windows-ollama-restart", action="store_true", help="Restart the identified Windows Ollama serve process for E3")
     return parser.parse_args(args)
 
 
@@ -2181,6 +2358,8 @@ async def main_async(args: argparse.Namespace) -> int:
         restart_command=args.restart_command,
         exclusivity_mechanism=args.exclusivity_mechanism,
         evidence_path=args.evidence_path,
+        operator_signoff=args.operator_signoff,
+        windows_ollama_restart=args.windows_ollama_restart,
     )
 
     sys.stdout.write(f"Starting Case 36 Diagnostic Harness (live={is_live}, artifact_dir={artifact_dir})\n")

@@ -112,6 +112,41 @@ async def test_proven_structural_scope_recovers_missing_heading_citation(heading
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('heading,body', EXAMPLES)
+@pytest.mark.parametrize('mutation', ['none', 'scope', 'scope_record', 'run', 'document', 'ambiguous', 'multiple'])
+async def test_concise_claim_links_only_single_verified_scope(heading, body, mutation):
+    from app.services.lean_source_spans import catalog_source_spans
+    from app.utils.document_structure import LocatorResolutionStatus
+
+    p = await _structural_plan(heading, body)
+    parent = p.rag_result.parent_chunks[0]
+    if mutation == 'scope':
+        parent = replace(parent, structural_scope_id='wrong')
+    elif mutation == 'run':
+        parent = replace(parent, ingestion_run_id='wrong')
+    elif mutation == 'document':
+        parent = replace(parent, document_id='wrong')
+    p = replace(p, rag_result=replace(p.rag_result, parent_chunks=[parent]))
+    resolution = p.locator_plan.resolutions[0]
+    if mutation == 'ambiguous':
+        p = replace(p, locator_plan=p.locator_plan.with_resolutions((
+            replace(resolution, status=LocatorResolutionStatus.AMBIGUOUS),)))
+    elif mutation == 'scope_record':
+        scope = replace(resolution.selected_scopes[0], scope_id='wrong')
+        p = replace(p, locator_plan=p.locator_plan.with_resolutions((
+            replace(resolution, selected_scopes=(scope,)),)))
+    elif mutation == 'multiple':
+        p = replace(p, locator_plan=p.locator_plan.with_resolutions((resolution, resolution)))
+    quote = lean.LeanQuote(source=1, span_id='s1.b2', quote=body)
+    quote._unit_citation = True
+    draft = lean.LeanDraft(status='answered', missing_fields=[], evidence=[quote],
+                           claims=[lean.LeanClaim(text=body, evidence=[1], entities=[])])
+    linked = lean._link_locator_heading_units(draft, p, catalog_source_spans([parent]), {1})
+    assert [q.span_id for q in linked.evidence] == (
+        ['s1.b2', 's1.b1'] if mutation == 'none' else ['s1.b2'])
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("heading,body", EXAMPLES)
 @pytest.mark.parametrize("mutation", ["scope", "run", "document", "ordinal", "number", "heading-body", "boundary"])
 async def test_structural_heading_recovery_keeps_relation_boundaries(heading, body, mutation):

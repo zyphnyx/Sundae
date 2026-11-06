@@ -13,6 +13,38 @@ from tests.test_lean_generation_retry import _mock_generation_transport
 from tests.test_lean_unit_citations import unit_draft, unit_review
 
 
+@pytest.mark.parametrize('left,right', [
+    ('ร้อยละ ๑๒', '12%'),
+    ('สัดส่วนร้อยละ 7.5', '7.5 percent'),
+    ('ร้อยละสิบสอง', '12 %'),
+    ('1,234,567.125', '1234567.125'),
+])
+def test_numeric_presentation_is_symmetric(left, right):
+    from app.services.lean_verification import numbers, thai_word_numbers, english_word_numbers
+    def values(text):
+        return numbers(text) | thai_word_numbers(text) | english_word_numbers(text)
+    assert values(left) == values(right)
+
+
+def test_large_integer_precision_keeps_distinct_values():
+    from app.services.lean_verification import numbers
+    assert numbers('12345678901234567890123456789') != numbers('12345678901234567890123456788')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('source,claim,accepted', [
+    ('The nursery holds 1,000 seedlings.', 'The nursery holds 1000 seedlings.', True),
+    ('The harbor holds ๑,๐๐๐ crates.', 'The harbor holds 1000 crates.', True),
+    ('The nursery reserve is 25 %.', 'The nursery reserve is 25%.', True),
+    ('The harbor holds 1,000 crates.', 'The harbor holds 1001 crates.', False),
+])
+async def test_numeric_presentation_equivalence_uses_cited_evidence(source, claim, accepted):
+    result = await lean.finalize_lean_response(unit_draft(claim, []), planned(source), review_fn=unit_review(True))
+    assert bool(result.answer) is accepted
+    if not accepted:
+        assert result.rejection_reason == 'lean_unsupported_number'
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('source,claim', [
     ('The seedlings wilted because the irrigation valve jammed.',
@@ -386,7 +418,8 @@ async def test_review_never_restores_parent_reading_outside_cited_unit(monkeypat
     payload = json.loads(messages[-1]['content'])
     assert all(not ({'text', 'ocr_normalized_text'} & set(source))
                for source in payload['request']['sources'])
-    source_two = [item for item in payload['claim_evidence']
-                  if item['evidence'][0]['source'] == 2]
-    assert source_two and all('unnamed device' in item['evidence'][0]['quote'] for item in source_two)
+    source_two = [payload['draft']['evidence'][item['evidence'][0] - 1]
+                  for item in payload['claim_evidence']
+                  if payload['draft']['evidence'][item['evidence'][0] - 1]['source'] == 2]
+    assert source_two and all('unnamed device' in item['quote'] for item in source_two)
     assert [parent.text for parent in p.rag_result.parent_chunks] == snapshots

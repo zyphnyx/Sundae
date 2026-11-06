@@ -11,6 +11,36 @@ from tests.test_lean_answer import planned
 from tests.test_lean_unit_citations import unit_review
 
 
+@pytest.mark.parametrize('formula', [
+    'Combine(A, B) = sqrt(A * B)',
+    'Adjust(P, Q) = (P + Q) / 3',
+])
+def test_complete_formula_is_not_a_fragment(formula):
+    assert incomplete_fragment_reason(formula) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('first,last,claim', [
+    ('Combine(A, B) = sqrt(A *', ' B)', 'Combine(A, B) = sqrt(A * B)'),
+    ('Adjust(P, Q) = (P +', ' Q) / 3', 'Adjust(P, Q) = (P + Q) / 3'),
+])
+@pytest.mark.parametrize('second_index,accepted', [(6, True), (20, False)])
+async def test_split_formula_requires_source_adjacency(first, last, claim, second_index, accepted):
+    p = planned(first, last)
+    a, b = p.rag_result.parent_chunks
+    parents = [replace(a, document_id='workshop', ingestion_run_id='active', chunk_index=5),
+               replace(b, document_id='workshop', ingestion_run_id='active', chunk_index=second_index)]
+    p = replace(p, rag_result=replace(p.rag_result, parent_chunks=parents))
+    raw = json.dumps({'status': 'answered', 'missing_fields': [], 'claims': [
+        {'text': claim, 'spans': ['s1.b1', 's2.b1'], 'entities': []}]})
+    review = unit_review(True)
+    result = await lean.finalize_lean_response(raw, p, review_fn=review)
+    assert bool(result.answer) is accepted
+    if not accepted:
+        assert result.rejection_reason == 'lean_incomplete_fragment'
+        review.assert_not_awaited()
+
+
 @pytest.mark.parametrize('text', ['ผู้รับอื่นที่', 'เก็บถาดและ', 'ต้นพั', 'เ', 'รายการรวมถึง'])
 def test_incomplete_thai_syntax(text):
     assert incomplete_fragment_reason(text)

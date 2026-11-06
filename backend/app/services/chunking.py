@@ -220,6 +220,15 @@ def create_parent_child_chunks_from_segments(
     current_segments: List[StructuredTextSegment] = []
     current_size = 0
     current_identifier_key: str | None = None
+    active_table_header: tuple[str, StructuredTextSegment] | None = None
+    _table_header_re = re.compile(
+        r"^\s*\[Table header\s+(?P<table_id>[^\]]+)\][\s\S]*?\[/Table header\s+(?P=table_id)\]\s*$",
+        re.IGNORECASE,
+    )
+    _table_row_re = re.compile(
+        r"^\s*\[Table row\s+(?P<table_id>[^\]]+?)\.r\d+\]",
+        re.IGNORECASE,
+    )
 
     def flush_parent() -> None:
         nonlocal current_segments, current_size, current_identifier_key
@@ -240,6 +249,18 @@ def create_parent_child_chunks_from_segments(
             for segment in current_segments
             if segment.page_end is not None
         ]
+        if active_table_header is not None:
+            first_row_match = _table_row_re.match(current_segments[0].text.strip())
+            if (
+                first_row_match is not None
+                and first_row_match.group("table_id").strip().casefold() == active_table_header[0].casefold()
+                and f"[table header {active_table_header[0]}]" not in parent_text.casefold()
+            ):
+                parent_text = f"{active_table_header[1].text.strip()}\n\n{parent_text}"
+                if active_table_header[1].page_start is not None:
+                    page_starts.append(active_table_header[1].page_start)
+                if active_table_header[1].page_end is not None:
+                    page_ends.append(active_table_header[1].page_end)
         children = [
             ChildChunk(
                 id=str(uuid.uuid4()),
@@ -267,7 +288,33 @@ def create_parent_child_chunks_from_segments(
         current_identifier_key = None
 
     for segment in valid_segments:
-        segment_size = len(segment.text.strip())
+        stripped_segment = segment.text.strip()
+        header_match = _table_header_re.match(stripped_segment)
+        row_match = _table_row_re.match(stripped_segment)
+
+        if header_match is not None:
+            new_table_id = header_match.group("table_id").strip()
+            if (
+                active_table_header is not None
+                and new_table_id.casefold() != active_table_header[0].casefold()
+                and current_segments
+            ):
+                flush_parent()
+            active_table_header = (new_table_id, segment)
+        elif row_match is not None:
+            if (
+                active_table_header is not None
+                and row_match.group("table_id").strip().casefold() != active_table_header[0].casefold()
+            ):
+                if current_segments:
+                    flush_parent()
+                active_table_header = None
+        else:
+            if current_segments and any(_table_row_re.match(s.text.strip()) for s in current_segments):
+                flush_parent()
+                active_table_header = None
+
+        segment_size = len(stripped_segment)
         segment_identifier_key = leading_identifier_key(segment.text)
         starts_new_record = (
             bool(current_segments)
@@ -281,7 +328,21 @@ def create_parent_child_chunks_from_segments(
             starts_new_record
             or current_size + segment_size > parent_chunk_size
         ):
+            carried_header: StructuredTextSegment | None = None
+            if (
+                row_match is not None
+                and active_table_header is not None
+                and row_match.group("table_id").strip().casefold() == active_table_header[0].casefold()
+                and len(current_segments) >= 2
+                and current_segments[-1].text.strip() == active_table_header[1].text.strip()
+            ):
+                carried_header = current_segments.pop()
+                current_size -= len(carried_header.text.strip())
             flush_parent()
+            if carried_header is not None:
+                current_segments.append(carried_header)
+                current_size += len(carried_header.text.strip())
+                current_identifier_key = leading_identifier_key(carried_header.text)
 
         if not current_segments:
             current_identifier_key = segment_identifier_key

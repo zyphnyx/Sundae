@@ -67,6 +67,14 @@
       "sources": [
         "20261006_0005_parent_aware_hybrid_scoring.sql"
       ]
+    },
+    {
+      "version": "20261106_0006",
+      "name": "revision_retention_and_rollback",
+      "checksum_sha256": "964a4b902d796cae56dc90adc22bb7d1804d533f4cda6c795a05310fe8d6bbf6",
+      "sources": [
+        "20261106_0006_revision_retention_and_rollback.sql"
+      ]
     }
   ],
   "fingerprint": {
@@ -142,7 +150,8 @@
       "match_child_chunks_parent_aware_v2",
       "match_child_chunks_hybrid_parent_aware_v2",
       "retry_document_ingestion_with_admission",
-      "public.claim_title_identity_backfill"
+      "public.claim_title_identity_backfill",
+      "rollback_document_ingestion_revision"
     ],
     "storage_buckets": {
       "documents": false,

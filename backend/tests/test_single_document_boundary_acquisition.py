@@ -67,3 +67,43 @@ async def test_multiple_dangling_anchors_add_at_most_one_extra_chunk():
         organization_id='org',bot_id='bot',supabase=None,context_budget_chars=1000,trace=trace)
     assert [p.id for p in result] == ['a','a-tail','b']
     assert trace['boundary_continuations'][1]['reason']=='boundary_extra_chunk_limit'
+
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "header_text,row_text",
+    [
+        (
+            "ตารางที่ 1 มาตรฐานแรงบิดโรงกลึง\n[Table header p2.t1]\nรหัสเครื่อง | แรงบิดสูงสุด\n[/Table header p2.t1]",
+            "[Table row p2.t1.r2]\nรหัสเครื่อง: LATHE-09\nแรงบิดสูงสุด: 45 Nm\n[/Table row p2.t1.r2]",
+        ),
+        (
+            "ตารางที่ 2 ตารางการให้น้ำเรือนเพาะชำ\n[Table header p3.t2]\nแปลงเพาะ | ปริมาณน้ำ\n[/Table header p3.t2]",
+            "[Table row p3.t2.r2]\nแปลงเพาะ: ORCHID-B4\nปริมาณน้ำ: 12 ลิตร/วัน\n[/Table row p3.t2.r2]",
+        ),
+    ],
+)
+async def test_dangling_table_header_and_orphan_table_row_acquire_adjacent_table_chunk(header_text, row_text):
+    from tests.test_lean_answer import planned
+
+    header_chunk = RetrievedParentChunk(
+        id="tbl-head", document_id="guide", ingestion_run_id="active", chunk_index=0, text=header_text,
+    )
+    row_chunk = RetrievedParentChunk(
+        id="tbl-row", document_id="guide", ingestion_run_id="active", chunk_index=1, text=row_text,
+    )
+    trace_fwd = {}
+    fwd_result = await retrieval._include_boundary_continuations(
+        [header_chunk], available=[header_chunk, row_chunk], plan=planned(header_text).plan,
+        organization_id="org", bot_id="bot", supabase=None, context_budget_chars=2000, trace=trace_fwd,
+    )
+    assert [p.id for p in fwd_result] == ["tbl-head", "tbl-row"]
+
+    trace_bwd = {}
+    bwd_result = await retrieval._include_boundary_continuations(
+        [row_chunk], available=[header_chunk, row_chunk], plan=planned(row_text).plan,
+        organization_id="org", bot_id="bot", supabase=None, context_budget_chars=2000, trace=trace_bwd,
+    )
+    assert [p.id for p in bwd_result] == ["tbl-head", "tbl-row"]
+    assert trace_bwd["boundary_continuations"][-1]["reason"] == "preceding_table_header_included"

@@ -10,7 +10,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from copy import deepcopy
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from typing import Annotated, Any, Literal, Mapping, Sequence
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
@@ -351,10 +351,13 @@ def numbers(text: str) -> set[str]:
             + r"(?![A-Za-z0-9])"
         )
         text = re.sub(pattern, " ", text, flags=re.IGNORECASE)
-    return {
-        str(Decimal(match.group().replace(",", "")).normalize())
-        for match in _NUMBER.finditer(text)
-    }
+    found = set()
+    for match in _NUMBER.finditer(text):
+        value = Decimal(match.group().replace(",", ""))
+        with localcontext() as context:
+            context.prec = max(context.prec, len(value.as_tuple().digits))
+            found.add(str(value.normalize()))
+    return found
 
 
 def quote_key(text: str) -> str:
@@ -563,6 +566,10 @@ def _is_entity_in_text(entity: str, source: str) -> bool:
     s_nohyphen = norm_s.replace("-", "")
     if len(p_nohyphen) >= 3 and _phrase_in_source(p_nohyphen, s_nohyphen):
         return True
+    p_nounderscore = norm_e.replace("_", "")
+    s_nounderscore = norm_s.replace("_", "")
+    if len(p_nounderscore) >= 3 and _phrase_in_source(p_nounderscore, s_nounderscore):
+        return True
     if len(core_e) >= 3 and core_e != norm_e:
         if _phrase_in_source(core_e, norm_s):
             return True
@@ -625,7 +632,8 @@ _GENERIC_NOUN_ENTITY_RE = re.compile(
     r"^(?:การประชุม|การสัมมนา|การจัดทำ|การดำเนินงาน|รายงาน|เอกสาร|หนังสือ|ประกาศ|ระเบียบ|ข้อบังคับ|นโยบาย|มาตรการ|โครงการ|แผนงาน|ข้อมูล|ผลการดำเนินงาน|อัตราดอกเบี้ย|"
     r"เมทาดาตา|ชุดข้อมูล|ชุดข้อมูลภาครัฐ|ชุดข้อมูลของหน่วยงาน|บัญชีข้อมูล|บัญชีข้อมูลภาครัฐ|รายการข้อมูล|ฐานข้อมูล|ฐานข้อมูลกลาง|รายละเอียดเกี่ยวกับข้อมูล|แนวทางการจัดทำเมทาดาตา|หน่วยงาน|องค์กร|ประเทศ|ทรัพยากร|ระบบ|ระบบสารสนเทศ|ระบบจัดการทะเบียนบัญชีข้อมูลภาครัฐ|ข้อมูลภาครัฐ|ธรรมาภิบาลข้อมูล|ภาคเอกชน|ประชาชน|เจ้าของข้อมูลส่วนบุคคล|สิทธิในฐานะเจ้าของข้อมูลส่วนบุคคล|"
     r"meeting|conference|report|document|policy|measure|regulation|guideline|procedure|session|metadata|data|dataset|catalog|database|resource|agency|organization|country|"
-    r"addition|subtraction|multiplication|division|operation|calculation|parameter|layer|sublayer|sub-layer|connection|normalization|function|equation|formula)s?$",
+    r"เกณฑ์|แนวทาง|ระดับ|หมวด|ขั้นตอน|หลักเกณฑ์|"
+    r"addition|subtraction|multiplication|division|operation|calculation|parameter|layer|sublayer|sub-layer|connection|normalization|function|equation|formula|criterion|criteria|stage|threshold)s?$",
     re.IGNORECASE,
 )
 
@@ -953,7 +961,7 @@ _GOVERNING_NEGATIVE_PREFIX = re.compile(
     r"(?:ไม่ใช้บังคับแก่|ไม่บังคับแก่|ยกเว้นแก่|does\s+not\s+apply\s+to|shall\s+not\s+apply\s+to|is\s+not\s+applicable\s+to)\s*",
     re.IGNORECASE,
 )
-_THAI_SPACE_RE = re.compile(r"(?<=[\u0e00-\u0e7f])\s+(?=[\u0e00-\u0e7f])")
+_LITERAL_THAI_SPACE_RE = re.compile(r"(?<=[\u0e00-\u0e7f])\s+(?=[\u0e00-\u0e7f])")
 
 
 def _literal_list_item_key(value: str, *, source_unit: bool = False) -> str:
@@ -965,7 +973,7 @@ def _literal_list_item_key(value: str, *, source_unit: bool = False) -> str:
     else:
         normalized = _LEADING_LIST_ORDINAL.sub("", normalized)
         normalized = _GOVERNING_NEGATIVE_PREFIX.sub("", normalized)
-    normalized = _THAI_SPACE_RE.sub("", normalized)
+    normalized = _LITERAL_THAI_SPACE_RE.sub("", normalized)
     return " ".join(normalized.split())
 
 

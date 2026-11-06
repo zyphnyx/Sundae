@@ -147,6 +147,21 @@ async def test_unit_number_in_uncited_parent_cannot_be_borrowed_from_question():
     assert result.answer is None and result.rejection_reason=='lean_unsupported_number'
     review.assert_not_awaited()
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('source,claim', [
+    ('Iris has 4 keys.\n\nThe depot stored 8 keys.', 'Iris has 8 keys.'),
+    ('Owen has 5 crates.\n\nThe warehouse listed 12 crates.', 'Owen has 12 crates.'),
+])
+async def test_unrelated_sibling_number_cannot_support_claim(source, claim):
+    review = unit_review(True)
+    trace = {}
+    result = await lean.finalize_lean_response(unit_draft(claim, []), planned(source),
+                                               review_fn=review, trace=trace)
+    assert result.answer is None and result.rejection_reason == 'lean_unsupported_number'
+    assert not trace.get('lean_sibling_heading_links')
+    review.assert_not_awaited()
+
 @pytest.mark.asyncio
 async def test_entity_in_parent_text_or_prefix_variation_accepted():
     source = 'Workshop supervisor Nora permits 7 visitors except during maintenance.'

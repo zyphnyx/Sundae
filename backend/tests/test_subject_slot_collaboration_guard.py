@@ -106,3 +106,40 @@ async def test_collaboration_cue_never_overrides_reviewer_relation_veto():
     result=await lean.finalize_lean_response(raw,planned(source),review_fn=review)
     assert not result.answer and result.rejection_reason=='lean_claim_unsupported'
     review.assert_awaited_once()
+
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('title,first,second',DOMAINS)
+async def test_active_title_identity_and_classification_subject_scope_missing_slots(monkeypatch,title,first,second):
+    from app.services.semantic_query_planner import AuthorizedDocument
+    from app.services.title_identity import SourceTitleIdentity
+
+    plan,slots=property_plan(title,first,second)
+    plan=replace(
+        plan,
+        answer_spec=replace(plan.answer_spec,scope={}),
+        effective_classification=replace(plan.effective_classification, answer_subject=title),
+        resolved_documents=(
+            AuthorizedDocument(
+                id='guide', name='doc_01.pdf', status='ready', active_ingestion_run_id='active',
+                title_identities=(SourceTitleIdentity(title, 'first_page_heading', 1, ingestion_run_id='active'),),
+            ),
+            AuthorizedDocument(
+                id='other', name='doc_02.pdf', status='ready', active_ingestion_run_id='active',
+                title_identities=(SourceTitleIdentity('Unrelated Operations Manual', 'first_page_heading', 1, ingestion_run_id='active'),),
+            ),
+        ),
+    )
+    a=RetrievedParentChunk(id='matched',document_id='guide',ingestion_run_id='active',chunk_index=3,
+        document_name='doc_01.pdf',text=first+'.',evidence_slot_ids=(slots[0].slot_id,))
+    noise=replace(a,id='noise',document_id='other',document_name='doc_02.pdf',text='Unrelated operations.',evidence_slot_ids=())
+    b=replace(a,id='second',chunk_index=1,text=second+'.',evidence_slot_ids=())
+    fetch=AsyncMock(return_value=[b]);monkeypatch.setattr(retrieval,'fetch_document_overview_chunks',fetch)
+    rank=AsyncMock(return_value=[SimpleNamespace(original_index=2,score=.9)])
+    monkeypatch.setattr(retrieval,'get_reranker_service',lambda:SimpleNamespace(rerank=rank))
+    trace={'candidate_decisions':[]};proofs={}
+    result,count=await retrieval._retrieve_missing_slots(plan=plan,parents=[a,noise],owned_document_ids=set(),
+        organization_id='org',bot_id='bot',supabase=None,authorized_document_ids=['guide','other'],trace=trace,proof_context=proofs)
+    assert count==1 and trace['slot_scope_source']=='unique_subject_matched_document'
+    assert any(slots[1].slot_id in p.evidence_slot_ids for p in result)

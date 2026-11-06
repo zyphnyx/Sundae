@@ -354,6 +354,50 @@ async def test_english_word_number_supports_translated_numbers():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('heading,row,query,claim,absent_query', [
+    ('Nursery irrigation table, volume in litres.',
+     '[Table row p1.t1.r1]\nCedar zone: 37\n[/Table row p1.t1.r1]',
+     'What is the Cedar zone irrigation volume?', 'Cedar zone irrigation volume is 37 litres.',
+     'What is the Cedar zone water temperature?'),
+    ('ตารางปริมาณเมล็ดพันธุ์ หน่วยเป็นกิโลกรัม',
+     '[Table row p1.t1.r1]\nแปลงเหนือ: 24\n[/Table row p1.t1.r1]',
+     'แปลงเหนือมีเมล็ดพันธุ์กี่กิโลกรัม', 'แปลงเหนือมีเมล็ดพันธุ์ 24 กิโลกรัม',
+     'แปลงเหนือมีอุณหภูมิเท่าไร'),
+])
+async def test_distributed_table_units_and_absence_use_same_prepared_context(
+        monkeypatch, heading, row, query, claim, absent_query):
+    from app.services import lean_answer as lean
+    from tests.test_lean_generation_retry import _mock_generation_transport
+    from tests.test_lean_unit_citations import unit_review
+
+    source = heading + '\n\n' + row
+    present_plan = lean.prepare_lean_context(planned(source, query=query))
+    absent_plan = lean.prepare_lean_context(planned(source, query=absent_query))
+    payload = {'status': 'answered', 'missing_fields': [], 'claims': [
+        {'text': claim, 'spans': ['s1.b1', 's1.b2'], 'entities': []}]}
+    absent = {'status': 'not_found', 'missing_fields': [], 'claims': []}
+    calls = _mock_generation_transport(monkeypatch, [
+        {'message': {'content': json.dumps(payload, ensure_ascii=False)}},
+        {'message': {'content': json.dumps(absent)}},
+    ])
+    raw = await lean.generate_lean_response(present_plan)
+    absent_raw = await lean.generate_lean_response(absent_plan)
+    for call in calls:
+        prompt = call['messages'][0]['content']
+        assert 'combine the matching units into an atomic claim' in prompt
+        assert 'If unsupported, use status not_found' in prompt
+        units = json.loads(call['messages'][1]['content'])['sources'][0]['units']
+        assert [(u['span_id'], u['text']) for u in units] == [('s1.b1', heading), ('s1.b2', row)]
+    review = unit_review(True)
+    result = await lean.finalize_lean_response(raw, present_plan, review_fn=review)
+    assert result.answer and result.grounded
+    assert [quote.span_id for quote in review.await_args.args[1].evidence] == ['s1.b1', 's1.b2']
+    assert json.loads(absent_raw)['status'] == 'not_found'
+    absent_result = await lean.finalize_lean_response(absent_raw, absent_plan, review_fn=unit_review(True))
+    assert absent_result.refused
+
+
+@pytest.mark.asyncio
 async def test_truncation_error_code_preserved_over_invalid_schema():
     source = "Some text."
     trace = {"lean_error_code": "lean_output_truncated"}
