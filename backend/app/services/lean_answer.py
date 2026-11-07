@@ -1746,26 +1746,6 @@ def _link_sibling_heading_units(
             valid_quotes.add(ref)
         return ref
 
-    # Identify shared context links across sibling bullet claims in the same parent.
-    bullet_sources_shared_refs: dict[int, list[int]] = {}
-    if not is_quote_req and len(draft.claims) >= 2:
-        by_bullet_src: dict[int, list[set[int]]] = {}
-        for c in draft.claims:
-            if c.derivation is not None:
-                continue
-            c_valid = [i for i in c.evidence if 1 <= i <= len(evidence) and i in valid_quotes and evidence[i - 1]._unit_citation]
-            for i in c_valid:
-                q = evidence[i - 1]
-                if re.match(r"^\s*[-•▪]\s+", (q.quote or "")):
-                    other_refs = {j for j in c_valid if evidence[j - 1].source != q.source}
-                    by_bullet_src.setdefault(q.source, []).append(other_refs)
-        for b_src, ref_sets in by_bullet_src.items():
-            non_empty = [rset for rset in ref_sets if rset]
-            if non_empty and len(non_empty) < len(ref_sets):
-                common = set.intersection(*non_empty)
-                if common:
-                    bullet_sources_shared_refs[b_src] = sorted(common)
-
     claims = []
     for claim in draft.claims:
         links = list(claim.evidence)
@@ -1783,9 +1763,6 @@ def _link_sibling_heading_units(
                 for i in links if 1 <= i <= len(evidence) and i in valid_quotes
             )
             if cites_bullet_in_src and not is_quote_req and claim.derivation is None:
-                for shared_ref in bullet_sources_shared_refs.get(src, ()):
-                    if shared_ref not in links and len(links) < EVIDENCE_CAPACITY:
-                        links.append(shared_ref)
                 if src_spans:
                     first_s = src_spans[0]
                     first_text = p.text[first_s["start"]:first_s["end"]]

@@ -224,7 +224,7 @@ def normalize_span_payload(payload: dict, spans: Sequence[Mapping[str, Any]]) ->
 
 
 _THAI_DIGITS = str.maketrans("๐๑๒๓๔๕๖๗๘๙", "0123456789")
-_NUMBER = re.compile(r"(?<![0-9])[-+]?\d+(?:,\d{3})*(?:\.\d+)?(?![0-9])")
+_NUMBER = re.compile(r"(?<![0-9])[-+]?\d+(?:,\d{3})*(?:\.\d+)?(?:[eE][-+]?\d+)?(?![0-9])")
 _CITATION_WITH_SPACE = re.compile(r"\s*\[\d+\]")
 _ZERO_WIDTH = re.compile(r"[​-‍⁠﻿]")
 
@@ -353,7 +353,15 @@ def numbers(text: str) -> set[str]:
         text = re.sub(pattern, " ", text, flags=re.IGNORECASE)
     found = set()
     for match in _NUMBER.finditer(text):
-        value = Decimal(match.group().replace(",", ""))
+        token = match.group().replace(",", "")
+        # Keep extreme exponents as literal tokens rather than expanding them or
+        # allowing Decimal's context limits to turn a malformed value into an error.
+        exponent = re.search(r"[eE]([+-]?\d+)$", token)
+        exponent_digits = exponent.group(1).lstrip('+-').lstrip('0') if exponent else ''
+        if exponent and (len(exponent_digits) > 4 or len(exponent.group(1)) > 100):
+            found.add(token.casefold())
+            continue
+        value = Decimal(token)
         with localcontext() as context:
             context.prec = max(context.prec, len(value.as_tuple().digits))
             found.add(str(value.normalize()))
@@ -957,7 +965,7 @@ def resolve_evidence_spans(
 _LEADING_LIST_ORDINAL = re.compile(r"^(?:\([0-9๐-๙]+\)|[0-9๐-๙]+[.)])\s*")
 _GOVERNING_NEGATIVE_PREFIX = re.compile(
     r"^(?:(?:ตาม)?\s*(?:มาตรา|ข้อ|หมวด|section|article)\s*[0-9๐-๙a-z]+(?:\s+วรรค\s*[0-9๐-๙a-z]+)?\s*(?:ของ|แห่ง)?\s*)?"
-    r"(?:(?:พระราชบัญญัติ|พ\.?\s*ร\.?\s*บ\.?|กฎหมาย|ระเบียบ|ประกาศ)[^,:]*?)?\s*"
+    r"(?:(?:พระราชบัญญัติ|พ\.?\s*ร\.?\s*บ\.?|กฎหมาย|ระเบียบ|ประกาศ|(?:the\s+)?(?:regulation|rule|policy|directive))[^,:]*?)?\s*"
     r"(?:ไม่ใช้บังคับแก่|ไม่บังคับแก่|ยกเว้นแก่|does\s+not\s+apply\s+to|shall\s+not\s+apply\s+to|is\s+not\s+applicable\s+to)\s*",
     re.IGNORECASE,
 )
@@ -1006,6 +1014,13 @@ def align_unique_literal_unit_citations(
     for claim_index, claim in enumerate(claims, 1):
         if claim.derivation is not None:
             continue
+        if not claim.evidence or any(
+            e not in resolved or not 1 <= e <= len(evidence)
+            or not evidence[e - 1]._unit_citation
+            or (evidence[e - 1].source, evidence[e - 1].span_id) not in span_by_identity
+            for e in claim.evidence
+        ):
+            continue
         claim_key = _literal_list_item_key(_CITATION_WITH_SPACE.sub("", claim.text).strip())
         if not claim_key:
             continue
@@ -1026,10 +1041,26 @@ def align_unique_literal_unit_citations(
                 item_indices.append(e)
         if already_cites_target:
             continue
+        # Multiple explicitly cited list items may represent a combined claim.
+        if len(item_indices) > 1:
+            continue
+        # A single cited item identifies the source being repaired. Other
+        # explicitly cited sources (for example a governing heading) stay put.
+        # With no cited item, all links must identify one source and role.
+        scope_refs = item_indices or claim.evidence
+        cited_sources = {evidence[e - 1].source for e in scope_refs}
+        cited_roles = {span_by_identity[(evidence[e - 1].source, evidence[e - 1].span_id)].get('role')
+                       for e in scope_refs}
+        if len(cited_sources) != 1 or len(cited_roles) != 1:
+            continue
+        cited_source = next(iter(cited_sources))
+        cited_role = next(iter(cited_roles))
 
         matches: list[Mapping[str, Any]] = []
         for candidate in spans:
             cand_src = int(candidate["source"])
+            if cand_src != cited_source or candidate.get('role') != cited_role:
+                continue
             cand_text_src = sources.get(cand_src)
             if cand_text_src is None:
                 continue
@@ -1077,6 +1108,8 @@ def align_unique_literal_unit_citations(
         if len(claim.evidence) == 1:
             new_links = [target_index]
         else:
+            if not item_indices:
+                new_links.append(target_index)
             for e in claim.evidence:
                 if e in item_indices:
                     if target_index not in new_links:
@@ -1090,6 +1123,7 @@ def align_unique_literal_unit_citations(
         if trace is not None:
             trace.setdefault("_lean_private_citation_alignment", []).append({
                 "claim_index": claim_index,
+                "original_span_id": evidence[(item_indices[0] if item_indices else claim.evidence[0]) - 1].span_id,
                 "resolved_span_id": target_span_id,
                 "method": "unique_exact_list_item_same_source_role",
             })
@@ -1680,7 +1714,6 @@ def check_claim(
             tail = normalized_claim[match.start():]
             if is_quote_in_block(tail, parents[evidence.source - 1].text):
                 negative_support.extend(negative_proposition_fragments(tail))
-    question_all_negatives = list(negative_proposition_fragments(quote_key(planned_question or "")))
     question_paren_negatives = [
         frag
         for seg in re.findall(r"\([^()]+\)", planned_question or "")
@@ -1718,12 +1751,7 @@ def check_claim(
                          or _is_entity_in_text(re.sub(r"คำขอ", "", proposition), q_frag)
                          for q_frag in question_cond_negatives
                      ))
-                 or any(
-                     scope_tail_is_query_owned(proposition, q_frag)
-                     or proposition in q_frag
-                     or q_frag in proposition
-                     for q_frag in question_all_negatives
-                 ))
+                 )
                 for proposition in negative_proposition_fragments(normalized_claim)
             )):
         return None, 'unsupported_negative_assertion'

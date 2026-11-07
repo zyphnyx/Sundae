@@ -113,3 +113,26 @@ async def test_negative_plus_auxiliary_fact_cannot_pass_contradictory_review():
     result = await lean.finalize_lean_response(json.dumps(payload), p, review_fn=review)
     assert result.answer is None
     assert result.rejection_reason == 'lean_query_unsatisfied'
+
+
+@pytest.mark.parametrize('claim,query', [
+    ('ไม่พบข้อมูลเวลาเปิดในเอกสารและไม่มีบริการซ่อม', 'เวลาเปิดและบริการซ่อม'),
+    ('ไม่พบข้อมูลความชื้นในเอกสารและไม่เปิดรับสมัคร', 'ข้อมูลความชื้นและเปิดรับสมัคร'),
+])
+@pytest.mark.asyncio
+async def test_thai_absence_followed_by_negative_fact_is_not_pure_refusal(claim, query):
+    assert not is_pure_refusal(claim, query_text=query)
+    review = unit_review(True)
+    result = await lean.finalize_lean_response(response(claim),
+        planned('The storage room has a green door.', query=query), review_fn=review)
+    assert not result.refused and result.answer is None
+    assert result.rejection_reason == 'lean_unsupported_negative_assertion'
+    review.assert_not_awaited()
+
+
+@pytest.mark.parametrize('text,query', [
+    ('ไม่พบข้อมูลเวลาเปิดในเอกสารและไม่พบข้อมูลวันปิดในเอกสาร', 'เวลาเปิดและวันปิด'),
+    ('ไม่พบข้อมูลความชื้นและอุณหภูมิในเอกสาร', 'ความชื้นและอุณหภูมิ'),
+])
+def test_thai_multiple_absences_remain_refusals(text, query):
+    assert is_pure_refusal(text, query_text=query)

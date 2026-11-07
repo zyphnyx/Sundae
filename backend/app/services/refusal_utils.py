@@ -28,7 +28,7 @@ _ABSENCE_COMMENTARY_RE = re.compile(
     r"(?=\b(?:but|however|and)\b|[.!?;\n]|$)|"
     r"\b(?:the\s+)?(?:supplied\s+)?documents?\s+(?:do|does)\s+not\s+"
     r"(?:state|mention|specify|provide)[^.!?;\n]*?(?=\b(?:but|however|and)\b|[.!?;\n]|$)|"
-    r"(?:ไม่มี|ไม่พบ)ข้อมูล[^.!?;\n]*?(?=แต่|อย่างไรก็ตาม|[.!?;\n]|$))", re.IGNORECASE,
+    r"(?:ไม่มี|ไม่พบ)ข้อมูล[^.!?;\n]*?(?=แต่|อย่างไรก็ตาม|และ(?=\s*(?:ไม่|ห้าม|มิได้))|[.!?;\n]|$))", re.IGNORECASE,
 )
 
 
@@ -228,7 +228,9 @@ def is_pure_refusal(
         return False
     # Check each displayed clause before whitespace normalization can erase its
     # boundary. A factual line after an absence line is not a pure refusal.
-    clauses = [part.strip() for part in re.split(r"\r?\n|\s+/\s+", response) if part.strip()]
+    clauses = [part.strip() for part in re.split(
+        r"\r?\n|\s+/\s+|และ(?=\s*(?:ไม่|ห้าม|มิได้))", response
+    ) if part.strip()]
     if len(clauses) > 1:
         return all(is_pure_refusal(part, citation_count=citation_count, query_text=query_text)
                    for part in clauses)

@@ -1,6 +1,7 @@
 """Exact unit citation alignment without ordinal arithmetic or fuzzy matching."""
 from __future__ import annotations
 
+import pytest
 from app.services.lean_source_spans import catalog_source_spans
 from app.services.lean_verification import (
     LeanClaim,
@@ -9,6 +10,42 @@ from app.services.lean_verification import (
     align_unique_literal_unit_citations,
     resolve_evidence_spans,
 )
+
+
+@pytest.mark.parametrize('first,target', [
+    ('Inspect the western gate.', 'Inspect the eastern gate.'),
+    ('ตรวจแปลงด้านเหนือ', 'ตรวจแปลงด้านใต้'),
+])
+@pytest.mark.parametrize('target_in_cited_source', [False, True])
+def test_alignment_never_crosses_cited_source_even_with_matching_item(first, target, target_in_cited_source):
+    source1 = '(1) ' + first + ('\n\n(2) ' + target if target_in_cited_source else '')
+    source2 = '(1) ' + target
+    sources = {1: source1, 2: source2}
+    spans = catalog_source_spans([type('Source', (), {'text': sources[i]})() for i in (1, 2)])
+    draft = LeanDraft(status='answered', missing_fields=[],
+                      evidence=[LeanQuote(source=1, span_id='s1.b1')],
+                      claims=[LeanClaim(text=target, evidence=[1])])
+    draft, valid = resolve_evidence_spans(draft, spans, sources, stage='test')
+    trace = {}
+    result, _ = align_unique_literal_unit_citations(draft, spans, sources, valid, trace=trace)
+    quote = result.evidence[result.claims[0].evidence[0] - 1]
+    assert quote.source == 1
+    assert quote.span_id == ('s1.b2' if target_in_cited_source else 's1.b1')
+    assert ('_lean_private_citation_alignment' in trace) is target_in_cited_source
+
+
+def test_alignment_preserves_explicit_multi_source_evidence():
+    sources = {1: '(1) Inspect the gate.\n\n(2) Check the pump.',
+               2: '(1) Record the temperature.'}
+    spans = catalog_source_spans([type('Source', (), {'text': sources[i]})() for i in (1, 2)])
+    draft = LeanDraft(status='answered', missing_fields=[],
+                      evidence=[LeanQuote(source=1, span_id='s1.b1'),
+                                LeanQuote(source=2, span_id='s2.b1')],
+                      claims=[LeanClaim(text='Check the pump.', evidence=[1, 2])])
+    draft, valid = resolve_evidence_spans(draft, spans, sources, stage='test')
+    result, _ = align_unique_literal_unit_citations(draft, spans, sources, valid)
+    assert [(result.evidence[i - 1].source, result.evidence[i - 1].span_id)
+            for i in result.claims[0].evidence] == [(1, 's1.b1'), (2, 's2.b1')]
 
 
 def _resolved(source: str, cited_span: str, claim_text: str, *, evidence=None):

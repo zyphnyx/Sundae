@@ -45,6 +45,30 @@ async def test_numeric_presentation_equivalence_uses_cited_evidence(source, clai
         assert result.rejection_reason == 'lean_unsupported_number'
 
 
+@pytest.mark.parametrize('left,right', [
+    ('1.25e3', '1250'),
+    ('-2.5E-2', '-0.025'),
+    ('๓e2', '300'),
+])
+def test_scientific_notation_preserves_numeric_value(left, right):
+    from app.services.lean_verification import numbers
+    assert numbers(left) == numbers(right)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('source,claim,accepted', [
+    ('The storage shed holds 1.25e3 crates.', 'The storage shed holds 1250 crates.', True),
+    ('The water tank holds 3200 liters.', 'The water tank holds 3.2e3 liters.', True),
+    ('The storage shed holds 1.25e3 crates.', 'The storage shed holds 1251 crates.', False),
+    ('The water tank holds 3.2e3 liters.', 'The water tank holds 3.2 liters.', False),
+])
+async def test_scientific_notation_requires_the_same_cited_value(source, claim, accepted):
+    result = await lean.finalize_lean_response(unit_draft(claim, []), planned(source), review_fn=unit_review(True))
+    assert bool(result.answer) is accepted
+    if not accepted:
+        assert result.rejection_reason == 'lean_unsupported_number'
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('source,claim', [
     ('The seedlings wilted because the irrigation valve jammed.',

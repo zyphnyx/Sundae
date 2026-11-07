@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from unittest.mock import AsyncMock
 
 import pytest
 
 from app.services import lean_answer as lean
+from app.services.lean_source_spans import catalog_source_spans
 from tests.test_lean_answer import planned
+from tests.test_lean_unit_citations import unit_draft
 
 
 EXAMPLES = (
@@ -142,3 +145,78 @@ async def test_review_preserves_later_evidence_ids(monkeypatch, domain):
 
     monkeypatch.setattr(lean, "_chat", AsyncMock(side_effect=verify))
     assert (await lean.review_lean_claims(planned("Synthetic inspection records."), draft)).supported == [True]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first,second,context", [
+    ("- Inspect the nursery beds.", "- Water the seed trays.", "Nursery procedures apply after inspection."),
+    ("- Check the loading doors.", "- Record the freight seals.", "Freight procedures apply after inspection."),
+])
+@pytest.mark.parametrize("change,linked", [
+    ("explicit_shared", True), ("same_scope", False), ("other_document", False), ("other_revision", False),
+    ("other_scope", False), ("unverified_scope", False), ("nonadjacent", False),
+])
+async def test_sibling_context_stays_claim_specific(monkeypatch, first, second, context, change, linked):
+    p = planned(first + "\n\n" + second, context)
+    a, b = p.rag_result.parent_chunks
+    a = replace(a, document_id="synthetic-doc", ingestion_run_id="rev-a", chunk_index=5,
+                structural_scope_id="section-a", structurally_required=True)
+    b = replace(b, document_id="synthetic-doc", ingestion_run_id="rev-a", chunk_index=4,
+                structural_scope_id="section-a", structurally_required=True)
+    changes = {"other_document": {"document_id": "other-doc"},
+               "other_revision": {"ingestion_run_id": "rev-b"},
+               "other_scope": {"structural_scope_id": "section-b"},
+               "unverified_scope": {"structurally_required": False},
+               "nonadjacent": {"chunk_index": 20}}
+    if change in changes:
+        b = replace(b, **changes[change])
+    parents = [a, b]
+    quotes = [lean.LeanQuote(source=1, span_id="s1.b1", quote=first),
+              lean.LeanQuote(source=1, span_id="s1.b2", quote=second),
+              lean.LeanQuote(source=2, span_id="s2.b1", quote=context)]
+    for quote in quotes:
+        quote._unit_citation = True
+    draft = lean.LeanDraft(status="answered", missing_fields=[], evidence=quotes,
+                           claims=[lean.LeanClaim(text=first[2:], evidence=[1, 3], entities=[]),
+                                   lean.LeanClaim(text=second[2:], evidence=[2, 3] if linked else [2], entities=[])])
+    result = lean._link_sibling_heading_units(draft, parents, catalog_source_spans(parents), {1, 2, 3})
+    assert (3 in result.claims[1].evidence) is linked
+    p = replace(p, rag_result=replace(p.rag_result, parent_chunks=parents))
+
+    async def inspect_request(messages, _schema, **_kwargs):
+        payload = json.loads(messages[-1]['content'])
+        assert payload['claim_evidence'][0]['evidence'] == [1, 3]
+        assert (3 in payload['claim_evidence'][1]['evidence']) is linked
+        assert payload['draft']['evidence'][2]['quote'] == context
+        return json.dumps({'supported': [True, True], 'entity_mentions': [[], []]})
+
+    monkeypatch.setattr(lean, '_chat', AsyncMock(side_effect=inspect_request))
+    assert (await lean.review_lean_claims(p, result)).supported == [True, True]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('source,claim,query,supported', [
+    ('Workers inspect the trays before noon.', 'The trays are inspected before noon.',
+     'When are the trays inspected?', True),
+    ('Workers inspect the trays before noon.', 'The trays are inspected after noon.',
+     'When are the trays inspected?', False),
+    ('ตรวจถาดก่อนเที่ยง', 'ตรวจถาดในช่วงก่อนเที่ยง', 'ตรวจถาดเมื่อไร', True),
+    ('ตรวจถาดก่อนเที่ยง', 'ตรวจถาดหลังเที่ยง', 'ตรวจถาดเมื่อไร', False),
+])
+async def test_mock_reviewer_verdict_controls_formatted_answer(monkeypatch, source, claim, query, supported):
+    async def mock_review(messages, _schema, **_kwargs):
+        prompt = messages[0]['content']
+        payload = json.loads(messages[-1]['content'])
+        assert 'condition' in prompt and 'Never use an ID that is not listed for this claim' in prompt
+        ids = payload['claim_evidence'][0]['evidence']
+        assert [payload['draft']['evidence'][i - 1]['quote'] for i in ids] == [source]
+        return json.dumps({'supported': [supported], 'entity_mentions': [[]]})
+
+    chat = AsyncMock(side_effect=mock_review)
+    monkeypatch.setattr(lean, '_chat', chat)
+    result = await lean.finalize_lean_response(unit_draft(claim, []), planned(source, query=query))
+    chat.assert_awaited_once()
+    if supported:
+        assert result.answer == f'- {claim} [1]' and not result.partial
+    else:
+        assert result.answer is None and result.rejection_reason == 'lean_claim_unsupported'
