@@ -25,6 +25,7 @@ from app.services.semantic_query_planner import (
     parse_semantic_decision,
     plan_semantic_query,
     authorized_document_handles,
+    reconcile_document_selection,
 )
 from app.services.rag_pipeline import RerankedResult
 from app.services.vector_search import RetrievedParentChunk
@@ -122,6 +123,112 @@ class _PlannerClient:
         if self.block_after is not None and len(self.calls) > self.block_after:
             await asyncio.Event().wait()
         return _PlannerResponse(self.responses.pop(0))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("language", ["en", "th"])
+@pytest.mark.parametrize("domain", ["document_metadata", "document_content"])
+@pytest.mark.parametrize("contradictory_domain", [False, True])
+async def test_synthetic_inventory_content_decisions_control_slot_acquisition(monkeypatch, language, domain, contradictory_domain):
+    """PLANNER_EVIDENCE_DOMAIN_VARIATION: fixture decisions, not model accuracy."""
+    from app.services import semantic_query_planner as module, lean_retrieval
+    subject = "Workshop tools" if language == "en" else "เครื่องมือโรงฝึกงาน"
+    inventory_query = "Which documents are connected to this bot?" if language == "en" else "มีเอกสารใดผูกกับบอตนี้บ้าง"
+    content_query = "How long are workshop tool inspection records retained?" if language == "en" else "เก็บบันทึกการตรวจเครื่องมือโรงฝึกงานนานเท่าใด"
+    content = domain == "document_content"
+    query = content_query if content else inventory_query
+    doc = AuthorizedDocument(id="synthetic-workshop", name="WorkshopManual.pdf", status="ready",
+                             active_ingestion_run_id="synthetic-revision")
+    payload = _planner_wire_payload(authorized_documents=(doc,), document_ids=[doc.id],
+        intent="fact_qa" if content else "document_metadata", operation="extract" if content else "show",
+        answer_shape="scalar" if content else "records", cardinality="one" if content else "many",
+        evidence_domains=[("document_metadata" if content else "document_content") if contradictory_domain else domain],
+        standalone_query=query, retrieval_query=query if content else "",
+        subject=subject if content else None,
+        requested_fields=[{"key":"duration", "description":"inspection record retention period", "required":True}] if content else [])
+    client = _PlannerClient([payload])
+    monkeypatch.setattr(module, "get_settings", lambda: _planner_settings())
+    monkeypatch.setattr(module.httpx, "AsyncClient", lambda **_: client)
+    plan = await build_semantic_query_plan(query, organization_id="synthetic-org", bot_id="synthetic-bot",
+                                          authorized_documents=(doc,))
+    assert len(client.calls) == 1
+    expected_domains = ("document_metadata", "document_content") if content and contradictory_domain else (domain,)
+    assert plan.evidence_domains == expected_domains
+    assert plan.resolved_documents == (doc,)
+    assert len(plan.evidence_slot_plan.required_slots) == (1 if content else 0)
+    assert (plan.direct_answer is None) == content
+    # Exercise the real acquisition branch using transport/service doubles only.
+    parent = RetrievedParentChunk(id="synthetic-parent", document_id=doc.id, document_name=doc.name,
+        ingestion_run_id=doc.active_ingestion_run_id, text=subject + " inspection records remain for seven months.")
+    fetch = AsyncMock(return_value=[parent])
+    rerank = AsyncMock(return_value=[SimpleNamespace(original_index=0, score=0.9)])
+    monkeypatch.setattr(lean_retrieval, "fetch_document_overview_chunks", fetch)
+    monkeypatch.setattr(lean_retrieval, "get_reranker_service", lambda: SimpleNamespace(rerank=rerank))
+    trace = {"candidate_decisions": []}
+    result, _ = await lean_retrieval._retrieve_missing_slots(plan=plan, parents=[parent],
+        owned_document_ids={doc.id}, organization_id="synthetic-org", bot_id="synthetic-bot",
+        supabase=object(), authorized_document_ids=[doc.id], trace=trace, proof_context={})
+    assert all(p.document_id == doc.id and p.ingestion_run_id == doc.active_ingestion_run_id for p in result)
+    if content:
+        fetch.assert_awaited_once()
+        assert fetch.await_args.kwargs["document_ids"] == [doc.id]
+        rerank.assert_awaited_once()
+        assert rerank.await_args.kwargs["passages"] == [parent.text]
+        assert len(trace["per_slot_acquisition_queries"]) == 1
+        slot_id = plan.evidence_slot_plan.required_slots[0].slot_id
+        assert any(slot_id in p.evidence_slot_ids for p in result)
+    else:
+        fetch.assert_not_awaited()
+        rerank.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("query", [
+    "Does the workshop manual require inspection before storage?",
+    "คู่มือโรงฝึกงานกำหนดให้ตรวจอุปกรณ์ก่อนเก็บหรือไม่",
+])
+async def test_metadata_only_fact_decision_preserves_content_acquisition(monkeypatch, query):
+    """Intent/domain reconciliation intentionally replaces the old no-recovery contract.
+
+    This is the authorized behavior change for PLANNER_EVIDENCE_DOMAIN_VARIATION;
+    it does not assert that an LLM will choose the correct intent on live inputs.
+    """
+    from app.services import semantic_query_planner as module
+    doc = AuthorizedDocument(id="synthetic-manual", name="WorkshopManual.pdf", status="ready",
+                             active_ingestion_run_id="synthetic-revision")
+    payload = _planner_wire_payload(authorized_documents=(doc,), document_ids=[doc.id],
+        intent="fact_qa", evidence_domains=["document_metadata"], standalone_query=query,
+        retrieval_query=query, subject="Workshop tools")
+    client = _PlannerClient([payload])
+    monkeypatch.setattr(module, "get_settings", lambda: _planner_settings())
+    monkeypatch.setattr(module.httpx, "AsyncClient", lambda **_: client)
+    plan = await build_semantic_query_plan(query, organization_id="synthetic-org", bot_id="synthetic-bot",
+                                          authorized_documents=(doc,))
+    assert len(client.calls) == 1
+    assert plan.evidence_domains == ("document_metadata", "document_content")
+    assert len(plan.evidence_slot_plan.required_slots) == 1
+    assert plan.no_content_answer is not None
+
+
+@pytest.mark.parametrize("intent", [
+    "fact_qa", "document_overview", "document_outline", "section_lookup", "comparison",
+    "document_metadata", "clarify", "refuse",
+])
+def test_evidence_domain_reconciliation_is_idempotent_and_preserves_other_fields(intent):
+    from dataclasses import replace
+    decision = _decision(intent=intent, evidence_domains=("document_metadata",),
+        document_ids=(READY_DOCUMENT.id,), document_reference_kind="named",
+        document_reference_text=READY_DOCUMENT.name,
+        requested_fields=(PlannedField("duration", "synthetic inspection interval", True),),
+        qualifiers=(PlannedConstraint("period", "year", "2033", "synthetic year"),),
+        allow_partial=False)
+    expected_domains = (("document_metadata",) if intent in {"document_metadata", "clarify", "refuse"}
+                        else ("document_metadata", "document_content"))
+    observed = reconcile_document_selection(decision, user_query=READY_DOCUMENT.name,
+                                            authorized_documents=(READY_DOCUMENT,))
+    assert observed == replace(decision, evidence_domains=expected_domains)
+    assert reconcile_document_selection(observed, user_query=READY_DOCUMENT.name,
+                                        authorized_documents=(READY_DOCUMENT,)) == observed
 
 
 def _planner_settings(*, timeout: float = 1.0):

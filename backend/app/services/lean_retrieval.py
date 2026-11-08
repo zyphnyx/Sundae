@@ -2023,6 +2023,13 @@ async def plan_lean_retrieval(
     if relevance_floor > 0:
         if invalid_score:
             return result([], "lean_relevance_score_invalid", retrieved=retrieved, embedding=embedding)
+        # A required slot with known candidates cannot be treated as scored
+        # when the global reranker omitted every one of those candidates.
+        # Failure class: UNSCORED_REQUIRED_SLOT_FALLBACK.
+        for slot_id in trace["missing_required_slot_ids"]:
+            candidates = trace["per_slot_candidate_ids"].get(slot_id, ())
+            if candidates and not any(parent.id in candidates for parent in ranked):
+                return result([], "lean_relevance_score_missing", retrieved=retrieved, embedding=embedding)
         if not selected or any(parent.reranker_score is None for parent in selected):
             return result([], "lean_relevance_score_missing", retrieved=retrieved, embedding=embedding)
         valid_scores = [parent.reranker_score for parent in selected]

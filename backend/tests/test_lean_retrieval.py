@@ -94,7 +94,8 @@ async def test_candidate_pool_reaches_configured_depth_before_final_reranking(
     monkeypatch.setattr('app.services.lean_retrieval.get_settings', lambda: SimpleNamespace(
         vector_search_top_k=configured_depth, rag_lean_top_k=final_depth, rag_lean_min_rerank_score=0.4,
     ))
-    plan = replace(build_query_plan(query), evidence_slot_plan=EvidenceSlotPlan())
+    plan = replace(build_query_plan(query), evidence_slot_plan=EvidenceSlotPlan(),
+                   resolved_documents=(_ready_document('operations', 'Operations.pdf'),))
     transformed = TransformedQuery(
         original_query=query, canonical_query=query, lexical_query=query,
         keywords=[], used_llm=False, transform_reason='synthetic_candidate_depth',
@@ -128,14 +129,14 @@ async def test_candidate_pool_reaches_configured_depth_before_final_reranking(
 
 @pytest.mark.asyncio
 async def test_lean_retrieval_keeps_authorized_candidates_without_slot_bindings(monkeypatch):
-    parent = RetrievedParentChunk(id="p", document_id="allowed", text="Pump capacity is 7 litres.")
+    parent = RetrievedParentChunk(id="p", document_id="allowed", ingestion_run_id="active", text="Pump capacity is 7 litres.")
     search = AsyncMock(return_value=[parent])
     monkeypatch.setattr("app.services.lean_retrieval.search_parent_chunks_hybrid", search)
     _empty_reranker(monkeypatch)
     query = "What is the pump capacity?"
     result = await plan_and_retrieve(
         user_query=query,
-        query_plan=build_query_plan(query),
+        query_plan=replace(build_query_plan(query), resolved_documents=(_ready_document('allowed', 'Operations.pdf'),)),
         organization_id="org",
         bot_id="bot",
         answer_path="lean",
@@ -282,7 +283,7 @@ async def test_lean_retrieval_executes_custom_transform_for_embedding_and_search
     _empty_reranker(monkeypatch)
     result = await plan_and_retrieve(
         user_query=query,
-        query_plan=build_query_plan(query),
+        query_plan=replace(build_query_plan(query), resolved_documents=(_ready_document('d', 'Operations.pdf'),)),
         organization_id="org",
         bot_id="bot",
         answer_path="lean",
@@ -324,6 +325,8 @@ async def test_unresolved_explicit_document_never_uses_other_documents(monkeypat
     plan = replace(
         build_query_plan(query),
         answer_spec=AnswerSpecification(AnswerShape.SCALAR, scope={"document": "Unlinked Manual"}),
+        resolved_documents=(_ready_document('other', 'Other Manual.pdf'),),
+        clarification_reason="document_not_found",
     )
     result = await plan_and_retrieve(
         user_query=query,
@@ -338,7 +341,7 @@ async def test_unresolved_explicit_document_never_uses_other_documents(monkeypat
 
 @pytest.mark.asyncio
 async def test_lean_hybrid_failure_uses_authorized_dense_fallback(monkeypatch):
-    parent = RetrievedParentChunk(id="p", document_id="d", text="Capacity 7 litres.")
+    parent = RetrievedParentChunk(id="p", document_id="d", ingestion_run_id="active", text="Capacity 7 litres.")
     dense = AsyncMock(return_value=[parent])
     monkeypatch.setattr(
         "app.services.lean_retrieval.search_parent_chunks_hybrid",
@@ -349,7 +352,7 @@ async def test_lean_hybrid_failure_uses_authorized_dense_fallback(monkeypatch):
     query = "What is the pump capacity?"
     result = await plan_and_retrieve(
         user_query=query,
-        query_plan=build_query_plan(query),
+        query_plan=replace(build_query_plan(query), resolved_documents=(_ready_document('d', 'Operations.pdf'),)),
         organization_id="org",
         bot_id="bot",
         answer_path="lean",
@@ -370,6 +373,8 @@ async def test_locator_fallback_requires_one_owned_active_boundary(monkeypatch, 
     plan = build_query_plan(query)
     mention = plan.locator_plan.mentions[0]
     anchor_count = 1 if matching in {"single_candidate", "stale_run"} else 2
+    plan = replace(plan, resolved_documents=tuple(
+        _ready_document(f'd{i}', f'Reference Volume {i}.pdf') for i in range(anchor_count)))
     anchors = tuple(
         StructuralAnchor(
             document_id=f"d{i}",
@@ -439,6 +444,7 @@ async def test_locator_anchor_entity_proof_survives_on_continuation_leaf(
     plan = replace(
         build_query_plan(query),
         answer_spec=AnswerSpecification(AnswerShape.SCALAR, scope={"entity": entity}),
+        resolved_documents=(_ready_document('operations', 'Operations.pdf'),),
     )
     mention = plan.locator_plan.mentions[0]
     anchor = StructuralAnchor(
@@ -524,7 +530,8 @@ async def test_shared_anchor_title_word_does_not_prove_document_ownership(monkey
     from app.utils.document_structure import LocatorResolution, LocatorResolutionStatus, StructuralAnchor
 
     query = "What does section 4 say about safety?"
-    plan = build_query_plan(query)
+    plan = replace(build_query_plan(query), resolved_documents=(
+        _ready_document('factory', 'Compressor Guide.pdf'), _ready_document('museum', 'Collections Guide.pdf')))
     mention = plan.locator_plan.mentions[0]
     anchors = (
         StructuralAnchor(
@@ -590,7 +597,8 @@ async def test_full_document_name_proves_ambiguous_locator_ownership(monkeypatch
     from app.utils.document_structure import LocatorResolution, LocatorResolutionStatus, StructuralAnchor
 
     query = "In the Compressor Guide, explain section 4."
-    plan = build_query_plan(query)
+    plan = replace(build_query_plan(query), resolved_documents=(
+        _ready_document('factory', 'Compressor Guide.pdf'), _ready_document('museum', 'Collections Guide.pdf')))
     mention = plan.locator_plan.mentions[0]
     anchors = (
         StructuralAnchor(
@@ -654,7 +662,9 @@ async def test_direct_structural_success_still_requires_document_ownership(monke
     from app.utils.document_structure import LocatorResolution, LocatorResolutionStatus, StructuralAnchor
 
     query = "Explain section 8."
-    plan = build_query_plan(query)
+    plan = replace(build_query_plan(query), resolved_documents=(
+        _ready_document('orchard', 'Orchard Irrigation Manual.pdf'),
+        _ready_document('theatre', 'Stage Lighting Manual.pdf')))
     mention = plan.locator_plan.mentions[0]
     anchors = tuple(
         StructuralAnchor(
@@ -965,6 +975,13 @@ async def test_missing_signature_slot_stays_explicitly_uncovered(monkeypatch):
         (
             "civic-stage",
             "Civic Stage Procedures.pdf",
+            (SimpleNamespace(original_index=0, score=0.82),),
+            "lean_relevance_score_missing",
+            set(),
+        ),
+        (
+            "harbor-garden",
+            "Harbor Garden Procedures.pdf",
             (SimpleNamespace(original_index=0, score=0.82),),
             "lean_relevance_score_missing",
             set(),

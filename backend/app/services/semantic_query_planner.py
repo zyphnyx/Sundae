@@ -463,6 +463,16 @@ def reconcile_document_selection(decision: SemanticDecision, *, user_query: str,
     selected = validate_selected_document_ids(selected_document_ids, authorized_documents)
     if not set(decision.document_ids).issubset({document.id for document in authorized_documents}):
         raise SemanticPlannerError('unauthorized_document_id')
+    # Failure class: PLANNER_EVIDENCE_DOMAIN_VARIATION. Intent defines the
+    # requested work; a contradictory domain must not silently remove content
+    # acquisition or turn an inventory request into a content search. Retain
+    # metadata on content requests for document readiness/status reporting.
+    if decision.intent == "document_metadata":
+        decision = replace(decision, evidence_domains=("document_metadata",))
+    elif decision.intent in {
+        "fact_qa", "document_overview", "document_outline", "section_lookup", "comparison",
+    } and "document_content" not in decision.evidence_domains:
+        decision = replace(decision, evidence_domains=(*decision.evidence_domains, "document_content"))
     named_scope = any(key.casefold() in {'document', 'document_name', 'file', 'file_name'}
         and literal_reference_in_query(value, user_query)
         and not _is_internal_structure_reference(value, user_query=user_query, authorized_documents=authorized_documents)

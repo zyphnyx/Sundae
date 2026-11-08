@@ -12,6 +12,7 @@ from app.services.answer_spec import AnswerShape, AnswerSpecification
 from app.services.evidence_slots import EvidenceSlotPlan
 from app.services.query_orchestrator import build_query_plan, plan_and_retrieve
 from app.services.rag_pipeline import RerankedResult
+from app.services.semantic_query_planner import AuthorizedDocument
 from app.services.vector_search import RetrievedParentChunk
 from tests.test_lean_answer import planned
 from tests.test_lean_unit_citations import unit_review
@@ -44,7 +45,9 @@ async def test_complete_predicates_quotes_and_possessives_still_pass(text):
 
 async def retrieve_boundary(monkeypatch, head, tail, *, in_pool=True, budget=10000, page_status='ok'):
     plan = replace(build_query_plan('Explain the handling rule.'),
-        answer_spec=AnswerSpecification(AnswerShape.SCALAR), evidence_slot_plan=EvidenceSlotPlan())
+        answer_spec=AnswerSpecification(AnswerShape.SCALAR), evidence_slot_plan=EvidenceSlotPlan(),
+        resolved_documents=(AuthorizedDocument(id=head.document_id, name='Synthetic Workshop.pdf',
+            status='ready', active_ingestion_run_id=head.ingestion_run_id),))
     rank = AsyncMock(return_value=[SimpleNamespace(original_index=0, score=0.9)])
     monkeypatch.setattr(retrieval, 'get_reranker_service', lambda: SimpleNamespace(rerank=rank))
     monkeypatch.setattr(retrieval, 'get_settings', lambda: SimpleNamespace(
