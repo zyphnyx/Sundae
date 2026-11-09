@@ -1501,6 +1501,67 @@ def _is_entity_type_label(value: str) -> bool:
     return bool(parts) and all(part in _ENTITY_TYPE_LABELS for part in parts)
 
 
+def _superseded_entity_fragment(entry: str, names: Sequence[str], claim: str) -> bool:
+    """Discard only evidenced repair fragments; distinct names remain audited.
+
+    Comma lists require exact repaired names for every complete item; only the
+    final item may be a truncated prefix. Single slices must occur exclusively
+    inside complete repaired names, never as an independent claim mention.
+    """
+    wanted = _quote_match_key(entry)
+    repaired = [_quote_match_key(name) for name in names]
+    text = _quote_match_key(claim)
+    if not wanted or wanted not in text or wanted in repaired:
+        return False
+    parts = [_quote_match_key(part) for part in re.split(r'[,，、]', entry)]
+    if len(parts) > 1:
+        return (all(part and part in repaired for part in parts[:-1])
+                and len(parts[-1]) >= 4
+                and all(any(name.startswith(parts[-1])
+                            and text.startswith(name, match.end() - len(parts[-1]))
+                            for name in repaired)
+                        for match in re.finditer(re.escape(wanted), text)))
+    if len(wanted) < 4:
+        return False
+    positions = [m.start() for m in re.finditer(re.escape(wanted), text)]
+    name_ranges = [(m.start(), m.end()) for name in repaired if wanted in name
+                   for m in re.finditer(re.escape(name), text)]
+    return bool(positions) and all(
+        any(start <= position and position + len(wanted) <= end
+            for start, end in name_ranges) for position in positions)
+
+
+def _request_entity_echo(mention: str, request_keys: Sequence[str],
+                         identity_keys: Sequence[str] = ()) -> bool:
+    """Require complete framed identities; preserve unframed question echoes.
+
+    Removing a framing prefix must never introduce partial-name matches.
+    Unframed mentions retain the existing request-substring contract.
+    Called only after affirmative semantic review.
+    """
+    framing = r'^(?:(?:according\s+to|in|under|per)\s+|ภายใต้|ใน|ตาม|จาก)'
+
+    def core(value: str) -> str:
+        return _quote_match_key(re.sub(framing, '', value.strip(), count=1,
+                                       flags=re.IGNORECASE))
+
+    wanted = core(mention)
+    if sum(c.isalpha() for c in wanted) < 4:
+        return False
+    identities = {core(value) for value in identity_keys if value}
+    for context in request_keys:
+        # Punctuation delimits a complete framed reference. Whitespace alone
+        # cannot delimit a multi-word name; unspaced text stays intact.
+        reference = re.split(r'[,，:：;；!?？!\n]', context, maxsplit=1)[0].strip()
+        if re.match(framing, reference, re.IGNORECASE):
+            identities.add(core(reference))
+        elif _quote_match_key(context) == wanted:
+            identities.add(wanted)
+    if re.match(framing, mention.strip(), re.IGNORECASE):
+        return wanted in identities
+    return wanted in identities or any(wanted in context for context in request_keys)
+
+
 async def _sanitize_entity_mentions(
     draft: LeanDraft,
     mentions: list[list[str]],
@@ -1595,11 +1656,13 @@ async def _sanitize_entity_mentions(
             ]
             if any(names and not kept for names, kept in zip(extracted, filtered)):
                 raise ValueError('invalid_entity_extraction')
-            merged = [list(dict.fromkeys([entry for entry in clean[index] if entry not in echoes] + names))[:32]
-                      for names, (index, _, echoes) in zip(filtered, pending)]
-            for names, (index, _, echoes) in zip(merged, pending):
-                clean[index] = names
-                ignored[index].extend(echoes)
+            for names, (index, claim, echoes) in zip(filtered, pending):
+                superseded = [entry for entry in clean[index] if entry not in echoes
+                              and _superseded_entity_fragment(entry, names, claim.text)]
+                clean[index] = list(dict.fromkeys([
+                    entry for entry in clean[index] if entry not in echoes and entry not in superseded
+                ] + names))[:32]
+                ignored[index].extend([*echoes, *superseded])
             status = 'extracted'
         except httpx.HTTPError:
             raise
@@ -1796,12 +1859,20 @@ def _link_sibling_heading_units(
 
                 should_link = any(len(p_part) >= 5 and _heading_in_claim(p_part, claim.text) for p_part in sub_titles)
                 if should_link:
-                    from app.services.lean_verification import _COLLABORATION_ASSERTION, _COLLABORATION_EVIDENCE
+                    from app.services.lean_verification import (
+                        _COLLABORATION_ASSERTION, _COLLABORATION_EVIDENCE, has_negative_proposition,
+                    )
                     if (
                         _COLLABORATION_ASSERTION.search(claim.text)
                         and _COLLABORATION_EVIDENCE.search(stext)
                         and not _COLLABORATION_EVIDENCE.search(cited_quotes_text)
                     ):
+                        should_link = False
+                    # Lexical heading recovery cannot introduce a new negative
+                    # proposition from a later, uncited sibling. Governed
+                    # negative headers are bound separately before this loop.
+                    if (s != src_spans[0] and has_negative_proposition(stext)
+                            and not has_negative_proposition(cited_quotes_text)):
                         should_link = False
 
                 if should_link:
@@ -2235,7 +2306,21 @@ async def finalize_lean_response(
                                getattr(planned.plan, 'standalone_query', '') or '']
             if spec and spec.scope:
                 request_context.extend(spec.scope.get(key) or ''
-                                       for key in ('subject', 'organization', 'entity'))
+                                       for key in ('subject', 'organization', 'entity',
+                                                   'document', 'document_edition_reference'))
+            identity_keys = [spec.scope.get(key) or ''
+                             for key in ('subject', 'organization', 'entity', 'document',
+                                         'document_edition_reference')] if spec and spec.scope else []
+            if spec and spec.qualifiers:
+                qualifier_values = [q.value for q in spec.qualifiers if isinstance(q.value, str) and q.value]
+                identity_keys.extend(qualifier_values)
+                request_context.extend(qualifier_values)
+            # A catalog title supplies the boundary absent in unspaced queries,
+            # but only when the request actually names that complete title.
+            identity_keys.extend(parent.document_name for parent in parents
+                                 if parent.document_name and any(
+                                     _quote_match_key(parent.document_name) in _quote_match_key(value)
+                                     for value in request_context if isinstance(value, str)))
             request_keys = [_quote_match_key(value) for value in request_context
                             if isinstance(value, str) and value]
             from app.services.lean_verification import is_entity_supported_by_quotes
@@ -2248,8 +2333,7 @@ async def finalize_lean_response(
                         mention, [quote.quote for quote in quotes]
                     )]
                 question_echoes = [mention for mention in ungrounded
-                    if review.supported[claim_index] and _quote_match_key(mention)
-                    and any(_quote_match_key(mention) in context for context in request_keys)]
+                    if review.supported[claim_index] and _request_entity_echo(mention, request_keys, identity_keys)]
                 unsupported = [mention for mention in ungrounded if mention not in question_echoes]
                 entity_coverage.append(not unsupported)
                 finding = {'mentions': mentions, 'unsupported': unsupported, 'not_in_claim': []}

@@ -11,6 +11,7 @@ from app.services import lean_answer as lean
 from app.services.lean_source_spans import catalog_source_spans
 from tests.test_lean_answer import planned
 from tests.test_lean_unit_citations import unit_draft
+from app.services.answer_spec import AnswerShape, AnswerSpecification, RequestedField
 
 
 EXAMPLES = (
@@ -23,6 +24,77 @@ EXAMPLES = (
         "The loading bay has a blue safety gate.",
     ),
 )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('issuer_fact,edition_fact,issuer,query', [
+    ('The orchard guide was prepared by Meadow Circle.',
+     'The orchard guide is edition 7.', 'Meadow Circle',
+     'Who prepared the orchard guide and what is its edition?'),
+    ('คู่มือแปลงผักจัดทำโดยกลุ่มสายหมอก',
+     'คู่มือแปลงผักเป็นฉบับที่ 7', 'กลุ่มสายหมอก',
+     'ใครจัดทำคู่มือแปลงผักและเป็นฉบับที่เท่าใด'),
+])
+@pytest.mark.parametrize('edition_supported', [False, True])
+async def test_record_replay_preserves_supported_field_after_numeric_drop(
+    monkeypatch, issuer_fact, edition_fact, issuer, query, edition_supported,
+):
+    """Mock verdicts test evidence transport and strict scope, not LLM accuracy."""
+    source = '18 42 73\n\n' + issuer_fact
+    if edition_supported:
+        source += '\n\n' + edition_fact
+    p = planned(source, query=query)
+    spec = AnswerSpecification(
+        AnswerShape.RECORD, operation='extract', cardinality='one', allow_partial=False,
+        requested_fields=(RequestedField('issuer', 'Preparing organization', required=True),
+                          RequestedField('edition', 'Edition number', required=True)),
+    )
+    p = replace(p, plan=replace(p.plan, answer_spec=spec))
+    raw = json.dumps({
+        'status': 'answered', 'missing_fields': [],
+        'evidence': [{'source': 1, 'span_id': 's1.b1'},
+                     {'source': 1, 'span_id': 's1.b2'},
+                     *([{'source': 1, 'span_id': 's1.b3'}] if edition_supported else [])],
+        'claims': [{'text': issuer_fact, 'evidence': [2], 'entities': [issuer]},
+                   {'text': edition_fact, 'evidence': [3 if edition_supported else 1],
+                    'entities': []}],
+    }, ensure_ascii=False)
+
+    async def inspect_compacted_review(messages, _schema, **_kwargs):
+        payload = json.loads(messages[-1]['content'])
+        claims = payload['draft']['claims']
+        assert [c['text'] for c in claims] == (
+            [issuer_fact, edition_fact] if edition_supported else [issuer_fact])
+        for item, expected in zip(payload['claim_evidence'],
+                                  [issuer_fact, edition_fact] if edition_supported else [issuer_fact]):
+            quotes = [payload['draft']['evidence'][i - 1]['quote'] for i in item['evidence']]
+            assert expected in quotes
+            assert '18 42 73' not in quotes
+        assert payload['excluded_claims'] == ([] if edition_supported else [
+            {'text': edition_fact, 'reason': 'unsupported_number'}])
+        return json.dumps({
+            'supported': [True] * len(claims),
+            'entity_mentions': [[issuer]] + ([[]] if edition_supported else []),
+            'field_support': {'issuer': [1], 'edition': [2] if edition_supported else []},
+            'scope_complete': edition_supported,
+            'query_satisfied': edition_supported,
+            'auxiliary_claims': [], 'auxiliary_drops': [],
+        })
+
+    chat = AsyncMock(side_effect=inspect_compacted_review)
+    monkeypatch.setattr(lean, '_chat', chat)
+    trace = {}
+    result = await lean.finalize_lean_response(raw, p, trace=trace)
+    chat.assert_awaited_once()
+    assert trace['lean_support']['supported'] == ([True, True] if edition_supported else [True])
+    assert trace['lean_support']['field_support']['issuer'] == [1]
+    if edition_supported:
+        assert result.answer and issuer_fact in result.answer and edition_fact in result.answer
+        assert not result.partial
+    else:
+        assert (edition_fact, 'unsupported_number') in result.dropped
+        assert result.answer is None
+        assert result.rejection_reason == 'lean_required_scope_incomplete'
 
 
 def _unit_draft(*, claim: str, cited_quote: str) -> lean.LeanDraft:

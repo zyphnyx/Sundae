@@ -3,6 +3,7 @@
 Model replies are mocked: these test contracts and verification, not live NER quality.
 """
 import json
+from dataclasses import replace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -10,6 +11,171 @@ import pytest
 from app.services import lean_answer as lean
 from tests.test_lean_answer import planned
 from tests.test_reviewer_consistency import response
+from app.services.answer_spec import AnswerShape, AnswerSpecification, RequestedField, SemanticConstraint
+
+
+def definition_request(source, query, scope=None):
+    p = planned(source, query=query)
+    spec = AnswerSpecification(AnswerShape.RECORD, operation='extract',
+        requested_fields=(RequestedField('definition', 'Requested definition', required=True),),
+        scope=scope or {}, allow_partial=False)
+    return replace(p, plan=replace(p.plan, answer_spec=spec))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('names,fragment,prefix,suffix', [
+    (['Cedar Circle', 'Willow Collective', 'Maple Union', 'Pine Council'],
+     'Willow Collective, Maple Uni', 'The orchard stewards are ',
+     ' and are responsible for routine care, equipment inspection, and safe daily access to the orchard.'),
+    (['กลุ่มสายหมอก', 'สภาสวนสน', 'สมาคมใบเฟิร์น', 'คณะทุ่งหญ้า'],
+     'สภาสวนสน, สมาคมใบเฟ', 'ผู้ดูแลแปลงคือ ',
+     ' และมีหน้าที่ดูแลการเปิดพื้นที่ การตรวจอุปกรณ์ และการจัดกิจกรรมในแปลงอย่างปลอดภัยตามหน้าที่ของแต่ละกลุ่ม'),
+])
+async def test_repaired_list_fragment_is_ignored_but_names_still_audited(monkeypatch, names, fragment, prefix, suffix):
+    claim = prefix + ', '.join(names) + suffix
+    source = '\n'.join(names)
+    repair = AsyncMock(return_value=json.dumps({'entity_mentions': [names]}))
+    monkeypatch.setattr(lean, '_chat', repair)
+    initial = [claim[:int(len(claim) * .7)], fragment, claim[-int(len(claim) * .7):]]
+    trace = {}
+    result = await lean.finalize_lean_response(response(claim),
+        definition_request(source, 'Define the orchard stewards.'), trace=trace,
+        review_fn=AsyncMock(return_value=lean.SupportReview(supported=[True],
+            field_support={'definition': [1]}, entity_mentions=[initial])))
+    repair.assert_awaited_once()
+    assert result.answer and trace['lean_entity_audit'][0]['unsupported'] == []
+    assert fragment in trace['lean_entity_audit'][0]['ignored_mentions']
+    assert all(name in trace['lean_entity_audit'][0]['mentions'] for name in names)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('title,framed,query', [
+    ('Orchard Charter', 'In Orchard Charter', 'According to Orchard Charter, define the care cycle.'),
+    ('กฎบัตรแปลงเมฆ', 'ในกฎบัตรแปลงเมฆ', 'ตามกฎบัตรแปลงเมฆวงจรดูแลคืออะไร'),
+])
+@pytest.mark.parametrize('scope_key', [None, 'document', 'document_edition_reference'])
+async def test_framed_request_title_survives_entity_repair(monkeypatch, title, framed, query, scope_key):
+    fact = 'The care cycle is a repeating inspection process.'
+    claim = framed + ': ' + fact
+    repair = AsyncMock(return_value=json.dumps({'entity_mentions': [[framed]]}))
+    monkeypatch.setattr(lean, '_chat', repair)
+    trace = {}
+    p = definition_request(fact, query if scope_key is None else 'Define the care cycle.',
+                           {scope_key: title} if scope_key else {})
+    p = replace(p, rag_result=replace(p.rag_result, parent_chunks=[
+        replace(parent, document_name=title) for parent in p.rag_result.parent_chunks]))
+    result = await lean.finalize_lean_response(response(claim), p, trace=trace,
+        review_fn=AsyncMock(return_value=lean.SupportReview(supported=[True],
+            field_support={'definition': [1]}, entity_mentions=[['Outside inventory']])))
+    assert result.answer
+    assert trace['lean_entity_audit'][0]['question_echo_mentions'] == [framed]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('title,framed,phrase', [
+    ('Orchard Charter', 'In Orchard Charter', 'local orchard branch'),
+    ('กฎบัตรแปลงเมฆ', 'ในกฎบัตรแปลงเมฆ', 'ส่วนดูแลแปลงย่อย'),
+])
+@pytest.mark.parametrize('qualifier_only', [False, True])
+async def test_framed_title_and_unframed_scope_qualifier_echoes(title, framed, phrase, qualifier_only):
+    fact = 'The care cycle is a repeating inspection process.'
+    p = definition_request(fact, 'Define the care cycle.',
+                           {'document': title, **({} if qualifier_only else {'subject': 'Unit: ' + phrase})})
+    p = replace(p, rag_result=replace(p.rag_result, parent_chunks=[
+        replace(parent, document_name=title) for parent in p.rag_result.parent_chunks]))
+    if qualifier_only:
+        spec = replace(p.plan.answer_spec, qualifiers=(
+            SemanticConstraint('qualifier', 'unit', phrase, 'Requested unit'),))
+        p = replace(p, plan=replace(p.plan, answer_spec=spec))
+    trace = {}
+    result = await lean.finalize_lean_response(response(framed + ', ' + phrase + ': ' + fact),
+        p, trace=trace, review_fn=AsyncMock(return_value=lean.SupportReview(supported=[True],
+            field_support={'definition': [1]}, entity_mentions=[[framed, phrase]])))
+    assert result.answer
+    assert trace['lean_entity_audit'][0]['question_echo_mentions'] == [framed, phrase]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('framed,query', [
+    ('In Phantom Charter', 'According to Orchard Charter, define the care cycle.'),
+    ('In Cedar', 'According to Cedarwood Charter, define the care cycle.'),
+    ('In Cedarwood', 'According to Cedarwood Charter, define the care cycle.'),
+    ('According to Cedarwood', 'According to Cedarwood Charter, define the care cycle.'),
+    ('ในกฎบัตรสวน', 'ตามกฎบัตรสวนสนเหนือวงจรดูแลคืออะไร'),
+    ('ในกฎบัตรสมมติ', 'ตามกฎบัตรแปลงเมฆวงจรดูแลคืออะไร'),
+])
+async def test_framed_invented_entity_is_still_rejected(monkeypatch, framed, query):
+    fact = 'The care cycle is a repeating inspection process.'
+    trace = {}
+    result = await lean.finalize_lean_response(response(framed + ': ' + fact),
+        definition_request(fact, query), trace=trace,
+        review_fn=AsyncMock(return_value=lean.SupportReview(supported=[True],
+            field_support={'definition': [1]}, entity_mentions=[[framed]])))
+    assert result.rejection_reason == 'lean_claim_unsupported'
+    assert trace['lean_entity_audit'][0]['unsupported'] == [framed]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('backed,unbacked', [('Cedar Circle', 'Shadow Guild'),
+                                           ('กลุ่มสายหมอก', 'คณะเงาลวง')])
+async def test_repair_cannot_erase_distinct_unbacked_name_alongside_echo(monkeypatch, backed, unbacked):
+    claim = f'{backed}, {unbacked} are the orchard stewards and are responsible for safe access.'
+    repair = AsyncMock(return_value=json.dumps({'entity_mentions': [[backed]]}))
+    monkeypatch.setattr(lean, '_chat', repair)
+    trace = {}
+    result = await lean.finalize_lean_response(response(claim),
+        definition_request(backed, 'Define the orchard stewards.'), trace=trace,
+        review_fn=AsyncMock(return_value=lean.SupportReview(supported=[True],
+            field_support={'definition': [1]}, entity_mentions=[[unbacked, claim]])))
+    assert result.rejection_reason == 'lean_claim_unsupported'
+    assert unbacked in trace['lean_entity_audit'][0]['unsupported']
+
+
+@pytest.mark.parametrize('entry,names,claim', [
+    ('Cedar Circle, Maple', ['Cedar Circle', 'Maple Union'],
+     'Cedar Circle, Maple are stewards. Maple Union is elsewhere.'),
+    ('สภาสวนสน, สมาคมใบ', ['สภาสวนสน', 'สมาคมใบเฟิร์น'],
+     'สภาสวนสน, สมาคมใบ เป็นผู้ดูแล ส่วนสมาคมใบเฟิร์นอยู่อีกพื้นที่'),
+    ('Cedar', ['Cedar Circle'], 'Cedar and Cedar Circle are distinct groups.'),
+])
+def test_complete_local_name_is_not_erased_by_a_longer_repaired_name(entry, names, claim):
+    assert not lean._superseded_entity_fragment(entry, names, claim)
+
+
+@pytest.mark.parametrize('title,partial,framed', [
+    ('Cedarwood Charter', 'In Cedarwood', 'In Cedarwood Charter'),
+    ('กฎบัตรสวนสนเหนือ', 'ในกฎบัตรสวน', 'ในกฎบัตรสวนสนเหนือ'),
+])
+def test_explicit_identity_requires_the_entire_name(title, partial, framed):
+    assert lean._request_entity_echo(framed, [], [title])
+    assert not lean._request_entity_echo(partial, [], [title])
+
+
+@pytest.mark.parametrize('mention', ['In Ox', 'Inside Orchard Charter', 'ในก', 'In Phantom Charter'])
+def test_framing_normalization_requires_nontrivial_request_match(mention):
+    assert not lean._request_entity_echo(mention, ['according to orchard charter', 'ตามกฎบัตรแปลงเมฆ'])
+
+
+@pytest.mark.parametrize('mention,request_text', [
+    ('Under Orchard Charter', 'According to Orchard Charter'),
+    ('According to Orchard Charter', 'In Orchard Charter'),
+    ('Per Orchard Charter', 'Under Orchard Charter'),
+    ('ตามกฎบัตรแปลงเมฆ', 'ในกฎบัตรแปลงเมฆ'),
+    ('จากกฎบัตรแปลงเมฆ', 'ตามกฎบัตรแปลงเมฆ'),
+    ('ภายใต้กฎบัตรแปลงเมฆ', 'จากกฎบัตรแปลงเมฆ'),
+])
+def test_generic_framing_variants_match_request_identity(mention, request_text):
+    assert lean._request_entity_echo(mention, [lean._quote_match_key(request_text)])
+
+
+@pytest.mark.asyncio
+async def test_request_title_echo_cannot_override_negative_reviewer_verdict():
+    fact = 'The care cycle is a repeating inspection process.'
+    result = await lean.finalize_lean_response(response('In Orchard Charter: ' + fact),
+        definition_request(fact, 'According to Orchard Charter, define the care cycle.'),
+        review_fn=AsyncMock(return_value=lean.SupportReview(supported=[False],
+            field_support={'definition': []}, entity_mentions=[['In Orchard Charter']])))
+    assert result.rejection_reason == 'lean_claim_unsupported'
 
 
 EXAMPLES = [
