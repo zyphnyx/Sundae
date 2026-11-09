@@ -564,11 +564,15 @@ def document_edition_reference_in_query(
     """Return (base_title, requested_qualifiers) if the query specifies an edition/period of an authorized document."""
     if reference_text:
         ref_base, req = split_title_period(reference_text)
-        if req:
-            return ref_base, req
-        q_req = _period_for_title_mention(query, ref_base)
-        if q_req:
-            return ref_base, q_req
+        # Preserve the full composite identity while collecting qualifiers on
+        # both sides of it and around its independently verified base title.
+        parts = [*req, *_period_for_title_mention(query, ref_base)]
+        for document in documents:
+            base = composite_document_title(query, document, reference_text)
+            if base:
+                parts.extend(_period_for_title_mention(query, base))
+        if parts:
+            return ref_base, tuple(dict.fromkeys(parts))
 
     for document in documents:
         surfaces = [*filename_identity_surfaces(str(getattr(document, "name", "")))]
@@ -597,6 +601,48 @@ def document_edition_reference_in_query(
     return None
 
 
+def composite_document_title(query: str, document: Any, reference_text: str | None) -> str | None:
+    """Bind one filename-observed acronym to an active, verified source title."""
+    if not reference_text or not literal_reference_in_query(reference_text, query):
+        return None
+    reference_base, _ = split_title_period(reference_text)
+    tokens = reference_base.split()
+    if len(tokens) < 2:
+        return None
+    filename_surfaces = filename_identity_surfaces(str(getattr(document, 'name', '')))
+    if not filename_surfaces:
+        return None
+    stem = filename_surfaces[-1]
+    filename_tokens = set(re.split(r'[^a-z0-9]+', stem.casefold()))
+    for token, title_part in ((tokens[0], ' '.join(tokens[1:])),
+                              (tokens[-1], ' '.join(tokens[:-1]))):
+        if (not _UPPER_ACRONYM_RE.fullmatch(token)
+                or token in {'TH', 'EN', 'PDF', 'DOC', 'TXT'}
+                or token.casefold() not in filename_tokens):
+            continue
+        # Match this token adjacent to this title in the raw query: an
+        # uppercase occurrence elsewhere cannot validate a lowercase alias.
+        title_pattern = r'\s+'.join(re.escape(word) for word in title_part.split())
+        token_pattern = rf'(?<![A-Za-z0-9]){re.escape(token)}(?![A-Za-z0-9])'
+        title_pattern = rf'(?i:{title_pattern})'
+        composite_pattern = (rf'{token_pattern}\s+{title_pattern}' if tokens[0] == token
+                             else rf'{title_pattern}\s+{token_pattern}')
+        if not re.search(composite_pattern, query):
+            continue
+        for identity in getattr(document, 'title_identities', ()) or ():
+            title = str(getattr(identity, 'title', '') or '')
+            if (not getattr(document, 'active_ingestion_run_id', None)
+                    or identity.ingestion_run_id != document.active_ingestion_run_id
+                    or identity.extractor_version != TITLE_IDENTITY_VERSION
+                    or is_page_furniture_title(title) or is_title_preamble(title)):
+                continue
+            base, _ = split_title_period(title)
+            if (_distinctive(base) and title_phrase_in_query(base, query)
+                    and normalize_title_identity(title_part) == normalize_title_identity(base)):
+                return base
+    return None
+
+
 def matching_document_ids(query: str, documents: Sequence[Any], *, reference_text: str | None = None) -> tuple[str, ...]:
     """Return every document with an exact normalized identity in ``query``."""
 
@@ -612,6 +658,7 @@ def matching_document_ids(query: str, documents: Sequence[Any], *, reference_tex
             and not is_page_furniture_title(str(getattr(identity, "title", "") or ""))
             and not is_title_preamble(str(getattr(identity, 'title', '') or ''))
         )
+        composite_base = composite_document_title(query, document, reference_text)
         observed: dict[str, set[str]] = {}
         for surface in surfaces:
             for key, value in split_title_period(surface)[1]:
@@ -622,6 +669,7 @@ def matching_document_ids(query: str, documents: Sequence[Any], *, reference_tex
             if not base or (
                 normalize_title_identity(base) != normalize_title_identity(reference_base)
                 and not _reference_names_title(reference_base, base)
+                and not (composite_base and normalize_title_identity(base) == normalize_title_identity(composite_base))
             ):
                 continue
             # An unsegmented Thai suffix can adjoin the base title. The full
@@ -642,12 +690,17 @@ def matching_document_ids(query: str, documents: Sequence[Any], *, reference_tex
                 return False
 
             req_sets = _all_period_sets_for_title(query, base)
-            if not req_sets and reference_text:
+            if reference_text:
                 ref_base, ref_req = split_title_period(reference_text)
+                reference_sets = _all_period_sets_for_title(query, ref_base)
+                # Both surfaces describe the same identity: qualifiers around
+                # either surface are conjunctive, alternatives remain separate.
+                if reference_sets:
+                    req_sets = [tuple(dict.fromkeys(left + right))
+                                for left in (req_sets or [()]) for right in reference_sets]
                 if ref_req:
-                    req_sets = [ref_req]
-                else:
-                    req_sets = _all_period_sets_for_title(query, ref_base)
+                    req_sets = [tuple(dict.fromkeys(group + ref_req))
+                                for group in (req_sets or [()])]
 
             if req_sets:
                 if any(all(_period_match(key, value) for key, value in p_set) for p_set in req_sets):

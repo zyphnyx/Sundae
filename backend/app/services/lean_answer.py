@@ -341,6 +341,7 @@ def _parent_ownership(planned: Any, parent: RetrievedParentChunk):
         document_name=parent.document_name, text_surfaces=(parent.text,),
         query_text=planned.plan.standalone_query,
         resolved_document_ids=authorized,
+        verified_document_ids=getattr(planned.plan, "verified_document_ids", ()),
     )
 
 

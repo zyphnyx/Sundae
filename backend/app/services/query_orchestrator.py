@@ -1713,17 +1713,23 @@ async def build_semantic_query_plan(
             evidence_domains=("document_content",),
             clarification_reason=None,
         )
+    scope_reference = next((str(value).strip() for key, value in decision.scope.items()
+                            if str(key).casefold() in {'document', 'document_name', 'file', 'file_name'}
+                            and value and literal_reference_in_query(str(value).strip(), user_query)), None)
+    effective_reference_text = ((decision.document_reference_text
+                                 if decision.document_reference_kind == 'named' else None)
+                                or scope_reference)
     edition_req = document_edition_reference_in_query(
         user_query,
         documents,
-        reference_text=decision.document_reference_text,
+        reference_text=effective_reference_text,
     )
     if edition_req is not None:
         edition_base, edition_periods = edition_req
         if decision.document_reference_kind in {"topical", "none"}:
             decision = replace(decision, document_reference_kind="named")
         if not decision.document_reference_text:
-            decision = replace(decision, document_reference_text=edition_base)
+            decision = replace(decision, document_reference_text=effective_reference_text or edition_base)
         period_str = f"{edition_base} " + " ".join(f"{k} {v}" for k, v in edition_periods)
         decision = replace(
             decision,
@@ -1747,8 +1753,7 @@ async def build_semantic_query_plan(
         explicit_identity = any(_has_explicit_identity_syntax(value, user_query)
                                 for value in identity_values if value)
         proven_identity = matching_document_ids(user_query, documents,
-            reference_text=(decision.document_reference_text
-                            if decision.document_reference_kind == "named" else None))
+            reference_text=effective_reference_text)
         if not explicit_identity and not proven_identity and not edition_req:
             proposed_names = {normalize_title_identity(name)
                 for document in documents
@@ -1764,7 +1769,7 @@ async def build_semantic_query_plan(
                 retrieval_query=(user_query if normalize_title_identity(decision.retrieval_query) in proposed_names
                                  else decision.retrieval_query))
     identity_matches = matching_document_ids(user_query, documents,
-        reference_text=(decision.document_reference_text if decision.document_reference_kind == "named" else None))
+        reference_text=effective_reference_text)
     if decision.document_reference_kind == "topical" and not identity_matches and not edition_req:
         # A document name proposed from inventory is not identity evidence for
         # a topical request. Retain any name the user actually wrote so an
@@ -1795,8 +1800,8 @@ async def build_semantic_query_plan(
         # Keep the source-backed base in document scope for downstream ownership;
         # retain the written edition reference without requiring every chunk to
         # repeat it as part of the lexical document title.
-        from app.services.title_identity import split_title_period
-        base_ref = decision.document_reference_text or (edition_req[0] if edition_req else None)
+        from app.services.title_identity import split_title_period, composite_document_title
+        base_ref = effective_reference_text or (edition_req[0] if edition_req else None)
         if base_ref:
             base_title, periods = split_title_period(base_ref)
             if not periods and edition_req and edition_req[1]:
@@ -1804,7 +1809,15 @@ async def build_semantic_query_plan(
                 edition_str = f"{base_title} " + " ".join(f"{k} {v}" for k, v in periods)
             else:
                 edition_str = base_ref
-            if periods:
+            composite_base = next((composite_document_title(user_query, document, base_ref)
+                                   for document in documents if document.id == identity_matches[0]), None)
+            if composite_base:
+                base_title = composite_base
+                decision = replace(decision, subject=(None if decision.subject == base_ref
+                                                      else decision.subject),
+                    scope={key: value for key, value in decision.scope.items()
+                           if not (key == 'subject' and value == base_ref)})
+            if periods or composite_base:
                 decision = replace(decision, scope={
                     **{key: value for key, value in decision.scope.items()
                        if str(key).casefold() not in {'document', 'document_name', 'file', 'file_name'}},

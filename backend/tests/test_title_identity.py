@@ -544,3 +544,160 @@ def test_backfill_manifest_rejects_superseded_title_extractor(tmp_path):
     manifest.write_text('{"title_identity_version":"source-title-v1"}', encoding="utf-8")
     with pytest.raises(SystemExit, match="version"):
         _load_manifest(manifest)
+
+
+# COMPOSITE_TITLE_FILENAME_ACRONYM_MISMATCH: independent source-observed identities.
+@pytest.mark.parametrize('title', ['Harbor Safety Notice', 'ประกาศความปลอดภัยท่าเรือ'])
+@pytest.mark.parametrize('prefix', [False, True])
+@pytest.mark.parametrize('token,count', [('NWA', 1), ('XYZ', 0), ('TH', 0),
+                                       ('EN', 0), ('PDF', 0), ('DOC', 0), ('TXT', 0),
+                                       ('nwa', 0), ('Plus', 0)])
+def test_composite_title_filename_acronym_is_bounded(title, prefix, token, count):
+    document = _document('doc-a', 'nwa-th-en-pdf-doc-txt-harbor.pdf', title)
+    reference = f'{token} {title}' if prefix else f'{title} {token}'
+    query = f'According to {reference}, describe inspection.'
+    assert matching_document_ids(query, (document,), reference_text=reference) == (('doc-a',) if count else ())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('title', ['Harbor Safety Notice', 'ประกาศความปลอดภัยท่าเรือ'])
+@pytest.mark.parametrize('other_token,token,expected', [
+    ('sbp', 'NWA', ('doc-a',)), ('nwa', 'NWA', ('doc-a', 'doc-b')),
+    ('sbp', 'XYZ', ()), ('sbp', 'TH', ()),
+])
+async def test_composite_reference_scope_and_ambiguity(title, other_token, token, expected):
+    documents = (_document('doc-a', 'nwa-safety-notice-th.pdf', title),
+                 _document('doc-b', f'{other_token}-safety-notice.pdf', title, run_id='run-2'))
+    reference = f'{title} {token}'
+    query = f'According to {reference}, describe inspection.'
+    assert matching_document_ids(query, documents, reference_text=reference) == expected
+
+    async def planner(**kwargs):
+        return SemanticDecision(intent='fact_qa', operation='extract', answer_shape='scalar',
+            cardinality='one', evidence_domains=('document_content',), retrieval_query=query,
+            standalone_query=query, requested_fields=(PlannedField('inspection', 'inspection'),),
+            document_reference_kind='named', document_reference_text=reference,
+            subject=reference, scope={'document': reference, 'subject': reference}, confidence=.98)
+
+    plan = await build_semantic_query_plan(query, organization_id='org-a', bot_id='bot-a',
+        authorized_documents=documents, semantic_plan_fn=planner)
+    if len(expected) == 1:
+        assert tuple(d.id for d in plan.resolved_documents) == expected
+        assert plan.clarification_reason is None
+        assert plan.answer_spec.scope['document'] == title
+        assert 'subject' not in plan.answer_spec.scope
+        # Identity evidence must survive into runtime ownership, even when the
+        # leaf does not repeat the document heading or filename acronym.
+        from app.services.lean_answer import _parent_ownership
+        from types import SimpleNamespace
+        parent = SimpleNamespace(id='leaf', document_id='doc-a', ingestion_run_id='run-1',
+                                 document_name=documents[0].name, text='Inspection occurs weekly.')
+        runtime = SimpleNamespace(plan=plan, rag_result=SimpleNamespace(retrieval_trace={}))
+        assert _parent_ownership(runtime, parent).accepted
+        foreign = SimpleNamespace(**{**vars(parent), 'document_id': 'outside'})
+        assert not _parent_ownership(runtime, foreign).accepted
+        assert plan.answer_spec.scope['document_edition_reference'] == reference
+    else:
+        assert plan.clarification_reason == ('multiple_documents' if expected else 'document_not_found')
+
+
+@pytest.mark.parametrize('title', ['Harbor Safety Notice', 'ประกาศความปลอดภัยท่าเรือ'])
+@pytest.mark.parametrize('stale', [False, True])
+def test_composite_reference_requires_active_identity_and_bounded_filename(title, stale):
+    document = _document('doc-a', 'xnway-harbor.pdf' if not stale else 'nwa-harbor.pdf', title)
+    if stale:
+        from dataclasses import replace
+        document = replace(document, title_identities=(_identity(title, run_id='retired'),))
+    reference = title + ' NWA'
+    assert matching_document_ids('According to ' + reference + ', describe inspection.',
+                                 (document,), reference_text=reference) == ()
+
+
+@pytest.mark.parametrize('year,edition,expected', [('2031', '4', ('doc-a',)),
+                                                 ('2032', '4', ()), ('2031', '5', ())])
+def test_composite_identity_keeps_year_and_edition_conjunctive(year, edition, expected):
+    document = _document('doc-a', 'nwa-harbor-2031-edition-4.pdf', 'Harbor Safety Notice')
+    reference = f'Harbor Safety Notice NWA year {year} edition {edition}'
+    assert matching_document_ids('According to ' + reference + ', describe inspection.',
+                                 (document,), reference_text=reference) == expected
+
+
+@pytest.mark.parametrize('title', ['Harbor Safety Notice', 'ประกาศความปลอดภัยท่าเรือ'])
+def test_composite_acronym_requires_uppercase_in_raw_query(title):
+    document = _document('doc-a', 'nwa-harbor.pdf', title)
+    assert matching_document_ids(f'According to {title} nwa, describe inspection.',
+                                 (document,), reference_text=title + ' NWA') == ()
+
+
+@pytest.mark.parametrize('title', ['Harbor Safety Notice', 'ประกาศความปลอดภัยท่าเรือ'])
+@pytest.mark.parametrize('year,edition,expected', [('2031', '4', ('doc-a',)),
+                                                 ('2032', '4', ()), ('2031', '5', ())])
+def test_composite_surrounding_periods_are_conjunctive(title, year, edition, expected):
+    document = _document('doc-a', 'nwa-harbor-2031-edition-4.pdf', title)
+    reference = title + ' NWA'
+    query = f'According to {year} {reference} edition {edition}, describe inspection.'
+    assert matching_document_ids(query, (document,), reference_text=reference) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('title', ['Harbor Safety Notice', 'ประกาศความปลอดภัยท่าเรือ'])
+@pytest.mark.parametrize('scope_key', ['document', 'document_name', 'file', 'file_name'])
+async def test_composite_scope_without_reference_text_is_normalized(title, scope_key):
+    documents = (_document('doc-a', 'nwa-harbor.pdf', title),
+                 _document('doc-b', 'sbp-harbor.pdf', title, run_id='run-2'))
+    reference = title + ' NWA'
+    query = f'According to {reference}, describe inspection.'
+
+    async def planner(**kwargs):
+        return SemanticDecision(intent='fact_qa', operation='extract', answer_shape='scalar',
+            cardinality='one', evidence_domains=('document_content',), retrieval_query=query,
+            standalone_query=query, requested_fields=(PlannedField('inspection', 'inspection'),),
+            document_reference_kind='named', document_reference_text=None,
+            subject=reference, scope={scope_key: reference, 'subject': reference}, confidence=.98)
+
+    plan = await build_semantic_query_plan(query, organization_id='org-a', bot_id='bot-a',
+        authorized_documents=documents, semantic_plan_fn=planner)
+    assert tuple(d.id for d in plan.resolved_documents) == ('doc-a',)
+    assert plan.clarification_reason is None
+    assert plan.answer_spec.scope['document'] == title
+    assert plan.answer_spec.scope['document_edition_reference'] == reference
+    assert 'subject' not in plan.answer_spec.scope
+
+
+@pytest.mark.parametrize('title', ['Harbor Safety Notice', 'ประกาศความปลอดภัยท่าเรือ'])
+@pytest.mark.parametrize('prefix', [False, True])
+def test_composite_acronym_case_is_bound_to_reference_occurrence(title, prefix):
+    doc = _document('target', 'nwa-harbor.pdf', title)
+    ref = f'NWA {title}' if prefix else f'{title} NWA'
+    written = f'nwa {title}' if prefix else f'{title} nwa'
+    query = f'According to {written}, compare the NWA organization.'
+    assert matching_document_ids(query, (doc,), reference_text=ref) == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('title', ['Harbor Safety Notice', 'ประกาศความปลอดภัยท่าเรือ'])
+@pytest.mark.parametrize('edition,expected', [('4', ()), ('5', ('nwa',))])
+async def test_scope_only_composite_preserves_surrounding_year_and_edition(title, edition, expected):
+    ref = title + ' NWA'
+    query = f'According to 2031 {ref} edition 5, describe inspection.'
+    documents = (_document('nwa', f'nwa-harbor-2031-edition-{edition}.pdf', title),
+                 _document('sbp', f'sbp-harbor-2031-edition-{edition}.pdf', title, run_id='run-2'))
+    async def planner(**kwargs):
+        return SemanticDecision(intent='fact_qa', operation='extract', answer_shape='scalar',
+            cardinality='one', evidence_domains=('document_content',), retrieval_query=query,
+            standalone_query=query, requested_fields=(PlannedField('inspection', 'inspection'),),
+            document_reference_kind='none', document_reference_text=None,
+            scope={'document': ref, 'subject': ref}, subject=ref, confidence=.98)
+    from app.services.title_identity import document_edition_reference_in_query
+    edition_request = document_edition_reference_in_query(query, documents, reference_text=ref)
+    assert edition_request and set(edition_request[1]) == {('year', '2031'), ('edition', '5')}
+    plan = await build_semantic_query_plan(query, organization_id='org', bot_id='bot',
+        authorized_documents=documents, semantic_plan_fn=planner)
+    assert tuple(d.id for d in plan.resolved_documents) == expected
+    if expected:
+        assert plan.clarification_reason is None
+        assert plan.answer_spec.scope['document'] == title
+        assert 'subject' not in plan.answer_spec.scope
+        assert ref in plan.answer_spec.scope['document_edition_reference']
+    else:
+        assert plan.clarification_reason == 'document_not_found'
