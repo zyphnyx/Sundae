@@ -1846,6 +1846,8 @@ def _link_sibling_heading_units(
                     if ref is not None and ref not in links and len(links) < EVIDENCE_CAPACITY:
                         links.append(ref)
 
+            span_entries: list[tuple[dict[str, Any], str, str, list[str], list[str]]] = []
+            part_span_counts: dict[str, int] = {}
             for s in src_spans:
                 stext = p.text[s["start"]:s["end"]]
                 title = re.sub(
@@ -1853,12 +1855,40 @@ def _link_sibling_heading_units(
                     "",
                     stext,
                 ).strip().rstrip(";:, ")
-                sub_titles = [title] + [
-                    p_part.strip() for p_part in re.split(r"\s+และ\s*|\s*/\s*|\n+", title) if p_part.strip()
-                ]
-                unit_match = re.match(r"^\s*(?:หน่วย|unit)\s*[:：]\s*(.+)$", stext.strip(), re.IGNORECASE)
-                if unit_match:
-                    sub_titles.append(unit_match.group(1).strip())
+                line_parts: list[str] = []
+                split_parts: list[str] = []
+                if "\n" in title or "\r" in title:
+                    line_parts = [ln.strip() for ln in re.split(r"[\r\n]+", title) if ln.strip()]
+                else:
+                    raw_splits = [
+                        p_part.strip() for p_part in re.split(r"\s+และ\s*|\s*/\s*", title) if p_part.strip()
+                    ]
+                    if len(raw_splits) > 1 or (raw_splits and raw_splits[0] != title):
+                        split_parts.extend(raw_splits)
+                    unit_match = re.match(r"^\s*(?:หน่วย|unit)\s*[:：]\s*(.+)$", stext.strip(), re.IGNORECASE)
+                    if unit_match:
+                        split_parts.append(unit_match.group(1).strip())
+                span_entries.append((s, stext, title, line_parts, split_parts))
+                seen_norm: set[str] = set()
+                for cand in (title, *line_parts, *split_parts):
+                    norm = " ".join(cand.split()).casefold()
+                    if norm and norm not in seen_norm:
+                        seen_norm.add(norm)
+                        part_span_counts[norm] = part_span_counts.get(norm, 0) + 1
+
+            for s, stext, title, line_parts, split_parts in span_entries:
+                parts_to_check = [*line_parts, *split_parts]
+                has_repeated_component = any(
+                    part_span_counts.get(" ".join(p_part.split()).casefold(), 0) > 1
+                    for p_part in parts_to_check
+                )
+                if has_repeated_component:
+                    sub_titles: list[str] = []
+                else:
+                    sub_titles = [title] + [
+                        p_part for p_part in split_parts
+                        if part_span_counts.get(" ".join(p_part.split()).casefold(), 0) == 1
+                    ]
 
                 should_link = any(len(p_part) >= 5 and _heading_in_claim(p_part, claim.text) for p_part in sub_titles)
                 if should_link:
