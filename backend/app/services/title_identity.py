@@ -578,12 +578,7 @@ def document_edition_reference_in_query(
         surfaces = [*filename_identity_surfaces(str(getattr(document, "name", "")))]
         surfaces.extend(
             str(getattr(identity, "title", "") or "")
-            for identity in (getattr(document, "title_identities", ()) or ())
-            if getattr(identity, "ingestion_run_id", None) == getattr(document, "active_ingestion_run_id", None)
-            and getattr(document, "active_ingestion_run_id", None)
-            and getattr(identity, "extractor_version", None) == TITLE_IDENTITY_VERSION
-            and not is_page_furniture_title(str(getattr(identity, "title", "") or ""))
-            and not is_title_preamble(str(getattr(identity, 'title', '') or ''))
+            for identity in active_title_identities(document)
         )
         for surface in surfaces:
             base, _ = split_title_period(surface)
@@ -599,6 +594,23 @@ def document_edition_reference_in_query(
                     if requested:
                         return base, requested
     return None
+
+
+def active_title_identities(document: Any) -> tuple[Any, ...]:
+    """Return active, version-matched, non-furniture, non-preamble title identities for ``document``."""
+    if document is None:
+        return ()
+    active_run_id = getattr(document, "active_ingestion_run_id", None)
+    if not active_run_id:
+        return ()
+    return tuple(
+        identity
+        for identity in (getattr(document, "title_identities", ()) or ())
+        if getattr(identity, "ingestion_run_id", None) == active_run_id
+        and getattr(identity, "extractor_version", None) == TITLE_IDENTITY_VERSION
+        and not is_page_furniture_title(str(getattr(identity, "title", "") or ""))
+        and not is_title_preamble(str(getattr(identity, "title", "") or ""))
+    )
 
 
 def composite_document_title(query: str, document: Any, reference_text: str | None) -> str | None:
@@ -629,13 +641,8 @@ def composite_document_title(query: str, document: Any, reference_text: str | No
                              else rf'{title_pattern}\s+{token_pattern}')
         if not re.search(composite_pattern, query):
             continue
-        for identity in getattr(document, 'title_identities', ()) or ():
+        for identity in active_title_identities(document):
             title = str(getattr(identity, 'title', '') or '')
-            if (not getattr(document, 'active_ingestion_run_id', None)
-                    or identity.ingestion_run_id != document.active_ingestion_run_id
-                    or identity.extractor_version != TITLE_IDENTITY_VERSION
-                    or is_page_furniture_title(title) or is_title_preamble(title)):
-                continue
             base, _ = split_title_period(title)
             if (_distinctive(base) and title_phrase_in_query(base, query)
                     and normalize_title_identity(title_part) == normalize_title_identity(base)):
@@ -651,12 +658,7 @@ def matching_document_ids(query: str, documents: Sequence[Any], *, reference_tex
         surfaces = [*filename_identity_surfaces(str(getattr(document, "name", "")))]
         surfaces.extend(
             str(getattr(identity, "title", "") or "")
-            for identity in (getattr(document, "title_identities", ()) or ())
-            if getattr(identity, "ingestion_run_id", None) == getattr(document, "active_ingestion_run_id", None)
-            and getattr(document, "active_ingestion_run_id", None)
-            and getattr(identity, "extractor_version", None) == TITLE_IDENTITY_VERSION
-            and not is_page_furniture_title(str(getattr(identity, "title", "") or ""))
-            and not is_title_preamble(str(getattr(identity, 'title', '') or ''))
+            for identity in active_title_identities(document)
         )
         composite_base = composite_document_title(query, document, reference_text)
         observed: dict[str, set[str]] = {}
@@ -716,3 +718,219 @@ def matching_document_ids(query: str, documents: Sequence[Any], *, reference_tex
                     break
     return tuple(dict.fromkeys(matches))
 
+
+_ANCHOR_STOPWORDS = frozenset({
+    "the", "and", "for", "with", "from", "this", "that", "these", "those",
+    "into", "about", "what", "which", "who", "when", "where", "how",
+    "of", "in", "on", "at", "to", "by", "is", "as", "be", "or", "an",
+    "are", "was", "were", "it", "its", "no", "not", "all", "any",
+    "may", "per", "via", "can", "has", "had", "have", "been", "will",
+    "document", "documents", "file", "files", "report", "reports",
+    "manual", "manuals", "guide", "guides", "summary", "overview",
+    "edition", "version", "section", "sections", "page", "pages",
+    "table", "tables", "appendix",
+    "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "csv", "txt",
+    "ltd", "inc", "corp", "llc",
+    "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec",
+    "เอกสาร", "รายงาน", "คู่มือ", "ไฟล์", "สรุป", "ภาพรวม", "ประจำปี", "ฉบับ", "เรื่อง",
+    "สำหรับ", "เพื่อ", "ของ", "โดย", "จาก", "ใน", "ที่", "และ", "หรือ", "กับ", "แห่ง",
+    "ว่าด้วย", "เกี่ยวกับ", "นี้", "นั้น", "คือ", "ส่วน", "หมวด", "ตาราง", "หน้า",
+    "พ.ศ.", "พ.ศ", "ค.ศ.", "ค.ศ", "ร.ศ.", "จ.ศ.", "ม.ศ.",
+    "บจก.", "บมจ.", "หจก.", "หสม.", "ฯลฯ",
+    "ม.ค.", "ก.พ.", "มี.ค.", "เม.ย.", "พ.ค.", "มิ.ย.",
+    "ก.ค.", "ส.ค.", "ก.ย.", "ต.ค.", "พ.ย.", "ธ.ค.",
+})
+_STRONG_ANCHOR_CUE_KINDS = frozenset({"thai_abbr", "latin_acr", "thai_phrase", "latin_phrase"})
+_THAI_ANCHOR_PREFIX_RE = re.compile(
+    r"(?:สำหรับ|เพื่อ(?!น)|ว่าด้วย|เกี่ยวกับ|ประจำปี|เรื่อง)",
+)
+_THAI_FOLDED_PREFIX_RE = re.compile(
+    r"(?:สาหรับ|เพื่อ(?!น)|ว่าด้วย|เกี่ยวกับ|ประจาปี|เรื่อง)",
+)
+_THAI_ORG_ABBREV_RE = re.compile(
+    r"(?:^|(?<=[^\u0e01-\u0e2e\u0e30-\u0e4c])|(?<=ของ)|(?<=โดย)|(?<=จาก)|(?<=ใน)|(?<=กับ)|(?<=และ)|(?<=เพื่อ)|(?<=สำหรับ)|(?<=แห่ง))"
+    r"((?:[\u0e01-\u0e2e]{2,6}\.(?:[\u0e01-\u0e2e]{1,3}\.)?|(?:[\u0e01-\u0e2e]\.){2,5}))(?![\u0e01-\u0e2e])"
+)
+_LATIN_UPPER_ACRONYM_RE = re.compile(r"\b([A-Z][A-Z0-9-]{1,9})\b")
+_ANCHOR_TOKEN_SPLIT_RE = re.compile(r"[\s()\[\]{}<>:;,\"'“”‘’/|]+")
+_THAI_DIGITS_MAP = str.maketrans("๐๑๒๓๔๕๖๗๘๙", "0123456789")
+
+
+def _anchor_norm(value: str) -> str:
+    text = unicodedata.normalize("NFKC", normalize_known_ocr_artifacts(value or ""))
+    text = text.translate(_THAI_DIGITS_MAP)
+    text = re.sub(r"\u0e4d\s*\u0e32", "\u0e33", text)
+    return " ".join(text.split())
+
+
+def _fold_sara_am(value: str) -> str:
+    return value.replace("\u0e33", "\u0e32")
+
+
+def _is_thai_abbrev(cue: str) -> bool:
+    return bool(re.fullmatch(r"(?:[\u0e01-\u0e2e]{2,6}\.(?:[\u0e01-\u0e2e]{1,3}\.)?|(?:[\u0e01-\u0e2e]\.){2,5})", cue))
+
+
+def _is_thai_stop_phrase(value: str) -> bool:
+    return value.casefold() in _ANCHOR_STOPWORDS
+
+
+def _title_anchor_cues(title: str) -> set[tuple[str, str]]:
+    """Return typed anchor cues `(kind, surface)` extracted from one verified title."""
+    norm = _anchor_norm(title)
+    if not norm:
+        return set()
+    cues: set[tuple[str, str]] = set()
+    for m in _THAI_ORG_ABBREV_RE.finditer(norm):
+        abbr = m.group(1)
+        if abbr.casefold() not in _ANCHOR_STOPWORDS:
+            cues.add(("thai_abbr", abbr))
+    for m in _LATIN_UPPER_ACRONYM_RE.finditer(norm):
+        acr = m.group(1)
+        if acr.casefold() not in _ANCHOR_STOPWORDS:
+            cues.add(("latin_acr", acr))
+    latin_run: list[str] = []
+
+    def _flush_latin_run() -> None:
+        if len(latin_run) >= 2:
+            for idx in range(len(latin_run) - 1):
+                cues.add(("latin_phrase", f"{latin_run[idx]} {latin_run[idx + 1]}"))
+        latin_run.clear()
+
+    for segment in re.split(r"(\s+|[\s()\[\]{}<>:;,\"'“”‘’/|]+)", norm):
+        if not segment:
+            continue
+        if segment.isspace():
+            continue
+        if _ANCHOR_TOKEN_SPLIT_RE.fullmatch(segment):
+            _flush_latin_run()
+            continue
+        raw_stripped = segment.strip()
+        tok = segment.strip(".-_")
+        folded_tok = tok.casefold()
+        if not tok or raw_stripped.casefold() in _ANCHOR_STOPWORDS or folded_tok in _ANCHOR_STOPWORDS:
+            _flush_latin_run()
+            continue
+        if _is_thai_abbrev(raw_stripped):
+            _flush_latin_run()
+            cues.add(("thai_abbr", raw_stripped))
+            continue
+        if re.fullmatch(r"\d{4}", tok):
+            _flush_latin_run()
+            if 1900 <= int(tok) <= 2699:
+                cues.add(("year", tok))
+            continue
+        if re.fullmatch(r"[A-Za-z0-9-]+", tok):
+            if tok.isupper() and 2 <= len(tok) <= 10:
+                _flush_latin_run()
+            elif len(tok) >= 3 and not tok.isdigit():
+                cues.add(("latin_word", folded_tok))
+                latin_run.append(folded_tok)
+            else:
+                _flush_latin_run()
+            continue
+        _flush_latin_run()
+        connector_matches = list(_THAI_FOLDED_PREFIX_RE.finditer(_fold_sara_am(tok)))
+        if connector_matches:
+            slices: list[str] = []
+            pos = 0
+            for m in connector_matches:
+                slices.append(tok[pos : m.start()].strip())
+                pos = m.end()
+            slices.append(tok[pos:].strip())
+            for part in slices:
+                if not part or _is_thai_stop_phrase(part):
+                    continue
+                if re.fullmatch(r"[A-Za-z0-9-]+", part):
+                    if part.isupper() and 2 <= len(part) <= 10:
+                        cues.add(("latin_acr", part))
+                    elif len(part) >= 3 and not part.isdigit():
+                        cues.add(("latin_word", part.casefold()))
+                    continue
+                if len(part) >= 5 and re.search(r"[\u0e01-\u0e4e]", part):
+                    cues.add(("thai_phrase", part))
+        elif len(tok) >= 5 and re.search(r"[\u0e01-\u0e4e]", tok) and not _is_thai_stop_phrase(tok):
+            cues.add(("thai_phrase", tok))
+    _flush_latin_run()
+    return cues
+
+
+def _cue_matches_query(kind: str, cue: str, query_norm: str, query_casefold: str, query_folded: str) -> bool:
+    if kind == "thai_abbr":
+        stem = re.escape(cue[:-1])
+        pat = (
+            r"(?:^|(?<=[^\u0e01-\u0e2e\u0e30-\u0e4c])|(?<=ของ)|(?<=โดย)|(?<=จาก)|(?<=ใน)|(?<=กับ)|(?<=และ)|(?<=เพื่อ)|(?<=สำหรับ)|(?<=แห่ง))"
+            + stem + r"\.?(?![\u0e01-\u0e2e])"
+        )
+        return bool(re.search(pat, query_norm))
+    if kind == "latin_acr":
+        if len(cue) <= 3:
+            return bool(re.search(rf"(?<![A-Za-z0-9]){re.escape(cue)}(?![A-Za-z0-9])", query_norm))
+        return bool(re.search(rf"(?<![A-Za-z0-9]){re.escape(cue.casefold())}(?![A-Za-z0-9])", query_casefold))
+    if kind == "year":
+        return bool(re.search(rf"(?<!\d){re.escape(cue)}(?!\d)", query_norm))
+    if kind == "latin_phrase":
+        pat = r"(?<![A-Za-z0-9])" + r"\s+".join(re.escape(w) for w in cue.split()) + r"(?![A-Za-z0-9])"
+        return bool(re.search(pat, query_casefold))
+    if kind == "latin_word":
+        return bool(re.search(rf"(?<![A-Za-z0-9]){re.escape(cue)}(?![A-Za-z0-9])", query_casefold))
+    cue_cf = cue.casefold()
+    if cue_cf in query_casefold:
+        return True
+    if len(cue_cf) >= 6:
+        folded = _fold_sara_am(cue_cf)
+        return folded in query_folded
+    return False
+
+
+def anchored_deictic_document_ids(query: str, documents: Sequence[Any]) -> tuple[str, ...]:
+    """Resolve one document when deictic phrasing co-occurs with >= 2 verified title-anchor cues."""
+    exact = matching_document_ids(query, documents)
+    if len(exact) == 1:
+        return exact
+    query_norm = _anchor_norm(query)
+    if not query_norm:
+        return ()
+    query_casefold = query_norm.casefold()
+    query_folded = _fold_sara_am(query_casefold)
+
+    matched_by_doc: dict[str, set[tuple[str, str]]] = {}
+    matched_surfaces_by_doc: dict[str, set[str]] = {}
+    raw_surfaces_by_doc: dict[str, set[str]] = {}
+    for document in documents:
+        identities = active_title_identities(document)
+        if not identities:
+            matched_by_doc[str(document.id)] = set()
+            matched_surfaces_by_doc[str(document.id)] = set()
+            raw_surfaces_by_doc[str(document.id)] = set()
+            continue
+        all_cues: set[tuple[str, str]] = set()
+        for identity in identities:
+            title = getattr(identity, "title", None)
+            if title:
+                all_cues.update(_title_anchor_cues(str(title)))
+        raw_hits = {
+            (kind, cue.casefold())
+            for kind, cue in all_cues
+            if _cue_matches_query(kind, cue, query_norm, query_casefold, query_folded)
+        }
+        all_surfaces = {cue for _, cue in raw_hits}
+        maximal_hits = {
+            (kind, cue) for kind, cue in raw_hits
+            if not any(cue != other and cue in other for other in all_surfaces)
+        }
+        matched_by_doc[str(document.id)] = maximal_hits
+        matched_surfaces_by_doc[str(document.id)] = {cue for _, cue in maximal_hits}
+        raw_surfaces_by_doc[str(document.id)] = all_surfaces
+
+    candidates = [
+        doc_id for doc_id, typed_cues in matched_by_doc.items()
+        if len(matched_surfaces_by_doc[doc_id]) >= 2
+        and any(kind in _STRONG_ANCHOR_CUE_KINDS for kind, _ in typed_cues)
+        and all(
+            other_raw < raw_surfaces_by_doc[doc_id]
+            for other_id, other_raw in raw_surfaces_by_doc.items()
+            if other_id != doc_id
+        )
+    ]
+    return tuple(candidates) if len(candidates) == 1 else ()

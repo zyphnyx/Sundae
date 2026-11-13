@@ -18,10 +18,8 @@ import httpx
 
 from app.core.config import get_settings
 from app.services.title_identity import (
-    TITLE_IDENTITY_VERSION,
     SourceTitleIdentity,
-    is_page_furniture_title,
-    is_title_preamble,
+    active_title_identities,
     literal_reference_in_query,
     normalize_title_identity,
 )
@@ -70,11 +68,7 @@ class AuthorizedDocument:
 
     @property
     def active_title_identities(self) -> tuple[SourceTitleIdentity, ...]:
-        return tuple(item for item in self.title_identities
-                     if self.active_ingestion_run_id and item.ingestion_run_id == self.active_ingestion_run_id
-                     and item.extractor_version == TITLE_IDENTITY_VERSION
-                     and not is_page_furniture_title(item.title)
-                     and not is_title_preamble(item.title))
+        return active_title_identities(self)
 
     def prompt_dict(self) -> dict[str, Any]:
         return {
@@ -245,7 +239,10 @@ Rules:
   scope.document. Do not put a content topic or generic document type there.
 - If one ready document exists, a singular phrase such as 'this document' may
   resolve to it. If several could match and the user did not identify one,
-  use intent=clarify and clarification_reason=multiple_documents.
+  use intent=clarify and clarification_reason=multiple_documents. However, if a
+  deictic phrase ('this document' / 'เอกสารนี้') appears together with explicit
+  title/organization cues that uniquely identify one document in documents,
+  target that document instead of clarifying.
 - Do not rewrite an unresolved singular document reference into "list all".
   Preserve the ambiguity and clarify when several documents could match.
 - A broad application 'what do I need?' request must clarify category; a clear
@@ -457,6 +454,17 @@ def _is_internal_structure_reference(
     return not bool(matching_document_ids(user_query, authorized_documents, reference_text=value))
 
 
+def _is_deictic_only_reference(value: str | None) -> bool:
+    if not value or not _has_deictic_reference_in_query(value):
+        return False
+    from app.services.title_identity import _ANCHOR_STOPWORDS, _anchor_norm, _title_anchor_cues
+    stripped = _DEICTIC_REFERENCE_RE.sub(" ", value)
+    if _title_anchor_cues(stripped):
+        return False
+    tokens = [tok.strip(".-_").casefold() for tok in _anchor_norm(stripped).split() if tok.strip(".-_")]
+    return all(tok in _ANCHOR_STOPWORDS for tok in tokens)
+
+
 def reconcile_document_selection(decision: SemanticDecision, *, user_query: str,
         authorized_documents: Sequence[AuthorizedDocument], selected_document_ids: Sequence[str] = ()) -> SemanticDecision:
     """Apply the same request-anchor policy across intents and direct callers."""
@@ -477,22 +485,95 @@ def reconcile_document_selection(decision: SemanticDecision, *, user_query: str,
         and literal_reference_in_query(value, user_query)
         and not _is_internal_structure_reference(value, user_query=user_query, authorized_documents=authorized_documents)
         for key, value in decision.scope.items())
-    named = (decision.document_reference_kind == 'named' and decision.document_reference_text
-             and literal_reference_in_query(decision.document_reference_text, user_query)
-             and not _is_internal_structure_reference(decision.document_reference_text, user_query=user_query, authorized_documents=authorized_documents))
-    if named or named_scope:
+    ref_text = decision.document_reference_text
+    pure_deictic_named = decision.document_reference_kind == 'named' and _is_deictic_only_reference(ref_text)
+    named = (decision.document_reference_kind == 'named' and ref_text
+             and not pure_deictic_named
+             and literal_reference_in_query(ref_text, user_query)
+             and not _is_internal_structure_reference(ref_text, user_query=user_query, authorized_documents=authorized_documents))
+    if named_scope:
         return decision
     deictic = _has_deictic_reference_in_query(user_query) and (
         'document_content' in decision.evidence_domains or decision.cardinality == 'one')
+    anchored: tuple[str, ...] = ()
+    if not selected and deictic and 'document_content' in decision.evidence_domains:
+        from app.services.title_identity import matching_document_ids
+        already_matched_named = (
+            named and bool(matching_document_ids(user_query, authorized_documents, reference_text=ref_text))
+        )
+        if not already_matched_named:
+            from app.services.query_orchestrator import _is_unresolved_deictic_reference
+            if not _is_unresolved_deictic_reference(user_query):
+                from app.services.title_identity import (
+                    _anchor_norm, _cue_matches_query, _fold_sara_am, _title_anchor_cues,
+                    anchored_deictic_document_ids,
+                )
+                anchored = anchored_deictic_document_ids(user_query, authorized_documents)
+                if named and len(anchored) == 1:
+                    ref_docs = [doc for doc in authorized_documents if doc.id == anchored[0]]
+                    ref_norm = _anchor_norm(ref_text or "")
+                    ref_cf = ref_norm.casefold()
+                    ref_fold = _fold_sara_am(ref_cf)
+                    ref_doc = ref_docs[0] if ref_docs else None
+                    identities = active_title_identities(ref_doc) if ref_doc is not None else ()
+                    doc_cues = {
+                        cue
+                        for ident in (identities or ())
+                        for cue in _title_anchor_cues(ident.title)
+                    }
+                    if not ref_norm or not any(
+                        _cue_matches_query(k, c, ref_norm, ref_cf, ref_fold) for k, c in doc_cues
+                    ):
+                        anchored = ()
+    if named and len(anchored) != 1:
+        return decision
     clean_scope = {key: value for key, value in decision.scope.items()
                    if key.casefold() not in {'document', 'document_name', 'file', 'file_name'}}
     if deictic:
-        targets = selected or (tuple(document.id for document in authorized_documents)
-                               if len(authorized_documents) == 1 else ())
+        targets = selected or anchored or (
+            tuple(document.id for document in authorized_documents)
+            if len(authorized_documents) == 1 else ()
+        )
         if len(targets) == 1:
-            return replace(decision, document_ids=targets, scope=clean_scope, document_reference_kind='deictic')
-        return replace(decision, intent='clarify', document_ids=(), scope=clean_scope,
-                       document_reference_kind='deictic', clarification_reason='multiple_documents')
+            if anchored and not selected:
+                resolved_intent = decision.intent
+                resolved_reason = decision.clarification_reason
+                if resolved_intent == 'clarify' and resolved_reason in {
+                    None, 'multiple_documents', 'document_not_found', 'document_reference_unproven', 'ambiguous_request',
+                }:
+                    resolved_intent = 'document_overview' if decision.answer_shape == 'summary' else 'fact_qa'
+                    resolved_reason = None
+                return replace(
+                    decision,
+                    intent=resolved_intent,
+                    clarification_reason=resolved_reason,
+                    document_ids=targets,
+                    scope=clean_scope,
+                    document_reference_kind='deictic',
+                    document_reference_text=(
+                        None if decision.document_reference_kind == 'named' else decision.document_reference_text
+                    ),
+                )
+            return replace(
+                decision,
+                document_ids=targets,
+                scope=clean_scope,
+                document_reference_kind='deictic',
+                document_reference_text=(
+                    None if decision.document_reference_kind == 'named' else decision.document_reference_text
+                ),
+            )
+        return replace(
+            decision,
+            intent='clarify',
+            document_ids=(),
+            scope=clean_scope,
+            document_reference_kind='deictic',
+            document_reference_text=(
+                None if decision.document_reference_kind == 'named' else decision.document_reference_text
+            ),
+            clarification_reason='multiple_documents',
+        )
     was_deictic = decision.document_reference_kind == 'deictic'
     if was_deictic:
         decision = replace(decision, document_reference_kind='none')

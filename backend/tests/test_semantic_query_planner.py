@@ -1271,3 +1271,430 @@ async def test_plan_semantic_query_num_predict_and_configured_timeout(monkeypatc
     # Planning and its bounded repair honor the configured budget, without a 30s cap.
     assert captured_timeouts == [45.0]
 
+
+def test_anchored_deictic_document_ids_bilingual_positive_and_boundaries():
+    """DEICTIC_WITH_ANCHORED_IDENTITY_OVERCLARIFICATION: >= 2 verified cues resolve uniquely; boundaries clarify."""
+    from app.services.title_identity import SourceTitleIdentity, anchored_deictic_document_ids
+
+    def _doc(doc_id: str, name: str, *titles: str, run_id: str = "run-1", active_run: str = "run-1"):
+        return AuthorizedDocument(
+            id=doc_id,
+            name=name,
+            status="ready",
+            active_ingestion_run_id=active_run,
+            title_identities=tuple(
+                SourceTitleIdentity(
+                    title=t,
+                    identity_kind="source_title",
+                    page_number=1,
+                    source_block_ids=("pymupdf:p1:b0:l0",),
+                    ingestion_run_id=run_id,
+                )
+                for t in titles
+            ),
+        )
+
+    th_target = _doc(
+        "doc-th-1",
+        "upload-grid-supp.pdf",
+        "ข้อมูลชี้แจงเพิ่มเติมสำหรับนักวิเคราะห์ กฟผ. ประจำปี 2568",
+    )
+    th_other = _doc("doc-th-2", "upload-hr.pdf", "คู่มือสวัสดิการพนักงาน ประจำปี 2568")
+    en_target = _doc(
+        "doc-en-1",
+        "upload-meridian.pdf",
+        "Supplemental Engineering Review for Northwind Transit 2025",
+    )
+    en_twin = _doc(
+        "doc-en-2",
+        "upload-meridian-2024.pdf",
+        "Supplemental Engineering Review for Northwind Transit 2024",
+    )
+    stale_cat = _doc(
+        "doc-stale",
+        "upload-cat.pdf",
+        "Catalyst Handbook for CAT Telemetry",
+        run_id="run-old",
+        active_run="run-current",
+    )
+    corpus = (th_target, th_other, en_target, en_twin, stale_cat)
+
+    assert anchored_deictic_document_ids(
+        "ข้อมูลชี้แจงเพิ่มเติมในเอกสารนี้จัดทำขึ้นสำหรับเอกสารหลักฉบับใดของ กฟผ.",
+        corpus,
+    ) == ("doc-th-1",)
+    assert anchored_deictic_document_ids(
+        "What defect threshold does the Engineering Review in this document report for Northwind 2025?",
+        corpus,
+    ) == ("doc-en-1",)
+    assert anchored_deictic_document_ids("เอกสารนี้เกี่ยวกับอะไร", corpus) == ()
+    assert anchored_deictic_document_ids("ข้อมูลชี้แจงเพิ่มเติมในเอกสารนี้พูดถึงเรื่องใด", corpus) == ()
+    assert anchored_deictic_document_ids(
+        "What does the Engineering Review in this document state for Northwind?",
+        corpus,
+    ) == ()
+    assert anchored_deictic_document_ids(
+        "Check the location and handbook in this file for Telemetry.",
+        corpus,
+    ) == ()
+
+
+@pytest.mark.asyncio
+async def test_e2e_anchored_deictic_resolves_through_mock_transport_and_orchestrator(monkeypatch) -> None:
+    """Production plan_semantic_query + build_semantic_query_plan clears false clarify for anchored deictic."""
+    import httpx
+    from app.services import semantic_query_planner as module
+    from app.services.title_identity import SourceTitleIdentity
+
+    doc_target = AuthorizedDocument(
+        id="doc-grid",
+        name="synthetic-appendix-2025.pdf",
+        status="ready",
+        active_ingestion_run_id="run-1",
+        title_identities=(
+            SourceTitleIdentity(
+                title="รายละเอียดประกอบงบการเงินสาหรับผู้ถือหุ้น รฟท. 2568",
+                identity_kind="source_title",
+                page_number=1,
+                source_block_ids=("pymupdf:p1:b0:l0",),
+                ingestion_run_id="run-1",
+            ),
+        ),
+    )
+    doc_other = AuthorizedDocument(
+        id="doc-safety",
+        name="safety-manual.pdf",
+        status="ready",
+        active_ingestion_run_id="run-1",
+        title_identities=(
+            SourceTitleIdentity(
+                title="คู่มือความปลอดภัยประจำท่าเรือ 2568",
+                identity_kind="source_title",
+                page_number=1,
+                source_block_ids=("pymupdf:p1:b0:l0",),
+                ingestion_run_id="run-1",
+            ),
+        ),
+    )
+    docs = (doc_target, doc_other)
+
+    def _planner_payload(ref_kind: str, ref_text: str | None) -> dict:
+        return _planner_wire_payload(
+            authorized_documents=docs,
+            intent="clarify",
+            operation="extract",
+            answer_shape="scalar",
+            cardinality="one",
+            evidence_domains=["document_content"],
+            document_ids=[],
+            clarification_reason="multiple_documents",
+            document_reference={"kind": ref_kind, "text": ref_text},
+        )
+
+    captured_requests: list[dict] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        captured_requests.append(body)
+        return httpx.Response(200, json={"message": {"content": json.dumps(_planner_payload("deictic", None))}})
+
+    client_class = httpx.AsyncClient
+    transport = httpx.MockTransport(respond)
+    monkeypatch.setattr(module, "get_settings", lambda: _planner_settings(timeout=30.0))
+    monkeypatch.setattr(module.httpx, "AsyncClient", lambda **kwargs: client_class(transport=transport, **kwargs))
+
+    anchored_query = "รายละเอียดประกอบงบการเงินในเอกสารนี้จัดทำสำหรับ รฟท. ในหมวดใด"
+    plan = await build_semantic_query_plan(
+        anchored_query,
+        organization_id="org-1",
+        bot_id="bot-1",
+        authorized_documents=docs,
+    )
+    assert len(captured_requests) == 1
+    assert captured_requests[0]["options"]["temperature"] == 0.0
+    assert isinstance(captured_requests[0]["format"], dict)
+    assert plan.direct_answer is None
+    assert plan.clarification_reason is None
+    assert [d.id for d in plan.resolved_documents] == ["doc-grid"]
+
+    # Pure metadata domain or bare deictic across multi-doc corpus must still clarify.
+    metadata_only = reconcile_document_selection(
+        _decision(
+            intent="clarify",
+            evidence_domains=("document_metadata",),
+            clarification_reason="multiple_documents",
+            document_reference_kind="deictic",
+        ),
+        user_query=anchored_query,
+        authorized_documents=docs,
+    )
+    assert metadata_only.intent == "clarify"
+    assert metadata_only.clarification_reason == "multiple_documents"
+    assert metadata_only.document_ids == ()
+
+    bare_plan = await build_semantic_query_plan(
+        "เอกสารนี้เกี่ยวกับอะไร",
+        organization_id="org-1",
+        bot_id="bot-1",
+        authorized_documents=docs,
+        semantic_plan_fn=AsyncMock(return_value=parse_semantic_decision(
+            _planner_payload("deictic", None),
+            user_query="เอกสารนี้เกี่ยวกับอะไร",
+            authorized_documents=docs,
+        )),
+    )
+    assert bare_plan.direct_answer is not None
+    assert bare_plan.clarification_reason == "multiple_documents"
+
+    # When planner labels an anchored org token as named, deictic+anchor still resolves cleanly.
+    named_anchored = reconcile_document_selection(
+        parse_semantic_decision(
+            _planner_payload("named", "รฟท."),
+            user_query=anchored_query,
+            authorized_documents=docs,
+        ),
+        user_query=anchored_query,
+        authorized_documents=docs,
+    )
+    assert named_anchored.intent != "clarify"
+    assert named_anchored.document_ids == ("doc-grid",)
+
+
+def test_anchored_deictic_stopword_version_and_planner_mislabel_guards() -> None:
+    from app.services.title_identity import (
+        SourceTitleIdentity,
+        TITLE_IDENTITY_VERSION,
+        _title_anchor_cues,
+        anchored_deictic_document_ids,
+    )
+
+    # Closed-class stopwords, era markers, and generic document-furniture nouns must never leak as anchor cues.
+    cues = _title_anchor_cues("รายงานประจำปี พ.ศ. 2568 SECTIONสำหรับคู่มือ TABLE OF REPORT เอกสาร")
+    assert all(
+        cue not in {"พ.ศ.", "OF", "SECTION", "TABLE", "REPORT", "รายงานประจำปี", "คู่มือ", "เอกสาร"}
+        for _, cue in cues
+    )
+    assert ("year", "2568") in cues
+
+    cues_connector = _title_anchor_cues("ข้อกำหนดเพื่อสำหรับโครงการ ACME ตารางสรุป")
+    assert ("latin_acr", "ACME") in cues_connector
+    assert all(cue not in {"ตาราง", "สรุป", "สำหรับ", "เพื่อ"} for _, cue in cues_connector)
+
+    # Weak single-word + year cues (without a strong entity/acronym/phrase cue) or shared corpus cues must NOT anchor.
+    doc_weak = AuthorizedDocument(
+        id="doc-weak",
+        name="weak-a.pdf",
+        status="ready",
+        active_ingestion_run_id="run-1",
+        title_identities=(
+            SourceTitleIdentity(
+                title="Annual Bulletin Digest 2568",
+                identity_kind="source_title",
+                page_number=1,
+                source_block_ids=("pymupdf:p1:b0:l0",),
+                ingestion_run_id="run-1",
+            ),
+        ),
+    )
+    doc_shared_b = AuthorizedDocument(
+        id="doc-shared-b",
+        name="weak-b.pdf",
+        status="ready",
+        active_ingestion_run_id="run-1",
+        title_identities=(
+            SourceTitleIdentity(
+                title="Bulletin Digest Overview 2568",
+                identity_kind="source_title",
+                page_number=1,
+                source_block_ids=("pymupdf:p1:b0:l0",),
+                ingestion_run_id="run-1",
+            ),
+        ),
+    )
+    assert anchored_deictic_document_ids("What does the digest in 2568 report?", (doc_weak,)) == ()
+    assert anchored_deictic_document_ids("What does the Bulletin Digest in 2568 report?", (doc_weak, doc_shared_b)) == ()
+
+    doc_era_only = AuthorizedDocument(
+        id="doc-era",
+        name="annual-a.pdf",
+        status="ready",
+        active_ingestion_run_id="run-1",
+        title_identities=(
+            SourceTitleIdentity(
+                title="รายงานประจำปี พ.ศ. 2568 เทศบาลเมืองกาญจน์",
+                identity_kind="source_title",
+                page_number=1,
+                source_block_ids=("pymupdf:p1:b0:l0",),
+                ingestion_run_id="run-1",
+            ),
+        ),
+    )
+    doc_other_era = AuthorizedDocument(
+        id="doc-other-era",
+        name="annual-b.pdf",
+        status="ready",
+        active_ingestion_run_id="run-1",
+        title_identities=(
+            SourceTitleIdentity(
+                title="รายงานประจำปี พ.ศ. 2567 เทศบาลเมืองตาก",
+                identity_kind="source_title",
+                page_number=1,
+                source_block_ids=("pymupdf:p1:b0:l0",),
+                ingestion_run_id="run-1",
+            ),
+        ),
+    )
+    # Year + 'พ.ศ.' is only 1 genuine cue; must NOT resolve via anchored_deictic_document_ids.
+    assert anchored_deictic_document_ids("ในเอกสารนี้ พ.ศ. 2568 มีตัวเลขอะไรบ้าง", (doc_era_only, doc_other_era)) == ()
+
+    # Stale extractor_version or furniture identities must be ignored.
+    stale_doc = AuthorizedDocument(
+        id="doc-stale",
+        name="stale.pdf",
+        status="ready",
+        active_ingestion_run_id="run-1",
+        title_identities=(
+            SourceTitleIdentity(
+                title="คู่มือปฏิบัติการโรงกลั่น สาขาภาคเหนือ",
+                identity_kind="source_title",
+                page_number=1,
+                source_block_ids=("pymupdf:p1:b0:l0",),
+                ingestion_run_id="run-1",
+                extractor_version="stale-v0",
+            ),
+            SourceTitleIdentity(
+                title="หน้า 1",
+                identity_kind="source_title",
+                page_number=1,
+                source_block_ids=("pymupdf:p1:b1:l0",),
+                ingestion_run_id="run-1",
+                extractor_version=TITLE_IDENTITY_VERSION,
+            ),
+        ),
+    )
+    assert anchored_deictic_document_ids("ในเอกสารนี้ คู่มือปฏิบัติการโรงกลั่น สาขาภาคเหนือ ว่าอย่างไร", (stale_doc, doc_other_era)) == ()
+
+    # Planner returning kind="named", text="เอกสารนี้" + clarification_reason="ambiguous_request" must resolve cleanly.
+    doc_target = AuthorizedDocument(
+        id="doc-north",
+        name="north.pdf",
+        status="ready",
+        active_ingestion_run_id="run-1",
+        title_identities=(
+            SourceTitleIdentity(
+                title="คู่มือปฏิบัติการโรงกลั่น สาขาภาคเหนือ",
+                identity_kind="source_title",
+                page_number=1,
+                source_block_ids=("pymupdf:p1:b0:l0",),
+                ingestion_run_id="run-1",
+            ),
+        ),
+    )
+    query_anchored = "ในเอกสารนี้ คู่มือปฏิบัติการโรงกลั่น สาขาภาคเหนือ มีขั้นตอนใด"
+    dec_ambig = _decision(
+        intent="clarify",
+        evidence_domains=("document_content",),
+        cardinality="one",
+        document_reference_kind="named",
+        document_reference_text="เอกสารนี้",
+        clarification_reason="ambiguous_request",
+    )
+    rec = reconcile_document_selection(
+        dec_ambig,
+        user_query=query_anchored,
+        authorized_documents=(doc_target, doc_other_era),
+    )
+    assert rec.intent == "fact_qa"
+    assert rec.document_ids == ("doc-north",)
+    assert rec.document_reference_kind == "deictic"
+    assert rec.document_reference_text is None
+    assert rec.clarification_reason is None
+
+    # Unresolved multi-doc with mislabeled named='เอกสารนี้' clears document_reference_text on clarify.
+    rec_unres = reconcile_document_selection(
+        dec_ambig,
+        user_query="ในเอกสารนี้มีอะไรบ้าง",
+        authorized_documents=(doc_target, doc_other_era),
+    )
+    assert rec_unres.intent == "clarify"
+    assert rec_unres.document_reference_kind == "deictic"
+    assert rec_unres.document_reference_text is None
+    assert rec_unres.clarification_reason == "multiple_documents"
+
+    # Phrase vs single-word corpus dominance: doc matching "northwind transit" + "2025" strictly
+    # dominates doc matching only "transit" + "2025".
+    doc_nw_transit = AuthorizedDocument(
+        id="doc-nw-transit",
+        name="northwind-transit.pdf",
+        status="ready",
+        active_ingestion_run_id="run-1",
+        title_identities=(
+            SourceTitleIdentity(
+                title="Northwind Transit Guide 2025",
+                identity_kind="source_title",
+                page_number=1,
+                source_block_ids=("pymupdf:p1:b0:l0",),
+                ingestion_run_id="run-1",
+            ),
+        ),
+    )
+    doc_transit_only = AuthorizedDocument(
+        id="doc-transit-only",
+        name="transit-manual.pdf",
+        status="ready",
+        active_ingestion_run_id="run-1",
+        title_identities=(
+            SourceTitleIdentity(
+                title="Transit Manual 2025",
+                identity_kind="source_title",
+                page_number=1,
+                source_block_ids=("pymupdf:p1:b0:l0",),
+                ingestion_run_id="run-1",
+            ),
+        ),
+    )
+    assert (
+        anchored_deictic_document_ids(
+            "In this document, Northwind Transit from 2025, what is the fee?",
+            (doc_nw_transit, doc_transit_only),
+        )
+        == ("doc-nw-transit",)
+    )
+    assert (
+        anchored_deictic_document_ids(
+            "In this document, Transit from 2025, what is the fee?",
+            (doc_nw_transit, doc_transit_only),
+        )
+        == ()
+    )
+
+    # Generic file-format tokens ("PDF", etc.) must not act as strong acronym anchors.
+    doc_pdf_generic = AuthorizedDocument(
+        id="doc-pdf-generic",
+        name="manual.pdf",
+        status="ready",
+        active_ingestion_run_id="run-1",
+        title_identities=(
+            SourceTitleIdentity(
+                title="Manual PDF 2025",
+                identity_kind="source_title",
+                page_number=1,
+                source_block_ids=("pymupdf:p1:b0:l0",),
+                ingestion_run_id="run-1",
+            ),
+        ),
+    )
+    assert anchored_deictic_document_ids("Summarize this PDF from 2025", (doc_pdf_generic,)) == ()
+
+    # Thai connector "เพื่อ(?!น)" must not split "เพื่อนร่วมงาน", and multi-connector tokens split cleanly.
+    cues_friend = _title_anchor_cues("คู่มือ เพื่อนร่วมงาน")
+    assert ("thai_phrase", "เพื่อนร่วมงาน") in cues_friend
+    assert all("นร่วมงาน" != cue for _, cue in cues_friend)
+    cues_friend_attached = _title_anchor_cues("คู่มือเพื่อนร่วมงาน")
+    assert ("thai_phrase", "คู่มือเพื่อนร่วมงาน") in cues_friend_attached
+    cues_multi_conn = _title_anchor_cues("ข้อกำหนดสำหรับผู้สมัครเพื่อการรับรอง 2025")
+    assert ("thai_phrase", "ข้อกำหนด") in cues_multi_conn
+    assert ("thai_phrase", "ผู้สมัคร") in cues_multi_conn
+    assert ("thai_phrase", "การรับรอง") in cues_multi_conn
+    assert ("year", "2025") in cues_multi_conn
+    assert all("สำหรับ" not in cue and "เพื่อ" not in cue for _, cue in cues_multi_conn)
