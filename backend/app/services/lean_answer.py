@@ -288,7 +288,8 @@ def _partial_allowed(planned: Any) -> bool:
 
 
 def _ocr_reading(text: str, key: str = 'text') -> dict[str, str]:
-    normalized = normalize_ocr_acronym_lookalikes(text)
+    from app.utils.text_normalization import normalize_thai_pua_and_sara_am
+    normalized = normalize_ocr_acronym_lookalikes(normalize_thai_pua_and_sara_am(text))
     return {f'ocr_normalized_{key}': normalized} if normalized != text else {}
 
 
@@ -1269,8 +1270,9 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
                'excluded_claims and unfulfilled required fields cannot make another supported claim false '
                'or prevent mapping the fields it proves. Excluded claims remain rejected and cannot '
                'serve as evidence for survivors.')
-    prompt += ('\nServer-supplied ocr_normalized_text and ocr_normalized_quote are canonical acronym '
-               'readings of their accompanying raw evidence, with identical source identity. Use these '
+    prompt += ('\nServer-supplied ocr_normalized_text and ocr_normalized_quote are canonical normalized '
+               'readings (legacy Thai PDF font glyphs and acronym lookalikes) of their accompanying raw '
+               'evidence, with identical source identity. Use these '
                'readings for name comparisons; the bounded glyph correction alone is not an altered '
                'name. Raw text remains authoritative for all facts, relationships, numbers and identifiers. '
                'Do not infer additional repairs or let surface equivalence prove semantic support.')

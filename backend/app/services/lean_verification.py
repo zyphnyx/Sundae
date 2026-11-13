@@ -21,6 +21,8 @@ from app.services.vector_search import RetrievedParentChunk
 from app.utils.text_normalization import (
     extract_normalized_identifiers,
     normalize_known_ocr_artifacts,
+    normalize_thai_pdf_pua,
+    normalize_thai_sara_am,
 )
 
 
@@ -339,7 +341,7 @@ def english_word_numbers(text: str) -> set[str]:
 
 
 def numbers(text: str) -> set[str]:
-    text = text.translate(_THAI_DIGITS)
+    text = normalize_thai_pdf_pua(text or "").translate(_THAI_DIGITS)
     for identifier in extract_normalized_identifiers(text):
         parts = re.fullmatch(r"([A-Z]{2,10}|[\u0e00-\u0e7f]{1,10}\.)(\d{2,8})", identifier)
         if not parts:
@@ -370,14 +372,12 @@ def numbers(text: str) -> set[str]:
 
 def quote_key(text: str) -> str:
     """Normalize presentation differences without removing factual content."""
-    value = unicodedata.normalize("NFC", text or "")
+    value = unicodedata.normalize("NFC", normalize_thai_pdf_pua(text or ""))
     value = _TABLE_LOCATOR.sub("", value)
     value = _ZERO_WIDTH.sub(" ", value)
-    value = re.sub(r'([\u0e48-\u0e4b])\u0e4d\u0e32', r'\g<1>ำ', value)
-    value = re.sub(r'\u0e4d([\u0e48-\u0e4b])\u0e32', r'\g<1>ำ', value)
     value = re.sub(r"(?<=[\u0e00-\u0e7f])[\u0100-\u024f\ufffd]+", "", value)
     value = re.sub(r"([\u0e31\u0e34-\u0e3a\u0e47-\u0e4e])\1+", r"\1", value)
-    value = value.replace("เเ", "แ").replace("ํา", "ำ").replace("ไม่มีมี", "ไม่มี")
+    value = normalize_thai_sara_am(value.replace("เเ", "แ").replace("ไม่มีมี", "ไม่มี"))
     value = value.translate(_THAI_DIGITS).translate(_QUOTE_AND_DASH)
     value = _THOUSANDS_GROUP.sub(lambda match: match.group().replace(",", ""), value)
     value = " ".join(value.split())
@@ -451,9 +451,7 @@ _PUNCT_OR_SPACE_RE = re.compile(r"[_\-/–—\.,:;|]+")
 def _normalize_entity_phrase(value: str, *, casefold: bool = True) -> str:
     val = unicodedata.normalize("NFKC", normalize_known_ocr_artifacts(str(value or "")))
     val = _ZERO_WIDTH.sub(" ", val)
-    val = re.sub(r'([\u0e48-\u0e4b])\u0e4d\u0e32', r'\g<1>ำ', val)
-    val = re.sub(r'\u0e4d([\u0e48-\u0e4b])\u0e32', r'\g<1>ำ', val)
-    val = val.replace("เเ", "แ").replace("ํา", "ำ")
+    val = normalize_thai_sara_am(val.replace("เเ", "แ"))
     val = val.translate(_THAI_DIGITS).translate(_QUOTE_AND_DASH)
     val = val.replace("|", " ")
     val = _THAI_SPACE_RE.sub("", val)
@@ -1322,7 +1320,8 @@ def _pair_boundary_spans(draft: LeanDraft, valid: set[int], spans: list[dict],
 
 
 def thai_word_numbers(text: str) -> set[str]:
-    if not _THAI_NUMBER_WORD.search(text or ""):
+    text = normalize_thai_pdf_pua(text or "")
+    if not _THAI_NUMBER_WORD.search(text):
         return set()
     from pythainlp.tokenize import word_tokenize
     from pythainlp.util import thaiword_to_num
