@@ -904,3 +904,130 @@ async def test_framed_trailing_echo_cannot_override_negative_reviewer_verdict(mo
     )
     assert result.answer is None
     assert result.rejection_reason == 'lean_claim_unsupported'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('source,claim,wrapper,target', [
+    (
+        'Project Horizon handles registration; key system components cover intake and billing.',
+        'The key system supporting Project Horizon includes HarborDesk and BeaconPay.',
+        'key system supporting Project Horizon',
+        'Project Horizon',
+    ),
+    (
+        'ระบบหลักครอบคลุมการลงทะเบียน โครงการพัฒนาสายหมอกให้บริการประชาชน',
+        'มาตรการสำคัญที่รองรับโครงการพัฒนาสายหมอก ได้แก่ โครงการพัฒนาสายหมอก',
+        'มาตรการสำคัญที่รองรับโครงการพัฒนาสายหมอก',
+        'พัฒนาสายหมอก',
+    ),
+])
+@pytest.mark.parametrize('via_repair', [True, False])
+async def test_redundant_clause_wrapper_suppressed_end_to_end_when_target_kept(
+    monkeypatch, source, claim, wrapper, target, via_repair,
+):
+    import httpx
+    from tests.test_lean_unit_citations import unit_draft
+
+    captured = []
+    real_async_client = httpx.AsyncClient
+
+    def handle_request(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        captured.append(body)
+        required = set(body['format'].get('required', []))
+        if 'supported' in required:
+            mentions = [[wrapper, 'OutsideAlias']] if via_repair else [[wrapper, target]]
+            return httpx.Response(200, json={'message': {'content': json.dumps({
+                'supported': [True],
+                'field_support': {'definition': [1]},
+                'query_satisfied': True,
+                'scope_complete': True,
+                'entities_complete': [True],
+                'entity_mentions': mentions,
+                'auxiliary_claims': [],
+                'auxiliary_drops': [],
+            })}})
+        return httpx.Response(200, json={'message': {'content': json.dumps({
+            'entity_mentions': [[wrapper, target]],
+        })}})
+
+    transport = httpx.MockTransport(handle_request)
+    monkeypatch.setattr(lean.httpx, 'AsyncClient', lambda **kwargs: real_async_client(transport=transport, **kwargs))
+    trace = {}
+    result = await lean.finalize_lean_response(
+        unit_draft(claim, [], address='s1.b1'),
+        definition_request(source, f'Explain {target} components'),
+        trace=trace,
+    )
+    expected_calls = 2 if via_repair else 1
+    assert len(captured) == expected_calls
+    for req_body in captured:
+        assert req_body['options']['temperature'] == 0.0
+        assert 'preceding generic category and relative/purpose phrase' in req_body['messages'][0]['content']
+    assert result.answer
+    assert result.rejection_reason is None
+    assert target in trace['lean_entity_audit'][0]['mentions']
+    assert wrapper in trace['lean_entity_audit'][0]['ignored_mentions']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('source,claim,wrapper,extra_mentions', [
+    (
+        'Project Horizon handles registration; HarborDesk serves intake.',
+        'The key system supporting Fake Citadel uses HarborDesk.',
+        'key system supporting Fake Citadel',
+        ['HarborDesk'],
+    ),
+    (
+        'ระบบหลักครอบคลุมการลงทะเบียน โครงการพัฒนาสายหมอกให้บริการประชาชน',
+        'มาตรการสำคัญที่รองรับโครงการลวงโลกใช้งานระบบพัฒนาสายหมอก',
+        'มาตรการสำคัญที่รองรับโครงการลวงโลก',
+        ['พัฒนาสายหมอก'],
+    ),
+    (
+        'Project Horizon oversees registration.',
+        'Harbor Authority supporting Project Horizon runs intake.',
+        'Harbor Authority supporting Project Horizon',
+        ['Project Horizon'],
+    ),
+])
+async def test_clause_wrapper_with_unextracted_target_or_proper_head_stays_rejected(
+    monkeypatch, source, claim, wrapper, extra_mentions,
+):
+    import httpx
+    from tests.test_lean_unit_citations import unit_draft
+
+    captured = []
+    real_async_client = httpx.AsyncClient
+
+    def handle_request(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        captured.append(body)
+        required = set(body['format'].get('required', []))
+        if 'supported' in required:
+            return httpx.Response(200, json={'message': {'content': json.dumps({
+                'supported': [True],
+                'field_support': {'definition': [1]},
+                'query_satisfied': True,
+                'scope_complete': True,
+                'entities_complete': [True],
+                'entity_mentions': [[wrapper, 'OutsideAlias']],
+                'auxiliary_claims': [],
+                'auxiliary_drops': [],
+            })}})
+        return httpx.Response(200, json={'message': {'content': json.dumps({
+            'entity_mentions': [[wrapper, *extra_mentions]],
+        })}})
+
+    transport = httpx.MockTransport(handle_request)
+    monkeypatch.setattr(lean.httpx, 'AsyncClient', lambda **kwargs: real_async_client(transport=transport, **kwargs))
+    trace = {}
+    result = await lean.finalize_lean_response(
+        unit_draft(claim, [], address='s1.b1'),
+        definition_request(source, 'What systems apply?'),
+        trace=trace,
+    )
+    assert len(captured) == 2
+    assert result.answer is None
+    assert result.rejection_reason == 'lean_claim_unsupported'
+    assert wrapper in trace['lean_entity_audit'][0]['unsupported']

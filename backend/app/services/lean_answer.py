@@ -48,6 +48,7 @@ from app.services.lean_verification import (
     normalize_span_payload,
     normalize_ocr_acronym_lookalikes,
     is_entity_clause_echo,
+    is_redundant_clause_wrapper_entity,
     is_span_address_mention,
     is_generic_noun_entity,
     _thai_word_numbers,
@@ -1239,10 +1240,13 @@ _ENTITY_MENTION_BOUNDARY_GUIDANCE = (
     ' Identify the exact boundaries of each proper name or acronym in the claim. '
     'Surrounding document-type, draft/final qualifiers, role and relationship descriptions are '
     'ordinary prose unless they belong to the official name. An adjacent description and '
-    'acronym are not one combined name. Preserve the entire official multiword name, '
-    'including descriptive-looking words that actually belong to it. Never shorten or split '
-    'an official name merely to obtain an evidence match. Excluding surrounding prose from '
-    'the name inventory does not remove its factual assertions from the claim.'
+    'acronym are not one combined name. Do not wrap a named project, program, or system inside a '
+    'preceding generic category and relative/purpose phrase (e.g. a system/measure supporting or '
+    'covering X); list only X itself when the preceding phrase is generic prose. '
+    'Preserve the entire official multiword name, including descriptive-looking words that '
+    'actually belong to it. Never shorten or split an official name merely to obtain an evidence '
+    'match. Excluding surrounding prose from the name inventory does not remove its factual '
+    'assertions from the claim.'
 )
 
 
@@ -1722,6 +1726,18 @@ def _request_entity_echo(mention: str, request_keys: Sequence[str],
     return wanted in identities or any(wanted in context for context in request_keys)
 
 
+def _partition_clause_wrappers(candidates: Sequence[str]) -> tuple[list[str], list[str]]:
+    """Move generic relative-clause wrappers to ignored when their target is kept separately."""
+    kept: list[str] = []
+    wrappers: list[str] = []
+    for entry in candidates:
+        if is_redundant_clause_wrapper_entity(entry, candidates):
+            wrappers.append(entry)
+        else:
+            kept.append(entry)
+    return kept, wrappers
+
+
 async def _sanitize_entity_mentions(
     draft: LeanDraft,
     mentions: list[list[str]],
@@ -1748,10 +1764,14 @@ async def _sanitize_entity_mentions(
         echoes = [entry for entry in entries if is_entity_clause_echo(entry, claim.text)]
         outside = [entry for entry in entries if entry not in addresses
                    and _quote_match_key(entry) not in _quote_match_key(claim.text)]
-        clean.append([entry for entry in entries if entry not in addresses])
-        ignored.append(list(addresses))
+        base_clean = [entry for entry in entries if entry not in addresses]
         if not echoes and not outside:
+            kept_clean, wrappers = _partition_clause_wrappers(base_clean)
+            clean.append(kept_clean)
+            ignored.append([*addresses, *wrappers])
             continue
+        clean.append(base_clean)
+        ignored.append(list(addresses))
         if outside:
             pending.append((index, claim, list(dict.fromkeys([*echoes, *outside]))))
             continue
@@ -1759,8 +1779,11 @@ async def _sanitize_entity_mentions(
         quotes = [draft.evidence[i - 1].quote for i in claim.evidence]
         if (wanted and any(wanted in _quote_match_key(normalize_ocr_acronym_lookalikes(quote)) for quote in quotes)
                 or all(is_entity_supported_by_quotes(entry, quotes) for entry in echoes)):
-            clean[index] = [entry for entry in clean[index] if entry not in echoes]
-            ignored[index].extend(echoes)
+            kept_clean, wrappers = _partition_clause_wrappers(
+                [entry for entry in clean[index] if entry not in echoes]
+            )
+            clean[index] = kept_clean
+            ignored[index].extend([*echoes, *wrappers])
         else:
             pending.append((index, claim, echoes))
     if not pending:
@@ -1805,16 +1828,21 @@ async def _sanitize_entity_mentions(
             if any(_quote_match_key(name) not in _quote_match_key(claim.text)
                    for names, (_, claim, _) in zip(extracted, pending) for name in names):
                 raise ValueError('invalid_entity_extraction')
-            filtered = [
-                [name for name in names
-                 if not is_span_address_mention(name)
-                 and not _is_formula_mention(name)
-                 and not is_generic_noun_entity(name)
-                 and not is_entity_clause_echo(name, claim.text)
-                 and _quote_match_key(name) in _quote_match_key(claim.text)
-                 and not (name.lower() in _ENTITY_TYPE_LABELS and _quote_match_key(name) not in _quote_match_key(claim.text))]
-                for names, (_, claim, _) in zip(extracted, pending)
-            ]
+            filtered: list[list[str]] = []
+            repair_wrappers: list[list[str]] = []
+            for names, (_, claim, _) in zip(extracted, pending):
+                non_bad = [
+                    name for name in names
+                    if not is_span_address_mention(name)
+                    and not _is_formula_mention(name)
+                    and not is_generic_noun_entity(name)
+                    and not is_entity_clause_echo(name, claim.text)
+                    and _quote_match_key(name) in _quote_match_key(claim.text)
+                    and not (name.lower() in _ENTITY_TYPE_LABELS and _quote_match_key(name) not in _quote_match_key(claim.text))
+                ]
+                kept_names, wrapped_names = _partition_clause_wrappers(non_bad)
+                filtered.append(kept_names)
+                repair_wrappers.append(wrapped_names)
             if any(
                 raw_names and not kept and any(
                     not is_generic_noun_entity(name) or _quote_match_key(name) not in _quote_match_key(claim.text)
@@ -1823,17 +1851,21 @@ async def _sanitize_entity_mentions(
                 for raw_names, kept, (_, claim, _) in zip(raw_extracted, filtered, pending)
             ):
                 raise ValueError('invalid_entity_extraction')
-            for extracted_names, names, (index, claim, echoes) in zip(extracted, filtered, pending):
+            for extracted_names, names, wrapped_names, (index, claim, echoes) in zip(
+                extracted, filtered, repair_wrappers, pending
+            ):
                 skipped_generic = [
                     name for name in extracted_names
-                    if name not in names and is_generic_noun_entity(name)
+                    if name not in names and name not in wrapped_names and is_generic_noun_entity(name)
                 ]
                 superseded = [entry for entry in clean[index] if entry not in echoes
                               and _superseded_entity_fragment(entry, names, claim.text)]
-                clean[index] = list(dict.fromkeys([
+                merged = list(dict.fromkeys([
                     entry for entry in clean[index] if entry not in echoes and entry not in superseded
                 ] + names))[:32]
-                ignored[index].extend([*echoes, *superseded, *skipped_generic])
+                merged_clean, merged_wrappers = _partition_clause_wrappers(merged)
+                clean[index] = merged_clean
+                ignored[index].extend([*echoes, *superseded, *skipped_generic, *wrapped_names, *merged_wrappers])
             status = 'extracted'
         except httpx.HTTPError:
             raise

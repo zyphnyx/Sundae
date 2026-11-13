@@ -657,6 +657,123 @@ def is_generic_noun_entity(value: str) -> bool:
     return False
 
 
+_GENERIC_WRAPPER_ADJECTIVES = frozenset({
+    "key", "main", "core", "primary", "major", "essential", "important",
+    "critical", "principal", "central", "basic", "underlying", "associated",
+    "relevant", "related", "designated", "supporting", "applicable", "various",
+    "สำคัญ", "หลัก", "กลาง", "พื้นฐาน", "จำเป็น", "เกี่ยวข้อง", "ย่อย",
+    "ทั้งหมด", "ต่าง", "ต่างๆ", "เฉพาะ", "เพิ่มเติม", "ดังกล่าว",
+})
+_GENERIC_WRAPPER_NOUNS = frozenset({
+    "system", "systems", "project", "projects", "program", "programs",
+    "programme", "programmes", "measure", "measures", "policy", "policies",
+    "plan", "plans", "guideline", "guidelines", "procedure", "procedures",
+    "mechanism", "mechanisms", "process", "processes", "tool", "tools",
+    "component", "components", "part", "parts", "element", "elements",
+    "factor", "factors", "activity", "activities", "initiative", "initiatives",
+    "document", "documents", "report", "reports", "data", "dataset", "datasets",
+    "database", "databases", "agency", "agencies", "unit", "units",
+    "work", "service", "services",
+    "ระบบ", "ระบบงาน", "งาน", "งานหลัก", "ระบบสารสนเทศ", "โครงการ", "แผนงาน", "แผน",
+    "มาตรการ", "แนวทาง", "ขั้นตอน", "กระบวนการ", "กลไก", "เครื่องมือ",
+    "เกณฑ์", "หลักเกณฑ์", "นโยบาย", "รายการ", "ส่วน", "องค์ประกอบ", "ส่วนประกอบ",
+    "ปัจจัย", "กิจกรรม", "ข้อมูล", "ชุดข้อมูล", "บัญชีข้อมูล", "ฐานข้อมูล",
+    "เอกสาร", "รายงาน", "หน่วยงาน", "องค์กร", "บริการ",
+})
+_GENERIC_WRAPPER_HEAD_TOKENS = _GENERIC_WRAPPER_NOUNS | _GENERIC_WRAPPER_ADJECTIVES
+_EN_RELATIVE_WRAPPER_RE = re.compile(
+    r"^\s*(?P<head>.+?)\s+(?:that\s+(?:supports?|covers?|handles?|serves?|governs?|enables?|backs?)"
+    r"|which\s+(?:supports?|covers?|handles?|serves?|governs?|enables?|backs?)"
+    r"|supporting|covering|serving|governing|for\s+(?:supporting|implementing))\s+(?P<target>.+?)\s*$",
+    re.IGNORECASE,
+)
+_TH_RELATIVE_VERBS = frozenset({
+    "รองรับ", "สนับสนุน", "เกี่ยวข้อง", "ดำเนินการ", "ดูแล", "กำกับ", "ใช้", "บริการ", "ขับเคลื่อน",
+})
+_TH_TARGET_CLASSIFIER_PREFIX_RE = re.compile(
+    r"^(?:โครงการ|แผนงาน|ระบบงาน|ระบบสารสนเทศ|ระบบ|มาตรการ|แนวทาง|กิจกรรม|นโยบาย|หลักเกณฑ์|เกณฑ์)\s*"
+)
+_EN_TARGET_CLASSIFIER_PREFIX_RE = re.compile(
+    r"^(?:the\s+)?(?:project|program|programme|initiative|system|measure|policy|plan)\s+",
+    re.IGNORECASE,
+)
+
+
+def _split_generic_clause_wrapper(value: str) -> tuple[str, str] | None:
+    """Split `<generic category> <relative/purpose verb> <target>` wrappers."""
+    stripped = (value or "").strip()
+    if not stripped:
+        return None
+    match = _EN_RELATIVE_WRAPPER_RE.match(stripped)
+    if match:
+        head = re.sub(r"^(?:the|a|an)\s+", "", match.group("head").strip(), flags=re.IGNORECASE)
+        tokens = [tok.casefold() for tok in head.split() if tok]
+        if (tokens
+                and all(tok in _GENERIC_WRAPPER_HEAD_TOKENS for tok in tokens)
+                and any(tok in _GENERIC_WRAPPER_NOUNS for tok in tokens)):
+            return head, match.group("target").strip()
+    if re.search(r"[\u0e00-\u0e7f]", stripped):
+        from pythainlp.tokenize import word_tokenize
+
+        raw_tokens = word_tokenize(stripped, engine="newmm", keep_whitespace=True)
+        non_ws = [(idx, tok) for idx, tok in enumerate(raw_tokens) if tok.strip()]
+        for pos in range(1, len(non_ws) - 1):
+            link = non_ws[pos][1]
+            verb = non_ws[pos + 1][1]
+            if link not in {"ที่", "ซึ่ง", "อัน", "เพื่อ", "สำหรับ"} or verb not in _TH_RELATIVE_VERBS:
+                continue
+            head_tokens = [tok for _, tok in non_ws[:pos]]
+            if not (
+                head_tokens
+                and all(tok.casefold() in _GENERIC_WRAPPER_HEAD_TOKENS for tok in head_tokens)
+                and any(tok.casefold() in _GENERIC_WRAPPER_NOUNS for tok in head_tokens)
+            ):
+                continue
+            target_pos = pos + 2
+            if verb == "เกี่ยวข้อง" and target_pos < len(non_ws) and non_ws[target_pos][1] == "กับ":
+                target_pos += 1
+            elif verb == "ใช้" and target_pos < len(non_ws) and non_ws[target_pos][1] in _TH_RELATIVE_VERBS:
+                target_pos += 1
+            if target_pos >= len(non_ws):
+                continue
+            target = "".join(raw_tokens[non_ws[target_pos][0]:]).strip()
+            if target:
+                return "".join(head_tokens), target
+    return None
+
+
+def is_redundant_clause_wrapper_entity(mention: str, kept_mentions: Sequence[str]) -> bool:
+    """Identify a generic-head relative clause wrapping a name already kept separately.
+
+    Must never suppress standalone mentions, proper-noun heads, or wrapped targets
+    absent from the remaining kept entities.
+    """
+    split = _split_generic_clause_wrapper(mention)
+    if not split:
+        return False
+    _, target = split
+    mention_key = quote_match_key(mention)
+    candidate_targets = [
+        target,
+        _TH_TARGET_CLASSIFIER_PREFIX_RE.sub("", target).strip(),
+        _EN_TARGET_CLASSIFIER_PREFIX_RE.sub("", target).strip(),
+    ]
+    target_keys = {
+        quote_match_key(candidate)
+        for candidate in candidate_targets
+        if candidate and sum(c.isalpha() for c in quote_match_key(candidate)) >= 2
+    }
+    if not target_keys:
+        return False
+    for other in kept_mentions:
+        if not isinstance(other, str) or not other:
+            continue
+        other_key = quote_match_key(other)
+        if other_key != mention_key and len(other_key) < len(mention_key) and other_key in target_keys:
+            return True
+    return False
+
+
 def is_entity_clause_echo(mention: str, claim_text: str) -> bool:
     """Identify malformed prose entries, never declare a claim entity-free.
 
