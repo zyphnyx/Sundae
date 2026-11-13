@@ -762,3 +762,145 @@ async def test_short_unframed_echo_cannot_override_negative_reviewer_verdict(mon
     )
     assert result.answer is None
     assert result.rejection_reason == 'lean_claim_unsupported'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('query,subject,head,framed_tail,fact', [
+    (
+        'What does Harbor Officer under Regional Ordinance mean?',
+        'Harbor Officer under Regional Ordinance',
+        'Harbor Officer',
+        'under Regional Ordinance',
+        'Safety inspections must be logged daily before dusk.',
+    ),
+    (
+        'ผู้กำกับดูแล ในเขตบริหารส่วนภูมิภาค หมายความว่าอย่างไร',
+        'ผู้กำกับดูแล ในเขตบริหารส่วนภูมิภาค',
+        'ผู้กำกับดูแล',
+        'ในเขตบริหารส่วนภูมิภาค',
+        'ต้องบันทึกการตรวจสอบประจำวันก่อนพลบค่ำ',
+    ),
+    (
+        'ผู้กำกับดูแลในเขตบริหารส่วนภูมิภาค หมายความว่าอย่างไร',
+        'ผู้กำกับดูแลในเขตบริหารส่วนภูมิภาค',
+        'ผู้กำกับดูแล',
+        'ในเขตบริหารส่วนภูมิภาค',
+        'ต้องบันทึกการตรวจสอบประจำวันก่อนพลบค่ำ',
+    ),
+    (
+        'According to Code A, under Regional Ordinance, define Harbor Officer.',
+        None,
+        'Harbor Officer',
+        'under Regional Ordinance',
+        'Harbor Officer oversees daily safety inspections.',
+    ),
+    (
+        'ตามระเบียบ ก, ในเขตบริหารส่วนภูมิภาค, นิยามผู้กำกับดูแลคืออะไร',
+        None,
+        'ผู้กำกับดูแล',
+        'ในเขตบริหารส่วนภูมิภาค',
+        'ผู้กำกับดูแลรับผิดชอบการตรวจสอบความปลอดภัยประจำวัน',
+    ),
+])
+async def test_framed_trailing_scope_and_multiclause_echoes_pass_end_to_end(
+    monkeypatch, query, subject, head, framed_tail, fact,
+):
+    import httpx
+    from tests.test_lean_unit_citations import unit_draft
+
+    captured = []
+    real_async_client = httpx.AsyncClient
+    transport = httpx.MockTransport(lambda req: (
+        captured.append(json.loads(req.content))
+        or httpx.Response(200, json={'message': {'content': json.dumps({
+            'supported': [True],
+            'field_support': {'definition': [1]},
+            'query_satisfied': True,
+            'scope_complete': True,
+            'entities_complete': [True],
+            'entity_mentions': [[head, framed_tail]],
+            'auxiliary_claims': [],
+            'auxiliary_drops': [],
+        })}})
+    ))
+    monkeypatch.setattr(lean.httpx, 'AsyncClient', lambda **kwargs: real_async_client(transport=transport, **kwargs))
+    claim = f'{head} {framed_tail}: {fact}'
+    source = f'{head}: {fact}'
+    trace = {}
+    scope = {'subject': subject} if subject else {}
+    result = await lean.finalize_lean_response(
+        unit_draft(claim, [], address='s1.b1'),
+        definition_request(source, query, scope),
+        trace=trace,
+    )
+    assert len(captured) == 1
+    assert captured[0]['format']['type'] == 'object'
+    assert captured[0]['options']['temperature'] == 0.0
+    user_payload = json.loads(captured[0]['messages'][1]['content'])
+    assert user_payload['request']['question']
+    assert user_payload['request']['answer_specification']['requested_fields'][0]['description']
+    assert user_payload['draft']['evidence']
+    assert result.answer
+    assert result.rejection_reason is None
+    assert framed_tail in trace['lean_entity_audit'][0]['question_echo_mentions']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('subject,framed_partial,head', [
+    ('Harbor Officer under Regional Ordinance', 'under Regional', 'Harbor Officer'),
+    ('ผู้กำกับดูแล ในกฎบัตรสวนสนเหนือ', 'ในกฎบัตรสวน', 'ผู้กำกับดูแล'),
+    ('ผู้กำกับดูแลภายในส่วนบริหาร', 'ในส่วนบริหาร', 'ผู้กำกับดูแล'),
+    ('ผู้กำกับดูแล ในเขตพัฒนาพิเศษ (ตอนเหนือ)', 'ในเขตพัฒนาพิเศษ', 'ผู้กำกับดูแล'),
+])
+async def test_framed_trailing_truncation_or_internal_word_remains_rejected(
+    monkeypatch, subject, framed_partial, head,
+):
+    import httpx
+    from tests.test_lean_unit_citations import unit_draft
+
+    real_async_client = httpx.AsyncClient
+    transport = httpx.MockTransport(lambda _req: httpx.Response(200, json={'message': {'content': json.dumps({
+        'supported': [True],
+        'field_support': {'definition': [1]},
+        'query_satisfied': True,
+        'scope_complete': True,
+        'entities_complete': [True],
+        'entity_mentions': [[head, framed_partial]],
+        'auxiliary_claims': [],
+        'auxiliary_drops': [],
+    })}}))
+    monkeypatch.setattr(lean.httpx, 'AsyncClient', lambda **kwargs: real_async_client(transport=transport, **kwargs))
+    fact = 'Inspection records are maintained daily.'
+    trace = {}
+    result = await lean.finalize_lean_response(
+        unit_draft(f'{head} {framed_partial}: {fact}', [], address='s1.b1'),
+        definition_request(f'{head}: {fact}', f'{subject} คืออะไร', {'subject': subject}),
+        trace=trace,
+    )
+    assert result.answer is None
+    assert result.rejection_reason == 'lean_claim_unsupported'
+    assert framed_partial in trace['lean_entity_audit'][0]['unsupported']
+
+
+@pytest.mark.asyncio
+async def test_framed_trailing_echo_cannot_override_negative_reviewer_verdict(monkeypatch):
+    import httpx
+    from tests.test_lean_unit_citations import unit_draft
+
+    real_async_client = httpx.AsyncClient
+    transport = httpx.MockTransport(lambda _req: httpx.Response(200, json={'message': {'content': json.dumps({
+        'supported': [False],
+        'field_support': {'definition': []},
+        'entity_mentions': [['ผู้กำกับดูแล', 'ในเขตบริหารส่วนภูมิภาค']],
+    })}}))
+    monkeypatch.setattr(lean.httpx, 'AsyncClient', lambda **kwargs: real_async_client(transport=transport, **kwargs))
+    result = await lean.finalize_lean_response(
+        unit_draft('ผู้กำกับดูแล ในเขตบริหารส่วนภูมิภาค: มีหน้าที่ตรวจตรา', [], address='s1.b1'),
+        definition_request(
+            'ผู้กำกับดูแลมีหน้าที่ตรวจตรา',
+            'ผู้กำกับดูแล ในเขตบริหารส่วนภูมิภาค หมายความว่าอย่างไร',
+            {'subject': 'ผู้กำกับดูแล ในเขตบริหารส่วนภูมิภาค'},
+        ),
+    )
+    assert result.answer is None
+    assert result.rejection_reason == 'lean_claim_unsupported'

@@ -1618,6 +1618,35 @@ def _short_unframed_request_match(
     return False
 
 
+def _thai_trailing_framed_match(
+    id_spaced: str,
+    wanted_spaced: str,
+    thai_framing: str,
+) -> bool:
+    """Match an unspaced Thai framed trailing clause only at a token boundary."""
+    from pythainlp.tokenize import word_tokenize
+
+    suffix_re = re.compile(
+        rf'({thai_framing})\s*' + re.escape(wanted_spaced) + r'(?:$|[,，:：;；!?？"\'“”‘’)])'
+    )
+    for segment in re.split(r'(?<=[,，:：;；!?？"\'“”‘’)])', id_spaced):
+        segment = segment.strip()
+        if not segment:
+            continue
+        for match in suffix_re.finditer(segment):
+            prefix_pos = match.start(1)
+            framing_word = match.group(1)
+            tokens = word_tokenize(segment[:match.end()], engine='newmm')
+            offset = 0
+            for tok in tokens:
+                if offset == prefix_pos and tok == framing_word:
+                    return True
+                offset += len(tok)
+                if offset > prefix_pos:
+                    break
+    return False
+
+
 def _request_entity_echo(mention: str, request_keys: Sequence[str],
                          identity_keys: Sequence[str] = (),
                          *, raw_contexts: Sequence[str] = ()) -> bool:
@@ -1628,7 +1657,9 @@ def _request_entity_echo(mention: str, request_keys: Sequence[str],
     unframed 2-3 letter acronyms/abbreviations require bounded token matches.
     Called only after affirmative semantic review.
     """
-    framing = r'^(?:(?:according\s+to|in|under|per)\s+|ภายใต้|ใน|ตาม|จาก)'
+    thai_framing = r'(?:ภายใต้|ใน|ตาม|จาก)'
+    framing_body = rf'(?:(?:according\s+to|in|under|per)\s+|{thai_framing}\s*)'
+    framing = r'^' + framing_body
 
     def core(value: str) -> str:
         return _quote_match_key(re.sub(framing, '', value.strip(), count=1,
@@ -1642,15 +1673,43 @@ def _request_entity_echo(mention: str, request_keys: Sequence[str],
         return False
     identities = {core(value) for value in identity_keys if value}
     for context in request_keys:
-        # Punctuation delimits a complete framed reference. Whitespace alone
+        # Punctuation delimits complete framed clauses. Whitespace alone
         # cannot delimit a multi-word name; unspaced text stays intact.
-        reference = re.split(r'[,，:：;；!?？!\n]', context, maxsplit=1)[0].strip()
-        if re.match(framing, reference, re.IGNORECASE):
-            identities.add(core(reference))
-        elif _quote_match_key(context) == wanted:
-            identities.add(wanted)
+        for reference in re.split(r'[,，:：;；!?？!\n]+', context):
+            reference = reference.strip()
+            if not reference:
+                continue
+            if re.match(framing, reference, re.IGNORECASE):
+                identities.add(core(reference))
+            elif _quote_match_key(reference) == wanted:
+                identities.add(wanted)
     if is_framed:
-        return wanted in identities
+        if wanted in identities:
+            return True
+        wanted_spaced = _quote_match_key(
+            re.sub(framing, '', stripped, count=1, flags=re.IGNORECASE),
+            preserve_thai_spaces=True,
+        )
+        # Allow a compound explicit identity whose delimited trailing/parenthesized
+        # segment matches framing + wanted_spaced without partial prefix truncation.
+        scoped_re = re.compile(
+            r'(?:^|[\s,，:：;；!?？"\'“”‘’(])'
+            + framing_body
+            + re.escape(wanted_spaced)
+            + r'(?:$|[,，:：;；!?？"\'“”‘’)])',
+            re.IGNORECASE,
+        )
+        for value in identity_keys:
+            if not isinstance(value, str) or not value:
+                continue
+            id_spaced = _quote_match_key(value, preserve_thai_spaces=True)
+            if scoped_re.search(id_spaced):
+                return True
+            if _is_thai(wanted_spaced) and _thai_trailing_framed_match(
+                id_spaced, wanted_spaced, thai_framing,
+            ):
+                return True
+        return False
     if alpha_count < 4:
         if wanted in identities:
             return True
