@@ -164,3 +164,86 @@ def test_text_gate_is_unchanged_and_normalizer_does_not_shorten_the_draft():
     assert normalized["claims"][0]["text"] == oversized["claims"][0]["text"]
     with pytest.raises(ValidationError, match="at most 2000"):
         LeanDraft.model_validate(normalized)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entity_name,rule_text,query", [
+    (
+        "Harbor Board",
+        "Harbor Board requires every arriving barge to file a cargo manifest before docking at Pier 2.",
+        "What does Harbor Board require?",
+    ),
+    (
+        "กลุ่มงานท่าเรือ",
+        "กลุ่มงานท่าเรือกำหนดให้เรือทุกลำยื่นบัญชีสินค้าและตรวจสอบใบอนุญาตก่อนเข้าเทียบท่าเทียบเรือหมายเลข 2",
+        "กลุ่มงานท่าเรือมีข้อกำหนดอย่างไรบ้าง?",
+    ),
+])
+async def test_entity_length_violation_gets_targeted_retry_and_recovers(
+    monkeypatch, entity_name, rule_text, query,
+):
+    """CLAIM_ENTITY_LENGTH_VIOLATION: overlong claims[].entities[] gets one targeted retry."""
+    p = planned(rule_text, query=query)
+    long_entity = f"(1) {rule_text} " + ("รายละเอียดประกอบเพิ่มเติม " * 10)
+    assert len(long_entity) > 160
+    oversized = {
+        "claims": [{"text": rule_text, "entities": [long_entity], "spans": ["s1.b1"]}],
+        "status": "answered",
+        "missing_fields": [],
+    }
+    repaired = {
+        "claims": [{"text": rule_text, "entities": [entity_name], "spans": ["s1.b1"]}],
+        "status": "answered",
+        "missing_fields": [],
+    }
+    calls = _mock_generation_transport(monkeypatch, [response(oversized), response(repaired)])
+    trace = {}
+
+    raw = await lean.generate_lean_response(p, trace=trace)
+
+    assert len(calls) == 2
+    assert calls[1]["messages"][-1]["content"] == lean._ENTITY_LENGTH_REGENERATION_INSTRUCTION
+    assert calls[1]["options"]["temperature"] == 0.0
+    assert calls[0]["messages"][1] == calls[1]["messages"][1]
+    assert trace["lean_retry"] == {"attempts": 1, "reason": "length_violation", "recovered": True}
+    err = trace["_lean_private_protocol_errors"][0]["errors"][0]
+    assert err["type"] == "string_too_long"
+    assert tuple(err["loc"]) == ("claims", 0, "entities", 0)
+    result = await lean.finalize_lean_response(raw, p, review_fn=unit_review(True))
+    assert result.answer and rule_text in result.answer
+    assert result.grounded and result.citation_valid
+
+
+@pytest.mark.parametrize("mode", ["mixed_schema_error", "bad_span", "retry_still_long"])
+@pytest.mark.asyncio
+async def test_entity_length_violation_boundary_never_loops_or_bypasses_gates(monkeypatch, mode):
+    p, rules, _, valid = example()
+    long_entity = "Oversized entity clause " * 12
+    assert len(long_entity) > 160
+    oversized = {
+        "claims": [{"text": rules[0], "entities": [long_entity], "spans": ["s1.b1"]}],
+        "status": "answered",
+        "missing_fields": [],
+    }
+    if mode == "mixed_schema_error":
+        oversized["status"] = "invented-status"
+        calls = _mock_generation_transport(monkeypatch, [response(oversized)])
+        expected_calls, expected_attempts = 1, 0
+    elif mode == "bad_span":
+        oversized["claims"][0]["spans"] = ["s1.b999"]
+        calls = _mock_generation_transport(monkeypatch, [response(oversized)])
+        expected_calls, expected_attempts = 1, 0
+    else:
+        still_bad = {
+            "claims": [{"text": valid["claims"][0]["text"], "entities": [long_entity], "spans": ["s1.b1"]}],
+            "status": "answered",
+            "missing_fields": [],
+        }
+        calls = _mock_generation_transport(monkeypatch, [response(oversized), response(still_bad)])
+        expected_calls, expected_attempts = 2, 1
+
+    trace = {}
+    assert await lean.generate_lean_response(p, trace=trace) == ""
+    assert len(calls) == expected_calls
+    assert trace["lean_retry"]["attempts"] == expected_attempts
+    assert not trace["lean_retry"]["recovered"]

@@ -410,7 +410,8 @@ def _lean_context_reserve_tokens(output_tokens: int) -> int:
     full generation envelope. Token estimates remain provisional.
     """
     return output_tokens + max(256, estimate_tokens(_CONCISE_REGENERATION_INSTRUCTION),
-                               estimate_tokens(_LENGTH_REGENERATION_INSTRUCTION))
+                               estimate_tokens(_LENGTH_REGENERATION_INSTRUCTION),
+                               estimate_tokens(_ENTITY_LENGTH_REGENERATION_INSTRUCTION))
 
 
 def _base_generation_prompt(planned: Any) -> str:
@@ -557,6 +558,15 @@ _LENGTH_REGENERATION_INSTRUCTION = (
     "requested item, qualification, exception, negation and count operand; do not truncate text "
     "or discard items merely to fit. Do not mark incomplete scope answered. Return JSON only."
 )
+_ENTITY_LENGTH_REGENERATION_INSTRUCTION = (
+    "The previous draft exceeded a per-claim length limit (text max 2000 characters; "
+    "claims[].entities[] entries max 160 characters each). Regenerate the complete JSON answer "
+    "from the same supplied sources. Put ONLY concise literal proper names of people, "
+    "organizations, products, places, acronyms, or named technical terms in claims[].entities[] "
+    "(at most 160 characters each), or use []. Never put full sentences, numbered clauses, or "
+    "long descriptions in entities[]. Cite all units proving each claim, preserve every "
+    "requested item and qualification, and return JSON only."
+)
 _PROTOCOL_REPAIR_INSTRUCTION = (
     "Repair only the JSON reference protocol. You may change only "
     "evidence[].source and claims[].evidence; omit span_id because the server resolves it. Preserve the "
@@ -632,6 +642,7 @@ class _ProtocolCheck:
     error_code: str | None
     repairable: bool = False
     retry_reason: str | None = None
+    retry_instruction: str | None = None
 
 
 def _private_generation_attempt(
@@ -730,18 +741,39 @@ def _check_generation_protocol(
         reference_only = bool(errors) and all(
             _reference_error_location(tuple(error.get("loc", ()))) for error in errors
         )
-        length_only = bool(errors) and all(
+        text_length_errors = [
             error.get("type") == "string_too_long"
             and len(error.get("loc", ())) == 3
             and error["loc"][0] == "claims"
             and type(error["loc"][1]) is int
             and error["loc"][2] == "text"
             for error in errors
+        ]
+        entity_length_errors = [
+            error.get("type") == "string_too_long"
+            and len(error.get("loc", ())) == 4
+            and error["loc"][0] == "claims"
+            and type(error["loc"][1]) is int
+            and error["loc"][2] == "entities"
+            and type(error["loc"][3]) is int
+            for error in errors
+        ]
+        length_only = bool(errors) and all(
+            is_text or is_entity
+            for is_text, is_entity in zip(text_length_errors, entity_length_errors)
         )
         length_retry = length_only and _length_retry_has_valid_addresses(payload, spans, source_count)
+        length_instruction = (
+            _ENTITY_LENGTH_REGENERATION_INSTRUCTION
+            if length_retry and any(entity_length_errors)
+            else _LENGTH_REGENERATION_INSTRUCTION
+            if length_retry
+            else None
+        )
         return _ProtocolCheck(payload, None,
             "lean_invalid_reference_protocol" if reference_only else "lean_invalid_schema",
-            reference_only or length_retry, "length_violation" if length_retry else None)
+            reference_only or length_retry, "length_violation" if length_retry else None,
+            length_instruction)
 
     address_errors = [
         {"location": ["evidence", index, "source"], "actual": quote.source,
@@ -1033,7 +1065,7 @@ async def generate_lean_response(
                     # Regenerate from authoritative sources, not an echoed oversized
                     # draft. This keeps the retry inside the retained context budget.
                     retry_messages = [*base_messages,
-                        {"role": "user", "content": _LENGTH_REGENERATION_INSTRUCTION}]
+                        {"role": "user", "content": original_protocol.retry_instruction or _LENGTH_REGENERATION_INSTRUCTION}]
                 else:
                     retry_reason = "protocol"
                     is_unit_protocol = any(item.get('quote') is None for item in original_protocol.payload['evidence'])
