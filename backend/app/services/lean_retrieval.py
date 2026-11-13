@@ -1294,6 +1294,79 @@ async def _include_boundary_continuations(
             'included': True,
             'reason': 'preceding_table_header_included',
         })
+    _leading_continuation_re = re.compile(
+        r"^(?:"
+        r"(?:และ|หรือ|รวมทั้ง|ตลอดจน|พร้อมทั้ง|อีกทั้ง|เว้นแต่|รวมถึง|ซึ่ง|อันได้แก่|อันเป็น|อันเนื่อง|โดยที่|โดยเฉพาะ)"
+        r"|(?:(?!(?:e\.g\.|i\.e\.))[a-z]{2,}\b)"
+        r"|[\u0e30-\u0e3a\u0e45\u0e47-\u0e4e]"
+        r"|[,;)]"
+        r")"
+    )
+    backward_max_chunks = len(result) + 1
+    for anchor in selected:
+        leading_text = (anchor.text or "").lstrip()
+        if (
+            not anchor.ingestion_run_id
+            or (anchor.chunk_index or 0) <= 0
+            or not _leading_continuation_re.match(leading_text)
+        ):
+            continue
+        def prev_adjacent(parent):
+            return (parent.document_id == anchor.document_id
+                and parent.ingestion_run_id == anchor.ingestion_run_id
+                and parent.chunk_index == anchor.chunk_index - 1)
+        prev_sibling = next((parent for parent in available if prev_adjacent(parent)), None)
+        if prev_sibling is None and supabase is not None:
+            try:
+                page = await fetch_active_parent_page(document_id=anchor.document_id,
+                    ingestion_run_id=anchor.ingestion_run_id, organization_id=organization_id,
+                    bot_id=bot_id, start_chunk_index=anchor.chunk_index - 1, limit=1, supabase=supabase)
+                if page.status == 'ok':
+                    prev_sibling = next((parent for parent in page.parents if prev_adjacent(parent)), None)
+            except Exception as exc:
+                decisions.append({
+                    'anchor_id': anchor.id,
+                    'included': False,
+                    'reason': 'continuation_fetch_failed',
+                    'error_type': type(exc).__name__,
+                })
+                continue
+        if prev_sibling is None:
+            continue
+        if authorized and prev_sibling.document_id not in authorized:
+            decisions.append({
+                'anchor_id': anchor.id,
+                'continuation_id': prev_sibling.id,
+                'included': False,
+                'reason': 'continuation_ownership_unproven',
+            })
+            continue
+        if prev_sibling.id in seen:
+            continue
+        if len(result) >= backward_max_chunks:
+            decisions.append({
+                'anchor_id': anchor.id,
+                'continuation_id': prev_sibling.id,
+                'included': False,
+                'reason': 'boundary_extra_chunk_limit',
+            })
+            continue
+        if context_budget_chars > 0 and sum(len(p.text) for p in result) + len(prev_sibling.text) > context_budget_chars:
+            decisions.append({
+                'anchor_id': anchor.id,
+                'continuation_id': prev_sibling.id,
+                'included': False,
+                'reason': 'context_budget_exceeded',
+            })
+            continue
+        result.insert(next(i for i, parent in enumerate(result) if parent.id == anchor.id), prev_sibling)
+        seen.add(prev_sibling.id)
+        decisions.append({
+            'anchor_id': anchor.id,
+            'continuation_id': prev_sibling.id,
+            'included': True,
+            'reason': 'preceding_continuation_included',
+        })
     return result
 
 
