@@ -98,6 +98,7 @@ _GENERATION_PROMPT = (
     "When the requested fact is established jointly by multiple supplied units, combine the matching "
     "units into an atomic claim and cite every necessary span ID, even when no single unit proves it alone. "
     "Combine units only when their subject, context and relationships are supported; proximity alone is not proof. "
+    "Include all distinct requested details across units; cite both spans if a sentence crosses a page header. "
     "Answer the request only. Exclude unrequested document disclaimers, metadata notices, copyright statements, "
     "sample-data labels and testing boilerplate; quote or explain them only when explicitly requested. "
     "entities: only specific proper names of people, organizations, products, places, acronyms and named technical terms "
@@ -1336,7 +1337,9 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
                    'A single claim may supply MULTIPLE required fields. If claim 1 proves both '
                    'the owner and inspection day, map both fields to [1]. There is no one-to-one '
                    'assignment between fields and claims. Never map a field to a claim that does '
-                   'not contain its fact. Unrequested disclaimers, background commentary and '
+                   'not contain its fact in draft.claims[i-1].text itself; do not assign a field to '
+                   'another claim merely because its cited quote mentions the term when that claim '
+                   'omits it and a separate claim states it. Unrequested disclaimers, background commentary and '
                    'testing notices never supply required fields. A notice can supply a field '
                    'only when the request explicitly asks for that notice itself. '
                    'Field references never override a failed entity, item, subject or condition check.')
@@ -1639,6 +1642,7 @@ async def _sanitize_entity_mentions(
                     or any(not isinstance(name, str) or not 1 <= len(name) <= 160
                            for names in extracted for name in names)):
                 raise ValueError('invalid_entity_extraction')
+            raw_extracted = extracted
             extracted = [
                 [name for name in names
                  if not (_is_entity_type_label(name) and _quote_match_key(name) not in _quote_match_key(claim.text))]
@@ -1657,15 +1661,25 @@ async def _sanitize_entity_mentions(
                  and not (name.lower() in _ENTITY_TYPE_LABELS and _quote_match_key(name) not in _quote_match_key(claim.text))]
                 for names, (_, claim, _) in zip(extracted, pending)
             ]
-            if any(names and not kept for names, kept in zip(extracted, filtered)):
+            if any(
+                raw_names and not kept and any(
+                    not is_generic_noun_entity(name) or _quote_match_key(name) not in _quote_match_key(claim.text)
+                    for name in raw_names
+                )
+                for raw_names, kept, (_, claim, _) in zip(raw_extracted, filtered, pending)
+            ):
                 raise ValueError('invalid_entity_extraction')
-            for names, (index, claim, echoes) in zip(filtered, pending):
+            for extracted_names, names, (index, claim, echoes) in zip(extracted, filtered, pending):
+                skipped_generic = [
+                    name for name in extracted_names
+                    if name not in names and is_generic_noun_entity(name)
+                ]
                 superseded = [entry for entry in clean[index] if entry not in echoes
                               and _superseded_entity_fragment(entry, names, claim.text)]
                 clean[index] = list(dict.fromkeys([
                     entry for entry in clean[index] if entry not in echoes and entry not in superseded
                 ] + names))[:32]
-                ignored[index].extend([*echoes, *superseded])
+                ignored[index].extend([*echoes, *superseded, *skipped_generic])
             status = 'extracted'
         except httpx.HTTPError:
             raise

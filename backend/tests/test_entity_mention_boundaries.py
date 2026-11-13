@@ -327,3 +327,235 @@ async def test_conflated_phrase_is_never_automatically_reduced_to_matching_subst
         'supported': [True], 'entity_mentions': [['draft handbook from HBD']]})))
     result = await lean.finalize_lean_response(response(claim), planned(EXAMPLES[0][1]))
     assert not result.answer and result.rejection_reason == 'lean_claim_unsupported'
+
+
+@pytest.mark.asyncio
+async def test_e2e_generic_only_repair_mentions_and_prompt_contracts_via_mock_transport(monkeypatch):
+    """_sanitize_entity_mentions allows generic-noun-only repair to filter cleanly to [] while still failing closed on echoes/500s."""
+    import httpx
+    from tests.test_lean_unit_citations import unit_draft
+
+    real_async_client = httpx.AsyncClient
+
+    # Case 1: Bilingual generic-noun-only repair through MockTransport must NOT raise SYSTEM_ERROR.
+    for source, claim, repair_generic in (
+        (
+            'ผู้เข้าร่วมต้องลงทะเบียนการประชุมประจำเดือนล่วงหน้าเสมอ',
+            'ผู้เข้าร่วมต้องลงทะเบียนการประชุมล่วงหน้าเสมอ',
+            ['การประชุม'],
+        ),
+        (
+            'Visitors must register before the laboratory safety meeting begins.',
+            'Visitors must register before the safety meeting begins.',
+            ['meeting'],
+        ),
+    ):
+        p = planned(source, query='What rule applies?')
+        draft_json = unit_draft(claim, [], address='s1.b1')
+        calls = 0
+
+        def respond_generic(request: httpx.Request, *, _rg=repair_generic) -> httpx.Response:
+            nonlocal calls
+            calls += 1
+            body = json.loads(request.content)
+            required = set(body['format'].get('required', []))
+            if 'supported' in required:
+                return httpx.Response(200, json={'message': {'content': json.dumps({
+                    'supported': [True],
+                    'query_satisfied': True,
+                    'scope_complete': True,
+                    'entities_complete': [True],
+                    'entity_mentions': [['OutsideDummyEntity']],
+                })}})
+            return httpx.Response(200, json={'message': {'content': json.dumps({
+                'entity_mentions': [_rg],
+            })}})
+
+        transport = httpx.MockTransport(respond_generic)
+        monkeypatch.setattr(lean.httpx, 'AsyncClient', lambda **kwargs: real_async_client(transport=transport, **kwargs))
+
+        res = await lean.finalize_lean_response(draft_json, p)
+        assert res.answer is not None
+        assert claim in res.answer
+        assert calls == 2
+
+    # Case 2: Undecomposed clause echo or HTTP 500 during entity repair MUST still fail closed.
+    p_fail = planned('Harbor Authority must inspect Pier 4 every Monday.', query='When must Harbor Authority inspect Pier 4?')
+    draft_fail = unit_draft('Harbor Authority must inspect Pier 4 weekly.', [], address='s1.b1')
+
+    def respond_echo(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        required = set(body['format'].get('required', []))
+        if 'supported' in required:
+            return httpx.Response(200, json={'message': {'content': json.dumps({
+                'supported': [True],
+                'query_satisfied': True,
+                'scope_complete': True,
+                'entities_complete': [True],
+                'entity_mentions': [['OutsideDummy']],
+            })}})
+        return httpx.Response(200, json={'message': {'content': json.dumps({
+            'entity_mentions': [['Harbor Authority must inspect Pier 4 weekly']],
+        })}})
+
+    transport_echo = httpx.MockTransport(respond_echo)
+    monkeypatch.setattr(lean.httpx, 'AsyncClient', lambda **kwargs: real_async_client(transport=transport_echo, **kwargs))
+    trace_echo = {}
+    res_echo = await lean.finalize_lean_response(draft_fail, p_fail, trace=trace_echo)
+    assert res_echo.answer is None
+    assert res_echo.rejection_reason == 'lean_support_review_failed'
+    assert trace_echo['lean_final_error']['code'] == 'lean_review_malformed_response'
+
+    def respond_500(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        required = set(body['format'].get('required', []))
+        if 'supported' in required:
+            return httpx.Response(200, json={'message': {'content': json.dumps({
+                'supported': [True],
+                'query_satisfied': True,
+                'scope_complete': True,
+                'entities_complete': [True],
+                'entity_mentions': [['OutsideDummy']],
+            })}})
+        return httpx.Response(500, json={'error': 'upstream repair failure'})
+
+    transport_500 = httpx.MockTransport(respond_500)
+    monkeypatch.setattr(lean.httpx, 'AsyncClient', lambda **kwargs: real_async_client(transport=transport_500, **kwargs))
+    res_500 = await lean.finalize_lean_response(draft_fail, p_fail)
+    assert res_500.answer is None
+    assert res_500.rejection_reason == 'lean_support_review_failed'
+
+    # Case 3: Verify updated generation + field_support prompt instructions reach outbound requests cleanly.
+    spec = AnswerSpecification(
+        AnswerShape.RECORD,
+        operation='extract',
+        cardinality='one',
+        allow_partial=True,
+        requested_fields=(
+            RequestedField('version', 'Document version', required=True),
+            RequestedField('agency', 'Co-developing agency', required=True),
+        ),
+    )
+    p_spec = replace(planned('Manual v2.0. Co-developed by Metro Institute.', query='What is the version and agency?'),
+                     plan=replace(planned('Manual v2.0.', query='What is the version and agency?').plan, answer_spec=spec))
+    captured_gen: list[dict] = []
+
+    def respond_gen(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        captured_gen.append(body)
+        return httpx.Response(200, json={'message': {'content': json.dumps({
+            'claims': [
+                {'text': 'Manual version is 2.0.', 'spans': ['s1.b1'], 'entities': []},
+                {'text': 'Metro Institute co-developed it.', 'spans': ['s1.b1'], 'entities': ['Metro Institute']},
+            ],
+            'status': 'answered',
+            'missing_fields': [],
+        })}})
+
+    transport_gen = httpx.MockTransport(respond_gen)
+    monkeypatch.setattr(lean.httpx, 'AsyncClient', lambda **kwargs: real_async_client(transport=transport_gen, **kwargs))
+    await lean.generate_lean_response(p_spec)
+    gen_sys_prompt = captured_gen[0]['messages'][0]['content']
+    assert 'distinct requested details' in gen_sys_prompt
+    assert 'crosses a page header' in gen_sys_prompt
+
+    captured_rev: list[dict] = []
+
+    def respond_rev(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        captured_rev.append(body)
+        return httpx.Response(200, json={'message': {'content': json.dumps({
+            'supported': [True, True],
+            'query_satisfied': True,
+            'scope_complete': True,
+            'entities_complete': [True, True],
+            'auxiliary_claims': [],
+            'field_support': {'version': [1], 'agency': [2]},
+            'entity_mentions': [[], ['Metro Institute']],
+        })}})
+
+    transport_rev = httpx.MockTransport(respond_rev)
+    monkeypatch.setattr(lean.httpx, 'AsyncClient', lambda **kwargs: real_async_client(transport=transport_rev, **kwargs))
+    raw_two = json.dumps({
+        'evidence': [{'source': 1, 'span_id': 's1.b1'}],
+        'claims': [
+            {'text': 'Manual version is 2.0.', 'evidence': [1], 'entities': []},
+            {'text': 'Co-developed by Metro Institute.', 'evidence': [1], 'entities': ['Metro Institute']},
+        ],
+        'status': 'answered',
+        'missing_fields': [],
+    })
+    res_two = await lean.finalize_lean_response(raw_two, p_spec)
+    assert res_two.answer is not None
+    assert 'Manual version is 2.0.' in res_two.answer
+    assert 'Co-developed by Metro Institute.' in res_two.answer
+    rev_sys_prompt = captured_rev[0]['messages'][0]['content']
+    assert 'draft.claims[i-1].text itself' in rev_sys_prompt
+    assert 'legacy Thai PDF font glyphs' in rev_sys_prompt
+
+
+@pytest.mark.asyncio
+async def test_repair_records_generic_nouns_and_fails_closed_on_span_or_formula_only_outputs(monkeypatch):
+    """_sanitize_entity_mentions records skipped generic nouns in ignored[index] and fails closed on span/formula/label-only repair."""
+    import httpx
+    from tests.test_lean_unit_citations import unit_draft
+
+    # 1. Generic-noun-only repair records skipped entries into ignored[0] rather than silently dropping them.
+    p_generic = planned('Visitors must register before the safety meeting begins.', query='What rule applies?')
+    d_generic = lean.LeanDraft.model_validate_json(
+        unit_draft('Visitors must register before the safety meeting begins.', [], address='s1.b1')
+    )
+    clean, ignored = await lean._sanitize_entity_mentions(d_generic, [['meeting']])
+    assert clean == [[]]
+    assert ignored == [['meeting']]
+
+    # 2. Adversarial repair outputs consisting ONLY of span addresses, formulas, or off-claim labels fail closed.
+    real_async_client = httpx.AsyncClient
+    cases = (
+        (
+            'Northwind must log inspections under s1.b1 immediately.',
+            'Northwind must log inspections under s1.b1.',
+            ['s1.b1'],
+        ),
+        (
+            'Harbor tariff formula =A+B applies every quarter.',
+            'Harbor tariff formula =A+B applies.',
+            ['=A+B'],
+        ),
+        (
+            'Harbor Authority enforces Pier 4 safety rules.',
+            'Harbor Authority enforces Pier 4 rules.',
+            ['ORGANIZATION'],
+        ),
+        (
+            'Visitors must register before the safety meeting begins.',
+            'Visitors must register before the safety meeting begins.',
+            ['ORGANIZATION', 'meeting'],
+        ),
+    )
+    for source, claim, bad_repair in cases:
+        p_case = planned(source, query='What rule applies?')
+        d_case = unit_draft(claim, [], address='s1.b1')
+
+        def respond_bad(request: httpx.Request, *, _bad=bad_repair) -> httpx.Response:
+            body = json.loads(request.content)
+            required = set(body['format'].get('required', []))
+            if 'supported' in required:
+                return httpx.Response(200, json={'message': {'content': json.dumps({
+                    'supported': [True],
+                    'query_satisfied': True,
+                    'scope_complete': True,
+                    'entities_complete': [True],
+                    'entity_mentions': [['OutsideDummy']],
+                })}})
+            return httpx.Response(200, json={'message': {'content': json.dumps({
+                'entity_mentions': [_bad],
+            })}})
+
+        transport = httpx.MockTransport(respond_bad)
+        monkeypatch.setattr(lean.httpx, 'AsyncClient', lambda **kwargs: real_async_client(transport=transport, **kwargs))
+        trace_bad: dict = {}
+        res = await lean.finalize_lean_response(d_case, p_case, trace=trace_bad)
+        assert res.answer is None
+        assert res.rejection_reason == 'lean_support_review_failed'
+        assert trace_bad['lean_final_error']['code'] == 'lean_review_malformed_response'
