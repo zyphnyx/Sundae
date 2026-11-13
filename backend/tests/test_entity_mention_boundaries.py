@@ -559,3 +559,206 @@ async def test_repair_records_generic_nouns_and_fails_closed_on_span_or_formula_
         assert res.answer is None
         assert res.rejection_reason == 'lean_support_review_failed'
         assert trace_bad['lean_final_error']['code'] == 'lean_review_malformed_response'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('query,source,claim,mention', [
+    (
+        'มปพ. ได้พัฒนาระบบใดเพื่อบริการชุมชน?',
+        'แอปพลิเคชันเรือนไม้ได้รับการพัฒนาสู่ระบบบริการกลางเพื่อชุมชน',
+        'มปพ. ได้พัฒนาระบบเรือนไม้เพื่อบริการชุมชน',
+        'มปพ.',
+    ),
+    (
+        'ร่างมาตรฐาน มปพ. ว่าด้วยการจัดเก็บเมล็ดพันธุ์เป็นฉบับใด?',
+        'เอกสารฉบับนี้เป็นฉบับที่ 3 สำหรับการจัดเก็บเมล็ดพันธุ์',
+        'ร่างมาตรฐาน มปพ. เป็นฉบับที่ 3',
+        'มปพ.',
+    ),
+    (
+        'ตามประกาศ อ.ก.พ. กำหนดให้ยื่นแบบฟอร์มเมื่อใด?',
+        'ให้ยื่นแบบฟอร์มภายใน 15 วันนับแต่วันที่รับหนังสือ',
+        'อ.ก.พ. กำหนดให้ยื่นแบบฟอร์มภายใน 15 วัน',
+        'อ.ก.พ.',
+    ),
+    (
+        'What revision did HBD issue for pier access?',
+        'The harbor handbook revision 4 governs pier access.',
+        'HBD issued pier access revision 4.',
+        'HBD',
+    ),
+    (
+        'Which charter rules apply under UN shipping policy?',
+        'Vessel manifests must be filed 24 hours prior to entry.',
+        'Under UN policy, vessel manifests must be filed 24 hours prior to entry.',
+        'UN',
+    ),
+])
+async def test_short_unframed_request_acronym_echo_passes_end_to_end(
+    monkeypatch, query, source, claim, mention,
+):
+    """SHORT_UNFRAMED_REQUEST_ENTITY_ECHO: bounded 2-3 char request acronyms survive audit."""
+    import httpx
+    from tests.test_lean_unit_citations import unit_draft
+
+    captured = []
+    real_async_client = httpx.AsyncClient
+
+    def respond_ok(request: httpx.Request) -> httpx.Response:
+        req = json.loads(request.content)
+        captured.append(req)
+        return httpx.Response(200, json={'message': {'content': json.dumps({
+            'supported': [True],
+            'field_support': {'definition': [1]},
+            'query_satisfied': True,
+            'scope_complete': True,
+            'entities_complete': [True],
+            'entity_mentions': [[mention]],
+            'auxiliary_claims': [],
+            'auxiliary_drops': [],
+        })}})
+
+    transport = httpx.MockTransport(respond_ok)
+    monkeypatch.setattr(lean.httpx, 'AsyncClient', lambda **kwargs: real_async_client(transport=transport, **kwargs))
+    trace = {}
+    p = definition_request(source, query)
+    result = await lean.finalize_lean_response(unit_draft(claim, [], address='s1.b1'), p, trace=trace)
+    assert len(captured) == 1
+    assert captured[0]['options']['temperature'] == 0.0
+    assert 'properties' in captured[0]['format']
+    assert result.answer and claim in result.answer
+    assert trace['lean_entity_audit'][0]['unsupported'] == []
+    assert mention in trace['lean_entity_audit'][0]['question_echo_mentions']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('query,header,body,claim,mention', [
+    (
+        'มปพ. ได้พัฒนาระบบใดเพื่อบริการชุมชน?',
+        'ประกาศ มปพ.',
+        'แอปพลิเคชันเรือนไม้ได้รับการพัฒนาสู่ระบบบริการกลางเพื่อชุมชน',
+        'มปพ. ได้พัฒนาระบบเรือนไม้เพื่อบริการชุมชน',
+        'มปพ.',
+    ),
+    (
+        'What revision did HBD issue for pier access?',
+        'HBD Bulletin',
+        'The harbor handbook revision 4 governs pier access.',
+        'HBD issued pier access revision 4.',
+        'HBD',
+    ),
+])
+async def test_short_unframed_generator_entity_outside_cited_unit_survives_via_request_echo(
+    monkeypatch, query, header, body, claim, mention,
+):
+    """Generator entity present in parent header & question passes review audit even if omitted in body unit."""
+    import httpx
+    from tests.test_lean_unit_citations import unit_draft
+
+    captured = []
+    real_async_client = httpx.AsyncClient
+
+    def respond_ok(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content))
+        return httpx.Response(200, json={'message': {'content': json.dumps({
+            'supported': [True],
+            'field_support': {'definition': [1]},
+            'query_satisfied': True,
+            'scope_complete': True,
+            'entities_complete': [True],
+            'entity_mentions': [[]],
+            'auxiliary_claims': [],
+            'auxiliary_drops': [],
+        })}})
+
+    transport = httpx.MockTransport(respond_ok)
+    monkeypatch.setattr(lean.httpx, 'AsyncClient', lambda **kwargs: real_async_client(transport=transport, **kwargs))
+    trace = {}
+    p = definition_request(f'{header}\n\n{body}', query)
+    result = await lean.finalize_lean_response(unit_draft(claim, [mention], address='s1.b2'), p, trace=trace)
+    assert len(captured) == 1
+    assert captured[0]['options']['temperature'] == 0.0
+    assert result.answer and claim in result.answer
+    assert trace['lean_entity_audit'][0]['unsupported'] == []
+    assert trace['lean_entity_audit'][0]['question_echo_mentions'] == [mention]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('query,source,claim,mention', [
+    (
+        'หน่วยงาน ขมปพ. ประกาศกฎนี้เมื่อใด?',
+        'ประกาศกฎนี้มีผลตั้งแต่วันที่ 1 เมษายนเป็นต้นไป',
+        'มปพ. ประกาศกฎนี้ตั้งแต่วันที่ 1 เมษายน',
+        'มปพ.',
+    ),
+    (
+        'ตามกฎบัตรแปลงเมฆ วงจรดูแลคืออะไร?',
+        'รอบการตรวจสอบกำหนดไว้ทุกเดือน',
+        'เมฆกำหนดรอบการตรวจสอบทุกเดือน',
+        'เมฆ',
+    ),
+    (
+        'What revision did UHBD issue for pier access?',
+        'The harbor handbook revision 4 governs pier access.',
+        'HBD issued pier access revision 4.',
+        'HBD',
+    ),
+    (
+        'What are the rules for harbor workers?',
+        'Workers must wear reflective vests at night.',
+        'For workers must wear reflective vests at night.',
+        'For',
+    ),
+])
+async def test_short_unframed_substring_or_stopword_is_rejected_end_to_end(
+    monkeypatch, query, source, claim, mention,
+):
+    import httpx
+    from tests.test_lean_unit_citations import unit_draft
+
+    captured = []
+    real_async_client = httpx.AsyncClient
+    transport = httpx.MockTransport(lambda req: (
+        captured.append(json.loads(req.content))
+        or httpx.Response(200, json={'message': {'content': json.dumps({
+            'supported': [True],
+            'field_support': {'definition': [1]},
+            'query_satisfied': True,
+            'scope_complete': True,
+            'entities_complete': [True],
+            'entity_mentions': [[mention]],
+            'auxiliary_claims': [],
+            'auxiliary_drops': [],
+        })}})
+    ))
+    monkeypatch.setattr(lean.httpx, 'AsyncClient', lambda **kwargs: real_async_client(transport=transport, **kwargs))
+    trace = {}
+    result = await lean.finalize_lean_response(
+        unit_draft(claim, [], address='s1.b1'),
+        definition_request(source, query),
+        trace=trace,
+    )
+    assert len(captured) == 1
+    assert result.answer is None
+    assert result.rejection_reason == 'lean_claim_unsupported'
+    assert mention in trace['lean_entity_audit'][0]['unsupported']
+
+
+@pytest.mark.asyncio
+async def test_short_unframed_echo_cannot_override_negative_reviewer_verdict(monkeypatch):
+    import httpx
+    from tests.test_lean_unit_citations import unit_draft
+
+    real_async_client = httpx.AsyncClient
+    transport = httpx.MockTransport(lambda _req: httpx.Response(200, json={'message': {'content': json.dumps({
+        'supported': [False],
+        'field_support': {'definition': []},
+        'entity_mentions': [['มปพ.']],
+    })}}))
+    monkeypatch.setattr(lean.httpx, 'AsyncClient', lambda **kwargs: real_async_client(transport=transport, **kwargs))
+    result = await lean.finalize_lean_response(
+        unit_draft('มปพ. กำหนดเกณฑ์นี้ไว้แล้ว', [], address='s1.b1'),
+        definition_request('กำหนดเกณฑ์นี้ไว้แล้ว', 'มปพ. กำหนดเกณฑ์ไว้อย่างไร'),
+    )
+    assert result.answer is None
+    assert result.rejection_reason == 'lean_claim_unsupported'

@@ -370,7 +370,7 @@ def numbers(text: str) -> set[str]:
     return found
 
 
-def quote_key(text: str) -> str:
+def quote_key(text: str, *, preserve_thai_spaces: bool = False) -> str:
     """Normalize presentation differences without removing factual content."""
     value = unicodedata.normalize("NFC", normalize_thai_pdf_pua(text or ""))
     value = _TABLE_LOCATOR.sub("", value)
@@ -381,13 +381,14 @@ def quote_key(text: str) -> str:
     value = value.translate(_THAI_DIGITS).translate(_QUOTE_AND_DASH)
     value = _THOUSANDS_GROUP.sub(lambda match: match.group().replace(",", ""), value)
     value = " ".join(value.split())
-    value = re.sub(r"(?<=[\u0e01-\u0e4e]) (?=[\u0e01-\u0e4e])", "", value)
+    if not preserve_thai_spaces:
+        value = re.sub(r"(?<=[\u0e01-\u0e4e]) (?=[\u0e01-\u0e4e])", "", value)
     return value.casefold()
 
 
-def quote_match_key(text: str) -> str:
+def quote_match_key(text: str, *, preserve_thai_spaces: bool = False) -> str:
     """Ignore quotation/sentence wrappers, never a factual character."""
-    value = quote_key(text).strip(" \"'“”‘’")
+    value = quote_key(text, preserve_thai_spaces=preserve_thai_spaces).strip(" \"'“”‘’")
     if value.endswith(".") and not value.endswith(".."):
         value = value[:-1].rstrip()
     return value

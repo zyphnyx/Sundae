@@ -1569,12 +1569,63 @@ def _superseded_entity_fragment(entry: str, names: Sequence[str], claim: str) ->
             for start, end in name_ranges) for position in positions)
 
 
+_SHORT_REQUEST_ECHO_STOPWORDS = frozenset({
+    'a', 'all', 'an', 'and', 'any', 'are', 'as', 'at', 'be', 'but', 'by', 'can',
+    'did', 'do', 'far', 'few', 'for', 'get', 'go', 'had', 'has', 'he', 'her',
+    'his', 'how', 'if', 'in', 'is', 'it', 'its', 'let', 'may', 'me', 'my',
+    'new', 'no', 'not', 'now', 'of', 'off', 'old', 'on', 'one', 'or', 'our',
+    'out', 'own', 'per', 'put', 'say', 'see', 'she', 'so', 'the', 'to', 'too',
+    'two', 'up', 'us', 'use', 'via', 'was', 'way', 'we', 'who', 'why', 'yes',
+    'yet', 'you',
+    'ใน', 'ของ', 'และ', 'หรือ', 'กับ', 'จาก', 'ตาม', 'ที่', 'ได้', 'เป็น', 'คือ', 'มี',
+    'ไม่', 'ให้', 'ว่า', 'จะ', 'ก็', 'ยัง', 'แต่', 'โดย', 'เพื่อ', 'ถึง', 'นั้น', 'นี้',
+    'ใด', 'ไร', 'อะไร', 'บ้าง', 'ค่ะ', 'ครับ', 'นะ',
+})
+
+
+def _short_unframed_request_match(
+    mention: str,
+    wanted: str,
+    contexts: Sequence[str],
+) -> bool:
+    """Match bounded 2-3 letter acronyms/abbreviations without substring leaks."""
+    if wanted in _SHORT_REQUEST_ECHO_STOPWORDS:
+        return False
+    stripped = mention.strip()
+    if wanted.isascii():
+        if not any(ch.isupper() or ch == '.' for ch in stripped):
+            return False
+        pattern = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(wanted)}(?:(?=\.)|(?![A-Za-z0-9_]))")
+        return any(pattern.search(ctx) for ctx in contexts)
+    pattern = re.compile(
+        rf"(?<![A-Za-z0-9_\u0e00-\u0e7f]){re.escape(wanted)}(?:(?=\.)|(?![A-Za-z0-9_\u0e00-\u0e7f]))"
+    )
+    if any(pattern.search(ctx) for ctx in contexts):
+        return True
+    if '.' not in stripped:
+        return False
+    if '.' in wanted:
+        multi_dot = re.compile(rf"{re.escape(wanted)}(?=\.|$|\s)")
+        return any(multi_dot.search(ctx) for ctx in contexts)
+    from pythainlp.tokenize import word_tokenize
+    dot_pattern = re.compile(rf"{re.escape(wanted)}\.")
+    for ctx in contexts:
+        if not dot_pattern.search(ctx):
+            continue
+        tokens = word_tokenize(ctx, engine='newmm', keep_whitespace=False)
+        if any(tokens[i] == wanted and tokens[i + 1] == '.' for i in range(len(tokens) - 1)):
+            return True
+    return False
+
+
 def _request_entity_echo(mention: str, request_keys: Sequence[str],
-                         identity_keys: Sequence[str] = ()) -> bool:
+                         identity_keys: Sequence[str] = (),
+                         *, raw_contexts: Sequence[str] = ()) -> bool:
     """Require complete framed identities; preserve unframed question echoes.
 
     Removing a framing prefix must never introduce partial-name matches.
-    Unframed mentions retain the existing request-substring contract.
+    Unframed mentions retain the existing request-substring contract, while
+    unframed 2-3 letter acronyms/abbreviations require bounded token matches.
     Called only after affirmative semantic review.
     """
     framing = r'^(?:(?:according\s+to|in|under|per)\s+|ภายใต้|ใน|ตาม|จาก)'
@@ -1583,8 +1634,11 @@ def _request_entity_echo(mention: str, request_keys: Sequence[str],
         return _quote_match_key(re.sub(framing, '', value.strip(), count=1,
                                        flags=re.IGNORECASE))
 
+    stripped = mention.strip()
+    is_framed = bool(re.match(framing, stripped, re.IGNORECASE))
     wanted = core(mention)
-    if sum(c.isalpha() for c in wanted) < 4:
+    alpha_count = sum(c.isalpha() for c in wanted)
+    if alpha_count < 2 or (is_framed and alpha_count < 4):
         return False
     identities = {core(value) for value in identity_keys if value}
     for context in request_keys:
@@ -1595,8 +1649,17 @@ def _request_entity_echo(mention: str, request_keys: Sequence[str],
             identities.add(core(reference))
         elif _quote_match_key(context) == wanted:
             identities.add(wanted)
-    if re.match(framing, mention.strip(), re.IGNORECASE):
+    if is_framed:
         return wanted in identities
+    if alpha_count < 4:
+        if wanted in identities:
+            return True
+        short_contexts = [
+            _quote_match_key(value, preserve_thai_spaces=True)
+            for value in raw_contexts
+            if isinstance(value, str) and value
+        ] or list(request_keys)
+        return _short_unframed_request_match(mention, wanted, short_contexts)
     return wanted in identities or any(wanted in context for context in request_keys)
 
 
@@ -2412,7 +2475,9 @@ async def finalize_lean_response(
                         mention, [quote.quote for quote in quotes]
                     )]
                 question_echoes = [mention for mention in ungrounded
-                    if review.supported[claim_index] and _request_entity_echo(mention, request_keys, identity_keys)]
+                    if review.supported[claim_index] and _request_entity_echo(
+                        mention, request_keys, identity_keys, raw_contexts=request_context,
+                    )]
                 unsupported = [mention for mention in ungrounded if mention not in question_echoes]
                 entity_coverage.append(not unsupported)
                 finding = {'mentions': mentions, 'unsupported': unsupported, 'not_in_claim': []}
