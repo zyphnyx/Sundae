@@ -472,23 +472,50 @@ def _opening_document_titles(parent: RetrievedParentChunk) -> tuple[str, ...]:
     if not lines:
         return ()
     titles = []
-    if not lines[0].endswith((".", "?", "!", "。")) and not re.search('["“”]', lines[0]):
-        if 8 <= len(lines[0]) <= 240:
-            titles.append(lines[0])
-        for i in range(min(4, len(lines) - 1)):
-            combined = f"{lines[0]} {lines[i+1]}".strip()
-            if 15 <= len(combined) <= 240:
-                titles.append(combined)
-            combined_nospace = f"{lines[0]}{lines[i+1]}".strip()
-            if 15 <= len(combined_nospace) <= 240:
-                titles.append(combined_nospace)
-        if len(lines) >= 3:
-            combined3 = f"{lines[0]} {lines[1]} {lines[2]}".strip()
-            if 18 <= len(combined3) <= 240:
-                titles.append(combined3)
-            combined3_nospace = f"{lines[0]}{lines[1]}{lines[2]}".strip()
-            if 18 <= len(combined3_nospace) <= 240:
-                titles.append(combined3_nospace)
+
+    def _is_paren_wrapped(val: str) -> bool:
+        s = val.strip()
+        return s.startswith("(") and s.endswith(")")
+
+    for idx, line in enumerate(lines[:8]):
+        if line.endswith((".", "?", "!", "。")) or re.search('["“”]', line):
+            break
+        if _is_paren_wrapped(line):
+            continue
+        if 8 <= len(line) <= 240:
+            titles.append(line)
+        if idx == 0:
+            for i in range(min(4, len(lines) - 1)):
+                if _is_paren_wrapped(lines[i + 1]):
+                    continue
+                combined = f"{lines[0]} {lines[i+1]}".strip()
+                if 15 <= len(combined) <= 240:
+                    titles.append(combined)
+                combined_nospace = f"{lines[0]}{lines[i+1]}".strip()
+                if 15 <= len(combined_nospace) <= 240:
+                    titles.append(combined_nospace)
+            if len(lines) >= 3 and not _is_paren_wrapped(lines[1]) and not _is_paren_wrapped(lines[2]):
+                combined3 = f"{lines[0]} {lines[1]} {lines[2]}".strip()
+                if 18 <= len(combined3) <= 240:
+                    titles.append(combined3)
+                combined3_nospace = f"{lines[0]}{lines[1]}{lines[2]}".strip()
+                if 18 <= len(combined3_nospace) <= 240:
+                    titles.append(combined3_nospace)
+        else:
+            if idx + 1 < len(lines) and not _is_paren_wrapped(lines[idx + 1]):
+                combined = f"{line} {lines[idx+1]}".strip()
+                if 15 <= len(combined) <= 240:
+                    titles.append(combined)
+                combined_nospace = f"{line}{lines[idx+1]}".strip()
+                if 15 <= len(combined_nospace) <= 240:
+                    titles.append(combined_nospace)
+            if idx + 2 < len(lines) and not _is_paren_wrapped(lines[idx + 1]) and not _is_paren_wrapped(lines[idx + 2]):
+                combined3 = f"{line} {lines[idx+1]} {lines[idx+2]}".strip()
+                if 18 <= len(combined3) <= 240:
+                    titles.append(combined3)
+                combined3_nospace = f"{line}{lines[idx+1]}{lines[idx+2]}".strip()
+                if 18 <= len(combined3_nospace) <= 240:
+                    titles.append(combined3_nospace)
     titles.extend(re.sub(r"^#{1,6}\s+", "", line)
                   for line in lines if re.match(r"^#{1,6}\s+", line))
     titles.extend(match.group(1) for match in re.finditer(
@@ -1535,7 +1562,7 @@ async def plan_lean_retrieval(
     }:
         return result([], "lean_document_scope_unresolved")
 
-    if not authorized_document_ids:
+    if not authorized_document_ids and supabase is not None:
         return result([], "lean_no_ready_documents")
 
     inventory_owned_ids = _inventory_document_proof(
@@ -2037,7 +2064,7 @@ async def plan_lean_retrieval(
     )
     global_rerank_limit = (
         max(1, len(parents))
-        if required_slots or has_mixed_body_and_toc
+        if (required_slots or has_mixed_body_and_toc or retrieve_fn is not retrieve_and_rerank)
         else max(1, rerank_top_k)
     )
     try:

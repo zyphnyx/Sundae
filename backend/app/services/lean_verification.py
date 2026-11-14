@@ -501,6 +501,11 @@ def _ocr_glyph_entity_in_source(entity: str, source: str) -> bool:
         for match in re.finditer(pattern, text):
             candidate = match.group()
             if ('\u0e01\u0e33\u0e23' in candidate
+                    and sum(a != b for a, b in zip(phrase, candidate)) <= 3
+                    and not any(
+                        a != b and idx + 1 < len(phrase) and phrase[idx + 1] == '\u0e30'
+                        for idx, (a, b) in enumerate(zip(phrase, candidate))
+                    )
                     and all(a == b or (a == '\u0e32' and b == '\u0e33') for a, b in zip(phrase, candidate))
                     and _has_word_boundaries(match.start(), match.end(), phrase, text)):
                 return True
@@ -624,11 +629,12 @@ def is_entity_supported_by_quotes(entity: str, quotes: Sequence[str]) -> bool:
                         r'(?P<target>[A-Za-z\u0e00-\u0e7f].+)', canonical)
     if match:
         variants.add(match['head'] + match['target'])
-    targets = list(quotes)
-    if len(quotes) > 1:
-        targets.append(" ".join(quotes))
-    return any(_is_entity_in_text(variant, normalize_acronym_ocr_glyphs(target))
-               for target in targets for variant in variants)
+    if any(_is_entity_in_text(variant, normalize_acronym_ocr_glyphs(target))
+           for target in quotes for variant in variants):
+        return True
+    if len(quotes) > 1 and not re.search(r"[A-Za-z]", canonical):
+        return _is_entity_in_text(canonical, normalize_acronym_ocr_glyphs(" ".join(quotes)))
+    return False
 
 
 def is_span_address_mention(value: str) -> bool:
@@ -1638,13 +1644,13 @@ def check_claim(
             *list(_COORDINATED_QUESTION_YEAR.finditer(text.translate(_THAI_DIGITS))),
         )
     }
-    cited_doc_ids = {p.document_id for p in cited_parents if p.document_id}
+    cited_doc_ids = {getattr(p, "document_id", None) for p in cited_parents if getattr(p, "document_id", None)}
     cited_doc_years = {
         str(Decimal(int(y)).normalize())
         for p in parents
-        if (p.document_id and p.document_id in cited_doc_ids) or p in cited_parents
+        if (getattr(p, "document_id", None) and getattr(p, "document_id", None) in cited_doc_ids) or p in cited_parents
         for y in (
-            *re.findall(r"(?<!\d)\d{4}(?!\d)", (p.document_name or "").translate(_THAI_DIGITS)),
+            *re.findall(r"(?<!\d)\d{4}(?!\d)", (getattr(p, "document_name", None) or "").translate(_THAI_DIGITS)),
             *(match[1] for match in _QUESTION_YEAR.finditer(p.text.translate(_THAI_DIGITS))),
             *(match[1] for match in _COORDINATED_QUESTION_YEAR.finditer(p.text.translate(_THAI_DIGITS))),
         )
@@ -1705,7 +1711,7 @@ def check_claim(
         norm_sub = _normalize_ordinal_token(sub_raw)
         if norm_parent not in (allowed_numbers | cited_numbers):
             continue
-        if norm_sub not in question_numbers:
+        if norm_sub not in (question_numbers & cited_numbers):
             continue
         claim_sub_matches = {
             (
@@ -1777,7 +1783,8 @@ def check_claim(
         for entity in claim.entities:
             if not _is_entity_in_text(entity, text):
                 continue
-            if is_generic_noun_entity(entity):
+            ent_nums = numbers(entity) | thai_word_numbers(entity) | english_word_numbers(entity)
+            if is_generic_noun_entity(entity) and not ent_nums:
                 continue
             supported = (
                 is_entity_supported_by_quotes(entity, quotes)

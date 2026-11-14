@@ -33,6 +33,7 @@ def probe_entity_gate(record):
     those references are valid and does not replay ownership or semantic review.
     Original rejection must match the live captured drop before interpreting it.
     """
+    import app.services.lean_verification as lv
     from app.services.lean_verification import (LeanDraft, check_claim, numbers,
         thai_word_numbers, english_word_numbers)
     draft = LeanDraft.model_validate(json.loads(record["raw_answer"]))
@@ -46,12 +47,17 @@ def probe_entity_gate(record):
     qnums = numbers(question) | thai_word_numbers(question) | english_word_numbers(question)
     claim = draft.claims[0]
     valid = set(range(1, len(draft.evidence)+1))
-    _, original_reason = check_claim(claim, draft, valid, parents, qnums, question)
-    removals = []
-    for i, entity in enumerate(claim.entities):
-        modified = claim.model_copy(update={"entities": claim.entities[:i] + claim.entities[i+1:]})
-        _, reason = check_claim(modified, draft, valid, parents, qnums, question)
-        removals.append({"removed_entity": entity, "predicate_rejection": reason})
+    orig_generic = lv.is_generic_noun_entity
+    lv.is_generic_noun_entity = lambda _value: False
+    try:
+        _, original_reason = check_claim(claim, draft, valid, parents, qnums, question)
+        removals = []
+        for i, entity in enumerate(claim.entities):
+            modified = claim.model_copy(update={"entities": claim.entities[:i] + claim.entities[i+1:]})
+            _, reason = check_claim(modified, draft, valid, parents, qnums, question)
+            removals.append({"removed_entity": entity, "predicate_rejection": reason})
+    finally:
+        lv.is_generic_noun_entity = orig_generic
     return {"case_id": record["id"], "kind": "offline_predicate_counterfactual_not_live_delivery",
             "assumption": "Captured linked quotes treated as valid; no ownership/reviewer/full-turn replay",
             "original_predicate_rejection": original_reason,

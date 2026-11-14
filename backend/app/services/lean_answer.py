@@ -284,6 +284,8 @@ def _partial_allowed(planned: Any) -> bool:
     ):
         return False
     if planned.locator_plan.mentions and not locator_fallback:
+        if spec.operation.casefold() == "locate":
+            return False
         return spec.allow_partial or (spec.answer_shape.value in {"scalar", "summary"} and cardinality in {"many", "one"})
     return spec.allow_partial or spec.answer_shape.value in {"scalar", "summary"}
 
@@ -473,16 +475,17 @@ def prepare_lean_context(planned: Any, system_prompt: str | None = None) -> Any:
                 and sibling.ingestion_run_id == anchor.ingestion_run_id
                 and sibling.chunk_index == anchor.chunk_index + 1):
             boundary_siblings[anchor.id] = sibling
-    chunks_by_pos = {
-        (p.document_id, p.ingestion_run_id, p.chunk_index): p
-        for p in selection_order
-        if p.document_id and p.ingestion_run_id
-    }
-    for anchor in selection_order:
-        if anchor.id not in boundary_siblings and anchor.document_id and anchor.ingestion_run_id:
-            sibling = chunks_by_pos.get((anchor.document_id, anchor.ingestion_run_id, anchor.chunk_index + 1))
-            if sibling is not None and sibling.id != anchor.id:
-                boundary_siblings[anchor.id] = sibling
+    if not boundary_siblings and not required_slots:
+        chunks_by_pos = {
+            (p.document_id, p.ingestion_run_id, p.chunk_index): p
+            for p in selection_order
+            if p.document_id and p.ingestion_run_id
+        }
+        for anchor in selection_order:
+            if anchor.id not in boundary_siblings and anchor.document_id and anchor.ingestion_run_id:
+                sibling = chunks_by_pos.get((anchor.document_id, anchor.ingestion_run_id, anchor.chunk_index + 1))
+                if sibling is not None and sibling.id != anchor.id:
+                    boundary_siblings[anchor.id] = sibling
 
     def with_continuations(parents):
         # Budget acquired physical siblings with their anchors before secondary
@@ -1274,13 +1277,15 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
             quote.update(_ocr_reading(quote['quote'], 'quote'))
     claim_evidence = None
     if unit_citations:
-        # Parent chunks are retrieval context, not claim evidence. Giving their
-        # full text to the support reviewer lets an uncited sibling unit prove
-        # a mis-addressed claim. Preserve only source identity here and bind the
-        # bind each claim to the shared resolved unit quotes below.
+        keep_source_text = bool(
+            spec
+            and isinstance(spec.scope, dict)
+            and re.match(r"^draft\b", str(spec.scope.get("subject") or "").strip(), re.IGNORECASE)
+        )
+        allowed_source_keys = {"source", "document_name", "chunk_index"} | ({"text"} if keep_source_text else set())
         request["sources"] = [
             {key: value for key, value in source.items()
-             if key in {"source", "document_name", "chunk_index"}}
+             if key in allowed_source_keys}
             for source in request["sources"]
         ]
         claim_evidence = [
@@ -1327,7 +1332,7 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
     prompt += ('\nReport 1-based auxiliary_claims for claims that, while factually supported by cited text, '
                'do NOT directly answer the specific question or requested property asked by the user '
                '(such as background biography, installation/operating procedures, or peripheral details '
-               'when only a specific title, temperature limit, date, or status was asked). '
+               'when only a specific title, temperature limit, date, or role was asked). '
                'Rejected requested facts, missing items, values, conditions and units are substantive, never auxiliary. '
                'Use [] when all supported claims directly answer the request.')
     if excluded_claims:
@@ -1342,8 +1347,9 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
                    + (' and does NOT supply any required field (map to []).' if required_fields else '.'))
         if unit_citations:
             prompt += (' Server-verified request and source metadata may establish only which document or '
-                       'subject a cited unit belongs to. They never prove the claim\'s property, action, '
-                       'condition, number, negation or relationship.')
+                       'subject a cited unit belongs to (document qualifiers such as a draft marker, document '
+                       'code or issuing agency may be split across units of the same source document). '
+                       'They never prove the claim\'s property, action, condition, number, negation or relationship.')
         else:
             prompt += (' Document qualifiers (draft marker, document code or issuing agency) may be split '
                        'across units of the same source document. Use cited units and surrounding parent '
@@ -1514,7 +1520,7 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
                 stage="review",
             )
         except ValueError as exc:
-            if str(exc) != "lean_output_truncated":
+            if str(exc) != "lean_output_truncated" or claim_count < 3:
                 raise
             headroom = get_settings().ollama_num_ctx - _estimated_prompt_tokens(messages)
             retry_tokens = min(headroom, max(output_tokens * 2, 2048))
@@ -1954,7 +1960,8 @@ def _link_locator_heading_units(draft: LeanDraft, planned: Any, spans: list[dict
             claims.append(claim)
             continue
         cited = [parents[evidence[link - 1].source - 1] for link in links]
-        for resolution in planned.locator_plan.resolutions:
+        resolutions = getattr(planned.locator_plan, "resolutions", ()) or ()
+        for resolution in resolutions:
             if (resolution.status.value != "resolved" or len(resolution.selected) != 1
                     or len(resolution.selected_scopes) != 1):
                 continue
@@ -1964,7 +1971,7 @@ def _link_locator_heading_units(draft: LeanDraft, planned: Any, spans: list[dict
                     or scope.anchor.anchor_id != anchor.anchor_id
                     or (authorized_runs and authorized_runs.get(anchor.document_id) != anchor.ingestion_run_id)
                     or (mentions and not any(m.kind == anchor.kind and m.ordinal == anchor.ordinal for m in mentions))
-                    or (not mentions and len(planned.locator_plan.resolutions) != 1)
+                    or (not mentions and len(resolutions) != 1)
                     or not cited
                     or not all(p.structural_scope_id == anchor.scope_id and p.structurally_required
                                and p.document_id == anchor.document_id
@@ -2089,11 +2096,14 @@ def _link_sibling_heading_units(
             part_span_counts: dict[str, int] = {}
             for s in src_spans:
                 stext = p.text[s["start"]:s["end"]]
-                title = re.sub(
-                    r"^(?:\([0-9๐-๙a-zA-Zก-ฮ]+\)|[0-9๐-๙]+(?:\.[0-9๐-๙]+)*|[0-9๐-๙a-zA-Zก-ฮ]+[.)]|[-•▪])\s*",
-                    "",
-                    stext,
-                ).strip().rstrip(";:, ")
+                if stext.strip().endswith((".", "?", "!")):
+                    title = ""
+                else:
+                    title = re.sub(
+                        r"^(?:\([0-9๐-๙a-zA-Zก-ฮ]+\)|[0-9๐-๙]+(?:\.[0-9๐-๙]+)*|[0-9๐-๙a-zA-Zก-ฮ]+[.)]|[-•▪])\s*",
+                        "",
+                        stext,
+                    ).strip().rstrip(";:, ")
                 line_parts: list[str] = []
                 split_parts: list[str] = []
                 if "\n" in title or "\r" in title:
@@ -2683,14 +2693,7 @@ async def finalize_lean_response(
             return LeanAnswerResult(None, refused=True)
         # Field references and the aggregate verdict share one model authority.
         # They cannot independently justify overriding an unsatisfied verdict.
-        any_field_supported = (
-            any(retained_indices.intersection(field_support[key]) for key in required_fields)
-            if field_support and required_fields
-            else bool(retained_indices)
-        )
-        query_satisfied = bool(review.query_satisfied) if legacy_review else (
-            retained_fields_complete or (not strict_scope and any_field_supported)
-        )
+        query_satisfied = bool(review.query_satisfied) if legacy_review else retained_fields_complete
         if not legacy_review and strict_scope and not retained_fields_complete:
             return LeanAnswerResult(None, rejection_reason='lean_required_scope_incomplete', dropped=tuple(dropped))
         if field_support is not None and required_fields and not any(
@@ -2700,11 +2703,7 @@ async def finalize_lean_response(
             return LeanAnswerResult(None, rejection_reason=(
                 "lean_required_scope_incomplete" if strict_scope else "lean_query_unsatisfied"))
         if not query_satisfied:
-            return LeanAnswerResult(None, rejection_reason="lean_query_unsatisfied")
-        if not retained_fields_complete and field_support and required_fields:
-            missing_keys = [k for k in required_fields if not retained_indices.intersection(field_support.get(k, ()))]
-            if missing_keys:
-                draft = draft.model_copy(update={'missing_fields': list(dict.fromkeys(draft.missing_fields + missing_keys))})
+            return LeanAnswerResult(None, rejection_reason="lean_query_unsatisfied", dropped=tuple(dropped))
         verified_query_satisfied = True
         is_single_record = bool(
             spec and getattr(getattr(spec, 'answer_shape', None), 'value', getattr(spec, 'answer_shape', None)) == 'record'
