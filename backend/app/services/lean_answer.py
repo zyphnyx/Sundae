@@ -472,9 +472,11 @@ def prepare_lean_context(planned: Any, system_prompt: str | None = None) -> Any:
         anchor, sibling = by_id.get(decision.get('anchor_id')), by_id.get(decision.get('continuation_id'))
         if (decision.get('included') and anchor and sibling and anchor.ingestion_run_id
                 and sibling.document_id == anchor.document_id
-                and sibling.ingestion_run_id == anchor.ingestion_run_id
-                and sibling.chunk_index == anchor.chunk_index + 1):
-            boundary_siblings[anchor.id] = sibling
+                and sibling.ingestion_run_id == anchor.ingestion_run_id):
+            if sibling.chunk_index == anchor.chunk_index + 1:
+                boundary_siblings[anchor.id] = sibling
+            elif sibling.chunk_index == anchor.chunk_index - 1:
+                boundary_siblings[sibling.id] = anchor
     if not boundary_siblings and not required_slots:
         chunks_by_pos = {
             (p.document_id, p.ingestion_run_id, p.chunk_index): p
@@ -492,12 +494,18 @@ def prepare_lean_context(planned: Any, system_prompt: str | None = None) -> Any:
         # slot/global fill. This grants no additional context-window capacity.
         result, seen = [], set()
         parent_ids = {parent.id for parent in parents}
-        attached = {sibling.id for anchor_id, sibling in boundary_siblings.items() if anchor_id in parent_ids}
+        predecessors = {
+            sibling.id: by_id[anchor_id]
+            for anchor_id, sibling in boundary_siblings.items()
+            if anchor_id in parent_ids and sibling.id in parent_ids
+        }
         for parent in parents:
-            if parent.id in attached:
+            if parent.id in seen:
                 continue
             item = parent
-            while item is not None and item.id not in seen:
+            while item.id in predecessors and predecessors[item.id].id not in seen:
+                item = predecessors[item.id]
+            while item is not None and item.id in parent_ids and item.id not in seen:
                 result.append(item)
                 seen.add(item.id)
                 item = boundary_siblings.get(item.id)

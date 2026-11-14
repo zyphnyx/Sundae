@@ -301,3 +301,133 @@ def test_slot_acquisition_query_retains_verified_document_title_when_scope_empty
     assert short_title in slot_query
     assert "วันมีผลบังคับใช้" in slot_query
     assert slot_query == f"{short_title} วันมีผลบังคับใช้"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "head_text,tail_text,other_text,claim_text",
+    [
+        (
+            "ศูนย์อนุรักษ์พันธุ์ไม้ภาคเหนือ (ศอพ.) ร่วมกับ สมาคมเกษตรอินทรีย์ไทย (สกท.)",
+            "และเครือข่ายโรงเพาะชำชุมชน ได้ร่วมกันจัดทำคู่มือการจัดการน้ำชลประทานประจำปี พ.ศ. 2569",
+            "คู่มือฉบับนี้ปรับปรุงเป็นรุ่นที่ 4.0 สำหรับการใช้งานภาคสนาม",
+            "ศูนย์อนุรักษ์พันธุ์ไม้ภาคเหนือ (ศอพ.) ร่วมกับ สมาคมเกษตรอินทรีย์ไทย (สกท.) และเครือข่ายโรงเพาะชำชุมชน ได้ร่วมกันจัดทำคู่มือการจัดการน้ำชลประทานประจำปี พ.ศ. 2569",
+        ),
+        (
+            "การท่าเรือพาณิชย์อ่าวไทย (กพอ.) ร่วมมือกับ สมาคมวิศวกรรมทางทะเล (สวท.)",
+            "ได้ออกแบบมาตรการตรวจสอบตู้คอนเทนเนอร์ควบคุมอุณหภูมิก่อนปล่อยเรือออกนอกท่า",
+            "มาตรฐานการตรวจสอบนี้บังคับใช้ในรุ่นที่ 3.2",
+            "การท่าเรือพาณิชย์อ่าวไทย (กพอ.) ร่วมมือกับ สมาคมวิศวกรรมทางทะเล (สวท.) ได้ออกแบบมาตรการตรวจสอบตู้คอนเทนเนอร์ควบคุมอุณหภูมิก่อนปล่อยเรือออกนอกท่า",
+        ),
+    ],
+)
+async def test_prepare_lean_context_preserves_preceding_continuation_before_slot_ranked_tail(
+    head_text: str, tail_text: str, other_text: str, claim_text: str
+):
+    slot_a = EvidenceSlot(
+        slot_id="slot-a",
+        subject="Synthetic Manual",
+        property="version",
+        request_text="ฉบับหรือรุ่นที่ของคู่มือ",
+        retrieval_query="ฉบับหรือรุ่นที่ของคู่มือ",
+        requirement=SlotRequirement.REQUIRED,
+        ordinal=0,
+    )
+    slot_b = EvidenceSlot(
+        slot_id="slot-b",
+        subject="Synthetic Manual",
+        property="partners",
+        request_text="หน่วยงานที่ร่วมจัดทำ",
+        retrieval_query="หน่วยงานที่ร่วมจัดทำ",
+        requirement=SlotRequirement.REQUIRED,
+        ordinal=1,
+    )
+    head = RetrievedParentChunk(
+        id="chunk-head",
+        document_id="doc-1",
+        ingestion_run_id="run-1",
+        chunk_index=12,
+        text=head_text,
+    )
+    tail = RetrievedParentChunk(
+        id="chunk-tail",
+        document_id="doc-1",
+        ingestion_run_id="run-1",
+        chunk_index=13,
+        text=tail_text,
+        evidence_slot_ids=("slot-b",),
+    )
+    other = RetrievedParentChunk(
+        id="chunk-other",
+        document_id="doc-1",
+        ingestion_run_id="run-1",
+        chunk_index=2,
+        text=other_text,
+        evidence_slot_ids=("slot-a",),
+    )
+    filler = RetrievedParentChunk(
+        id="chunk-filler",
+        document_id="doc-1",
+        ingestion_run_id="run-1",
+        chunk_index=20,
+        text="ภาคผนวกประกอบทั่วไปที่ไม่ได้อยู่ในคำถาม",
+    )
+    plan = replace(
+        build_query_plan("คู่มือรุ่นใดและหน่วยงานใดร่วมจัดทำ"),
+        answer_spec=AnswerSpecification(
+            AnswerShape.RECORD,
+            requested_fields=(
+                RequestedField("version", "ฉบับหรือรุ่นที่ของคู่มือ", True),
+                RequestedField("partners", "หน่วยงานที่ร่วมจัดทำ", True),
+            ),
+        ),
+        evidence_slot_plan=EvidenceSlotPlan(
+            slots=(slot_a, slot_b),
+            max_subqueries=2,
+        ),
+    )
+    trace = {
+        "per_slot_candidate_ids": {"slot-a": ["chunk-other"], "slot-b": ["chunk-tail"]},
+        "boundary_continuations": [
+            {
+                "anchor_id": "chunk-tail",
+                "continuation_id": "chunk-head",
+                "included": True,
+                "reason": "preceding_continuation_included",
+            }
+        ],
+    }
+    base = planned(head_text)
+    # Selection order mirrors slot-reservation putting chunk-other & chunk-tail first, leaving chunk-head at the end.
+    selected = [other, tail, filler, head]
+    p = replace(base, plan=plan, rag_result=replace(base.rag_result, parent_chunks=selected, retrieval_trace=trace))
+    bounded = lean.prepare_lean_context(p)
+    ids = [parent.id for parent in bounded.rag_result.parent_chunks]
+    assert ids.index("chunk-head") + 1 == ids.index("chunk-tail")
+    assert ids[:3] == ["chunk-other", "chunk-head", "chunk-tail"]
+
+    head_src = ids.index("chunk-head") + 1
+    tail_src = ids.index("chunk-tail") + 1
+    raw = json.dumps(
+        {
+            "status": "answered",
+            "missing_fields": [],
+            "claims": [
+                {"text": other_text, "spans": ["s1.b1"], "entities": []},
+                {"text": claim_text, "spans": [f"s{head_src}.b1", f"s{tail_src}.b1"], "entities": []},
+            ],
+        },
+        ensure_ascii=False,
+    )
+    reviewer = AsyncMock(
+        return_value=lean.SupportReview(
+            supported=[True, True],
+            entity_mentions=[[], []],
+            field_support={"version": [1], "partners": [2]},
+            auxiliary_claims=[],
+        )
+    )
+    res = await lean.finalize_lean_response(raw, bounded, review_fn=reviewer)
+    assert res.answer and claim_text in res.answer
+    assert not res.partial and not res.dropped
+
