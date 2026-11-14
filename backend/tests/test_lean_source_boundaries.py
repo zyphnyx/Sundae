@@ -115,3 +115,20 @@ async def test_unavailable_active_page_cannot_supply_a_continuation(monkeypatch,
     head, tail = chunks('Workers must', 'inspect tools before dispatch.')
     p, _ = await retrieve_boundary(monkeypatch, head, tail, in_pool=False, page_status=status)
     assert [p.id for p in p.rag_result.parent_chunks] == ['head']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "prefix,continuation",
+    [
+        ("Each module has two", "independent cooling loops."),
+        ("แต่ละโมดูลมีองค์ประกอบที่ต้อง", "ตรวจสอบก่อนเปิดใช้งานระบบ"),
+    ],
+)
+async def test_split_cardinal_clause_boundary_fetches_adjacent_continuation(
+    monkeypatch, prefix: str, continuation: str
+):
+    head, tail = chunks(prefix, continuation)
+    p, fetch = await retrieve_boundary(monkeypatch, head, tail, in_pool=False)
+    assert [c.text for c in p.rag_result.parent_chunks] == [prefix, continuation]
+    fetch.assert_awaited_once()

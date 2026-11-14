@@ -644,22 +644,38 @@ def is_span_address_mention(value: str) -> bool:
 _GENERIC_NOUN_ENTITY_RE = re.compile(
     r"^(?:การประชุม|การสัมมนา|การจัดทำ|การดำเนินงาน|รายงาน|เอกสาร|หนังสือ|ประกาศ|ระเบียบ|ข้อบังคับ|นโยบาย|มาตรการ|โครงการ|แผนงาน|ข้อมูล|ผลการดำเนินงาน|อัตราดอกเบี้ย|"
     r"เมทาดาตา|ชุดข้อมูล|ชุดข้อมูลภาครัฐ|ชุดข้อมูลของหน่วยงาน|บัญชีข้อมูล|บัญชีข้อมูลภาครัฐ|รายการข้อมูล|ฐานข้อมูล|ฐานข้อมูลกลาง|รายละเอียดเกี่ยวกับข้อมูล|แนวทางการจัดทำเมทาดาตา|หน่วยงาน|องค์กร|ประเทศ|ทรัพยากร|ระบบ|ระบบสารสนเทศ|ระบบจัดการทะเบียนบัญชีข้อมูลภาครัฐ|ข้อมูลภาครัฐ|ธรรมาภิบาลข้อมูล|ภาคเอกชน|ประชาชน|เจ้าของข้อมูลส่วนบุคคล|สิทธิในฐานะเจ้าของข้อมูลส่วนบุคคล|"
+    r"ตาราง|ตารางสรุป|แบบฟอร์ม|เอกสารแนบ|ภาคผนวก|หัวข้อ|หมวดหมู่|รายละเอียด|คำอธิบาย|สรุป|หมายเหตุ|เงื่อนไข|ข้อกำหนด|คุณลักษณะ|องค์ประกอบ|โครงสร้าง|กระบวนการ|วิธีการ|แนวปฏิบัติ|มาตรฐาน|ตัวชี้วัด|เป้าหมาย|วัตถุประสงค์|ประโยชน์|ผลกระทบ|ปัญหา|อุปสรรค|ความเสี่ยง|ความท้าทาย|สภาพคล่อง|ความสามารถ|การเข้าถึง|การประเมิน|การตรวจสอบ|การควบคุม|การบริหาร|การจัดการ|การพัฒนา|การให้บริการ|การเชื่อมโยง|การบูรณาการ|การเปิดเผย|การเผยแพร่|"
     r"meeting|conference|report|document|policy|measure|regulation|guideline|procedure|session|metadata|data|dataset|catalog|database|resource|agency|organization|country|"
     r"เกณฑ์|แนวทาง|ระดับ|หมวด|ขั้นตอน|หลักเกณฑ์|"
-    r"addition|subtraction|multiplication|division|operation|calculation|parameter|layer|sublayer|sub-layer|connection|normalization|function|equation|formula|criterion|criteria|stage|threshold)s?$",
+    r"addition|subtraction|multiplication|division|operation|calculation|parameter|layer|sublayer|sub-layer|connection|normalization|function|equation|formula|criterion|criteria|stage|threshold|"
+    r"table|form|annex|appendix|section|category|detail|description|summary|note|condition|requirement|specification|component|structure|process|method|practice|standard|indicator|target|objective|benefit|impact|issue|obstacle|risk|challenge|liquidity|capability|accessibility|access|assessment|audit|control|management|development|service|integration|disclosure|publication)s?$",
     re.IGNORECASE,
+)
+
+_GENERIC_NOMINAL_PHRASE_TH_RE = re.compile(
+    r"^(?:(?:ความท้าทาย|ความเสี่ยง|ความสามารถ|สภาพคล่อง|การบริหารจัดการ|การดำเนินงาน|การพัฒนา|การให้บริการ|การจัดทำ|การเชื่อมโยง|การเปิดเผย|ข้อจำกัด|ปัญหา|อุปสรรค|แนวทาง|หลักเกณฑ์|มาตรการ|เงื่อนไข|ข้อกำหนด|รายละเอียด|ข้อมูล)(?:ด้าน|ใน|ของ|ในการ|เกี่ยวกับ|สำหรับ|เพื่อ|ทาง)|การเข้าถึง(?:ด้าน|ใน|ของ|ในการ|เกี่ยวกับ|สำหรับ|เพื่อ|ทาง)?)[\u0e00-\u0e7f\s]{2,60}$"
+)
+
+_GENERIC_NOMINAL_PHRASE_EN_RE = re.compile(
+    r"^(?:challenges?|risks?|liquidity|accessibility|access|capability|capabilities|limitations?|issues?|obstacles?|guidelines?|criteria|measures?|conditions?|requirements?|details?)\s+"
+    r"(?:in|of|to|for|with|on|regarding)\s+[a-z][a-z\s-]{2,60}$"
 )
 
 
 def is_generic_noun_entity(value: str) -> bool:
     """Identify ordinary common nouns or general categories that are not proper entities."""
-    cleaned = re.sub(r"\s*\([^()]+\)\s*$", "", (value or "").strip()).strip()
+    raw = (value or "").strip()
+    cleaned = re.sub(r"\s*\([^()]+\)\s*$", "", raw).strip()
     if _GENERIC_NOUN_ENTITY_RE.fullmatch(cleaned):
         return True
     norm_digits = cleaned.translate(_THAI_DIGITS)
     if re.match(r"^(?:(?:ปี|พ\.?\s*ศ\.?)\s*)?[-+]?\d+(?:,\d{3})*(?:\.\d+)?(?:\s+|$)", norm_digits):
         if not re.search(r"[A-Z]{2,}|[A-Z][a-z]+", cleaned):
             return True
+    if not re.search(r"[A-Z0-9\u0e50-\u0e59]", raw):
+        if not re.search(r"(?:บริษัท|สมาคม|มูลนิธิ|กระทรวง|กรม|สำนักงาน|ธนาคาร|มหาวิทยาลัย|คณะกรรมการ|กองทุน|องค์การ|สถาบัน)", raw):
+            if _GENERIC_NOMINAL_PHRASE_TH_RE.fullmatch(raw) or _GENERIC_NOMINAL_PHRASE_EN_RE.fullmatch(raw):
+                return True
     return False
 
 

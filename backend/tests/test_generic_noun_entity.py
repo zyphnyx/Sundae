@@ -166,3 +166,32 @@ def test_locator_document_context_ignores_anaphoric_and_condition_clauses(query:
 
     assert _locator_document_context(query) == expected
 
+
+@pytest.mark.parametrize(
+    "phrase",
+    [
+        "ความท้าทายด้านการขนส่งทางน้ำ",
+        "ความเสี่ยงในการจัดเก็บสารเคมี",
+        "การเข้าถึงห้องสมุดชุมชน",
+        "challenges in coastal logistics",
+        "risks of greenhouse ventilation",
+        "access to rural clinics",
+    ],
+)
+def test_generic_nominal_phrases_are_recognized(phrase: str):
+    assert is_generic_noun_entity(phrase)
+
+
+@pytest.mark.parametrize(
+    "entity",
+    [
+        "ความท้าทายของ ระบบ Atlas",
+        "ธนาคารแห่งประเทศไทย",
+        "การเข้าถึงห้องสมุดชุมชน (CLC-4)",
+        "challenges in Project Orion",
+        "Bank of Thailand",
+    ],
+)
+def test_proper_entities_inside_nominal_frames_are_not_treated_as_generic(entity: str):
+    assert not is_generic_noun_entity(entity)
+

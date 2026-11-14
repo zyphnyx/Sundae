@@ -2637,7 +2637,12 @@ async def finalize_lean_response(
             if field_support is not None
             else (not required_fields or all(verdicts)) if legacy_review else not required_fields
         )
-        substantive_drop_count = len(dropped) - len(auxiliary_drops) + sum(
+        non_substantive_pre_drops = sum(
+            1
+            for index, (_claim_text, reason) in enumerate(dropped, 1)
+            if reason == "incomplete_claim_fragment" and index not in auxiliary_drops
+        ) if (not legacy_review and bool(retained_indices) and retained_fields_complete) else 0
+        substantive_drop_count = len(dropped) - len(auxiliary_drops) - non_substantive_pre_drops + sum(
             not ok and index not in auxiliary_claims for index, ok in enumerate(verdicts, 1))
         dropped.extend((claim.text, "claim_unsupported") for claim, ok in zip(kept, verdicts) if not ok)
         if trace is not None:

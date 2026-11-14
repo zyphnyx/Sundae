@@ -24,7 +24,7 @@ NormalizeText = Callable[[str], str]
 # obvious missing complements; it is not a general sentence-completeness proof.
 _DANGLING_END = re.compile(
     r"(?:ที่ต้อง|ซึ่งต้อง|เพื่อ|โดยที่|ได้แก่|เช่น|อื่นที่|ทั้งที่|ส่วนที่|ผู้ที่|บุคคลที่|กรณีที่|และ|หรือ|รวมถึง|ตลอดจน|(?P<modifier>อย่าง)|"
-    r"\b(?:must|should|can|will|including|for|to|of|with|and|or|such as|in order to))"
+    r"\b(?:must|should|can|will|including|for|to|of|with|and|or|such as|in order to|has\s+(?:a|an|two|three|four|five)))"
     r"[\s.!?…]*$", re.IGNORECASE,
 )
 
