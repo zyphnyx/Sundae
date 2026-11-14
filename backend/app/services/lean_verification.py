@@ -1753,6 +1753,20 @@ def check_claim(
         if enum_count in question_numbers or _COUNT_REQUEST.search(planned_question):
             allowed_numbers.add(enum_count)
 
+    _sub_heading_re = re.compile(r"^\s*(\d+)\.(\d+)(?!\.\d)\b")
+    sub_ordinals_by_major: dict[int, set[int]] = {}
+    for quote in quotes:
+        for line in str(quote or "").translate(_THAI_DIGITS).splitlines():
+            sub_match = _sub_heading_re.match(line)
+            if sub_match:
+                sub_ordinals_by_major.setdefault(int(sub_match.group(1)), set()).add(int(sub_match.group(2)))
+    norm_cited_digits = cited_text.translate(_THAI_DIGITS)
+    for major_num, sub_nums in sub_ordinals_by_major.items():
+        if len(sub_nums) >= 2 and sub_nums == set(range(1, len(sub_nums) + 1)):
+            next_sub = len(sub_nums) + 1
+            if not re.search(rf"(?m)^\s*{major_num}\.{next_sub}(?!\.\d)\b", norm_cited_digits):
+                allowed_numbers.add(str(Decimal(len(sub_nums)).normalize()))
+
     if claim.derivation is not None:
         if not (
             _COUNT_REQUEST.search(planned_question)

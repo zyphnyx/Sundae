@@ -431,3 +431,80 @@ async def test_prepare_lean_context_preserves_preceding_continuation_before_slot
     assert res.answer and claim_text in res.answer
     assert not res.partial and not res.dropped
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "source_blocks,spans,query,claim_text,expected_answer",
+    [
+        (
+            [
+                "3. การคัดแยกขยะชุมชน",
+                "3.1 ขยะอินทรีย์ที่ย่อยสลายได้",
+                "3.2 ขยะรีไซเคิลสำหรับหมุนเวียน",
+            ],
+            ["s1.b2", "s1.b3"],
+            "การคัดแยกขยะชุมชนแบ่งเป็นกลุ่มใดบ้าง",
+            "การคัดแยกขยะชุมชนแบ่งออกเป็น 2 กลุ่มหลัก ได้แก่ ขยะอินทรีย์ที่ย่อยสลายได้ และขยะรีไซเคิลสำหรับหมุนเวียน",
+            True,
+        ),
+        (
+            [
+                "4. แผนทุนการศึกษาภาควิชาดนตรี",
+                "4.1 ทุนดุริยางคศิลป์",
+                "4.2 ทุนวิจัยคีตศิลป์",
+                "4.3 ทุนแลกเปลี่ยนนักศึกษา",
+            ],
+            ["s1.b2", "s1.b3", "s1.b4"],
+            "แผนทุนการศึกษาภาควิชาดนตรีมีโครงการย่อยอะไรบ้าง",
+            "แผนทุนการศึกษาภาควิชาดนตรีประกอบด้วย 3 โครงการย่อย ได้แก่ ทุนดุริยางคศิลป์ ทุนวิจัยคีตศิลป์ และทุนแลกเปลี่ยนนักศึกษา",
+            True,
+        ),
+        (
+            [
+                "3. การคัดแยกขยะชุมชน",
+                "3.1 ขยะอินทรีย์ที่ย่อยสลายได้",
+                "3.2 ขยะรีไซเคิลสำหรับหมุนเวียน",
+                "3.3 ขยะอันตรายจากครัวเรือน",
+            ],
+            ["s1.b2", "s1.b3"],
+            "การคัดแยกขยะชุมชนแบ่งเป็นกลุ่มใดบ้าง",
+            "การคัดแยกขยะชุมชนมีทั้งหมด 2 กลุ่ม ได้แก่ ขยะอินทรีย์ที่ย่อยสลายได้ และขยะรีไซเคิลสำหรับหมุนเวียน",
+            False,
+        ),
+        (
+            [
+                "4. แผนทุนการศึกษาภาควิชาดนตรี",
+                "4.1 ทุนดุริยางคศิลป์",
+                "4.3 ทุนแลกเปลี่ยนนักศึกษา",
+            ],
+            ["s1.b2", "s1.b3"],
+            "แผนทุนการศึกษาภาควิชาดนตรีมีโครงการย่อยอะไรบ้าง",
+            "แผนทุนการศึกษาภาควิชาดนตรีมี 2 โครงการย่อย ได้แก่ ทุนดุริยางคศิลป์ และทุนแลกเปลี่ยนนักศึกษา",
+            False,
+        ),
+    ],
+)
+async def test_consecutive_subsection_headings_support_stated_category_count_only_when_complete(
+    source_blocks: list[str],
+    spans: list[str],
+    query: str,
+    claim_text: str,
+    expected_answer: bool,
+):
+    source_text = "\n\n".join(source_blocks)
+    p = planned(source_text, query=query)
+    raw = json.dumps(
+        {
+            "status": "answered",
+            "missing_fields": [],
+            "claims": [{"text": claim_text, "spans": spans, "entities": []}],
+        },
+        ensure_ascii=False,
+    )
+    res = await lean.finalize_lean_response(raw, p, review_fn=unit_review(True))
+    if expected_answer:
+        assert res.answer and claim_text in res.answer and res.rejection_reason is None
+    else:
+        assert res.answer is None and res.rejection_reason == "lean_unsupported_number"
+
+
