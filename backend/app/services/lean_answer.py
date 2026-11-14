@@ -1429,9 +1429,22 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
     # Entity arrays are untrusted generation output: clause-length entries
     # must not consume an unbounded review reserve. Keep the complete arrays
     # on the wire; only their contribution to the output estimate is bounded.
-    entity_tokens = sum(min(32, estimate_tokens(json.dumps(claim.entities, ensure_ascii=False)))
-                        for claim in draft.claims)
-    output_tokens = ((384 + 56 * claim_count + entity_tokens)
+    # For unit-cited reviews, reserve bounded entity-inventory headroom from
+    # claim text because generation leaves claim.entities empty by default.
+    if unit_citations:
+        entity_tokens = sum(
+            max(
+                min(32, estimate_tokens(json.dumps(claim.entities, ensure_ascii=False))),
+                min(96, estimate_tokens(claim.text)),
+            )
+            for claim in draft.claims
+        )
+    else:
+        entity_tokens = sum(
+            min(32, estimate_tokens(json.dumps(claim.entities, ensure_ascii=False)))
+            for claim in draft.claims
+        )
+    output_tokens = ((512 + 64 * claim_count + entity_tokens)
         if unit_citations else 256 + 32 * claim_count)
     extra_tokens = 16 * len(excluded_claims)
     extra_tokens += (estimate_tokens(json.dumps({key: list(range(1, claim_count + 1))
@@ -1486,16 +1499,42 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
             'available_output_tokens': get_settings().ollama_num_ctx - _estimated_prompt_tokens(messages),
             'removed_parent_ocr_readings': removed_readings,
         })
+    schema = _review_schema(
+        claim_count, unit_citations=unit_citations, derived_counts=derived_counts,
+        required_fields=required_fields, item_counts=item_counts,
+        excluded_count=len(excluded_claims), collection=collection,
+    )
     try:
-        raw = await _chat(
-            messages,
-            _review_schema(claim_count, unit_citations=unit_citations, derived_counts=derived_counts,
-                           required_fields=required_fields, item_counts=item_counts, excluded_count=len(excluded_claims),
-                           collection=collection),
-            output_tokens=output_tokens,
-            trace=trace,
-            stage="review",
-        )
+        try:
+            raw = await _chat(
+                messages,
+                schema,
+                output_tokens=output_tokens,
+                trace=trace,
+                stage="review",
+            )
+        except ValueError as exc:
+            if str(exc) != "lean_output_truncated":
+                raise
+            headroom = get_settings().ollama_num_ctx - _estimated_prompt_tokens(messages)
+            retry_tokens = min(headroom, max(output_tokens * 2, 2048))
+            if retry_tokens <= output_tokens:
+                raise
+            if trace is not None:
+                trace.setdefault("lean_budget", []).append({
+                    "stage": "review",
+                    "status": "retry_expanded",
+                    "previous_output_token_budget": output_tokens,
+                    "output_token_budget": retry_tokens,
+                    "available_output_tokens": headroom,
+                })
+            raw = await _chat(
+                messages,
+                schema,
+                output_tokens=retry_tokens,
+                trace=trace,
+                stage="review",
+            )
         try:
             parsed = SupportReview.model_validate_json(raw)
             if unit_citations and parsed.entity_mentions is None:

@@ -247,3 +247,180 @@ async def test_entity_length_violation_boundary_never_loops_or_bypasses_gates(mo
     assert len(calls) == expected_calls
     assert trace["lean_retry"]["attempts"] == expected_attempts
     assert not trace["lean_retry"]["recovered"]
+
+
+@pytest.mark.parametrize("lang,fact_template,entity_name,query_template", [
+    (
+        "en",
+        "PierAuthority Division {} oversees coastal ferry dispatch under harbor rules.",
+        "PierAuthority",
+        "List duties under {}",
+    ),
+    (
+        "th",
+        "ท่าเรือบูรพา ฝ่ายงานที่ {} ดูแลการจัดเดินเรือเฟอร์รี่ชายฝั่งตามข้อกำหนดท่าเรือ",
+        "ท่าเรือบูรพา",
+        "ระบุหน้าที่ของ {}",
+    ),
+])
+@pytest.mark.asyncio
+async def test_review_scales_entity_budget_and_recovers_truncation_within_headroom(
+    monkeypatch, lang, fact_template, entity_name, query_template,
+):
+    from dataclasses import replace
+    import httpx
+    from app.services.answer_spec import AnswerShape, AnswerSpecification, RequestedField
+
+    facts = [fact_template.format(i) for i in range(1, 7)]
+    base_plan = planned(*facts, query=query_template.format(entity_name))
+    p = replace(
+        base_plan,
+        plan=replace(
+            base_plan.plan,
+            answer_spec=AnswerSpecification(
+                AnswerShape.RECORDS,
+                cardinality="all",
+                requested_fields=(RequestedField("role", "Assigned coastal dispatch role", True),),
+            ),
+        ),
+    )
+    raw_multi = json.dumps(
+        {
+            "claims": [
+                {"text": fact, "spans": [f"s{idx}.b1"], "entities": []}
+                for idx, fact in enumerate(facts, 1)
+            ],
+            "status": "answered",
+            "missing_fields": [],
+        },
+        ensure_ascii=False,
+    )
+
+    monkeypatch.setattr(lean, "get_settings", lambda s=lean.get_settings().model_copy(
+        update={"ollama_num_ctx": 16384, "rag_lean_max_claims": 12}): s)
+
+    calls = []
+    requests_meta = []
+    real_async_client = httpx.AsyncClient
+    review_ok = {
+        "supported": [True] * len(facts),
+        "collection_complete": True,
+        "entity_mentions": [[entity_name] for _ in facts],
+        "field_support": {"role": list(range(1, len(facts) + 1))},
+        "auxiliary_claims": [],
+    }
+
+    def handle(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        requests_meta.append((req.method, req.url.path))
+        calls.append(body)
+        if len(calls) == 1:
+            return httpx.Response(200, json={"done_reason": "length", "message": {"content": "{\"supported\":[true"}})
+        return httpx.Response(200, json={"done_reason": "stop", "message": {"content": json.dumps(review_ok, ensure_ascii=False)}})
+
+    transport = httpx.MockTransport(handle)
+    monkeypatch.setattr(lean.httpx, "AsyncClient", lambda **kwargs: real_async_client(transport=transport, **kwargs))
+
+    trace = {}
+    result = await lean.finalize_lean_response(raw_multi, p, trace=trace)
+    assert len(calls) == 2
+    assert requests_meta == [("POST", "/api/chat"), ("POST", "/api/chat")]
+    assert calls[0]["options"]["temperature"] == 0.0
+    assert calls[0]["options"]["num_ctx"] == 16384
+    assert calls[0]["format"]["type"] == "object"
+    user_payload = json.loads(calls[0]["messages"][1]["content"])
+    assert any(
+        field.get("description") == "Assigned coastal dispatch role"
+        for field in user_payload["request"]["answer_specification"]["requested_fields"]
+    )
+    assert len(user_payload["draft"]["evidence"]) == len(facts)
+    assert len(user_payload["claim_evidence"]) == len(facts)
+    assert calls[0]["options"]["num_predict"] > 512 + 64 * len(facts)
+    assert calls[1]["options"]["num_predict"] > calls[0]["options"]["num_predict"]
+    assert trace["lean_budget"][-1]["status"] == "retry_expanded"
+    assert result.answer
+    assert result.grounded and result.citation_valid
+    assert result.rejection_reason is None
+
+
+@pytest.mark.parametrize("mode", ["exhausted_headroom", "retry_still_truncated"])
+@pytest.mark.asyncio
+async def test_review_truncation_fails_closed_when_headroom_exhausted_or_retry_truncates(monkeypatch, mode):
+    from dataclasses import replace
+    import httpx
+    from app.services.answer_spec import AnswerShape, AnswerSpecification, RequestedField
+
+    facts = [f"Harbor unit {i} operates terminal Pier {i}." for i in range(1, 5)]
+    base_plan = planned(*facts, query="List pier units")
+    p = replace(
+        base_plan,
+        plan=replace(
+            base_plan.plan,
+            answer_spec=AnswerSpecification(
+                AnswerShape.RECORDS,
+                cardinality="all",
+                requested_fields=(RequestedField("role", "Assigned pier terminal unit", True),),
+            ),
+        ),
+    )
+    raw_multi = json.dumps(
+        {
+            "claims": [
+                {"text": fact, "spans": [f"s{idx}.b1"], "entities": []}
+                for idx, fact in enumerate(facts, 1)
+            ],
+            "status": "answered",
+            "missing_fields": [],
+        },
+        ensure_ascii=False,
+    )
+
+    real_async_client = httpx.AsyncClient
+    review_ok = {
+        "supported": [True] * len(facts),
+        "collection_complete": True,
+        "entity_mentions": [[f"Pier {idx}"] for idx in range(1, len(facts) + 1)],
+        "field_support": {"role": list(range(1, len(facts) + 1))},
+        "auxiliary_claims": [],
+    }
+
+    if mode == "exhausted_headroom":
+        probe_calls = []
+        monkeypatch.setattr(lean, "get_settings", lambda s=lean.get_settings().model_copy(
+            update={"ollama_num_ctx": 16384, "rag_lean_max_claims": 12}): s)
+        probe_transport = httpx.MockTransport(
+            lambda req: (
+                probe_calls.append(json.loads(req.content)),
+                httpx.Response(200, json={"done_reason": "stop", "message": {"content": json.dumps(review_ok)}}),
+            )[1]
+        )
+        monkeypatch.setattr(lean.httpx, "AsyncClient", lambda **kwargs: real_async_client(transport=probe_transport, **kwargs))
+        await lean.finalize_lean_response(raw_multi, p, trace={})
+        prompt_tokens = lean._estimated_prompt_tokens(probe_calls[0]["messages"])
+        num_ctx = prompt_tokens + 480
+    else:
+        num_ctx = 16384
+
+    monkeypatch.setattr(lean, "get_settings", lambda s=lean.get_settings().model_copy(
+        update={"ollama_num_ctx": num_ctx, "rag_lean_max_claims": 12}): s)
+
+    calls = []
+
+    def handle(req: httpx.Request) -> httpx.Response:
+        calls.append(json.loads(req.content))
+        return httpx.Response(200, json={"done_reason": "length", "message": {"content": "{\"supported\":[true"}})
+
+    transport = httpx.MockTransport(handle)
+    monkeypatch.setattr(lean.httpx, "AsyncClient", lambda **kwargs: real_async_client(transport=transport, **kwargs))
+
+    trace = {}
+    result = await lean.finalize_lean_response(raw_multi, p, trace=trace)
+    assert result.answer is None
+    assert result.rejection_reason == "lean_support_review_failed"
+    assert trace["lean_error_code"] == "lean_output_truncated"
+    if mode == "retry_still_truncated":
+        assert len(calls) == 2
+        assert calls[1]["options"]["num_predict"] > calls[0]["options"]["num_predict"]
+    else:
+        assert len(calls) == 1
+        assert calls[0]["options"]["num_predict"] == 480
