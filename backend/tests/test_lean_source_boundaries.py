@@ -8,11 +8,17 @@ import pytest
 
 from app.services import lean_answer as lean
 from app.services import lean_retrieval as retrieval
-from app.services.answer_spec import AnswerShape, AnswerSpecification
-from app.services.evidence_slots import EvidenceSlotPlan
+from app.services.answer_spec import AnswerShape, AnswerSpecification, RequestedField
+from app.services.evidence_slots import EvidenceSlot, EvidenceSlotPlan, SlotRequirement
 from app.services.query_orchestrator import build_query_plan, plan_and_retrieve
 from app.services.rag_pipeline import RerankedResult
-from app.services.semantic_query_planner import AuthorizedDocument
+from app.services.semantic_query_planner import AuthorizedDocument, parse_semantic_decision
+from app.services.title_identity import (
+    SourceTitleIdentity,
+    literal_reference_in_query,
+    matching_document_ids,
+    title_phrase_in_query,
+)
 from app.services.vector_search import RetrievedParentChunk
 from tests.test_lean_answer import planned
 from tests.test_lean_unit_citations import unit_review
@@ -132,3 +138,166 @@ async def test_split_cardinal_clause_boundary_fetches_adjacent_continuation(
     p, fetch = await retrieve_boundary(monkeypatch, head, tail, in_pool=False)
     assert [c.text for c in p.rag_result.parent_chunks] == [prefix, continuation]
     fetch.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "query,title,field_key,field_desc",
+    [
+        (
+            "ระเบียบ คพก. ว่าด้วยการจัดซื้อครุภัณฑ์สำนักงานฉบับนี้บังคับใช้เมื่อใด?",
+            "การจัดซื้อครุภัณฑ์สำนักงาน",
+            "effective_date",
+            "วันที่ระเบียบเริ่มมีผลบังคับใช้",
+        ),
+        (
+            "ข้อบังคับ สวช. ว่าด้วยมาตรฐานความปลอดภัยห้องปฏิบัติการ กำหนดไว้อย่างไร?",
+            "มาตรฐานความปลอดภัยห้องปฏิบัติการ",
+            "requirement",
+            "ข้อกำหนดมาตรฐานความปลอดภัย",
+        ),
+    ],
+)
+def test_unspaced_thai_waduai_title_prefix_preserves_document_and_subject(
+    query: str, title: str, field_key: str, field_desc: str
+):
+    target_doc = AuthorizedDocument(
+        id="doc-target",
+        name="synthetic-regulation-a.pdf",
+        status="ready",
+        active_ingestion_run_id="run-1",
+        title_identities=(
+            SourceTitleIdentity(
+                title=title,
+                identity_kind="first_page_heading",
+                page_number=1,
+                source_block_ids=("p1:b1",),
+                ingestion_run_id="run-1",
+            ),
+        ),
+    )
+    distractor_doc = AuthorizedDocument(
+        id="doc-other",
+        name="synthetic-manual-b.pdf",
+        status="ready",
+        active_ingestion_run_id="run-2",
+        title_identities=(
+            SourceTitleIdentity(
+                title="คู่มือการฝึกอบรมประจำปีภาคฤดูร้อน",
+                identity_kind="first_page_heading",
+                page_number=1,
+                source_block_ids=("p1:b1",),
+                ingestion_run_id="run-2",
+            ),
+        ),
+    )
+    assert title_phrase_in_query(title, query) is True
+    assert literal_reference_in_query(title, query) is True
+    assert matching_document_ids(query, (target_doc, distractor_doc)) == ("doc-target",)
+
+    decision = parse_semantic_decision(
+        {
+            "intent": "fact_qa",
+            "operation": "extract",
+            "answer_shape": "record",
+            "cardinality": "one",
+            "evidence_domains": ["document_content"],
+            "retrieval_query": query,
+            "standalone_query": query,
+            "subject": title,
+            "requested_fields": [{"key": field_key, "description": field_desc, "required": True}],
+            "scope": {},
+            "qualifiers": [],
+            "relations": [],
+            "filters": [],
+            "document_handles": [],
+            "clarification_reason": None,
+            "comparison_terms": [],
+            "allow_partial": False,
+            "confidence": 0.95,
+            "document_reference": {"kind": "named", "text": title},
+        },
+        user_query=query,
+        authorized_documents=(target_doc, distractor_doc),
+    )
+    assert decision.subject == title
+    assert decision.document_reference_kind == "named"
+    assert decision.document_reference_text == title
+
+
+@pytest.mark.parametrize(
+    "query,short_title,long_title",
+    [
+        (
+            "ข้อบังคับ สวช. ว่าด้วยมาตรฐานความปลอดภัยห้องปฏิบัติการ มีผลบังคับใช้เมื่อใดและครอบคลุมใคร",
+            "มาตรฐานความปลอดภัยห้องปฏิบัติการ",
+            "มาตรฐานความปลอดภัยห้องปฏิบัติการฉบับปรับปรุง",
+        ),
+        (
+            "ระเบียบ ศฝอ. ว่าด้วยเกณฑ์การประเมินผลภาคปฏิบัติ ระบุวันประกาศและผู้รับผิดชอบไว้อย่างไร",
+            "เกณฑ์การประเมินผลภาคปฏิบัติ",
+            "เกณฑ์การประเมินผลภาคปฏิบัติสำหรับผู้เข้าอบรม",
+        ),
+    ],
+)
+def test_slot_acquisition_query_retains_verified_document_title_when_scope_empty(
+    query: str, short_title: str, long_title: str
+):
+    doc = AuthorizedDocument(
+        id="doc-verified",
+        name="synthetic-doc.pdf",
+        status="ready",
+        active_ingestion_run_id="run-active",
+        title_identities=(
+            SourceTitleIdentity(
+                title=long_title,
+                identity_kind="first_page_heading",
+                page_number=1,
+                source_block_ids=("p1:b1",),
+                ingestion_run_id="run-active",
+            ),
+            SourceTitleIdentity(
+                title=short_title,
+                identity_kind="first_page_heading",
+                page_number=1,
+                source_block_ids=("p1:b2",),
+                ingestion_run_id="run-active",
+            ),
+        ),
+    )
+    slots = (
+        EvidenceSlot(
+            slot_id="s1",
+            subject=None,
+            property="effective_date",
+            request_text="วันมีผลบังคับใช้",
+            retrieval_query=query,
+            requirement=SlotRequirement.REQUIRED,
+            ordinal=0,
+        ),
+        EvidenceSlot(
+            slot_id="s2",
+            subject=None,
+            property="responsible_unit",
+            request_text="หน่วยงานที่รับผิดชอบ",
+            retrieval_query=query,
+            requirement=SlotRequirement.REQUIRED,
+            ordinal=1,
+        ),
+    )
+    plan = replace(
+        build_query_plan(query),
+        answer_spec=AnswerSpecification(
+            AnswerShape.RECORD,
+            requested_fields=(
+                RequestedField(key="effective_date", description="วันมีผลบังคับใช้", required=True),
+                RequestedField(key="responsible_unit", description="หน่วยงานที่รับผิดชอบ", required=True),
+            ),
+            scope={},
+        ),
+        resolved_documents=(doc,),
+        verified_document_ids=("doc-verified",),
+    )
+    slot_query = retrieval._slot_acquisition_query(plan, slots[0], slots)
+    assert short_title in slot_query
+    assert "วันมีผลบังคับใช้" in slot_query
+    assert slot_query == f"{short_title} วันมีผลบังคับใช้"

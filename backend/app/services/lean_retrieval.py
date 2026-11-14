@@ -940,6 +940,25 @@ def _slot_acquisition_query(plan: Any, slot: Any, required_slots: Sequence[Any])
         description = next((field.description for field in getattr(plan.answer_spec, 'requested_fields', ())
                             if field.key == slot.property), slot.property)
     context = [*_scope(plan).values(), str(slot.subject or '')]
+    if not any(part.strip() for part in context):
+        verified_ids = tuple(getattr(plan, "verified_document_ids", ()) or ())
+        if len(verified_ids) == 1:
+            verified_doc = next(
+                (
+                    doc
+                    for doc in (getattr(plan, "resolved_documents", ()) or ())
+                    if str(getattr(doc, "id", "")) == str(verified_ids[0])
+                ),
+                None,
+            )
+            if verified_doc is not None:
+                matching_titles = [
+                    title
+                    for title in _active_document_titles(verified_doc)
+                    if title_phrase_in_query(title, query)
+                ]
+                if matching_titles:
+                    context.append(min(matching_titles, key=len))
     return ' '.join(dict.fromkeys(part.strip() for part in [*context, description] if part.strip()))
 
 

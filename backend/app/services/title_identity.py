@@ -29,11 +29,11 @@ _ACRONYM_STOP_WORDS = frozenset({
     "a", "an", "and", "at", "by", "for", "from", "in", "of", "on", "or", "the", "to", "with",
 })
 # Thai functional words can introduce a title without a separating space:
-# ตาม/จาก/ใน express reference, source or location; เกี่ยวกับ/เรื่อง introduce
-# a topic; ฉบับ introduces an edition/document. These are grammar, not aliases.
+# ตาม/จาก/ใน express reference, source or location; เกี่ยวกับ/เรื่อง/ว่าด้วย introduce
+# a topic or subject matter; ฉบับ introduces an edition/document. These are grammar, not aliases.
 # The prefix itself must start at a separator so a suffix inside another word
 # cannot grant identity (for example, ตาม inside ติดตาม).
-_THAI_TITLE_PREFIX = r"(?:ตาม|จาก|ใน|เกี่ยวกับ|เรื่อง|ฉบับ|สรุป|ขอ|ดู|อ่าน|ค้นหา?|เปิด)"
+_THAI_TITLE_PREFIX = r"(?:ตาม|จาก|ใน|เกี่ยวกับ|เรื่อง|ว่าด้วย|ฉบับ|สรุป|ขอ|ดู|อ่าน|ค้นหา?|เปิด)"
 _LAYOUT_MARKER_RE = re.compile(r"^\s*\[/?(?:table|row|column)(?:\s[^\]]*)?\]\s*$", re.IGNORECASE)
 _TABLE_UNIT_RE = re.compile(r"^\s*\[(?:table|row)(?:\s[^\]]*)?\]", re.IGNORECASE)
 _HEADING_LINE_RE = re.compile(r"^\s*#{1,6}\s+\S")
