@@ -1716,6 +1716,27 @@ def _normalize_ordinal_token(token: str) -> str:
         return cleaned.lower()
 
 
+def _has_thai_script(text: str) -> bool:
+    return bool(re.search(r"[\u0e00-\u0e7f]", text or ""))
+
+
+def _all_numeric_tokens(text: str) -> set[str]:
+    return numbers(text) | thai_word_numbers(text) | english_word_numbers(text)
+
+
+def _cross_lingual_negative_supported(proposition: str, negative_support: Sequence[str]) -> bool:
+    """Delegate translated negative propositions to semantic review only when cited text carries opposite-script negative polarity."""
+    prop_thai = _has_thai_script(proposition)
+    opposite = [sup for sup in negative_support if sup and _has_thai_script(sup) != prop_thai]
+    if not opposite:
+        return False
+    prop_nums = _all_numeric_tokens(proposition)
+    if not prop_nums:
+        return True
+    opposite_nums = {tok for sup in opposite for tok in _all_numeric_tokens(sup)}
+    return prop_nums <= opposite_nums and any(prop_nums & _all_numeric_tokens(sup) for sup in opposite)
+
+
 def check_claim(
     claim: LeanClaim,
     draft: LeanDraft,
@@ -2050,6 +2071,7 @@ def check_claim(
                 (any(_is_entity_in_text(proposition, supported)
                      or _is_entity_in_text(proposition, re.sub(r"ที่(?:ได้|จะ)", "ที่", supported))
                      for supported in negative_support)
+                 or _cross_lingual_negative_supported(proposition, negative_support)
                  or any(_governed_negative_fragment_supported(proposition, header, body)
                         for header, body in governed_support)
                  or (proposition in claim_paren_negatives
