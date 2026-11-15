@@ -199,3 +199,59 @@ async def test_intra_parent_sibling_span_recovers_upstream_and_downstream_number
     assert {"s1.b1", "s1.b3"}.issubset(linked_ids)
     review.assert_awaited_once()
 
+
+@pytest.mark.asyncio
+async def test_intra_parent_sibling_span_recovers_when_cited_span_has_unbalanced_delimiter(monkeypatch):
+    """Unclosed parenthesis on a cited heading/span must not block sibling numeric recovery."""
+    import httpx
+
+    heading = "(1) แนวทางการบำรุงรักษาตู้เพาะเลี้ยงสาหร่าย (ปรับปรุงล่าสุด ปี 2565"
+    middle = "(2) เจ้าหน้าที่ตรวจเช็กความสะอาดของกระจกหน้าตู้เป็นประจำ"
+    body = "(3) ระดับความเค็มของน้ำสำหรับตู้เพาะเลี้ยงสาหร่ายกำหนดไว้ที่ 28 ถึง 34 ส่วนในพันส่วน"
+    p = planned(f"{heading}\n\n{middle}\n\n{body}", query="ความเค็มของน้ำในตู้เพาะเลี้ยงสาหร่ายต้องอยู่ในช่วงเท่าใด?")
+    claim = "แนวทางการบำรุงรักษาตู้เพาะเลี้ยงสาหร่ายระบุว่าความเค็มของน้ำในตู้เพาะเลี้ยงสาหร่ายอยู่ระหว่าง 28 ถึง 34 ส่วนในพันส่วน"
+    raw = json.dumps({
+        "status": "answered",
+        "missing_fields": [],
+        "claims": [{"text": claim, "spans": ["s1.b1"], "entities": []}],
+    }, ensure_ascii=False)
+
+    captured_requests: list[tuple[str, str, dict]] = []
+    real_async_client = httpx.AsyncClient
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body_json = json.loads(req.content.decode("utf-8"))
+        captured_requests.append((req.method, str(req.url), body_json))
+        return httpx.Response(200, json={"message": {"content": json.dumps({
+            "supported": [True],
+            "entities_complete": [True],
+            "entity_mentions": [[]],
+            "auxiliary_claims": [],
+            "auxiliary_drops": [],
+        })}})
+
+    monkeypatch.setattr(lean.httpx, "AsyncClient", lambda **kwargs: real_async_client(transport=httpx.MockTransport(handler), **kwargs))
+    trace: dict = {}
+    result = await lean.finalize_lean_response(raw, p, trace=trace)
+    assert result.answer is not None and "28" in result.answer and "34" in result.answer
+    assert result.rejection_reason is None
+    assert len(captured_requests) == 1
+    method, _url, req_body = captured_requests[0]
+    assert method == "POST"
+    assert isinstance(req_body.get("format"), dict) and req_body["format"].get("type") == "object"
+    assert req_body["options"]["temperature"] == 0.0
+    user_payload = json.loads(req_body["messages"][-1]["content"])
+    assert len(user_payload["draft"]["evidence"]) == 2
+    assert len(user_payload["claim_evidence"][0]["evidence"]) == 2
+    assert any(link["span_id"] == "s1.b3" for link in trace.get("lean_sibling_heading_links", []))
+
+    # Negative control: true dangling grammatical complement still blocks non-adjacent sibling numeric linking.
+    dangling_heading = "(1) แนวทางการบำรุงรักษาตู้เพาะเลี้ยงสาหร่ายและ"
+    p_neg = planned(f"{dangling_heading}\n\n{middle}\n\n{body}", query="ความเค็มของน้ำในตู้เพาะเลี้ยงสาหร่ายต้องอยู่ในช่วงเท่าใด?")
+    captured_requests.clear()
+    neg_result = await lean.finalize_lean_response(raw, p_neg)
+    assert neg_result.answer is None
+    assert neg_result.rejection_reason == "lean_unsupported_number"
+    assert captured_requests == []
+
+

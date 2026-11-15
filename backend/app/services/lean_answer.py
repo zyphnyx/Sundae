@@ -2187,7 +2187,8 @@ def _link_sibling_heading_units(
             from app.services.lean_source_spans import incomplete_fragment_reason
 
             has_fragment_quote = any(
-                incomplete_fragment_reason(evidence[i - 1].quote or "")
+                (reason := incomplete_fragment_reason(evidence[i - 1].quote or "")) is not None
+                and reason != "unbalanced_delimiter"
                 for i in links if 1 <= i <= len(evidence) and i in valid_quotes
             )
             strip_list_ordinals = lambda txt: re.sub(
@@ -2757,8 +2758,8 @@ async def finalize_lean_response(
             from app.services.lean_verification import (
                 _is_thai_ocr_relaxed_entity_in_text,
                 is_entity_supported_by_quotes,
+                is_split_query_compound_supported,
             )
-            from app.utils.text_normalization import semantic_terms
 
             def _is_parent_or_ocr_mention_supported(
                 mention: str,
@@ -2796,14 +2797,9 @@ async def finalize_lean_response(
                     for ctx in request_context
                     if isinstance(ctx, str) and ctx
                 ):
-                    m_words = [w for w in semantic_terms(mention) if len(w) >= 2]
-                    combined_targets = [*quote_texts, *dict.fromkeys(parent_texts)]
-                    if (
-                        len(m_words) >= 2
-                        and any(any(_is_entity_in_text(w, qt) for qt in quote_texts) for w in m_words)
-                        and all(any(_is_entity_in_text(w, t) for t in combined_targets) for w in m_words)
-                    ):
-                        return True
+                    return is_split_query_compound_supported(
+                        mention, quote_texts, list(dict.fromkeys(parent_texts)),
+                    )
                 return False
 
             for claim_index, (claim, mentions) in enumerate(zip(kept, entity_mentions)):

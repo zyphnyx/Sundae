@@ -451,4 +451,62 @@ async def test_entity_audit_accepts_gapped_thai_compound_noun_with_layout_noise(
     assert trace['lean_entity_audit'][0]['unsupported'] == []
 
 
+@pytest.mark.asyncio
+async def test_single_newmm_token_query_echoed_thai_compound_supported_across_row_and_parent(monkeypatch):
+    """Unspaced single-newmm-token Thai compound echoed from query resolves across row + parent."""
+    import httpx
+    from app.utils.text_normalization import semantic_terms
+
+    assert semantic_terms('พิพิธภัณฑ์สัตว์น้ำ') == ('พิพิธภัณฑ์สัตว์น้ำ',)
+    source = (
+        'ระเบียบการเข้าชมพิพิธภัณฑ์ประจำจังหวัด (ฉบับปรับปรุงใหม่ สำหรับงานตรวจนับประจำปีและบันทึกบัญชีวัสดุ)\n\n'
+        'หมายเหตุทั่วไปสำหรับผู้ติดต่อประสานงานและเจ้าหน้าที่ประจำจุดลงทะเบียนด้านหน้าอาคารหลัก\n\n'
+        'โซนจัดแสดงสัตว์น้ำ เปิดให้เข้าชมตั้งแต่เวลา 09.00 น.'
+    )
+    claim = 'พิพิธภัณฑ์สัตว์น้ำเปิดให้เข้าชมตั้งแต่เวลา 09.00 น.'
+    raw = json.dumps({
+        'status': 'answered',
+        'missing_fields': [],
+        'claims': [{'text': claim, 'spans': ['s1.b3'], 'entities': ['พิพิธภัณฑ์สัตว์น้ำ']}],
+    }, ensure_ascii=False)
+
+    captured_requests: list[tuple[str, dict]] = []
+    real_async_client = httpx.AsyncClient
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body_json = json.loads(req.content.decode('utf-8'))
+        captured_requests.append((req.method, body_json))
+        return httpx.Response(200, json={'message': {'content': json.dumps({
+            'supported': [True],
+            'entities_complete': [True],
+            'entity_mentions': [['พิพิธภัณฑ์สัตว์น้ำ']],
+            'auxiliary_claims': [],
+            'auxiliary_drops': [],
+        }, ensure_ascii=False)}})
+
+    monkeypatch.setattr(lean.httpx, 'AsyncClient', lambda **kwargs: real_async_client(transport=httpx.MockTransport(handler), **kwargs))
+
+    p = planned(source, query='พิพิธภัณฑ์สัตว์น้ำเปิดให้เข้าชมเวลาใด?')
+    trace: dict = {}
+    result = await lean.finalize_lean_response(raw, p, trace=trace)
+    assert result.answer is not None and claim in result.answer
+    assert result.rejection_reason is None
+    assert len(captured_requests) == 1
+    method, req_body = captured_requests[0]
+    assert method == 'POST'
+    assert isinstance(req_body.get('format'), dict) and req_body['format'].get('type') == 'object'
+    assert req_body['options']['temperature'] == 0.0
+    assert 'พิพิธภัณฑ์สัตว์น้ำ' in trace['lean_entity_audit'][0].get('question_echo_mentions', [])
+    assert trace['lean_entity_audit'][0]['unsupported'] == []
+
+    # Negative control: when the compound is NOT echoed from the query, it remains ungrounded.
+    p_non_echo = planned(source, query='เวลาเปิดให้เข้าชมคือเวลาใด?')
+    captured_requests.clear()
+    neg_result = await lean.finalize_lean_response(raw, p_non_echo)
+    assert neg_result.answer is None
+    assert neg_result.rejection_reason == 'lean_unsupported_entity'
+    assert captured_requests == []
+
+
+
 

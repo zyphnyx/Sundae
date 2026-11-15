@@ -714,6 +714,44 @@ def is_entity_supported_by_quotes(entity: str, quotes: Sequence[str]) -> bool:
     return False
 
 
+def is_split_query_compound_supported(
+    entity: str,
+    quotes: Sequence[str],
+    parent_texts: Sequence[str],
+) -> bool:
+    """Support query-echoed compounds whose parts span cited quotes and parent context."""
+    from app.utils.text_normalization import semantic_terms
+
+    words = [w for w in semantic_terms(entity) if len(w) >= 2]
+    if (
+        len(words) >= 2
+        and any(any(_is_entity_in_text(w, q) for q in quotes) for w in words)
+        and all(
+            any(_is_entity_in_text(w, q) for q in quotes)
+            or any(_is_entity_in_text(w, pt) for pt in parent_texts)
+            for w in words
+        )
+    ):
+        return True
+    compact_e = re.sub(r"\s+", "", _normalize_entity_phrase(entity))
+    if len(compact_e) >= 6 and re.fullmatch(r"[\u0e01-\u0e4f]+", compact_e):
+        for k in range(3, len(compact_e) - 2):
+            left, right = compact_e[:k], compact_e[k:]
+            if left[-1] in "\u0e40\u0e41\u0e42\u0e43\u0e44":
+                continue
+            if re.match(r"[\u0e30-\u0e3a\u0e45-\u0e4e]", right):
+                continue
+            left_in_q = any(_is_entity_in_text(left, q) for q in quotes)
+            right_in_q = any(_is_entity_in_text(right, q) for q in quotes)
+            if not (left_in_q or right_in_q):
+                continue
+            left_ok = left_in_q or any(_is_entity_in_text(left, pt) for pt in parent_texts)
+            right_ok = right_in_q or any(_is_entity_in_text(right, pt) for pt in parent_texts)
+            if left_ok and right_ok:
+                return True
+    return False
+
+
 def is_span_address_mention(value: str) -> bool:
     return bool(re.fullmatch(r'[sSส]\d+\.[bB]\d+', value))
 
@@ -1917,20 +1955,15 @@ def check_claim(
                         or _is_entity_in_text(word, cited_text)
                         for word in words
                     )
-            if not supported and planned_question and _is_entity_in_text(entity, planned_question):
-                from app.utils.text_normalization import semantic_terms
-
-                words = [w for w in semantic_terms(entity) if len(w) >= 2]
-                if (
-                    len(words) >= 2
-                    and any(any(_is_entity_in_text(w, quote) for quote in quotes) for w in words)
-                    and all(
-                        any(_is_entity_in_text(w, quote) for quote in quotes)
-                        or _is_entity_in_text(w, cited_text)
-                        for w in words
-                    )
-                ):
-                    supported = True
+            if (
+                not supported
+                and planned_question
+                and _is_entity_in_text(entity, planned_question)
+                and is_split_query_compound_supported(
+                    entity, quotes, [p.text for p in cited_parents],
+                )
+            ):
+                supported = True
             if not supported:
                 return None, 'unsupported_entity'
     # Absence notices are disposition metadata; the shared refusal path and
