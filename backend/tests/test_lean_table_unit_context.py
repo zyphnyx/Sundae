@@ -145,3 +145,57 @@ async def test_scalar_table_value_is_partial_when_measurement_unit_is_rejected()
     assert result.query_satisfied
     assert not result.scope_complete
 
+
+@pytest.mark.asyncio
+async def test_intra_parent_sibling_span_recovers_missing_numbers_from_heading_citation():
+    source = (
+        "Water Quality Inspection Standards for Storage Tanks\n\n"
+        "Facility operators maintain written inspection logs.\n\n"
+        "Maximum turbidity limit for treated water in storage tanks is 5 NTU and pH range is 6.5 to 8.5."
+    )
+    p = planned(source, query="What are the turbidity and pH limits for storage tanks?")
+    claim = (
+        "Under Water Quality Inspection Standards for Storage Tanks, "
+        "the maximum turbidity limit is 5 NTU and the pH range is 6.5 to 8.5."
+    )
+    raw = json.dumps({
+        "status": "answered",
+        "missing_fields": [],
+        "claims": [{"text": claim, "spans": ["s1.b1"], "entities": []}],
+    })
+    trace: dict = {}
+    review = unit_review(True)
+    result = await lean.finalize_lean_response(raw, p, review_fn=review, trace=trace)
+    assert result.answer is not None and claim in result.answer
+    assert result.rejection_reason is None
+    assert any(link["span_id"] == "s1.b3" for link in trace.get("lean_sibling_heading_links", []))
+    review.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_intra_parent_sibling_span_recovers_upstream_and_downstream_numbers():
+    source = (
+        "เกณฑ์คุณภาพน้ำทิ้งประจำอาคารทดลอง ปี 2566\n\n"
+        "ผู้ดูแลระบบบำบัดบันทึกผลตรวจวัดประจำเดือนทุกเดือน\n\n"
+        "ค่าความชื้นสัมพัทธ์ในห้องเก็บเมล็ดพันธุ์ต้องอยู่ระหว่าง 60 ถึง 75 เปอร์เซ็นต์\n\n"
+        "ค่าความนำไฟฟ้าของสารละลายต้องมีค่าไม่ต่ำกว่า 120 ไมโครซีเมนส์"
+    )
+    p = planned(source, query="เกณฑ์ความชื้นสัมพัทธ์และการบันทึกผลตรวจวัดเป็นอย่างไร?")
+    claim = (
+        "เกณฑ์คุณภาพน้ำทิ้งประจำอาคารทดลอง ปี 2566 กำหนดว่าผู้ดูแลระบบบำบัดบันทึกผลตรวจวัดประจำเดือน "
+        "และความชื้นสัมพัทธ์ในห้องเก็บเมล็ดพันธุ์ต้องอยู่ระหว่าง 60 ถึง 75 เปอร์เซ็นต์"
+    )
+    raw = json.dumps({
+        "status": "answered",
+        "missing_fields": [],
+        "claims": [{"text": claim, "spans": ["s1.b2"], "entities": []}],
+    }, ensure_ascii=False)
+    trace: dict = {}
+    review = unit_review(True)
+    result = await lean.finalize_lean_response(raw, p, review_fn=review, trace=trace)
+    assert result.answer is not None and "60" in result.answer and "75" in result.answer
+    assert result.rejection_reason is None
+    linked_ids = {link["span_id"] for link in trace.get("lean_sibling_heading_links", [])}
+    assert {"s1.b1", "s1.b3"}.issubset(linked_ids)
+    review.assert_awaited_once()
+

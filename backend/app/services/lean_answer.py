@@ -2182,6 +2182,82 @@ def _link_sibling_heading_units(
                             trace.setdefault("lean_sibling_heading_links", []).append({
                                 "claim": len(claims) + 1, "source": src, "span_id": s["span_id"],
                             })
+
+        if not is_quote_req and claim.derivation is None and not is_pure_refusal(claim.text):
+            question_nums = (
+                _numbers(question) | _thai_word_numbers(question) | _english_word_numbers(question)
+            )
+            current_quotes_text = "\n".join(
+                evidence[i - 1].quote or "" for i in links if 1 <= i <= len(evidence) and i in valid_quotes
+            )
+            missing_digit_nums = _numbers(claim.text) - _numbers(current_quotes_text) - question_nums
+            if missing_digit_nums:
+                from app.services.lean_verification import (
+                    _COLLABORATION_ASSERTION, _COLLABORATION_EVIDENCE, has_negative_proposition,
+                )
+                from app.utils.text_normalization import semantic_terms
+
+                claim_has_neg = has_negative_proposition(claim.text)
+                claim_all_terms = set(semantic_terms(claim.text))
+                claim_non_num_terms = {t for t in claim_all_terms if len(t) >= 2 and not _numbers(t)}
+                candidates: list[tuple[int, int, int, int, int, dict[str, Any], str, set[str]]] = []
+                for src in list(cited_sources):
+                    if src > len(parents):
+                        continue
+                    p = parents[src - 1]
+                    src_spans = spans_by_source.get(src, [])
+                    for span_pos, s in enumerate(src_spans):
+                        stext = p.text[s["start"]:s["end"]]
+                        span_nums = _numbers(stext)
+                        hit_nums = span_nums & missing_digit_nums
+                        if not hit_nums:
+                            continue
+                        span_all_terms = set(semantic_terms(stext))
+                        span_non_num_terms = {t for t in span_all_terms if len(t) >= 2 and not _numbers(t)}
+                        non_num_overlap = len(claim_non_num_terms & span_non_num_terms)
+                        total_overlap = len(claim_all_terms & span_all_terms)
+                        if non_num_overlap < 2 or total_overlap < 3:
+                            continue
+                        if (
+                            _COLLABORATION_ASSERTION.search(claim.text)
+                            and _COLLABORATION_EVIDENCE.search(stext)
+                            and not _COLLABORATION_EVIDENCE.search(current_quotes_text)
+                        ):
+                            continue
+                        if claim_has_neg and not has_negative_proposition(stext):
+                            continue
+                        if (
+                            s != src_spans[0]
+                            and has_negative_proposition(stext)
+                            and not has_negative_proposition(current_quotes_text)
+                        ):
+                            continue
+                        candidates.append((
+                            -len(hit_nums),
+                            -non_num_overlap,
+                            -total_overlap,
+                            src,
+                            span_pos,
+                            s,
+                            stext,
+                            span_nums,
+                        ))
+                candidates.sort(key=lambda item: item[:5])
+                for _, _, _, src, _, s, stext, span_nums in candidates:
+                    if not (span_nums & missing_digit_nums):
+                        continue
+                    ref = _ensure_span_ref(src, s["span_id"], stext, links)
+                    if ref is not None and ref not in links and len(links) < EVIDENCE_CAPACITY:
+                        links.append(ref)
+                        added_auto_refs.add(ref)
+                        missing_digit_nums -= span_nums
+                        current_quotes_text = f"{current_quotes_text}\n{stext}"
+                        if trace is not None:
+                            trace.setdefault("lean_sibling_heading_links", []).append({
+                                "claim": len(claims) + 1, "source": src, "span_id": s["span_id"],
+                            })
+                    if not missing_digit_nums:
+                        break
         claims.append(copy_claim_preserving_private(
             claim, update={"evidence": links}, extra_auto_linked=added_auto_refs,
         ))
