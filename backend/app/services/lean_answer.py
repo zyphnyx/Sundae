@@ -2184,80 +2184,133 @@ def _link_sibling_heading_units(
                             })
 
         if not is_quote_req and claim.derivation is None and not is_pure_refusal(claim.text):
+            from app.services.lean_source_spans import incomplete_fragment_reason
+
+            has_fragment_quote = any(
+                incomplete_fragment_reason(evidence[i - 1].quote or "")
+                for i in links if 1 <= i <= len(evidence) and i in valid_quotes
+            )
+            strip_list_ordinals = lambda txt: re.sub(
+                r"(?:^|(?<=[\s\r\n]))(?:\([0-9๐-๙]+\)|[0-9๐-๙]+[.)])(?=\s)",
+                " ",
+                txt or "",
+            )
             question_nums = (
                 _numbers(question) | _thai_word_numbers(question) | _english_word_numbers(question)
             )
             current_quotes_text = "\n".join(
                 evidence[i - 1].quote or "" for i in links if 1 <= i <= len(evidence) and i in valid_quotes
             )
-            missing_digit_nums = _numbers(claim.text) - _numbers(current_quotes_text) - question_nums
-            if missing_digit_nums:
+            missing_digit_nums = (
+                _numbers(strip_list_ordinals(claim.text))
+                - _numbers(strip_list_ordinals(current_quotes_text))
+                - question_nums
+            )
+            if missing_digit_nums and not has_fragment_quote:
                 from app.services.lean_verification import (
                     _COLLABORATION_ASSERTION, _COLLABORATION_EVIDENCE, has_negative_proposition,
                 )
                 from app.utils.text_normalization import semantic_terms
 
+                _sibling_stopwords = frozenset({
+                    "the", "a", "an", "of", "in", "on", "at", "to", "for", "and", "or",
+                    "is", "are", "was", "were", "be", "by", "with", "from", "as",
+                    "การ", "ความ", "ใน", "ของ", "ที่", "และ", "หรือ", "จาก", "เพื่อ",
+                    "โดย", "ให้", "ได้", "มี", "เป็น", "จะ", "ต้อง",
+                })
                 claim_has_neg = has_negative_proposition(claim.text)
                 claim_all_terms = set(semantic_terms(claim.text))
-                claim_non_num_terms = {t for t in claim_all_terms if len(t) >= 2 and not _numbers(t)}
-                candidates: list[tuple[int, int, int, int, int, dict[str, Any], str, set[str]]] = []
-                for src in list(cited_sources):
-                    if src > len(parents):
-                        continue
-                    p = parents[src - 1]
-                    src_spans = spans_by_source.get(src, [])
-                    for span_pos, s in enumerate(src_spans):
-                        stext = p.text[s["start"]:s["end"]]
-                        span_nums = _numbers(stext)
-                        hit_nums = span_nums & missing_digit_nums
-                        if not hit_nums:
+                claim_non_num_terms = {
+                    t for t in claim_all_terms
+                    if len(t) >= 2 and not _numbers(t) and t not in _sibling_stopwords
+                }
+                cited_non_num_terms = {
+                    t for t in semantic_terms(current_quotes_text)
+                    if len(t) >= 2 and not _numbers(t) and t not in _sibling_stopwords
+                }
+                anchored_entities = [
+                    ent for ent in claim.entities
+                    if not is_generic_noun_entity(ent) and _is_entity_in_text(ent, current_quotes_text)
+                ]
+                if claim_non_num_terms & cited_non_num_terms:
+                    candidates: list[tuple[int, int, int, int, int, dict[str, Any], str, set[str]]] = []
+                    for src in list(cited_sources):
+                        if src > len(parents):
                             continue
-                        span_all_terms = set(semantic_terms(stext))
-                        span_non_num_terms = {t for t in span_all_terms if len(t) >= 2 and not _numbers(t)}
-                        non_num_overlap = len(claim_non_num_terms & span_non_num_terms)
-                        total_overlap = len(claim_all_terms & span_all_terms)
-                        if non_num_overlap < 2 or total_overlap < 3:
+                        p = parents[src - 1]
+                        src_spans = spans_by_source.get(src, [])
+                        cited_starts_with_heading = bool(
+                            src_spans and any(
+                                evidence[i - 1].source == src
+                                and evidence[i - 1].span_id == src_spans[0]["span_id"]
+                                for i in links if 1 <= i <= len(evidence)
+                            )
+                        )
+                        for span_pos, s in enumerate(src_spans):
+                            stext = p.text[s["start"]:s["end"]]
+                            span_nums = _numbers(strip_list_ordinals(stext))
+                            hit_nums = span_nums & missing_digit_nums
+                            if not hit_nums:
+                                continue
+                            is_heading_span = (
+                                s == src_spans[0] and not stext.strip().endswith((".", "?", "!"))
+                            )
+                            if (
+                                anchored_entities
+                                and not is_heading_span
+                                and not cited_starts_with_heading
+                                and not all(_is_entity_in_text(ent, stext) for ent in anchored_entities)
+                            ):
+                                continue
+                            span_all_terms = set(semantic_terms(stext))
+                            span_non_num_terms = {
+                                t for t in span_all_terms
+                                if len(t) >= 2 and not _numbers(t) and t not in _sibling_stopwords
+                            }
+                            non_num_overlap = len(claim_non_num_terms & span_non_num_terms)
+                            total_overlap = len(claim_all_terms & span_all_terms)
+                            if non_num_overlap < 2 or total_overlap < 3:
+                                continue
+                            if (
+                                _COLLABORATION_ASSERTION.search(claim.text)
+                                and _COLLABORATION_EVIDENCE.search(stext)
+                                and not _COLLABORATION_EVIDENCE.search(current_quotes_text)
+                            ):
+                                continue
+                            if claim_has_neg and not has_negative_proposition(stext):
+                                continue
+                            if (
+                                s != src_spans[0]
+                                and has_negative_proposition(stext)
+                                and not has_negative_proposition(current_quotes_text)
+                            ):
+                                continue
+                            candidates.append((
+                                -len(hit_nums),
+                                -non_num_overlap,
+                                -total_overlap,
+                                src,
+                                span_pos,
+                                s,
+                                stext,
+                                span_nums,
+                            ))
+                    candidates.sort(key=lambda item: item[:5])
+                    for _, _, _, src, _, s, stext, span_nums in candidates:
+                        if not (span_nums & missing_digit_nums):
                             continue
-                        if (
-                            _COLLABORATION_ASSERTION.search(claim.text)
-                            and _COLLABORATION_EVIDENCE.search(stext)
-                            and not _COLLABORATION_EVIDENCE.search(current_quotes_text)
-                        ):
-                            continue
-                        if claim_has_neg and not has_negative_proposition(stext):
-                            continue
-                        if (
-                            s != src_spans[0]
-                            and has_negative_proposition(stext)
-                            and not has_negative_proposition(current_quotes_text)
-                        ):
-                            continue
-                        candidates.append((
-                            -len(hit_nums),
-                            -non_num_overlap,
-                            -total_overlap,
-                            src,
-                            span_pos,
-                            s,
-                            stext,
-                            span_nums,
-                        ))
-                candidates.sort(key=lambda item: item[:5])
-                for _, _, _, src, _, s, stext, span_nums in candidates:
-                    if not (span_nums & missing_digit_nums):
-                        continue
-                    ref = _ensure_span_ref(src, s["span_id"], stext, links)
-                    if ref is not None and ref not in links and len(links) < EVIDENCE_CAPACITY:
-                        links.append(ref)
-                        added_auto_refs.add(ref)
-                        missing_digit_nums -= span_nums
-                        current_quotes_text = f"{current_quotes_text}\n{stext}"
-                        if trace is not None:
-                            trace.setdefault("lean_sibling_heading_links", []).append({
-                                "claim": len(claims) + 1, "source": src, "span_id": s["span_id"],
-                            })
-                    if not missing_digit_nums:
-                        break
+                        ref = _ensure_span_ref(src, s["span_id"], stext, links)
+                        if ref is not None and ref not in links and len(links) < EVIDENCE_CAPACITY:
+                            links.append(ref)
+                            added_auto_refs.add(ref)
+                            missing_digit_nums -= span_nums
+                            current_quotes_text = f"{current_quotes_text}\n{stext}"
+                            if trace is not None:
+                                trace.setdefault("lean_sibling_heading_links", []).append({
+                                    "claim": len(claims) + 1, "source": src, "span_id": s["span_id"],
+                                })
+                        if not missing_digit_nums:
+                            break
         claims.append(copy_claim_preserving_private(
             claim, update={"evidence": links}, extra_auto_linked=added_auto_refs,
         ))
@@ -2707,7 +2760,7 @@ async def finalize_lean_response(
             )
             from app.utils.text_normalization import semantic_terms
 
-            def _mention_supported_after_review(
+            def _is_parent_or_ocr_mention_supported(
                 mention: str,
                 *,
                 reviewed_supported: bool,
@@ -2715,18 +2768,15 @@ async def finalize_lean_response(
                 quote_texts: list[str],
                 parent_texts: list[str],
             ) -> bool:
-                if is_entity_supported_by_quotes(mention, quote_texts):
+                if not reviewed_supported or _quote_match_key(mention) in authored_keys:
+                    return False
+                unique_parents = list(dict.fromkeys(parent_texts))
+                if any(is_entity_supported_by_quotes(mention, [pt]) for pt in unique_parents):
                     return True
-                if reviewed_supported and _quote_match_key(mention) not in authored_keys:
-                    unique_parents = list(dict.fromkeys(parent_texts))
-                    if any(is_entity_supported_by_quotes(mention, [pt]) for pt in unique_parents):
-                        return True
-                    if any(
-                        _is_thai_ocr_relaxed_entity_in_text(mention, t, allow_gapped_compound=True)
-                        for t in [*quote_texts, *unique_parents]
-                    ):
-                        return True
-                return False
+                return any(
+                    _is_thai_ocr_relaxed_entity_in_text(mention, t, allow_gapped_compound=True)
+                    for t in [*quote_texts, *unique_parents]
+                )
 
             def _is_query_echo_after_review(
                 mention: str,
@@ -2769,13 +2819,7 @@ async def finalize_lean_response(
                 ungrounded = [
                     mention for mention in checked_mentions
                     if _quote_match_key(mention) in _quote_match_key(claim.text)
-                    and not _mention_supported_after_review(
-                        mention,
-                        reviewed_supported=bool(review.supported[claim_index]),
-                        authored_keys=authored_keys,
-                        quote_texts=quote_texts,
-                        parent_texts=parent_texts,
-                    )
+                    and not is_entity_supported_by_quotes(mention, quote_texts)
                 ]
                 question_echoes = [
                     mention for mention in ungrounded
@@ -2786,7 +2830,17 @@ async def finalize_lean_response(
                         parent_texts=parent_texts,
                     )
                 ]
-                unsupported = [mention for mention in ungrounded if mention not in question_echoes]
+                unsupported = [
+                    mention for mention in ungrounded
+                    if mention not in question_echoes
+                    and not _is_parent_or_ocr_mention_supported(
+                        mention,
+                        reviewed_supported=bool(review.supported[claim_index]),
+                        authored_keys=authored_keys,
+                        quote_texts=quote_texts,
+                        parent_texts=parent_texts,
+                    )
+                ]
                 entity_coverage.append(not unsupported)
                 finding = {'mentions': mentions, 'unsupported': unsupported, 'not_in_claim': []}
                 if question_echoes:
