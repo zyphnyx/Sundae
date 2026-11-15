@@ -326,4 +326,45 @@ def test_is_entity_in_text_mixed_script_and_short_thai_guards():
     assert _is_entity_in_text('นายกร', 'นายกร ได้รับเลือก') is True
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'source,claim',
+    [
+        (
+            'Workshop agar plate count must remain below < 1.0 x 103 CFU/g after incubation.',
+            'Workshop agar plate count must remain below 1.0 x 10^3 CFU/g after incubation.',
+        ),
+        (
+            'ค่าการนำไฟฟ้าของสารละลายมาตรฐานอยู่ที่ 2.5 x 10-4 S/cm ตามประกาศห้องปฏิบัติการ',
+            'ค่าการนำไฟฟ้าของสารละลายมาตรฐานอยู่ที่ 2.5 x 10^-4 S/cm',
+        ),
+    ],
+)
+async def test_scientific_notation_flattened_exponent_is_grounded(source, claim):
+    """Careted scientific notation in a claim is grounded against PDF-flattened 10E exponents."""
+    review = unit_review(True)
+    result = await lean.finalize_lean_response(
+        unit_draft(claim, []),
+        planned(source),
+        review_fn=review,
+    )
+    assert result.answer is not None and claim in result.answer
+    assert result.rejection_reason is None
+    review.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_scientific_notation_mismatched_exponent_still_rejected():
+    """Flattened 103 must never authorize a fabricated exponent like 10^5."""
+    review = unit_review(True)
+    result = await lean.finalize_lean_response(
+        unit_draft('Workshop agar plate count must remain below 1.0 x 10^5 CFU/g.', []),
+        planned('Workshop agar plate count must remain below < 1.0 x 103 CFU/g.'),
+        review_fn=review,
+    )
+    assert result.answer is None
+    assert result.rejection_reason == 'lean_unsupported_number'
+    review.assert_not_awaited()
+
+
 

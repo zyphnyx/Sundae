@@ -248,6 +248,11 @@ _QUOTE_AND_DASH = str.maketrans({
     "‘": "'", "’": "'", "‚": "'", "‛": "'",
     "–": "-", "—": "-", "−": "-", "‐": "-",
 })
+_SUPERSCRIPT_DIGITS = str.maketrans("⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻", "0123456789+-")
+_DIGIT_TO_SUPERSCRIPT = str.maketrans("0123456789+-", "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻")
+_SCI_POWER_OF_TEN_RE = re.compile(
+    r"(?<![0-9.])10\s*(?:(?:\^|\*\*)\s*([+-]?\d{1,3})|([⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]{1,3}))(?![0-9.])"
+)
 _THOUSANDS_GROUP = re.compile(r"(?<![\d,.])\d{1,3}(?:,\d{3})+(?![\d,])")
 _THAI_NUMBER_WORD = re.compile(
     r"(?:ศูนย์|หนึ่ง|เอ็ด|สอง|ยี่|สาม|สี่|ห้า|หก|เจ็ด|แปด|เก้า|สิบ|ร้อย|พัน|หมื่น|แสน|ล้าน)+"
@@ -381,6 +386,28 @@ def numbers(text: str) -> set[str]:
             context.prec = max(context.prec, len(value.as_tuple().digits))
             found.add(str(value.normalize()))
     return found
+
+
+def _flattened_scientific_notation_numbers(claim_text: str, evidence_text: str) -> set[str]:
+    """Ground 10^E or 10**E tokens when PDF text extraction flattened the superscript (e.g. 10E)."""
+    claim_norm = normalize_thai_pdf_pua(claim_text or "").translate(_THAI_DIGITS).translate(_QUOTE_AND_DASH)
+    if not _SCI_POWER_OF_TEN_RE.search(claim_norm):
+        return set()
+    ev_norm = normalize_thai_pdf_pua(evidence_text or "").translate(_THAI_DIGITS).translate(_QUOTE_AND_DASH)
+    recovered: set[str] = set()
+    for match in _SCI_POWER_OF_TEN_RE.finditer(claim_norm):
+        exp_raw = match.group(1) or (match.group(2) or "").translate(_SUPERSCRIPT_DIGITS)
+        if not exp_raw:
+            continue
+        exp_int = int(exp_raw)
+        exp_clean = exp_raw.lstrip("+")
+        exp_super = exp_clean.translate(_DIGIT_TO_SUPERSCRIPT)
+        if (
+            re.search(rf"(?<![0-9.])10(?:\^|\*\*)?\s*{re.escape(exp_clean)}(?![0-9.])", ev_norm)
+            or f"10{exp_super}" in ev_norm
+        ):
+            recovered |= numbers(f"10 {exp_int}") | numbers(str(abs(exp_int)))
+    return recovered
 
 
 def quote_key(text: str, *, preserve_thai_spaces: bool = False) -> str:
@@ -1662,6 +1689,8 @@ def check_claim(
         | thai_word_numbers(cited_text)
         | english_word_numbers(cited_text)
     )
+    sci_evidence = source_text if unit_citation else f"{source_text}\n{cited_text}"
+    allowed_numbers |= _flattened_scientific_notation_numbers(num_check_text, sci_evidence)
     if not unit_citation:
         allowed_numbers |= question_numbers & cited_numbers
     # A requested calendar year is a context qualifier, not permission to
