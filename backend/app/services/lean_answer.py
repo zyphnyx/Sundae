@@ -2701,19 +2701,91 @@ async def finalize_lean_response(
                                      for value in request_context if isinstance(value, str)))
             request_keys = [_quote_match_key(value) for value in request_context
                             if isinstance(value, str) and value]
-            from app.services.lean_verification import is_entity_supported_by_quotes
+            from app.services.lean_verification import (
+                _is_thai_ocr_relaxed_entity_in_text,
+                is_entity_supported_by_quotes,
+            )
+            from app.utils.text_normalization import semantic_terms
+
+            def _mention_supported_after_review(
+                mention: str,
+                *,
+                reviewed_supported: bool,
+                authored_keys: set[str],
+                quote_texts: list[str],
+                parent_texts: list[str],
+            ) -> bool:
+                if is_entity_supported_by_quotes(mention, quote_texts):
+                    return True
+                if reviewed_supported and _quote_match_key(mention) not in authored_keys:
+                    unique_parents = list(dict.fromkeys(parent_texts))
+                    if any(is_entity_supported_by_quotes(mention, [pt]) for pt in unique_parents):
+                        return True
+                    if any(
+                        _is_thai_ocr_relaxed_entity_in_text(mention, t, allow_gapped_compound=True)
+                        for t in [*quote_texts, *unique_parents]
+                    ):
+                        return True
+                return False
+
+            def _is_query_echo_after_review(
+                mention: str,
+                *,
+                reviewed_supported: bool,
+                quote_texts: list[str],
+                parent_texts: list[str],
+            ) -> bool:
+                if not reviewed_supported:
+                    return False
+                if _request_entity_echo(
+                    mention, request_keys, identity_keys, raw_contexts=request_context,
+                ):
+                    return True
+                if any(
+                    _is_entity_in_text(mention, ctx)
+                    for ctx in request_context
+                    if isinstance(ctx, str) and ctx
+                ):
+                    m_words = [w for w in semantic_terms(mention) if len(w) >= 2]
+                    combined_targets = [*quote_texts, *dict.fromkeys(parent_texts)]
+                    if (
+                        len(m_words) >= 2
+                        and any(any(_is_entity_in_text(w, qt) for qt in quote_texts) for w in m_words)
+                        and all(any(_is_entity_in_text(w, t) for t in combined_targets) for w in m_words)
+                    ):
+                        return True
+                return False
+
             for claim_index, (claim, mentions) in enumerate(zip(kept, entity_mentions)):
                 quotes = [reviewed.evidence[index - 1] for index in claim.evidence]
+                quote_texts = [quote.quote for quote in quotes if quote.quote]
+                parent_texts = [
+                    parents[quote.source - 1].text
+                    for quote in quotes
+                    if 1 <= quote.source <= len(parents)
+                ]
+                authored_keys = {_quote_match_key(e) for e in claim.entities}
                 checked_mentions = list(dict.fromkeys([*claim.entities, *mentions]))
-                ungrounded = [mention for mention in checked_mentions
+                ungrounded = [
+                    mention for mention in checked_mentions
                     if _quote_match_key(mention) in _quote_match_key(claim.text)
-                    and not is_entity_supported_by_quotes(
-                        mention, [quote.quote for quote in quotes]
-                    )]
-                question_echoes = [mention for mention in ungrounded
-                    if review.supported[claim_index] and _request_entity_echo(
-                        mention, request_keys, identity_keys, raw_contexts=request_context,
-                    )]
+                    and not _mention_supported_after_review(
+                        mention,
+                        reviewed_supported=bool(review.supported[claim_index]),
+                        authored_keys=authored_keys,
+                        quote_texts=quote_texts,
+                        parent_texts=parent_texts,
+                    )
+                ]
+                question_echoes = [
+                    mention for mention in ungrounded
+                    if _is_query_echo_after_review(
+                        mention,
+                        reviewed_supported=bool(review.supported[claim_index]),
+                        quote_texts=quote_texts,
+                        parent_texts=parent_texts,
+                    )
+                ]
                 unsupported = [mention for mention in ungrounded if mention not in question_echoes]
                 entity_coverage.append(not unsupported)
                 finding = {'mentions': mentions, 'unsupported': unsupported, 'not_in_claim': []}

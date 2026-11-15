@@ -367,4 +367,88 @@ async def test_scientific_notation_mismatched_exponent_still_rejected():
     review.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'parent_text,query,claim,entity',
+    [
+        (
+            'Central Seed Depot Storage Rules\n\nDepot Building: maximum load is 12 pallets.',
+            'What is the maximum load of the Central Depot Building?',
+            'Central Depot Building has a maximum load of 12 pallets.',
+            'Central Depot Building',
+        ),
+        (
+            'หลักเกณฑ์คลังวัสดุกลาง\n\nอาคารคลังเก็บเมล็ดพันธุ์: รองรับน้ำหนักได้สูงสุด 12 ตัน',
+            'อาคารคลังวัสดุกลางรองรับน้ำหนักได้สูงสุดเท่าใด?',
+            'อาคารคลังวัสดุกลางรองรับน้ำหนักได้สูงสุด 12 ตัน',
+            'อาคารคลังวัสดุกลาง',
+        ),
+    ],
+)
+async def test_split_query_echoed_compound_noun_supported_across_quote_and_parent(
+    parent_text, query, claim, entity,
+):
+    """Query-echoed compound phrases whose constituent terms span row quote + parent header pass."""
+    p = planned(parent_text, query=query)
+    raw = json.dumps({
+        'status': 'answered',
+        'missing_fields': [],
+        'claims': [{'text': claim, 'spans': ['s1.b2'], 'entities': [entity]}],
+    }, ensure_ascii=False)
+    review = unit_review(True)
+    result = await lean.finalize_lean_response(raw, p, review_fn=review)
+    assert result.answer is not None and claim in result.answer
+    assert result.rejection_reason is None
+    review.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_entity_audit_accepts_thai_common_noun_with_ocr_tone_mark_omission(monkeypatch):
+    """Post-review audit accepts a reviewer-extracted Thai noun missing a tone mark/space in OCR."""
+    import httpx
+
+    source = 'การตรวจสอบข้อมูลชีวมิติต้องบันทึกผลภายใน 24 ชั่วโมง โดยขอมูลชีวมิติของผู้ปฏิบัติงานจะถูกเข้ารหัส'
+    claim = 'ระบบบันทึกข้อมูลชีวมิติของผู้ปฏิบัติงานภายใน 24 ชั่วโมง'
+    p = planned(source, query='ระบบบันทึกผลภายในกี่ชั่วโมง?')
+    raw = unit_draft(claim, [])
+    real_async_client = httpx.AsyncClient
+    transport = httpx.MockTransport(lambda _req: httpx.Response(200, json={'message': {'content': json.dumps({
+        'supported': [True],
+        'entities_complete': [True],
+        'entity_mentions': [['ข้อมูลชีวมิติ']],
+        'auxiliary_claims': [],
+        'auxiliary_drops': [],
+    }, ensure_ascii=False)}}))
+    monkeypatch.setattr(lean.httpx, 'AsyncClient', lambda **kwargs: real_async_client(transport=transport, **kwargs))
+    trace: dict = {}
+    result = await lean.finalize_lean_response(raw, p, trace=trace)
+    assert result.answer is not None and claim in result.answer
+    assert trace['lean_entity_audit'][0]['unsupported'] == []
+
+
+@pytest.mark.asyncio
+async def test_entity_audit_accepts_gapped_thai_compound_noun_with_layout_noise(monkeypatch):
+    """Post-review audit accepts a reviewer-extracted compound noun split by OCR layout noise."""
+    import httpx
+
+    # Parent header + table cell have layout/column noise inserted between compound morphemes
+    source = 'ตารางอัตราสิ้นเปลือง [Col 1] น้ำมัน | เกรด B | ดีเซล ใช้ไม่เกิน 18 ลิตรต่อชั่วโมง'
+    claim = 'อัตราสิ้นเปลืองน้ำมันดีเซลไม่เกิน 18 ลิตรต่อชั่วโมง'
+    p = planned(source, query='อัตราสิ้นเปลืองสูงสุดกี่ลิตรต่อชั่วโมง?')
+    raw = unit_draft(claim, [])
+    real_async_client = httpx.AsyncClient
+    transport = httpx.MockTransport(lambda _req: httpx.Response(200, json={'message': {'content': json.dumps({
+        'supported': [True],
+        'entities_complete': [True],
+        'entity_mentions': [['น้ำมันดีเซล']],
+        'auxiliary_claims': [],
+        'auxiliary_drops': [],
+    }, ensure_ascii=False)}}))
+    monkeypatch.setattr(lean.httpx, 'AsyncClient', lambda **kwargs: real_async_client(transport=transport, **kwargs))
+    trace: dict = {}
+    result = await lean.finalize_lean_response(raw, p, trace=trace)
+    assert result.answer is not None and claim in result.answer
+    assert trace['lean_entity_audit'][0]['unsupported'] == []
+
+
 

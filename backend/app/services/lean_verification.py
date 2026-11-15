@@ -631,7 +631,44 @@ def _is_entity_in_text(entity: str, source: str) -> bool:
         core_nodots = core_e.replace(".", "")
         if core_nodots and _phrase_in_source(core_nodots, s_nodots):
             return True
-    return _ocr_glyph_entity_in_source(entity, source)
+    if _ocr_glyph_entity_in_source(entity, source):
+        return True
+    return _is_thai_ocr_relaxed_entity_in_text(entity, source, allow_gapped_compound=False)
+
+
+def _is_thai_ocr_relaxed_entity_in_text(
+    entity: str, source_text: str, *, allow_gapped_compound: bool = False,
+) -> bool:
+    """Match Thai phrases under OCR tone-mark omission or layout segmentation noise."""
+    norm_e = _normalize_entity_phrase(entity)
+    norm_s = _normalize_entity_phrase(source_text)
+    if not norm_e or not norm_s:
+        return False
+    core_e = _ENTITY_SUFFIX_RE.sub("", _ENTITY_PREFIX_RE.sub("", norm_e)).strip()
+    if re.search(r"[\u0e00-\u0e7f]", core_e or norm_e) and 0 < len(core_e) < 3:
+        return False
+    toneless_e = re.sub(r"[\u0e48-\u0e4c]", "", norm_e)
+    toneless_s = re.sub(r"[\u0e48-\u0e4c]", "", norm_s)
+    compact_e = re.sub(r"\s+", "", toneless_e)
+    compact_s = re.sub(r"\s+", "", toneless_s)
+    if not re.search(r"[\u0e01-\u0e3a\u0e40-\u0e47]", compact_e):
+        return False
+    if len(compact_e) >= 5 and (toneless_e in toneless_s or compact_e in compact_s):
+        return True
+    if allow_gapped_compound and len(compact_e) >= 6 and re.fullmatch(r"[\u0e01-\u0e4f]+", compact_e):
+        for k in range(3, len(compact_e) - 2):
+            left, right = compact_e[:k], compact_e[k:]
+            if left[-1] in "\u0e40\u0e41\u0e42\u0e43\u0e44":
+                continue
+            if re.match(r"[\u0e31\u0e33\u0e34-\u0e3a\u0e47-\u0e4e]", right):
+                continue
+            if re.search(
+                re.escape(left) + r".{1,45}?" + re.escape(right),
+                toneless_s,
+                flags=re.DOTALL,
+            ):
+                return True
+    return False
 
 
 def normalize_acronym_ocr_glyphs(value: str) -> str:
@@ -1880,6 +1917,20 @@ def check_claim(
                         or _is_entity_in_text(word, cited_text)
                         for word in words
                     )
+            if not supported and planned_question and _is_entity_in_text(entity, planned_question):
+                from app.utils.text_normalization import semantic_terms
+
+                words = [w for w in semantic_terms(entity) if len(w) >= 2]
+                if (
+                    len(words) >= 2
+                    and any(any(_is_entity_in_text(w, quote) for quote in quotes) for w in words)
+                    and all(
+                        any(_is_entity_in_text(w, quote) for quote in quotes)
+                        or _is_entity_in_text(w, cited_text)
+                        for w in words
+                    )
+                ):
+                    supported = True
             if not supported:
                 return None, 'unsupported_entity'
     # Absence notices are disposition metadata; the shared refusal path and
