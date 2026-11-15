@@ -2283,6 +2283,7 @@ def _link_sibling_heading_units(
                             if (
                                 s != src_spans[0]
                                 and has_negative_proposition(stext)
+                                and not claim_has_neg
                                 and not has_negative_proposition(current_quotes_text)
                             ):
                                 continue
@@ -2759,6 +2760,7 @@ async def finalize_lean_response(
                 _is_thai_ocr_relaxed_entity_in_text,
                 is_entity_supported_by_quotes,
                 is_split_query_compound_supported,
+                same_document_parent_texts,
             )
 
             def _is_parent_or_ocr_mention_supported(
@@ -2784,7 +2786,7 @@ async def finalize_lean_response(
                 *,
                 reviewed_supported: bool,
                 quote_texts: list[str],
-                parent_texts: list[str],
+                same_doc_parents: list[str],
             ) -> bool:
                 if not reviewed_supported:
                     return False
@@ -2798,7 +2800,7 @@ async def finalize_lean_response(
                     if isinstance(ctx, str) and ctx
                 ):
                     return is_split_query_compound_supported(
-                        mention, quote_texts, list(dict.fromkeys(parent_texts)),
+                        mention, quote_texts, same_doc_parents,
                     )
                 return False
 
@@ -2810,6 +2812,9 @@ async def finalize_lean_response(
                     for quote in quotes
                     if 1 <= quote.source <= len(parents)
                 ]
+                same_doc_parents = same_document_parent_texts(
+                    parents, [quote.source for quote in quotes],
+                )
                 authored_keys = {_quote_match_key(e) for e in claim.entities}
                 checked_mentions = list(dict.fromkeys([*claim.entities, *mentions]))
                 ungrounded = [
@@ -2823,7 +2828,7 @@ async def finalize_lean_response(
                         mention,
                         reviewed_supported=bool(review.supported[claim_index]),
                         quote_texts=quote_texts,
-                        parent_texts=parent_texts,
+                        same_doc_parents=same_doc_parents,
                     )
                 ]
                 unsupported = [

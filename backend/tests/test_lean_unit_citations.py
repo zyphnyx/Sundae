@@ -508,5 +508,65 @@ async def test_single_newmm_token_query_echoed_thai_compound_supported_across_ro
     assert captured_requests == []
 
 
+@pytest.mark.asyncio
+async def test_single_newmm_token_query_echoed_thai_compound_supported_across_same_doc_chunks(monkeypatch):
+    """Single-token query-echoed Thai compound resolves when head noun is in cited row and modifier in same-doc chunk."""
+    from dataclasses import replace
+    import httpx
+    from app.utils.text_normalization import semantic_terms
+
+    assert semantic_terms('พิพิธภัณฑ์สัตว์น้ำ') == ('พิพิธภัณฑ์สัตว์น้ำ',)
+    chunk_header = 'ระเบียบการเข้าชมพิพิธภัณฑ์ประจำจังหวัด (ฉบับปรับปรุงสำหรับตรวจนับวัสดุ)'
+    chunk_row = '[Table row p1.t1.r1]\nโซนจัดแสดงสัตว์น้ำ | เปิดให้เข้าชมตั้งแต่เวลา 09.00 น.\n[/Table row p1.t1.r1]'
+    claim = 'พิพิธภัณฑ์สัตว์น้ำเปิดให้เข้าชมตั้งแต่เวลา 09.00 น.'
+    raw = json.dumps({
+        'status': 'answered',
+        'missing_fields': [],
+        'claims': [{'text': claim, 'spans': ['s2.b1'], 'entities': ['พิพิธภัณฑ์สัตว์น้ำ']}],
+    }, ensure_ascii=False)
+
+    captured_requests: list[tuple[str, dict]] = []
+    real_async_client = httpx.AsyncClient
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body_json = json.loads(req.content.decode('utf-8'))
+        captured_requests.append((req.method, body_json))
+        return httpx.Response(200, json={'message': {'content': json.dumps({
+            'supported': [True],
+            'entities_complete': [True],
+            'entity_mentions': [['พิพิธภัณฑ์สัตว์น้ำ']],
+            'auxiliary_claims': [],
+            'auxiliary_drops': [],
+        }, ensure_ascii=False)}})
+
+    monkeypatch.setattr(lean.httpx, 'AsyncClient', lambda **kwargs: real_async_client(transport=httpx.MockTransport(handler), **kwargs))
+
+    p_same_doc = planned(chunk_header, chunk_row, query='พิพิธภัณฑ์สัตว์น้ำเปิดให้เข้าชมเวลาใด?')
+    shared_parents = [replace(pc, document_id='aquarium_doc', chunk_index=i) for i, pc in enumerate(p_same_doc.rag_result.parent_chunks)]
+    p_same_doc = replace(p_same_doc, rag_result=replace(p_same_doc.rag_result, parent_chunks=shared_parents))
+    trace: dict = {}
+    result = await lean.finalize_lean_response(raw, p_same_doc, trace=trace)
+    assert result.answer is not None and claim in result.answer
+    assert result.rejection_reason is None
+    assert len(captured_requests) == 1
+    assert captured_requests[0][0] == 'POST'
+    assert captured_requests[0][1]['options']['temperature'] == 0.0
+    assert 'พิพิธภัณฑ์สัตว์น้ำ' in trace['lean_entity_audit'][0].get('question_echo_mentions', [])
+    assert trace['lean_entity_audit'][0]['unsupported'] == []
+
+    # Cross-document negative control: different document_id must NOT cross-pollinate compound parts.
+    diff_parents = [
+        replace(shared_parents[0], document_id='other_doc'),
+        replace(shared_parents[1], document_id='aquarium_doc'),
+    ]
+    p_diff_doc = replace(p_same_doc, rag_result=replace(p_same_doc.rag_result, parent_chunks=diff_parents))
+    captured_requests.clear()
+    neg_result = await lean.finalize_lean_response(raw, p_diff_doc)
+    assert neg_result.answer is None
+    assert neg_result.rejection_reason == 'lean_unsupported_entity'
+    assert captured_requests == []
+
+
+
 
 

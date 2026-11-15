@@ -752,6 +752,25 @@ def is_split_query_compound_supported(
     return False
 
 
+def same_document_parent_texts(
+    parents: Sequence[RetrievedParentChunk],
+    cited_sources: Sequence[int],
+) -> list[str]:
+    """Return unique parent texts belonging to any document cited by 1-based *cited_sources*."""
+    cited_parents = [parents[src - 1] for src in cited_sources if 1 <= src <= len(parents)]
+    cited_doc_ids = {
+        getattr(p, "document_id", None)
+        for p in cited_parents
+        if getattr(p, "document_id", None)
+    }
+    selected = [
+        p.text for p in parents
+        if (getattr(p, "document_id", None) and getattr(p, "document_id", None) in cited_doc_ids)
+        or p in cited_parents
+    ]
+    return list(dict.fromkeys(selected))
+
+
 def is_span_address_mention(value: str) -> bool:
     return bool(re.fullmatch(r'[sSส]\d+\.[bB]\d+', value))
 
@@ -1960,7 +1979,11 @@ def check_claim(
                 and planned_question
                 and _is_entity_in_text(entity, planned_question)
                 and is_split_query_compound_supported(
-                    entity, quotes, [p.text for p in cited_parents],
+                    entity,
+                    quotes,
+                    same_document_parent_texts(
+                        parents, [draft.evidence[index - 1].source for index in links],
+                    ),
                 )
             ):
                 supported = True

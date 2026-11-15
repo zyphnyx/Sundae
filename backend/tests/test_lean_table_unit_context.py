@@ -255,3 +255,61 @@ async def test_intra_parent_sibling_span_recovers_when_cited_span_has_unbalanced
     assert captured_requests == []
 
 
+@pytest.mark.asyncio
+async def test_intra_parent_sibling_span_links_matching_negative_constraint_body_from_affirmative_heading(monkeypatch):
+    """A negative claim citing an affirmative heading may link a matching negative numeric body span."""
+    import httpx
+
+    heading = "(1) แนวทางการบำรุงรักษาตู้เพาะเลี้ยงสาหร่ายประจำอาคารวิจัย ปี 2566"
+    middle = "(2) เจ้าหน้าที่ตรวจเช็กความสะอาดของกระจกหน้าตู้เป็นประจำทุกวัน"
+    body = "(3) ระบบกรองน้ำในตู้เพาะเลี้ยงสาหร่ายต้องเติมเกลือไม่เกิน 18 กรัมต่อลิตร."
+    p = planned(f"{heading}\n\n{middle}\n\n{body}", query="ปริมาณเกลือสูงสุดสำหรับระบบกรองน้ำในตู้เพาะเลี้ยงสาหร่ายเป็นเท่าใด?")
+    neg_claim = "แนวทางการบำรุงรักษาตู้เพาะเลี้ยงสาหร่ายกำหนดให้ระบบกรองน้ำในตู้เพาะเลี้ยงสาหร่ายต้องเติมเกลือไม่เกิน 18 กรัมต่อลิตร"
+    raw = json.dumps({
+        "status": "answered",
+        "missing_fields": [],
+        "claims": [{"text": neg_claim, "spans": ["s1.b1"], "entities": []}],
+    }, ensure_ascii=False)
+
+    captured_requests: list[tuple[str, dict]] = []
+    real_async_client = httpx.AsyncClient
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body_json = json.loads(req.content.decode("utf-8"))
+        captured_requests.append((req.method, body_json))
+        return httpx.Response(200, json={"message": {"content": json.dumps({
+            "supported": [True],
+            "entities_complete": [True],
+            "entity_mentions": [[]],
+            "auxiliary_claims": [],
+            "auxiliary_drops": [],
+        })}})
+
+    monkeypatch.setattr(lean.httpx, "AsyncClient", lambda **kwargs: real_async_client(transport=httpx.MockTransport(handler), **kwargs))
+    trace: dict = {}
+    result = await lean.finalize_lean_response(raw, p, trace=trace)
+    assert result.answer is not None and "18" in result.answer
+    assert result.rejection_reason is None
+    assert len(captured_requests) == 1
+    assert captured_requests[0][0] == "POST"
+    assert captured_requests[0][1]["options"]["temperature"] == 0.0
+    user_payload = json.loads(captured_requests[0][1]["messages"][-1]["content"])
+    assert len(user_payload["draft"]["evidence"]) == 2
+    assert len(user_payload["claim_evidence"][0]["evidence"]) == 2
+    assert any(link["span_id"] == "s1.b3" for link in trace.get("lean_sibling_heading_links", []))
+
+    # Negative control: an affirmative claim citing an affirmative heading cannot pull a negative body span.
+    aff_claim = "แนวทางการบำรุงรักษาตู้เพาะเลี้ยงสาหร่ายกำหนดให้ระบบกรองน้ำในตู้เพาะเลี้ยงสาหร่ายต้องเติมเกลือจำนวน 18 กรัมต่อลิตร"
+    raw_aff = json.dumps({
+        "status": "answered",
+        "missing_fields": [],
+        "claims": [{"text": aff_claim, "spans": ["s1.b1"], "entities": []}],
+    }, ensure_ascii=False)
+    captured_requests.clear()
+    neg_result = await lean.finalize_lean_response(raw_aff, p)
+    assert neg_result.answer is None
+    assert neg_result.rejection_reason == "lean_unsupported_number"
+    assert captured_requests == []
+
+
+
