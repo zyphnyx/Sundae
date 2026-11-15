@@ -50,6 +50,7 @@ class LeanClaim(BaseModel):
     derivation: CountDerivation | None = None
     entities: list[Annotated[str, Field(min_length=1, max_length=160)]] = Field(default_factory=list, max_length=32)
     _auto_linked_evidence: set[int] = PrivateAttr(default_factory=set)
+    _requires_semantic_review: bool = PrivateAttr(default=False)
 
 
 def copy_claim_preserving_private(
@@ -57,10 +58,12 @@ def copy_claim_preserving_private(
     *,
     update: Mapping[str, Any] | None = None,
     extra_auto_linked: Sequence[int] | set[int] = (),
+    requires_semantic_review: bool | None = None,
 ) -> LeanClaim:
-    """Clone a LeanClaim with updates while preserving auto-linked evidence markers."""
+    """Clone a LeanClaim with updates while preserving auto-linked evidence and review markers."""
     copied = claim.model_copy(update=dict(update) if update else None)
     copied._auto_linked_evidence = set(getattr(claim, "_auto_linked_evidence", ())) | set(extra_auto_linked)
+    copied._requires_semantic_review = bool(getattr(claim, "_requires_semantic_review", False)) or bool(requires_semantic_review)
     return copied
 
 
@@ -2064,28 +2067,29 @@ def check_claim(
         for m in re.finditer(r"(?:หาก|ในกรณีที่|กรณีที่)\s*([^,;\n?]+)", normalized_claim)
         for frag in negative_proposition_fragments(m.group(1))
     } if negative_support else set()
+    requires_semantic_review = False
     if (has_negative_proposition(text)
             and not is_pure_refusal(text, query_text=planned_question)
-            and not any(is_quote_in_block(text, quote) for quote in quotes)
-            and not all(
-                (any(_is_entity_in_text(proposition, supported)
-                     or _is_entity_in_text(proposition, re.sub(r"ที่(?:ได้|จะ)", "ที่", supported))
-                     for supported in negative_support)
-                 or _cross_lingual_negative_supported(proposition, negative_support)
-                 or any(_governed_negative_fragment_supported(proposition, header, body)
-                        for header, body in governed_support)
-                 or (proposition in claim_paren_negatives
-                     and any(scope_tail_is_query_owned(proposition, q_frag) for q_frag in question_paren_negatives))
-                 or (proposition in claim_cond_negatives
-                     and any(
-                         scope_tail_is_query_owned(proposition, q_frag)
-                         or _is_entity_in_text(re.sub(r"คำขอ", "", proposition), q_frag)
-                         for q_frag in question_cond_negatives
-                     ))
-                 )
-                for proposition in negative_proposition_fragments(normalized_claim)
-            )):
-        return None, 'unsupported_negative_assertion'
+            and not any(is_quote_in_block(text, quote) for quote in quotes)):
+        for proposition in negative_proposition_fragments(normalized_claim):
+            if (any(_is_entity_in_text(proposition, supported)
+                    or _is_entity_in_text(proposition, re.sub(r"ที่(?:ได้|จะ)", "ที่", supported))
+                    for supported in negative_support)
+                or any(_governed_negative_fragment_supported(proposition, header, body)
+                       for header, body in governed_support)
+                or (proposition in claim_paren_negatives
+                    and any(scope_tail_is_query_owned(proposition, q_frag) for q_frag in question_paren_negatives))
+                or (proposition in claim_cond_negatives
+                    and any(
+                        scope_tail_is_query_owned(proposition, q_frag)
+                        or _is_entity_in_text(re.sub(r"คำขอ", "", proposition), q_frag)
+                        for q_frag in question_cond_negatives
+                    ))):
+                continue
+            if _cross_lingual_negative_supported(proposition, negative_support):
+                requires_semantic_review = True
+                continue
+            return None, 'unsupported_negative_assertion'
     return copy_claim_preserving_private(
         claim,
         update={
@@ -2093,6 +2097,7 @@ def check_claim(
             "evidence": list(dict.fromkeys(links)),
             "derivation": claim.derivation,
         },
+        requires_semantic_review=requires_semantic_review,
     ), None
 
 
@@ -2129,6 +2134,7 @@ def compact_review_draft(
             for index in getattr(claim, "_auto_linked_evidence", ())
             if index in original_to_compact
         }
+        copied._requires_semantic_review = bool(getattr(claim, "_requires_semantic_review", False))
         return copied
 
     return draft.model_copy(update={

@@ -1810,9 +1810,7 @@ async def _request_repair_entity_batch(
               'from another entry in claims[]. Copy short exact complete names without splitting them into '
               'component tokens, never whole sentences, action/purpose clauses, dates, durations, units, '
               'numbers, percentages, ordinary common words, conditions, span IDs, generic nouns, or entity '
-              'category/type labels (such as organization, person, location). When an ordinary descriptive prose phrase '
-              'immediately precedes a parenthetical acronym such as "phrase (ACR)", extract ONLY the acronym "ACR", '
-              'never the descriptive phrase. Return [] when a claim contains '
+              'category/type labels (such as organization, person, location). Return [] when a claim contains '
               'only ordinary words, conditions, numbers, or units without specific proper names or acronyms. '
               'Do not invent names, resolve pronouns, change claims or judge support. '
               'A name embedded in prose must still be listed.'
@@ -2663,6 +2661,14 @@ async def finalize_lean_response(
         if trace is not None:
             trace["lean_dropped_claims"] = dropped
         return LeanAnswerResult(None, rejection_reason=f"lean_{dropped[0][1]}", dropped=tuple(dropped))
+    if not get_settings().rag_lean_semantic_review and any(
+        getattr(claim, "_requires_semantic_review", False) for claim in kept
+    ):
+        return LeanAnswerResult(
+            None,
+            rejection_reason="lean_negative_review_required",
+            dropped=tuple(dropped),
+        )
 
     # The reviewer sees only the claims that passed the deterministic checks.
     # Remove unreferenced/invalid quotes and renumber links before review.
@@ -2855,24 +2861,6 @@ async def finalize_lean_response(
                     )
                 return False
 
-            def _is_cross_lingual_parenthetical_gloss(
-                mention: str,
-                *,
-                claim_text: str,
-                reviewed_supported: bool,
-                quote_texts: list[str],
-            ) -> bool:
-                """Allow an opposite-script prose phrase in `phrase (ACR)` when `ACR` is grounded in cited quotes."""
-                if not reviewed_supported or not quote_texts:
-                    return False
-                mention_thai = _is_thai(mention)
-                if not any(qt and _is_thai(qt) != mention_thai for qt in quote_texts):
-                    return False
-                for m in re.finditer(re.escape(mention.strip()) + r"\s*\(\s*([A-Za-z0-9][A-Za-z0-9_.-]{0,15})\s*\)", claim_text):
-                    if is_entity_supported_by_quotes(m.group(1), quote_texts):
-                        return True
-                return False
-
             for claim_index, (claim, mentions) in enumerate(zip(kept, entity_mentions)):
                 quotes = [reviewed.evidence[index - 1] for index in claim.evidence]
                 quote_texts = [quote.quote for quote in quotes if quote.quote]
@@ -2909,12 +2897,6 @@ async def finalize_lean_response(
                         authored_keys=authored_keys,
                         quote_texts=quote_texts,
                         parent_texts=parent_texts,
-                    )
-                    and not _is_cross_lingual_parenthetical_gloss(
-                        mention,
-                        claim_text=claim.text,
-                        reviewed_supported=bool(review.supported[claim_index]),
-                        quote_texts=quote_texts,
                     )
                 ]
                 entity_coverage.append(not unsupported)

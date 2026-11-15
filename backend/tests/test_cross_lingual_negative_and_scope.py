@@ -288,14 +288,118 @@ async def test_multi_claim_cross_bleed_repair_recovers_while_invented_mentions_f
 
 
 @pytest.mark.asyncio
+async def test_unrelated_cross_lingual_prohibition_without_numbers_is_blocked_with_and_without_semantic_review(
+    monkeypatch,
+):
+    """P1 unrelated-predicate control: literal-quote + partial + disabled semantic review MUST block cross-lingual negatives; enabled semantic review catches unrelated predicates."""
+    from types import SimpleNamespace
+
+    source = "Visitors must not enter the inspection chamber."
+    claim = "ห้ามเก็บเอกสารในลิ้นชัก"
+    query = "สามารถเก็บเอกสารในลิ้นชักได้หรือไม่"
+
+    # Literal-quote draft (non-unit citation) with allow_partial=True and rag_lean_semantic_review=False
+    literal_draft = json.dumps(
+        {
+            "evidence": [{"source": 1, "quote": source}],
+            "claims": [{"text": claim, "evidence": [1], "entities": []}],
+            "status": "answered",
+            "missing_fields": [],
+        },
+        ensure_ascii=False,
+    )
+    p = _planned_with_fields(source, query, (RequestedField("storage_rule", "กฎการเก็บเอกสาร", True),))
+    p = replace(
+        p,
+        plan=replace(p.plan, answer_spec=replace(p.plan.answer_spec, allow_partial=True)),
+    )
+
+    real_settings = lean.get_settings()
+    monkeypatch.setattr(
+        lean,
+        "get_settings",
+        lambda: SimpleNamespace(
+            rag_lean_semantic_review=False,
+            rag_lean_max_claims=real_settings.rag_lean_max_claims,
+            ollama_num_ctx=real_settings.ollama_num_ctx,
+        ),
+    )
+    calls_offline: list[dict] = []
+    real_async_client = httpx.AsyncClient
+    transport_offline = httpx.MockTransport(
+        lambda req: (calls_offline.append(json.loads(req.content)), httpx.Response(500))[1]
+    )
+    monkeypatch.setattr(lean.httpx, "AsyncClient", lambda **kwargs: real_async_client(transport=transport_offline, **kwargs))
+
+    res_disabled = await lean.finalize_lean_response(literal_draft, p)
+    assert len(calls_offline) == 0
+    assert res_disabled.answer is None
+    assert res_disabled.rejection_reason == "lean_negative_review_required"
+
+    # With semantic review enabled, HTTP dispatch exposes both EN quote and TH unrelated prohibition, and reviewer rejects.
+    monkeypatch.setattr(lean, "get_settings", lambda: real_settings)
+    captured: list[dict] = []
+
+    def handler_reject(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "message": {
+                    "content": json.dumps(
+                        {
+                            "supported": [False],
+                            "field_support": {"storage_rule": []},
+                            "query_satisfied": False,
+                            "scope_complete": False,
+                            "entities_complete": [True],
+                            "entity_mentions": [[]],
+                            "auxiliary_claims": [],
+                            "auxiliary_drops": [],
+                        }
+                    )
+                }
+            },
+        )
+
+    transport_review = httpx.MockTransport(handler_reject)
+    monkeypatch.setattr(lean.httpx, "AsyncClient", lambda **kwargs: real_async_client(transport=transport_review, **kwargs))
+    res_reviewed = await lean.finalize_lean_response(literal_draft, p)
+    assert len(captured) == 1
+    payload = json.loads(captured[0]["messages"][1]["content"])
+    assert source in payload["draft"]["evidence"][0]["quote"]
+    assert payload["draft"]["claims"][0]["text"] == claim
+    assert res_reviewed.answer is None
+    assert res_reviewed.rejection_reason == "lean_claim_unsupported"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "source,claim,mention,should_pass",
     [
         (
             "ค่ามาตรฐานใช้เฉพาะเมื่อระดับประจุคงเหลือ (SoC) อยู่ระหว่าง 40% ถึง 60%",
+            "This standard applies when SoC is between 40% and 60%.",
+            "SoC",
+            True,
+        ),
+        (
+            "Glossary: State of Charge (SoC). ค่ามาตรฐานใช้เฉพาะเมื่อระดับประจุคงเหลือ (SoC) อยู่ระหว่าง 40% ถึง 60%",
             "This standard applies when State of Charge (SoC) is between 40% and 60%.",
             "State of Charge",
             True,
+        ),
+        (
+            "ค่ามาตรฐานใช้เฉพาะเมื่อระดับประจุคงเหลือ (SoC) อยู่ระหว่าง 40% ถึง 60%",
+            "This standard applies when Space of Cameras (SoC) is between 40% and 60%.",
+            "Space of Cameras",
+            False,
+        ),
+        (
+            "ค่ามาตรฐานใช้เฉพาะเมื่อระดับประจุคงเหลือ (SoC) อยู่ระหว่าง 40% ถึง 60%",
+            "This standard applies when State of Charge (SoC) is between 40% and 60%.",
+            "State of Charge",
+            False,
         ),
         (
             "ค่ามาตรฐานใช้เฉพาะเมื่อระดับประจุคงเหลือ (SoC) อยู่ระหว่าง 40% ถึง 60%",
@@ -314,7 +418,7 @@ async def test_multi_claim_cross_bleed_repair_recovers_while_invented_mentions_f
 async def test_cross_lingual_parenthetical_acronym_gloss_and_negative_controls(
     monkeypatch, source, claim, mention, should_pass,
 ):
-    """Opposite-script `phrase (ACR)` gloss survives only when `ACR` is grounded in cited quotes and review supports the claim."""
+    """P1 acronym expansion guard: grounded acronyms pass, expansions pass only with independent evidence, and invented expansions ('Space of Cameras (SoC)') fail closed."""
     real_async_client = httpx.AsyncClient
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -358,8 +462,107 @@ async def test_cross_lingual_parenthetical_acronym_gloss_and_negative_controls(
         assert res.answer is None and res.rejection_reason == "lean_claim_unsupported"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "lang,source,query,field_key,field_desc,claim",
+    [
+        (
+            "en",
+            "All personnel inside Workshop A must wear a visible photo ID badge at all times.",
+            "What are the badge wearing rules for Workshop A?",
+            "badge_wearing_rules",
+            "Badge wearing rules for Workshop A including any stated applicability conditions or exceptions",
+            "All personnel inside Workshop A must wear a visible photo ID badge at all times.",
+        ),
+        (
+            "th",
+            "ผู้ปฏิบัติงานทุกคนภายในโรงงาน A ต้องติดบัตรประจำตัวที่มีรูปถ่ายให้เห็นชัดเจนตลอดเวลา",
+            "ข้อกำหนดการติดบัตรในโรงงาน A มีอะไรบ้าง",
+            "badge_wearing_rules",
+            "ข้อกำหนดการติดบัตรในโรงงาน A รวมถึงเงื่อนไขหรือข้อยกเว้นใดๆ หากระบุไว้ในเอกสาร",
+            "ผู้ปฏิบัติงานทุกคนภายในโรงงาน A ต้องติดบัตรประจำตัวที่มีรูปถ่ายให้เห็นชัดเจนตลอดเวลา",
+        ),
+    ],
+)
+async def test_bilingual_unconditional_rule_control_avoids_false_refusal_and_planner_prompt_scope(
+    monkeypatch, lang, source, query, field_key, field_desc, claim,
+):
+    """P2 unconditional-rule control: broad rules/guidelines over unconditional sources stay single-field complete and never acquire an unrequested applicable_conditions refusal."""
+    real_async_client = httpx.AsyncClient
+    captured_planner: list[dict] = []
+
+    def planner_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        captured_planner.append(body)
+        return httpx.Response(
+            200,
+            json={
+                "message": {
+                    "content": json.dumps(
+                        {
+                            "evidence_domains": ["document_content"],
+                            "document_reference": {"kind": "none", "text": None},
+                            "document_handles": [],
+                            "intent": "fact_qa",
+                            "operation": "extract",
+                            "answer_shape": "scalar",
+                            "cardinality": "one",
+                            "subject": "Workshop A" if lang == "en" else "โรงงาน A",
+                            "requested_fields": [{"key": field_key, "description": field_desc, "required": True}],
+                            "qualifiers": [],
+                            "comparison_terms": [],
+                            "standalone_query": query,
+                            "retrieval_query": query,
+                            "confidence": 0.95,
+                        },
+                        ensure_ascii=False,
+                    )
+                }
+            },
+        )
+
+    monkeypatch.setattr(planner.httpx, "AsyncClient", lambda **kwargs: real_async_client(transport=httpx.MockTransport(planner_handler), **kwargs))
+    doc = planner.AuthorizedDocument("doc-1", "Rules.pdf", "ready", "run-1")
+    decision = await planner.plan_semantic_query(user_query=query, previous_query=None, authorized_documents=(doc,))
+    assert len(captured_planner) == 1
+    assert "do NOT invent a separate required" in captured_planner[0]["messages"][0]["content"]
+    assert [f.key for f in decision.requested_fields] == [field_key]
+
+    p = _planned_with_fields(source, query, (RequestedField(field_key, field_desc, True),))
+    captured_review: list[dict] = []
+
+    def review_handler(request: httpx.Request) -> httpx.Response:
+        captured_review.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "message": {
+                    "content": json.dumps(
+                        {
+                            "supported": [True],
+                            "field_support": {field_key: [1]},
+                            "query_satisfied": True,
+                            "scope_complete": True,
+                            "entities_complete": [True],
+                            "entity_mentions": [[]],
+                            "auxiliary_claims": [],
+                            "auxiliary_drops": [],
+                        }
+                    )
+                }
+            },
+        )
+
+    monkeypatch.setattr(lean.httpx, "AsyncClient", lambda **kwargs: real_async_client(transport=httpx.MockTransport(review_handler), **kwargs))
+    res = await lean.finalize_lean_response(_draft_json([claim]), p)
+    assert len(captured_review) == 1
+    assert res.answer is not None and claim in res.answer
+    assert res.rejection_reason is None
+
+
 def test_prompts_preserve_broad_criteria_conditions_and_independent_entity_mentions():
     assert "criteria, rules, requirements" in lean._GENERATION_PROMPT
     assert "applicability condition, qualifying threshold, derating/fallback limit, and exception" in lean._GENERATION_PROMPT
     assert "focused solely on the requested value" in planner._PROMPT
     assert "criteria, requirements, rules, standards, or guidelines" in planner._PROMPT
+    assert 'do NOT invent a separate required "applicable_conditions" field' in planner._PROMPT
