@@ -45,6 +45,7 @@ from app.services.lean_verification import (
     _resolve_evidence_spans,
     _resolve_quote_span,
     _sanitize_refusal_payload,
+    copy_claim_preserving_private,
     normalize_span_payload,
     normalize_ocr_acronym_lookalikes,
     is_entity_clause_echo,
@@ -1963,6 +1964,7 @@ def _link_locator_heading_units(draft: LeanDraft, planned: Any, spans: list[dict
     claims = []
     for index, claim in enumerate(draft.claims, 1):
         links = list(claim.evidence)
+        added_auto_refs: set[int] = set()
         mentions = build_locator_plan(claim.text).mentions
         if claim.derivation is not None or not set(links).issubset(valid_quotes):
             claims.append(claim)
@@ -2007,12 +2009,15 @@ def _link_locator_heading_units(draft: LeanDraft, planned: Any, spans: list[dict
                     valid_quotes.add(reference)
                 if reference not in links and len(links) < EVIDENCE_CAPACITY:
                     links.append(reference)
+                    added_auto_refs.add(reference)
                     if trace is not None:
                         trace.setdefault("lean_locator_heading_links", []).append({
                             "claim": index, "anchor_id": anchor.anchor_id,
                             "source": span["source"], "span_id": span["span_id"],
                         })
-        claims.append(claim.model_copy(update={"evidence": links}))
+        claims.append(copy_claim_preserving_private(
+            claim, update={"evidence": links}, extra_auto_linked=added_auto_refs,
+        ))
     return draft.model_copy(update={"evidence": evidence, "claims": claims})
 
 
@@ -2069,6 +2074,7 @@ def _link_sibling_heading_units(
     claims = []
     for claim in draft.claims:
         links = list(claim.evidence)
+        added_auto_refs: set[int] = set()
         cited_sources = {evidence[i - 1].source for i in links if 1 <= i <= len(evidence)}
         cited_quotes_text = "\n".join(
             evidence[i - 1].quote or "" for i in links if 1 <= i <= len(evidence) and i in valid_quotes
@@ -2090,6 +2096,7 @@ def _link_sibling_heading_units(
                         ref = _ensure_span_ref(src, first_s["span_id"], first_text, links)
                         if ref is not None and ref not in links and len(links) < EVIDENCE_CAPACITY:
                             links.append(ref)
+                            added_auto_refs.add(ref)
 
             if src_spans and not is_quote_req and claim.derivation is None:
                 first_s = src_spans[0]
@@ -2099,6 +2106,7 @@ def _link_sibling_heading_units(
                     ref = _ensure_span_ref(src, first_s["span_id"], first_text, links)
                     if ref is not None and ref not in links and len(links) < EVIDENCE_CAPACITY:
                         links.append(ref)
+                        added_auto_refs.add(ref)
 
             span_entries: list[tuple[dict[str, Any], str, str, list[str], list[str]]] = []
             part_span_counts: dict[str, int] = {}
@@ -2169,11 +2177,14 @@ def _link_sibling_heading_units(
                     ref = _ensure_span_ref(src, s["span_id"], stext, links)
                     if ref is not None and ref not in links and len(links) < EVIDENCE_CAPACITY:
                         links.append(ref)
+                        added_auto_refs.add(ref)
                         if trace is not None:
                             trace.setdefault("lean_sibling_heading_links", []).append({
                                 "claim": len(claims) + 1, "source": src, "span_id": s["span_id"],
                             })
-        claims.append(claim.model_copy(update={"evidence": links}))
+        claims.append(copy_claim_preserving_private(
+            claim, update={"evidence": links}, extra_auto_linked=added_auto_refs,
+        ))
     return draft.model_copy(update={"evidence": evidence, "claims": claims})
 
 
@@ -2213,9 +2224,10 @@ def _recover_count_derivations(
             any(_is_quote_in_parent(item, draft.evidence[link - 1].quote) for link in links)
             for item in candidates
         ):
-            claim = claim.model_copy(update={
-                "derivation": CountDerivation(operation="count", items=candidates),
-            })
+            claim = copy_claim_preserving_private(
+                claim,
+                update={"derivation": CountDerivation(operation="count", items=candidates)},
+            )
             if trace is not None:
                 trace.setdefault("_lean_private_count_derivation_recoveries", []).append({
                     "claim": index, "items": candidates, "evidence": sorted(links),

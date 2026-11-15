@@ -94,3 +94,62 @@ async def test_same_chunk_requires_immediate_next_block(block, accepted):
     assert bool(result.answer) is accepted
     if not accepted:
         assert result.rejection_reason == 'lean_incomplete_fragment'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'chunk_text,claim_text,cited_span,heading_span',
+    [
+        (
+            'Workshop Safety Protocol\n\nInspect benches daily.\n\nClean floor mats and',
+            'Workshop Safety Protocol requires staff to clean floor mats.',
+            's1.b3',
+            's1.b1',
+        ),
+        (
+            'คู่มือปฏิบัติงานห้องเก็บเมล็ดพันธุ์\n\nตรวจเช็กถาดเพาะทุกวัน\n\nจัดเก็บถาดเพาะและ',
+            'คู่มือปฏิบัติงานห้องเก็บเมล็ดพันธุ์กำหนดให้จัดเก็บถาดเพาะอย่างเป็นระเบียบ',
+            's1.b3',
+            's1.b1',
+        ),
+    ],
+)
+async def test_auto_linked_heading_does_not_trigger_nonadjacent_fragment_rejection(
+    chunk_text, claim_text, cited_span, heading_span,
+):
+    """Auto-linked backward heading context must not look like an authored splice."""
+    p = planned(chunk_text)
+    trace: dict = {}
+    raw = json.dumps({
+        'status': 'answered',
+        'missing_fields': [],
+        'claims': [{'text': claim_text, 'spans': [cited_span], 'entities': []}],
+    })
+    review = unit_review(True)
+    result = await lean.finalize_lean_response(raw, p, review_fn=review, trace=trace)
+    assert result.answer is not None
+    assert result.rejection_reason is None
+    assert any(link['span_id'] == heading_span for link in trace.get('lean_sibling_heading_links', []))
+    review.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_authored_nonadjacent_fragment_splice_still_rejected_with_auto_linked_heading():
+    """Even when a heading is auto-linked, generator-authored nonadjacent fragments still fail."""
+    p = planned(
+        'Workshop Safety Protocol\n\n(1) Inspect benches daily and\n\n(2) Separate bin.\n\n(3) Record log.',
+    )
+    raw = json.dumps({
+        'status': 'answered',
+        'missing_fields': [],
+        'claims': [{
+            'text': 'Workshop Safety Protocol states to inspect benches and record log.',
+            'spans': ['s1.b2', 's1.b4'],
+            'entities': [],
+        }],
+    })
+    review = unit_review(True)
+    result = await lean.finalize_lean_response(raw, p, review_fn=review)
+    assert result.answer is None
+    assert result.rejection_reason == 'lean_incomplete_fragment'
+    review.assert_not_awaited()

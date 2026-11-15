@@ -49,6 +49,19 @@ class LeanClaim(BaseModel):
     evidence: list[Annotated[int, Field(ge=1, le=EVIDENCE_CAPACITY)]] = Field(min_length=1, max_length=EVIDENCE_CAPACITY)
     derivation: CountDerivation | None = None
     entities: list[Annotated[str, Field(min_length=1, max_length=160)]] = Field(default_factory=list, max_length=32)
+    _auto_linked_evidence: set[int] = PrivateAttr(default_factory=set)
+
+
+def copy_claim_preserving_private(
+    claim: LeanClaim,
+    *,
+    update: Mapping[str, Any] | None = None,
+    extra_auto_linked: Sequence[int] | set[int] = (),
+) -> LeanClaim:
+    """Clone a LeanClaim with updates while preserving auto-linked evidence markers."""
+    copied = claim.model_copy(update=dict(update) if update else None)
+    copied._auto_linked_evidence = set(getattr(claim, "_auto_linked_evidence", ())) | set(extra_auto_linked)
+    return copied
 
 
 class LeanDraft(BaseModel):
@@ -1257,7 +1270,7 @@ def align_unique_literal_unit_citations(
             if target_index not in new_links:
                 new_links.append(target_index)
 
-        claims[claim_index - 1] = claim.model_copy(update={"evidence": new_links})
+        claims[claim_index - 1] = copy_claim_preserving_private(claim, update={"evidence": new_links})
         if trace is not None:
             trace.setdefault("_lean_private_citation_alignment", []).append({
                 "claim_index": claim_index,
@@ -1391,6 +1404,7 @@ def _pair_boundary_spans(draft: LeanDraft, valid: set[int], spans: list[dict],
     claims = []
     for ordinal, claim in enumerate(draft.claims, 1):
         links = list(claim.evidence)
+        added_auto_refs: set[int] = set()
         claim_terms = set(semantic_terms(claim.text)) if pairs else set()
         for head, head_text, tail, tail_text in pairs:
             if (head['source'] == tail['source']
@@ -1452,10 +1466,13 @@ def _pair_boundary_spans(draft: LeanDraft, valid: set[int], spans: list[dict],
                     valid.add(index)
                 if index is not None and index not in links:
                     links.append(index)
+                    added_auto_refs.add(index)
                     if trace is not None:
                         trace.setdefault('lean_negative_header_bindings', []).append({
                             'claim_index': ordinal, 'header_span': header['span_id'], 'item_span': unit['span_id']})
-        claims.append(claim.model_copy(update={'evidence': links}))
+        claims.append(copy_claim_preserving_private(
+            claim, update={'evidence': links}, extra_auto_linked=added_auto_refs,
+        ))
     return draft.model_copy(update={'evidence': evidence, 'claims': claims}), valid
 
 
@@ -1611,7 +1628,9 @@ def check_claim(
     )
     claim_nums = numbers(num_check_text) | thai_word_numbers(num_check_text) | english_word_numbers(num_check_text)
     quotes = [draft.evidence[index - 1].quote for index in links]
-    for first, second in zip(links, links[1:]):
+    auto_linked = getattr(claim, "_auto_linked_evidence", set())
+    authored_links = [index for index in links if index not in auto_linked]
+    for first, second in zip(authored_links, authored_links[1:]):
         left, right = draft.evidence[first - 1], draft.evidence[second - 1]
         if incomplete_fragment_reason(left.quote) and not _adjacent_fragment_spans(left, right, parents):
             return None, 'incomplete_fragment'
@@ -1909,12 +1928,13 @@ def check_claim(
                 for proposition in negative_proposition_fragments(normalized_claim)
             )):
         return None, 'unsupported_negative_assertion'
-    return claim.model_copy(
+    return copy_claim_preserving_private(
+        claim,
         update={
             "text": text,
             "evidence": list(dict.fromkeys(links)),
             "derivation": claim.derivation,
-        }
+        },
     ), None
 
 
@@ -1939,16 +1959,23 @@ def compact_review_draft(
         original_to_compact[original] = compact
     if len(evidence) > EVIDENCE_CAPACITY:
         raise ValueError("lean_evidence_limit")
+
+    def _remap_claim(claim: LeanClaim) -> LeanClaim:
+        copied = claim.model_copy(update={
+            "evidence": list(dict.fromkeys(
+                original_to_compact[index] for index in claim.evidence
+            )),
+        })
+        copied._auto_linked_evidence = {
+            original_to_compact[index]
+            for index in getattr(claim, "_auto_linked_evidence", ())
+            if index in original_to_compact
+        }
+        return copied
+
     return draft.model_copy(update={
         "evidence": evidence,
-        "claims": [
-            claim.model_copy(update={
-                "evidence": list(dict.fromkeys(
-                    original_to_compact[index] for index in claim.evidence
-                )),
-            })
-            for claim in claims
-        ],
+        "claims": [_remap_claim(claim) for claim in claims],
     })
 
 
