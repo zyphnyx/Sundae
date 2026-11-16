@@ -633,6 +633,31 @@ async def test_bilingual_unconditional_rule_control_avoids_false_refusal_and_pla
             True,
         ),
         # P2 word-order resilience via cited definition boundary: BOTH word orders must pass, fake name fails
+        # P1 shared Thai suffix impersonating another org (ชายฝั่ง) MUST fail closed
+        (
+            "ประกาศจากศูนย์ตรวจอากาศชายฝั่ง (CR)",
+            "ศูนย์ควบคุมเรือชายฝั่ง (CR) ออกประกาศนี้",
+            ["ศูนย์ควบคุมเรือชายฝั่ง", "CR"],
+            False,
+        ),
+        (
+            "ประกาศจากศูนย์ตรวจอากาศชายฝั่ง (CR)",
+            "ศูนย์ควบคุมเรือชายฝั่ง (CR) ออกประกาศนี้",
+            ["CR"],
+            False,
+        ),
+        (
+            "ประกาศจากศูนย์ตรวจอากาศชายฝั่ง (CR)",
+            "ใช้ตามประกาศของศูนย์ตรวจอากาศชายฝั่ง (CR)",
+            ["CR"],
+            True,
+        ),
+        (
+            "ศูนย์ควบคุมการบินในประเทศ (ABC) กำหนดแนวทางนี้",
+            "สถาบันการบินในประเทศ (ABC) กำหนดแนวทางนี้",
+            ["ABC"],
+            False,
+        ),
         (
             "During startup, activate the Blue Relay (BR).",
             "Activate Blue Relay (BR) during startup.",
@@ -748,6 +773,20 @@ async def test_invented_acronym_expansion_is_blocked_even_with_literal_quotes_an
     )
     res_mismatch = await lean.finalize_lean_response(mismatch_draft, p_mismatch)
     assert res_mismatch.answer is None and res_mismatch.rejection_reason == "lean_unsupported_entity"
+
+    thai_suffix_source = "ประกาศจากศูนย์ตรวจอากาศชายฝั่ง (CR)"
+    p_thai_suffix = _planned_with_fields(thai_suffix_source, "ใครออกประกาศ?", (RequestedField("org", "หน่วยงาน", True),))
+    thai_suffix_draft = json.dumps(
+        {
+            "evidence": [{"source": 1, "quote": thai_suffix_source}],
+            "claims": [{"text": "ศูนย์ควบคุมเรือชายฝั่ง (CR) ออกประกาศนี้", "evidence": [1], "entities": []}],
+            "status": "answered",
+            "missing_fields": [],
+        },
+        ensure_ascii=False,
+    )
+    res_thai_suffix = await lean.finalize_lean_response(thai_suffix_draft, p_thai_suffix)
+    assert res_thai_suffix.answer is None and res_thai_suffix.rejection_reason == "lean_unsupported_entity"
 
     acronym_draft = json.dumps(
         {

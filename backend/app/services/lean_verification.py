@@ -2287,6 +2287,46 @@ def _inline_pair_in_sources(candidate: str, acronym: str, sources: Sequence[str]
     return any(bool(pattern.search(quote_key(src))) for src in sources if src)
 
 
+_THAI_LEFT_BOUNDARY_CONNECTORS = (
+    "ใช้เฉพาะเมื่อ", "เฉพาะเมื่อ", "ในกรณีที่", "กรณีที่", "เกี่ยวกับ",
+    "สำหรับ", "เมื่อ", "หาก", "ถ้า", "โดย", "จาก", "ตาม", "ของ", "ใน",
+    "กับ", "แก่", "ต่อ", "ถึง", "ให้", "ใช้", "เป็น", "คือ", "และ", "หรือ", "ที่", "ซึ่ง",
+)
+_THAI_ENTITY_HEAD_RE = re.compile(
+    r"ศูนย์|กรม|สำนัก|สำนักงาน|สถาบัน|กอง|ฝ่าย|แผนก|กระทรวง|คณะ|สมาคม|บริษัท|องค์กร|องค์การ|หน่วยงาน|โรงงาน|ธนาคาร|สถานี|มูลนิธิ|วิทยาลัย|มหาวิทยาลัย"
+)
+
+
+def _thai_pair_definitions_from_sources(acronym: str, sources: Sequence[str]) -> list[str]:
+    """Extract complete Thai names explicitly paired with `(ACR)` in cited sources."""
+    acr_key = quote_key(acronym)
+    if not acr_key:
+        return []
+    pair_re = re.compile(
+        r"([\u0e00-\u0e7f]+)\s*(?:\(\s*"
+        + re.escape(acr_key)
+        + r"\s*\)|[:\-–—]\s*"
+        + re.escape(acr_key)
+        + r"(?![a-z0-9]))"
+    )
+    defs: list[str] = []
+    for src in sources:
+        if not src:
+            continue
+        for m in pair_re.finditer(quote_key(src)):
+            raw_span = m.group(1)
+            defs.append(raw_span)
+            for intro_m in re.finditer(
+                r"(?:ใช้เฉพาะเมื่อ|เฉพาะเมื่อ|ในกรณีที่|กรณีที่|เนื่องจาก|สำหรับ|เกี่ยวกับ|เมื่อ|หาก|ถ้า|โดยที่|จาก|ของ|โดย|กับ|ต่อ|ถึง|ตาม|ใน|คือ|เป็น)",
+                raw_span,
+            ):
+                prefix_before_body = raw_span[:intro_m.end()]
+                body = raw_span[intro_m.end():]
+                if len(body) >= 4 and not _THAI_ENTITY_HEAD_RE.search(prefix_before_body):
+                    defs.append(body)
+    return list(dict.fromkeys(defs))
+
+
 def find_unsupported_inline_acronym_expansions(
     claim_text: str,
     quote_texts: Sequence[str],
@@ -2341,16 +2381,25 @@ def find_unsupported_inline_acronym_expansions(
         thai_chunk_m = re.search(r"[\u0e00-\u0e7f]+$", prefix)
         if not thai_chunk_m:
             continue
-        thai_chunk = thai_chunk_m.group(0)
+        thai_chunk = quote_key(thai_chunk_m.group(0))
         if len(thai_chunk) < 2:
             continue
-        min_suffix = 2 if len(thai_chunk) <= 3 else 4
-        max_suffix = min(len(thai_chunk), 40)
-        if not any(
-            _inline_pair_in_sources(thai_chunk[-k:], acr, sources, thai=True)
-            for k in range(max_suffix, min_suffix - 1, -1)
-        ):
-            unsupported.append(f"{thai_chunk} ({acr})")
+        source_thai_defs = _thai_pair_definitions_from_sources(acr, sources)
+        matched_thai = False
+        for src_def in source_thai_defs:
+            if thai_chunk == src_def:
+                matched_thai = True
+                break
+            if len(thai_chunk) > len(src_def) and thai_chunk.endswith(src_def):
+                leftover = thai_chunk[:-len(src_def)]
+                if (
+                    any(leftover.endswith(conn) for conn in _THAI_LEFT_BOUNDARY_CONNECTORS)
+                    and not _THAI_ENTITY_HEAD_RE.search(leftover)
+                ):
+                    matched_thai = True
+                    break
+        if not matched_thai:
+            unsupported.append(f"{thai_chunk_m.group(0)} ({acr})")
 
     return list(dict.fromkeys(unsupported))
 
