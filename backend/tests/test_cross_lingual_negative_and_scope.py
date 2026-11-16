@@ -682,6 +682,43 @@ async def test_bilingual_unconditional_rule_control_avoids_false_refusal_and_pla
             ["BR"],
             False,
         ),
+        # P2 spaced Thai organization names must match symmetrically while wrong orgs still fail closed
+        (
+            "ศูนย์ตรวจอากาศ ภาคเหนือ (CR) เผยแพร่รายงานทุกเดือน",
+            "ศูนย์ตรวจอากาศ ภาคเหนือ (CR) เผยแพร่รายงานทุกเดือน",
+            ["CR"],
+            True,
+        ),
+        (
+            "รายงานประจำปี ศูนย์ตรวจอากาศ ภาคเหนือ (CR) เผยแพร่ทุกเดือน",
+            "ศูนย์ตรวจอากาศ ภาคเหนือ (CR) เผยแพร่ทุกเดือน",
+            ["CR"],
+            True,
+        ),
+        (
+            "ศูนย์ตรวจอากาศ ภาคเหนือ (CR) เผยแพร่รายงานทุกเดือน",
+            "ใช้ตามประกาศของ ศูนย์ตรวจอากาศ ภาคเหนือ (CR)",
+            ["CR"],
+            True,
+        ),
+        (
+            "ศูนย์ตรวจอากาศ ภาคเหนือ (CR) เผยแพร่รายงานทุกเดือน",
+            "ศูนย์ควบคุมเรือ ภาคเหนือ (CR) เผยแพร่รายงานทุกเดือน",
+            ["CR"],
+            False,
+        ),
+        (
+            "ศูนย์ตรวจอากาศ ภาคเหนือ (CR) เผยแพร่รายงานทุกเดือน",
+            "ภาคเหนือ (CR) เผยแพร่รายงานทุกเดือน",
+            ["CR"],
+            False,
+        ),
+        (
+            "ศูนย์ตรวจอากาศ ภาคเหนือ (CR) เผยแพร่รายงานทุกเดือน",
+            "ศูนย์ควบคุมเรือ ศูนย์ตรวจอากาศ ภาคเหนือ (CR) เผยแพร่รายงานทุกเดือน",
+            ["CR"],
+            False,
+        ),
     ],
 )
 async def test_inline_acronym_pair_binding_thai_gloss_and_word_order_boundary(
@@ -788,6 +825,32 @@ async def test_invented_acronym_expansion_is_blocked_even_with_literal_quotes_an
     res_thai_suffix = await lean.finalize_lean_response(thai_suffix_draft, p_thai_suffix)
     assert res_thai_suffix.answer is None and res_thai_suffix.rejection_reason == "lean_unsupported_entity"
 
+    spaced_thai_source = "ศูนย์ตรวจอากาศ ภาคเหนือ (CR) เผยแพร่รายงานทุกเดือน"
+    p_spaced_thai = _planned_with_fields(spaced_thai_source, "หน่วยงานใดเผยแพร่รายงาน?", (RequestedField("org", "หน่วยงาน", True),))
+    spaced_ok_draft = json.dumps(
+        {
+            "evidence": [{"source": 1, "quote": spaced_thai_source}],
+            "claims": [{"text": spaced_thai_source, "evidence": [1], "entities": []}],
+            "status": "answered",
+            "missing_fields": [],
+        },
+        ensure_ascii=False,
+    )
+    res_spaced_ok = await lean.finalize_lean_response(spaced_ok_draft, p_spaced_thai)
+    assert res_spaced_ok.answer is not None and res_spaced_ok.rejection_reason is None
+
+    spaced_wrong_draft = json.dumps(
+        {
+            "evidence": [{"source": 1, "quote": spaced_thai_source}],
+            "claims": [{"text": "ศูนย์ควบคุมเรือ ภาคเหนือ (CR) เผยแพร่รายงานทุกเดือน", "evidence": [1], "entities": []}],
+            "status": "answered",
+            "missing_fields": [],
+        },
+        ensure_ascii=False,
+    )
+    res_spaced_wrong = await lean.finalize_lean_response(spaced_wrong_draft, p_spaced_thai)
+    assert res_spaced_wrong.answer is None and res_spaced_wrong.rejection_reason == "lean_unsupported_entity"
+
     acronym_draft = json.dumps(
         {
             "evidence": [{"source": 1, "quote": source}],
@@ -804,7 +867,383 @@ async def test_invented_acronym_expansion_is_blocked_even_with_literal_quotes_an
 def test_prompts_preserve_broad_criteria_conditions_and_independent_entity_mentions():
     assert "criteria, rules, requirements" in lean._GENERATION_PROMPT
     assert "applicability condition, qualifying threshold, derating/fallback limit, and exception" in lean._GENERATION_PROMPT
+    assert "keep the bare abbreviation alone" in lean._GENERATION_PROMPT
     assert "focused solely on the requested value" in planner._PROMPT
     assert "criteria, requirements, rules, standards, or guidelines" in planner._PROMPT
     assert 'do NOT invent a separate required "applicable_conditions" field' in planner._PROMPT
+    assert "Whether using a separate conditions field OR a combined value-and-conditions/criteria field" in planner._PROMPT
     assert "exceptions or fallback rules when conditions are not met" in planner._PROMPT
+    assert "scoped factual extractions (intent=fact_qa, operation=extract), never" in planner._PROMPT
+    assert "(not differing source language)" in lean._GENERATION_PROMPT
+
+
+@pytest.mark.asyncio
+async def test_numeric_percentages_in_entity_repair_filter_to_empty_instead_of_system_error(monkeypatch):
+    """Bare percentages/numbers and standard measurement units filter cleanly into ignored[] without triggering SYSTEM_ERROR."""
+    from app.services.lean_verification import is_generic_noun_entity
+
+    assert is_generic_noun_entity("100%")
+    assert is_generic_noun_entity("%")
+    assert is_generic_noun_entity("40.5%")
+    assert is_generic_noun_entity("องศาเซลเซียส")
+    assert is_generic_noun_entity("ชั่วโมง")
+    assert is_generic_noun_entity("celsius")
+    assert is_generic_noun_entity("degrees Celsius")
+    assert is_generic_noun_entity("10 to 14 degrees Celsius")
+    assert is_generic_noun_entity("voltage")
+    assert is_generic_noun_entity("temperature")
+    assert not is_generic_noun_entity("catalytic cooling")
+    assert not is_generic_noun_entity("HarborRack T9")
+
+    source = "หากเก็บประจุเต็ม 100% เกิน 72 ชั่วโมง ต้องลดอุณหภูมิเหลือ 10 ถึง 14 องศาเซลเซียส"
+    claim = "หากเก็บประจุเต็ม 100% เกิน 72 ชั่วโมง ต้องลดอุณหภูมิเหลือ 10 ถึง 14 องศาเซลเซียส"
+    p = _planned_with_fields(source, "เงื่อนไขการจัดเก็บ", (RequestedField("conditions", "เงื่อนไข", True),))
+    real_async_client = httpx.AsyncClient
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        required = set(body["format"].get("required", []))
+        if "supported" in required:
+            assert "literally spelled inside draft.claims[i].text" in body["messages"][0]["content"]
+            return httpx.Response(
+                200,
+                json={
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "supported": [True],
+                                "field_support": {"conditions": [1]},
+                                "query_satisfied": True,
+                                "scope_complete": True,
+                                "entities_complete": [True],
+                                "entity_mentions": [["OutsideSubjectEntity"]],
+                                "auxiliary_claims": [],
+                                "auxiliary_drops": [],
+                            }
+                        )
+                    }
+                },
+            )
+        assert "its array MUST be []" in body["messages"][0]["content"]
+        return httpx.Response(200, json={"message": {"content": json.dumps({"entity_mentions": [["100%", "72", "10", "14"]]})}})
+
+    monkeypatch.setattr(lean.httpx, "AsyncClient", lambda **kwargs: real_async_client(transport=httpx.MockTransport(handler), **kwargs))
+    trace: dict = {}
+    res = await lean.finalize_lean_response(_draft_json([claim]), p, trace=trace)
+    assert res.answer is not None and res.rejection_reason is None
+    assert trace["lean_entity_mention_repair"]["status"] == "extracted"
+    assert trace["lean_entity_audit"][0]["mentions"] == []
+    assert trace["lean_entity_audit"][0]["ignored_mentions"] == ["OutsideSubjectEntity", "100%", "72", "10", "14"]
+
+
+@pytest.mark.asyncio
+async def test_percent_prefixed_acronym_normalizes_to_acronym_while_fake_acronym_fails_closed(monkeypatch):
+    """Leading percentage prefixes on acronyms ('100% SoC' -> 'SoC') verify independently while fabricated acronyms still fail."""
+    thai_src = "หากเก็บประจุเต็ม 100% เกิน 72 ชั่วโมง ต้องลดอุณหภูมิเหลือ 10 องศาเซลเซียส; ค่ามาตรฐานใช้กับระดับประจุ (SoC)"
+    claim_ok = "If storage at 100% SoC exceeds 72 hours, reduce temperature to 10 degrees Celsius."
+    p = _planned_with_fields(thai_src, "What rule applies?", (RequestedField("cond", "Rule", True),))
+    real_async_client = httpx.AsyncClient
+
+    def handler_ok(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "message": {
+                    "content": json.dumps(
+                        {
+                            "supported": [True],
+                            "field_support": {"cond": [1]},
+                            "query_satisfied": True,
+                            "scope_complete": True,
+                            "entities_complete": [True],
+                            "entity_mentions": [["100% SoC", "10 degrees Celsius"]],
+                            "auxiliary_claims": [],
+                            "auxiliary_drops": [],
+                        }
+                    )
+                }
+            },
+        )
+
+    monkeypatch.setattr(lean.httpx, "AsyncClient", lambda **kwargs: real_async_client(transport=httpx.MockTransport(handler_ok), **kwargs))
+    trace_ok: dict = {}
+    res_ok = await lean.finalize_lean_response(_draft_json([claim_ok]), p, trace=trace_ok)
+    assert res_ok.answer is not None and res_ok.rejection_reason is None
+    assert trace_ok["lean_entity_audit"][0]["mentions"] == ["SoC"]
+
+    claim_fake = "If storage at 100% XYZ exceeds 72 hours, reduce temperature."
+    def handler_fake(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "message": {
+                    "content": json.dumps(
+                        {
+                            "supported": [True],
+                            "field_support": {"cond": [1]},
+                            "query_satisfied": True,
+                            "scope_complete": True,
+                            "entities_complete": [True],
+                            "entity_mentions": [["100% XYZ"]],
+                            "auxiliary_claims": [],
+                            "auxiliary_drops": [],
+                        }
+                    )
+                }
+            },
+        )
+
+    monkeypatch.setattr(lean.httpx, "AsyncClient", lambda **kwargs: real_async_client(transport=httpx.MockTransport(handler_fake), **kwargs))
+    res_fake = await lean.finalize_lean_response(_draft_json([claim_fake]), p)
+    assert res_fake.answer is None and res_fake.rejection_reason == "lean_claim_unsupported"
+
+
+@pytest.mark.asyncio
+async def test_generation_language_mismatch_bounded_retry_via_mock_transport(monkeypatch):
+    """Cross-lingual prose mismatch triggers one bounded language regeneration retry while foreign proper names inside valid prose do not."""
+    from tests.test_lean_generation_retry import _mock_generation_transport
+
+    thai_src = "ข้อกำหนดคลังจัดเก็บ อุณหภูมิมาตรฐานคือ 18 ถึง 22 องศาเซลเซียส เมื่อค่าแรงดันสำรอง (BR) คงที่"
+    p_en = _planned_with_fields(
+        thai_src,
+        "What is the standard storage temperature?",
+        (RequestedField("temperature", "Standard storage temperature", True),),
+    )
+    thai_draft = json.dumps(
+        {
+            "claims": [{"text": "อุณหภูมิมาตรฐานในการเก็บรักษาคือ 18 ถึง 22 องศาเซลเซียส เมื่อค่าแรงดันสำรอง (BR) คงที่", "spans": ["s1.b1"], "entities": []}],
+            "status": "answered",
+            "missing_fields": [],
+        },
+        ensure_ascii=False,
+    )
+    english_draft = json.dumps(
+        {
+            "claims": [{"text": "The standard storage temperature is 18 to 22 degrees Celsius when BR is stable.", "spans": ["s1.b1"], "entities": []}],
+            "status": "answered",
+            "missing_fields": [],
+        },
+        ensure_ascii=False,
+    )
+    calls = _mock_generation_transport(
+        monkeypatch,
+        [
+            {"message": {"content": thai_draft}, "done_reason": "stop"},
+            {"message": {"content": english_draft}, "done_reason": "stop"},
+        ],
+    )
+    trace: dict = {}
+    raw = await lean.generate_lean_response(p_en, trace=trace)
+    assert json.loads(raw)["claims"][0]["text"] == "The standard storage temperature is 18 to 22 degrees Celsius when BR is stable."
+    assert len(calls) == 2
+    assert trace["lean_generation_retry"] == {"attempted": True, "reason": "language_mismatch"}
+    assert trace["lean_retry"] == {"attempts": 1, "reason": "language_mismatch", "recovered": True}
+    assert "strictly in English prose" in calls[1]["messages"][-1]["content"]
+    assert "For 'BR': use ONLY the bare acronym itself" in calls[1]["messages"][-1]["content"]
+
+
+@pytest.mark.asyncio
+async def test_generation_valid_english_claim_naming_thai_org_makes_single_call(monkeypatch):
+    """Negative check against over-triggering: valid English prose naming a Thai organization makes only 1 call."""
+    from tests.test_lean_generation_retry import _mock_generation_transport
+
+    org_src = "ประกาศจาก ศูนย์ตรวจอากาศชายฝั่ง (CR) กำหนดความสูงไว้ที่ 5 เมตร"
+    p_org = _planned_with_fields(
+        org_src,
+        "What height does the coastal center require?",
+        (RequestedField("height", "Required height", True),),
+    )
+    valid_mixed_draft = json.dumps(
+        {
+            "claims": [{"text": "The notice issued by ศูนย์ตรวจอากาศชายฝั่ง (CR) sets the height limit at 5 meters.", "spans": ["s1.b1"], "entities": []}],
+            "status": "answered",
+            "missing_fields": [],
+        },
+        ensure_ascii=False,
+    )
+    calls_ok = _mock_generation_transport(
+        monkeypatch,
+        [{"message": {"content": valid_mixed_draft}, "done_reason": "stop"}],
+    )
+    trace_ok: dict = {}
+    raw_ok = await lean.generate_lean_response(p_org, trace=trace_ok)
+    assert "ศูนย์ตรวจอากาศชายฝั่ง (CR)" in json.loads(raw_ok)["claims"][0]["text"]
+    assert len(calls_ok) == 1
+    assert trace_ok["lean_retry"]["attempts"] == 0
+
+
+@pytest.mark.asyncio
+async def test_generation_inline_acronym_expansion_bounded_retry_via_mock_transport(monkeypatch):
+    """Translating a Thai phrase into English `Phrase (ACR)` triggers one bounded generation retry emitting bare `ACR`."""
+    from tests.test_lean_generation_retry import _mock_generation_transport
+
+    thai_src = "ค่ามาตรฐานใช้เมื่อระดับประจุคงเหลือ (SoC) อยู่ระหว่าง 40% ถึง 60%"
+    p = _planned_with_fields(
+        thai_src,
+        "Under what conditions does the standard apply?",
+        (RequestedField("applicable_conditions", "Conditions and limits", True),),
+    )
+    expanded_draft = json.dumps(
+        {
+            "claims": [{"text": "This standard applies when the State of Charge (SoC) is between 40% and 60%.", "spans": ["s1.b1"], "entities": []}],
+            "status": "answered",
+            "missing_fields": [],
+        },
+        ensure_ascii=False,
+    )
+    bare_acronym_draft = json.dumps(
+        {
+            "claims": [{"text": "This standard applies when SoC is between 40% and 60%.", "spans": ["s1.b1"], "entities": []}],
+            "status": "answered",
+            "missing_fields": [],
+        },
+        ensure_ascii=False,
+    )
+    calls = _mock_generation_transport(
+        monkeypatch,
+        [
+            {"message": {"content": expanded_draft}, "done_reason": "stop"},
+            {"message": {"content": bare_acronym_draft}, "done_reason": "stop"},
+        ],
+    )
+    trace: dict = {}
+    raw = await lean.generate_lean_response(p, trace=trace)
+    assert json.loads(raw)["claims"][0]["text"] == "This standard applies when SoC is between 40% and 60%."
+    assert len(calls) == 2
+    assert trace["lean_generation_retry"] == {"attempted": True, "reason": "inline_acronym_expansion"}
+    assert trace["lean_retry"] == {"attempts": 1, "reason": "inline_acronym_expansion", "recovered": True}
+    assert "'State of Charge (SoC)' -> 'SoC'" in calls[1]["messages"][-1]["content"]
+    assert "strictly in English" in calls[1]["messages"][-1]["content"]
+
+
+@pytest.mark.asyncio
+async def test_generation_language_mismatch_chained_with_inline_acronym_cleanup(monkeypatch):
+    """If a language_mismatch retry translates a foreign acronym phrase into `Phrase (ACR)`, one bounded follow-up cleans it to `ACR`."""
+    from tests.test_lean_generation_retry import _mock_generation_transport
+
+    thai_src = "ค่ามาตรฐานใช้เมื่อระดับประจุคงเหลือ (SoC) อยู่ระหว่าง 40% ถึง 60%"
+    p = _planned_with_fields(
+        thai_src,
+        "Under what conditions does the standard apply?",
+        (RequestedField("applicable_conditions", "Conditions and limits", True),),
+    )
+    thai_draft = json.dumps(
+        {
+            "claims": [{"text": "ค่ามาตรฐานใช้เมื่อระดับประจุคงเหลือ (SoC) อยู่ระหว่าง 40% ถึง 60%", "spans": ["s1.b1"], "entities": []}],
+            "status": "answered",
+            "missing_fields": [],
+        },
+        ensure_ascii=False,
+    )
+    en_expanded_draft = json.dumps(
+        {
+            "claims": [{"text": "This standard applies when the remaining state of charge (SoC) is between 40% and 60%.", "spans": ["s1.b1"], "entities": []}],
+            "status": "answered",
+            "missing_fields": [],
+        },
+        ensure_ascii=False,
+    )
+    en_clean_draft = json.dumps(
+        {
+            "claims": [{"text": "This standard applies when SoC is between 40% and 60%.", "spans": ["s1.b1"], "entities": []}],
+            "status": "answered",
+            "missing_fields": [],
+        },
+        ensure_ascii=False,
+    )
+    calls = _mock_generation_transport(
+        monkeypatch,
+        [
+            {"message": {"content": thai_draft}, "done_reason": "stop"},
+            {"message": {"content": en_expanded_draft}, "done_reason": "stop"},
+            {"message": {"content": en_clean_draft}, "done_reason": "stop"},
+        ],
+    )
+    trace: dict = {}
+    raw = await lean.generate_lean_response(p, trace=trace)
+    assert json.loads(raw)["claims"][0]["text"] == "This standard applies when SoC is between 40% and 60%."
+    assert len(calls) == 3
+    assert trace["lean_retry"] == {"attempts": 2, "reason": "inline_acronym_expansion", "recovered": True}
+    assert "state of charge (SoC)" in calls[2]["messages"][-1]["content"]
+
+
+@pytest.mark.asyncio
+async def test_cross_lingual_reviewed_lowercase_noun_phrase_vs_english_source_control(monkeypatch):
+    """Reviewer-extracted lowercase translated English nouns pass only after cross-lingual Thai review, never on English sources or authored entities."""
+    thai_src = "ต้องปิดสวิตช์แยกวงจรหลักเมื่อใช้งาน"
+    claim_en = "The main power switch must be turned off during operation."
+    p_th = _planned_with_fields(thai_src, "What switch rule applies?", (RequestedField("rule", "Switch rule", True),))
+    real_async_client = httpx.AsyncClient
+
+    def handler_th(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "message": {
+                    "content": json.dumps(
+                        {
+                            "supported": [True],
+                            "field_support": {"rule": [1]},
+                            "query_satisfied": True,
+                            "scope_complete": True,
+                            "entities_complete": [True],
+                            "entity_mentions": [["main power switch"]],
+                            "auxiliary_claims": [],
+                            "auxiliary_drops": [],
+                        }
+                    )
+                }
+            },
+        )
+
+    monkeypatch.setattr(lean.httpx, "AsyncClient", lambda **kwargs: real_async_client(transport=httpx.MockTransport(handler_th), **kwargs))
+    res_ok = await lean.finalize_lean_response(_draft_json([claim_en]), p_th)
+    assert res_ok.answer is not None and res_ok.rejection_reason is None
+
+    # Negative 1: generator-authored lowercase entity in claims[].entities still fails closed on Thai source.
+    authored_draft = json.dumps(
+        {
+            "evidence": [{"source": 1, "span_id": "s1.b1"}],
+            "claims": [{"text": claim_en, "evidence": [1], "entities": ["main power switch"]}],
+            "status": "answered",
+            "missing_fields": [],
+        },
+        ensure_ascii=False,
+    )
+    res_authored = await lean.finalize_lean_response(authored_draft, p_th)
+    assert res_authored.answer is None and res_authored.rejection_reason == "lean_unsupported_entity"
+
+    # Negative 2: same-language English source MUST still reject ungrounded lowercase phrase ("catalytic switch").
+    en_src = "The magnetic switch must be turned off during operation."
+    p_en = _planned_with_fields(en_src, "What switch rule applies?", (RequestedField("rule", "Switch rule", True),))
+    claim_fake = "The catalytic switch must be turned off during operation."
+    monkeypatch.setattr(
+        lean.httpx,
+        "AsyncClient",
+        lambda **kwargs: real_async_client(
+            transport=httpx.MockTransport(
+                lambda req: httpx.Response(
+                    200,
+                    json={
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "supported": [True],
+                                    "field_support": {"rule": [1]},
+                                    "query_satisfied": True,
+                                    "scope_complete": True,
+                                    "entities_complete": [True],
+                                    "entity_mentions": [["catalytic switch"]],
+                                    "auxiliary_claims": [],
+                                    "auxiliary_drops": [],
+                                }
+                            )
+                        }
+                    },
+                )
+            ),
+            **kwargs,
+        ),
+    )
+    res_en_fail = await lean.finalize_lean_response(_draft_json([claim_fake]), p_en)
+    assert res_en_fail.answer is None and res_en_fail.rejection_reason == "lean_claim_unsupported"

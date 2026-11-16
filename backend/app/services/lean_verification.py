@@ -785,7 +785,10 @@ _GENERIC_NOUN_ENTITY_RE = re.compile(
     r"meeting|conference|report|document|policy|measure|regulation|guideline|procedure|session|metadata|data|dataset|catalog|database|resource|agency|organization|country|"
     r"เกณฑ์|แนวทาง|ระดับ|หมวด|ขั้นตอน|หลักเกณฑ์|"
     r"addition|subtraction|multiplication|division|operation|calculation|parameter|layer|sublayer|sub-layer|connection|normalization|function|equation|formula|criterion|criteria|stage|threshold|"
-    r"table|form|annex|appendix|section|category|detail|description|summary|note|condition|requirement|specification|component|structure|process|method|practice|standard|indicator|target|objective|benefit|impact|issue|obstacle|risk|challenge|liquidity|capability|accessibility|access|assessment|audit|control|management|development|service|integration|disclosure|publication)s?$",
+    r"temperature|pressure|voltage|current|power|capacity|duration|frequency|อุณหภูมิ|แรงดัน|แรงดันไฟฟ้า|กำลังไฟฟ้า|ความจุ|ระยะเวลา|"
+    r"table|form|annex|appendix|section|category|detail|description|summary|note|condition|requirement|specification|component|structure|process|method|practice|standard|indicator|target|objective|benefit|impact|issue|obstacle|risk|challenge|liquidity|capability|accessibility|access|assessment|audit|control|management|development|service|integration|disclosure|publication|"
+    r"องศาเซลเซียส|องศาฟาเรนไฮต์|องศา|ชั่วโมง|นาที|วินาที|วัน|สัปดาห์|เดือน|ปี|บาร์|กิโลวัตต์|เมกะวัตต์|วัตต์|แอมแปร์|โวลต์|เฮิรตซ์|เปอร์เซ็นต์|"
+    r"degrees?(?:\s+(?:celsius|fahrenheit|kelvin))?|celsius|fahrenheit|kelvin|hour|minute|second|day|week|month|year|kilowatt|megawatt|watt|ampere|volt|hertz|percent|percentage)s?$",
     re.IGNORECASE,
 )
 
@@ -797,17 +800,24 @@ _GENERIC_NOMINAL_PHRASE_EN_RE = re.compile(
     r"^(?:challenges?|risks?|liquidity|accessibility|access|capability|capabilities|limitations?|issues?|obstacles?|guidelines?|criteria|measures?|conditions?|requirements?|details?)\s+"
     r"(?:in|of|to|for|with|on|regarding)\s+[a-z][a-z\s-]{2,60}$"
 )
+_GENERIC_NUMERIC_TAIL_UNIT_RE = re.compile(
+    r"\b(?:degrees?(?:\s+(?:celsius|fahrenheit|kelvin))?|celsius|fahrenheit|kelvin)\b",
+    re.IGNORECASE,
+)
 
 
 def is_generic_noun_entity(value: str) -> bool:
     """Identify ordinary common nouns or general categories that are not proper entities."""
     raw = (value or "").strip()
+    if not raw or not re.search(r"[A-Za-z0-9\u0e00-\u0e7f]", raw):
+        return True
     cleaned = re.sub(r"\s*\([^()]+\)\s*$", "", raw).strip()
     if _GENERIC_NOUN_ENTITY_RE.fullmatch(cleaned):
         return True
     norm_digits = cleaned.translate(_THAI_DIGITS)
-    if re.match(r"^(?:(?:ปี|พ\.?\s*ศ\.?)\s*)?[-+]?\d+(?:,\d{3})*(?:\.\d+)?(?:\s+|$)", norm_digits):
-        if not re.search(r"[A-Z]{2,}|[A-Z][a-z]+", cleaned):
+    if re.match(r"^(?:(?:ปี|พ\.?\s*ศ\.?)\s*)?[-+]?\d+(?:,\d{3})*(?:\.\d+)?(?:\s+|%|$)", norm_digits):
+        without_units = _GENERIC_NUMERIC_TAIL_UNIT_RE.sub("", cleaned)
+        if not re.search(r"[A-Z]{2,}|[A-Z][a-z]+", without_units):
             return True
     if not re.search(r"[A-Z0-9\u0e50-\u0e59]", raw):
         if not re.search(r"(?:บริษัท|สมาคม|มูลนิธิ|กระทรวง|กรม|สำนักงาน|ธนาคาร|มหาวิทยาลัย|คณะกรรมการ|กองทุน|องค์การ|สถาบัน)", raw):
@@ -2292,6 +2302,14 @@ _THAI_LEFT_BOUNDARY_CONNECTORS = (
     "สำหรับ", "เมื่อ", "หาก", "ถ้า", "โดย", "จาก", "ตาม", "ของ", "ใน",
     "กับ", "แก่", "ต่อ", "ถึง", "ให้", "ใช้", "เป็น", "คือ", "และ", "หรือ", "ที่", "ซึ่ง",
 )
+_THAI_SOURCE_INTRODUCERS = (
+    "ใช้เฉพาะเมื่อ", "เฉพาะเมื่อ", "ในกรณีที่", "กรณีที่", "เนื่องจาก",
+    "สำหรับ", "เกี่ยวกับ", "เมื่อ", "หาก", "ถ้า", "โดยที่", "จาก", "ของ",
+    "โดย", "กับ", "ต่อ", "ถึง", "ตาม", "ใน", "คือ", "เป็น",
+)
+_THAI_SOURCE_INTRODUCER_RE = re.compile(
+    "(?:" + "|".join(re.escape(item) for item in _THAI_SOURCE_INTRODUCERS) + ")"
+)
 _THAI_ENTITY_HEAD_RE = re.compile(
     r"ศูนย์|กรม|สำนัก|สำนักงาน|สถาบัน|กอง|ฝ่าย|แผนก|กระทรวง|คณะ|สมาคม|บริษัท|องค์กร|องค์การ|หน่วยงาน|โรงงาน|ธนาคาร|สถานี|มูลนิธิ|วิทยาลัย|มหาวิทยาลัย"
 )
@@ -2303,7 +2321,7 @@ def _thai_pair_definitions_from_sources(acronym: str, sources: Sequence[str]) ->
     if not acr_key:
         return []
     pair_re = re.compile(
-        r"([\u0e00-\u0e7f]+)\s*(?:\(\s*"
+        r"([\u0e00-\u0e7f]+(?:\s+[\u0e00-\u0e7f]+)*)\s*(?:\(\s*"
         + re.escape(acr_key)
         + r"\s*\)|[:\-–—]\s*"
         + re.escape(acr_key)
@@ -2313,18 +2331,54 @@ def _thai_pair_definitions_from_sources(acronym: str, sources: Sequence[str]) ->
     for src in sources:
         if not src:
             continue
-        for m in pair_re.finditer(quote_key(src)):
-            raw_span = m.group(1)
-            defs.append(raw_span)
-            for intro_m in re.finditer(
-                r"(?:ใช้เฉพาะเมื่อ|เฉพาะเมื่อ|ในกรณีที่|กรณีที่|เนื่องจาก|สำหรับ|เกี่ยวกับ|เมื่อ|หาก|ถ้า|โดยที่|จาก|ของ|โดย|กับ|ต่อ|ถึง|ตาม|ใน|คือ|เป็น)",
-                raw_span,
-            ):
-                prefix_before_body = raw_span[:intro_m.end()]
-                body = raw_span[intro_m.end():]
-                if len(body) >= 4 and not _THAI_ENTITY_HEAD_RE.search(prefix_before_body):
-                    defs.append(body)
+        for m in pair_re.finditer(quote_key(src, preserve_thai_spaces=True)):
+            parts = m.group(1).split()
+            for idx in range(len(parts)):
+                if idx > 0:
+                    preceding = parts[:idx]
+                    if any(_THAI_ENTITY_HEAD_RE.search(tok) for tok in preceding):
+                        continue
+                    if not (
+                        _THAI_ENTITY_HEAD_RE.search(parts[idx])
+                        or any(parts[idx - 1].endswith(intro) for intro in _THAI_SOURCE_INTRODUCERS)
+                    ):
+                        continue
+                compact_span = "".join(parts[idx:])
+                defs.append(compact_span)
+                for intro_m in _THAI_SOURCE_INTRODUCER_RE.finditer(compact_span):
+                    prefix_before_body = compact_span[:intro_m.end()]
+                    body = compact_span[intro_m.end():]
+                    if len(body) >= 4 and not _THAI_ENTITY_HEAD_RE.search(prefix_before_body):
+                        defs.append(body)
     return list(dict.fromkeys(defs))
+
+
+def _matches_thai_source_def(claim_parts: Sequence[str], source_thai_defs: Sequence[str]) -> bool:
+    """Match normalized Thai acronym phrase spans symmetrically across spaced or joined tokens."""
+    if not claim_parts or not source_thai_defs:
+        return False
+    for idx in range(len(claim_parts)):
+        if idx > 0:
+            prev_tok = claim_parts[idx - 1]
+            if _THAI_ENTITY_HEAD_RE.search(prev_tok):
+                continue
+            if not (
+                _THAI_ENTITY_HEAD_RE.search(claim_parts[idx])
+                or any(prev_tok.endswith(conn) for conn in _THAI_LEFT_BOUNDARY_CONNECTORS)
+            ):
+                continue
+        cand_chunk = "".join(claim_parts[idx:])
+        for src_def in source_thai_defs:
+            if cand_chunk == src_def:
+                return True
+            if len(cand_chunk) > len(src_def) and cand_chunk.endswith(src_def):
+                leftover = cand_chunk[:-len(src_def)]
+                if (
+                    any(leftover.endswith(conn) for conn in _THAI_LEFT_BOUNDARY_CONNECTORS)
+                    and not _THAI_ENTITY_HEAD_RE.search(leftover)
+                ):
+                    return True
+    return False
 
 
 def find_unsupported_inline_acronym_expansions(
@@ -2378,27 +2432,15 @@ def find_unsupported_inline_acronym_expansions(
         prefix = text[:match.start()].rstrip()
         if not prefix or not ("\u0e00" <= prefix[-1] <= "\u0e7f"):
             continue
-        thai_chunk_m = re.search(r"[\u0e00-\u0e7f]+$", prefix)
+        thai_chunk_m = re.search(r"[\u0e00-\u0e7f]+(?:\s+[\u0e00-\u0e7f]+)*$", prefix)
         if not thai_chunk_m:
             continue
-        thai_chunk = quote_key(thai_chunk_m.group(0))
-        if len(thai_chunk) < 2:
+        spaced_chunk = quote_key(thai_chunk_m.group(0), preserve_thai_spaces=True)
+        claim_parts = spaced_chunk.split()
+        if len("".join(claim_parts)) < 2:
             continue
         source_thai_defs = _thai_pair_definitions_from_sources(acr, sources)
-        matched_thai = False
-        for src_def in source_thai_defs:
-            if thai_chunk == src_def:
-                matched_thai = True
-                break
-            if len(thai_chunk) > len(src_def) and thai_chunk.endswith(src_def):
-                leftover = thai_chunk[:-len(src_def)]
-                if (
-                    any(leftover.endswith(conn) for conn in _THAI_LEFT_BOUNDARY_CONNECTORS)
-                    and not _THAI_ENTITY_HEAD_RE.search(leftover)
-                ):
-                    matched_thai = True
-                    break
-        if not matched_thai:
+        if not _matches_thai_source_def(claim_parts, source_thai_defs):
             unsupported.append(f"{thai_chunk_m.group(0)} ({acr})")
 
     return list(dict.fromkeys(unsupported))
