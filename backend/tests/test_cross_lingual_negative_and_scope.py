@@ -579,8 +579,136 @@ async def test_bilingual_unconditional_rule_control_avoids_false_refusal_and_pla
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "source,claim,mentions,should_pass",
+    [
+        # P1 pair mismatch: Cedar Archive (CA) and Moss Library (ML) -> Cedar Archive (ML) MUST fail closed
+        (
+            "Access policy covers Cedar Archive (CA) and Moss Library (ML).",
+            "Cedar Archive (ML) is covered by the access policy.",
+            ["Cedar Archive"],
+            False,
+        ),
+        (
+            "Access policy covers Cedar Archive (CA) and Moss Library (ML).",
+            "Cedar Archive (ML) is covered by the access policy.",
+            ["ML"],
+            False,
+        ),
+        (
+            "Access policy covers Cedar Archive (CA) and Moss Library (ML).",
+            "Cedar Archive (ML) is covered by the access policy.",
+            [],
+            False,
+        ),
+        (
+            "Access policy covers Cedar Archive (CA) and Moss Archive (ML).",
+            "Cedar Archive (ML) is covered by the access policy.",
+            ["Cedar Archive"],
+            False,
+        ),
+        # P1 invented Thai expansion before Latin acronym even when reviewer lists only acronym or []
+        (
+            "ค่ามาตรฐานใช้เฉพาะเมื่อระดับประจุคงเหลือ (SoC) อยู่ระหว่าง 40% ถึง 60%",
+            "เกณฑ์นี้ใช้เมื่อพื้นที่กล้องถ่ายภาพ (SoC) อยู่ระหว่าง 40% ถึง 60%",
+            ["SoC"],
+            False,
+        ),
+        (
+            "The standard rating applies only when State of Charge (SoC) is between 40% and 60%.",
+            "เกณฑ์นี้ใช้เมื่อพื้นที่กล้องถ่ายภาพ (SoC) อยู่ระหว่าง 40% ถึง 60%",
+            ["SoC"],
+            False,
+        ),
+        (
+            "ค่ามาตรฐานใช้เฉพาะเมื่อระดับประจุคงเหลือ (SoC) อยู่ระหว่าง 40% ถึง 60%",
+            "เกณฑ์นี้ใช้เมื่อพื้นที่กล้องถ่ายภาพ (SoC) อยู่ระหว่าง 40% ถึง 60%",
+            [],
+            False,
+        ),
+        (
+            "ค่ามาตรฐานใช้เฉพาะเมื่อระดับประจุคงเหลือ (SoC) อยู่ระหว่าง 40% ถึง 60%",
+            "ค่ามาตรฐานใช้เฉพาะเมื่อระดับประจุคงเหลือ (SoC) อยู่ระหว่าง 40% ถึง 60%",
+            ["ระดับประจุคงเหลือ", "SoC"],
+            True,
+        ),
+        # P2 word-order resilience via cited definition boundary: BOTH word orders must pass, fake name fails
+        (
+            "During startup, activate the Blue Relay (BR).",
+            "Activate Blue Relay (BR) during startup.",
+            ["Blue Relay", "BR"],
+            True,
+        ),
+        (
+            "During startup, activate the Blue Relay (BR).",
+            "During startup, activate Blue Relay (BR).",
+            ["Blue Relay", "BR"],
+            True,
+        ),
+        (
+            "During startup, activate the Blue Relay (BR).",
+            "Activate Blue Relay (BR) during startup.",
+            ["BR"],
+            True,
+        ),
+        (
+            "During startup, activate the Blue Relay (BR).",
+            "Fake Blue Relay (BR) during startup.",
+            ["BR"],
+            False,
+        ),
+    ],
+)
+async def test_inline_acronym_pair_binding_thai_gloss_and_word_order_boundary(
+    monkeypatch, source, claim, mentions, should_pass,
+):
+    """Verify (name, acronym) pair binding, invented Thai expansion blocking, and cited-definition word-order boundaries."""
+    real_async_client = httpx.AsyncClient
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "message": {
+                    "content": json.dumps(
+                        {
+                            "supported": [True],
+                            "field_support": {"cond": [1]},
+                            "query_satisfied": True,
+                            "scope_complete": True,
+                            "entities_complete": [True],
+                            "entity_mentions": [mentions],
+                            "auxiliary_claims": [],
+                            "auxiliary_drops": [],
+                        }
+                    )
+                }
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    monkeypatch.setattr(lean.httpx, "AsyncClient", lambda **kwargs: real_async_client(transport=transport, **kwargs))
+
+    p = _planned_with_fields(source, "Conditions?", (RequestedField("cond", "Applicable condition", True),))
+    draft = json.dumps(
+        {
+            "evidence": [{"source": 1, "span_id": "s1.b1"}],
+            "claims": [{"text": claim, "evidence": [1], "entities": []}],
+            "status": "answered",
+            "missing_fields": [],
+        },
+        ensure_ascii=False,
+    )
+    res = await lean.finalize_lean_response(draft, p)
+    if should_pass:
+        assert res.answer is not None and res.rejection_reason is None
+    else:
+        assert res.answer is None and res.rejection_reason == "lean_claim_unsupported"
+
+
+@pytest.mark.asyncio
 async def test_invented_acronym_expansion_is_blocked_even_with_literal_quotes_and_disabled_review(monkeypatch):
-    """Invented expansion ('Space of Cameras (SoC)') is blocked and acronym-only survives even under literal-quote + disabled review."""
+    """Invented or mismatched acronym pairs fail closed and acronym-only survives under literal-quote + disabled review."""
     from types import SimpleNamespace
 
     source = "ค่ามาตรฐานใช้เฉพาะเมื่อระดับประจุคงเหลือ (SoC) อยู่ระหว่าง 40% ถึง 60%"
@@ -606,6 +734,20 @@ async def test_invented_acronym_expansion_is_blocked_even_with_literal_quotes_an
     )
     res_invented = await lean.finalize_lean_response(invented_draft, p)
     assert res_invented.answer is None and res_invented.rejection_reason == "lean_unsupported_entity"
+
+    mismatch_source = "Access policy covers Cedar Archive (CA) and Moss Library (ML)."
+    p_mismatch = _planned_with_fields(mismatch_source, "Coverage?", (RequestedField("cond", "Coverage", True),))
+    mismatch_draft = json.dumps(
+        {
+            "evidence": [{"source": 1, "quote": mismatch_source}],
+            "claims": [{"text": "Cedar Archive (ML) is covered by the access policy.", "evidence": [1], "entities": []}],
+            "status": "answered",
+            "missing_fields": [],
+        },
+        ensure_ascii=False,
+    )
+    res_mismatch = await lean.finalize_lean_response(mismatch_draft, p_mismatch)
+    assert res_mismatch.answer is None and res_mismatch.rejection_reason == "lean_unsupported_entity"
 
     acronym_draft = json.dumps(
         {

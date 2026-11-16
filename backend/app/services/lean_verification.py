@@ -2206,51 +2206,54 @@ _ACRONYM_INITIALISM_SKIP = frozenset({
 })
 
 
-def extract_inline_acronym_expansions(claim_text: str) -> list[str]:
-    """Extract preceding Latin expansion phrases paired with parenthetical acronyms like `Space of Cameras (SoC)`."""
-    expansions: list[str] = []
-    text = claim_text or ""
-    for match in _INLINE_PAREN_ACRONYM_RE.finditer(text):
+def _extract_title_acronym_pairs(text: str) -> list[tuple[int, int, str, str]]:
+    """Locate `<capitalized or initialism phrase> (<ACR>)` candidates with character spans."""
+    pairs: list[tuple[int, int, str, str]] = []
+    src = text or ""
+    for match in _INLINE_PAREN_ACRONYM_RE.finditer(src):
         acronym = match.group(1).strip()
         if sum("A" <= ch <= "Z" for ch in acronym) < 2:
             continue
-        prefix = text[:match.start()].rstrip()
+        prefix = src[:match.start()].rstrip()
         tail_match = re.search(r"[A-Za-z0-9'’./-]+(?:\s+[A-Za-z0-9'’./-]+){0,8}$", prefix)
         if not tail_match:
             continue
-        tokens = tail_match.group(0).split()
-        # Pass 1: backwards contiguous Title-Case / capitalized phrase before (ACR).
-        cap_tokens: list[str] = []
+        token_spans = [
+            (tail_match.start() + tm.start(), tail_match.start() + tm.end(), tm.group(0))
+            for tm in re.finditer(r"[A-Za-z0-9'’./-]+", tail_match.group(0))
+        ]
+        tokens = [tok for _s, _e, tok in token_spans]
+        cap_indices: list[int] = []
         idx = len(tokens) - 1
         while idx >= 0:
             tok = tokens[idx]
             if tok and "A" <= tok[0] <= "Z":
-                cap_tokens.append(tok)
+                cap_indices.append(idx)
                 idx -= 1
                 continue
-            if tok.lower() in _ACRONYM_TITLE_CONNECTORS and cap_tokens:
-                # Look left for another capitalized word before committing connector(s).
+            if tok.lower() in _ACRONYM_TITLE_CONNECTORS and cap_indices:
                 probe = idx - 1
                 while probe >= 0 and tokens[probe].lower() in _ACRONYM_TITLE_CONNECTORS:
                     probe -= 1
                 if probe >= 0 and tokens[probe] and "A" <= tokens[probe][0] <= "Z":
                     for step in range(idx, probe - 1, -1):
-                        cap_tokens.append(tokens[step])
+                        cap_indices.append(step)
                     idx = probe - 1
                     continue
             break
-        cap_tokens.reverse()
-        while len(cap_tokens) > 1 and cap_tokens[0] in _ACRONYM_SENTENCE_OPENERS:
-            cap_tokens.pop(0)
-        if len(cap_tokens) >= 2 or (
-            len(cap_tokens) == 1
-            and len(cap_tokens[0]) >= 3
-            and any(ch.islower() for ch in cap_tokens[0])
-            and acronym[0].lower() == cap_tokens[0][0].lower()
+        cap_indices.reverse()
+        while len(cap_indices) > 1 and tokens[cap_indices[0]] in _ACRONYM_SENTENCE_OPENERS:
+            cap_indices.pop(0)
+        if len(cap_indices) >= 2 or (
+            len(cap_indices) == 1
+            and len(tokens[cap_indices[0]]) >= 3
+            and any(ch.islower() for ch in tokens[cap_indices[0]])
+            and acronym[0].lower() == tokens[cap_indices[0]][0].lower()
         ):
-            expansions.append(" ".join(cap_tokens))
+            start_off = token_spans[cap_indices[0]][0]
+            end_off = token_spans[cap_indices[-1]][1]
+            pairs.append((start_off, end_off, " ".join(tokens[i] for i in cap_indices), acronym))
             continue
-        # Pass 2: lowercase/mixed-case trailing phrase whose initials match the parenthetical acronym.
         acr_letters = "".join(ch.lower() for ch in acronym if ch.isalpha())
         if len(acr_letters) < 2:
             continue
@@ -2261,9 +2264,95 @@ def extract_inline_acronym_expansions(claim_text: str) -> list[str]:
             all_initials = "".join(w[0].lower() for w in window)
             non_stop_initials = "".join(w[0].lower() for w in window if w.lower() not in _ACRONYM_INITIALISM_SKIP)
             if all_initials == acr_letters or non_stop_initials == acr_letters:
-                expansions.append(" ".join(window))
+                pairs.append((token_spans[-size][0], token_spans[-1][1], " ".join(window), acronym))
                 break
-    return list(dict.fromkeys(expansions))
+    return pairs
+
+
+def _inline_pair_in_sources(candidate: str, acronym: str, sources: Sequence[str], *, thai: bool) -> bool:
+    cand_key = quote_key(candidate)
+    acr_key = quote_key(acronym)
+    if not cand_key or not acr_key:
+        return False
+    prefix_bound = "" if thai else r"(?<![a-z0-9])"
+    pattern = re.compile(
+        prefix_bound
+        + re.escape(cand_key)
+        + r"\s*(?:\(\s*"
+        + re.escape(acr_key)
+        + r"\s*\)|[:\-–—]\s*"
+        + re.escape(acr_key)
+        + r"(?![a-z0-9]))"
+    )
+    return any(bool(pattern.search(quote_key(src))) for src in sources if src)
+
+
+def find_unsupported_inline_acronym_expansions(
+    claim_text: str,
+    quote_texts: Sequence[str],
+    parent_texts: Sequence[str] = (),
+    *,
+    reviewed_supported: bool = False,
+) -> list[str]:
+    """Return unverified `phrase (ACR)` pairs whose expansion lacks cited `name + ACR` evidence."""
+    sources = list(dict.fromkeys([*(q for q in quote_texts if q), *(parent_texts if reviewed_supported else ())]))
+    text = claim_text or ""
+    unsupported: list[str] = []
+    source_defs_by_acr: dict[str, list[str]] = {}
+    for src in sources:
+        for _s, _e, name, acr in _extract_title_acronym_pairs(src):
+            source_defs_by_acr.setdefault(acr.casefold(), []).append(name)
+
+    covered_match_positions: set[int] = set()
+    for start_off, end_off, cand_phrase, acr in _extract_title_acronym_pairs(text):
+        for m in _INLINE_PAREN_ACRONYM_RE.finditer(text):
+            if m.start() >= end_off and m.group(1).strip() == acr and not text[end_off:m.start()].strip():
+                covered_match_positions.add(m.start())
+        if _inline_pair_in_sources(cand_phrase, acr, sources, thai=False):
+            continue
+        matched_from_cited_def = False
+        cand_words = cand_phrase.split()
+        lead_ctx = text[:start_off].rstrip()
+        at_sentence_start = start_off == 0 or lead_ctx.endswith((".", "!", "?", "\n"))
+        for def_name in source_defs_by_acr.get(acr.casefold(), ()):
+            def_words = def_name.split()
+            if len(cand_words) > len(def_words) and [w.casefold() for w in cand_words[-len(def_words):]] == [w.casefold() for w in def_words]:
+                prefix_words = cand_words[:-len(def_words)]
+                if (
+                    at_sentence_start
+                    and len(prefix_words) == 1
+                    and any(re.search(r"(?<![A-Za-z])" + re.escape(prefix_words[0].lower()) + r"(?![A-Za-z])", src) for src in sources)
+                    and _inline_pair_in_sources(def_name, acr, sources, thai=False)
+                ):
+                    matched_from_cited_def = True
+                    break
+        if not matched_from_cited_def:
+            unsupported.append(f"{cand_phrase} ({acr})")
+
+    for match in _INLINE_PAREN_ACRONYM_RE.finditer(text):
+        if match.start() in covered_match_positions:
+            continue
+        acr = match.group(1).strip()
+        if sum("A" <= ch <= "Z" for ch in acr) < 2:
+            continue
+        prefix = text[:match.start()].rstrip()
+        if not prefix or not ("\u0e00" <= prefix[-1] <= "\u0e7f"):
+            continue
+        thai_chunk_m = re.search(r"[\u0e00-\u0e7f]+$", prefix)
+        if not thai_chunk_m:
+            continue
+        thai_chunk = thai_chunk_m.group(0)
+        if len(thai_chunk) < 2:
+            continue
+        min_suffix = 2 if len(thai_chunk) <= 3 else 4
+        max_suffix = min(len(thai_chunk), 40)
+        if not any(
+            _inline_pair_in_sources(thai_chunk[-k:], acr, sources, thai=True)
+            for k in range(max_suffix, min_suffix - 1, -1)
+        ):
+            unsupported.append(f"{thai_chunk} ({acr})")
+
+    return list(dict.fromkeys(unsupported))
 
 
 def source_spans_for_payload(request_payload: Mapping[str, Any]) -> list[dict]:

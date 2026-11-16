@@ -2777,7 +2777,7 @@ async def finalize_lean_response(
             return LeanAnswerResult(None, refused=True)
         from app.services.lean_verification import (
             _is_thai_ocr_relaxed_entity_in_text,
-            extract_inline_acronym_expansions,
+            find_unsupported_inline_acronym_expansions,
             is_entity_supported_by_quotes,
             is_split_query_compound_supported,
             same_document_parent_texts,
@@ -2879,9 +2879,7 @@ async def finalize_lean_response(
             for claim_index, (claim, mentions) in enumerate(zip(kept, entity_mentions)):
                 quote_texts, parent_texts, same_doc_parents = _claim_quote_and_parent_texts(claim)
                 authored_keys = {_quote_match_key(e) for e in claim.entities}
-                inline_expansions = extract_inline_acronym_expansions(claim.text)
-                inline_set = set(inline_expansions)
-                checked_mentions = list(dict.fromkeys([*claim.entities, *mentions, *inline_expansions]))
+                checked_mentions = list(dict.fromkeys([*claim.entities, *mentions]))
                 ungrounded = [
                     mention for mention in checked_mentions
                     if _quote_match_key(mention) in _quote_match_key(claim.text)
@@ -2889,25 +2887,33 @@ async def finalize_lean_response(
                 ]
                 question_echoes = [
                     mention for mention in ungrounded
-                    if mention not in inline_set
-                    and _is_query_echo_after_review(
+                    if _is_query_echo_after_review(
                         mention,
                         reviewed_supported=bool(review.supported[claim_index]),
                         quote_texts=quote_texts,
                         same_doc_parents=same_doc_parents,
                     )
                 ]
-                unsupported = [
-                    mention for mention in ungrounded
-                    if mention not in question_echoes
-                    and not _is_parent_or_ocr_mention_supported(
-                        mention,
-                        reviewed_supported=bool(review.supported[claim_index]),
-                        authored_keys=(set() if mention in inline_set else authored_keys),
-                        quote_texts=quote_texts,
-                        parent_texts=parent_texts,
-                    )
-                ]
+                unsupported_expansions = find_unsupported_inline_acronym_expansions(
+                    claim.text,
+                    quote_texts,
+                    parent_texts,
+                    reviewed_supported=bool(review.supported[claim_index]),
+                )
+                unsupported = list(dict.fromkeys([
+                    *(
+                        mention for mention in ungrounded
+                        if mention not in question_echoes
+                        and not _is_parent_or_ocr_mention_supported(
+                            mention,
+                            reviewed_supported=bool(review.supported[claim_index]),
+                            authored_keys=authored_keys,
+                            quote_texts=quote_texts,
+                            parent_texts=parent_texts,
+                        )
+                    ),
+                    *unsupported_expansions,
+                ]))
                 entity_coverage.append(not unsupported)
                 finding = {'mentions': mentions, 'unsupported': unsupported, 'not_in_claim': []}
                 if question_echoes:
@@ -2917,24 +2923,14 @@ async def finalize_lean_response(
                 audit.append(finding)
             if trace is not None:
                 trace['lean_entity_audit'] = audit
-        inline_expansion_coverage: list[bool] = []
-        for claim_index, claim in enumerate(kept):
-            expansions = extract_inline_acronym_expansions(claim.text)
-            if not expansions:
-                inline_expansion_coverage.append(True)
-                continue
-            quote_texts, parent_texts, _ = _claim_quote_and_parent_texts(claim)
-            inline_expansion_coverage.append(all(
-                is_entity_supported_by_quotes(exp, quote_texts)
-                or _is_parent_or_ocr_mention_supported(
-                    exp,
-                    reviewed_supported=bool(review.supported[claim_index]),
-                    authored_keys=set(),
-                    quote_texts=quote_texts,
-                    parent_texts=parent_texts,
-                )
-                for exp in expansions
-            ))
+        inline_expansion_coverage = [
+            not find_unsupported_inline_acronym_expansions(
+                claim.text,
+                *_claim_quote_and_parent_texts(claim)[:2],
+                reviewed_supported=bool(review.supported[claim_index]),
+            )
+            for claim_index, claim in enumerate(kept)
+        ]
         verdicts = [ok and inline_expansion_coverage[index]
                     and (entity_coverage[index] if unit_citations else True)
                     and (all(item_verdicts[index]) if derived_counts else True)
@@ -3072,17 +3068,13 @@ async def finalize_lean_response(
                 }
         verified_scope_complete = scope_complete
     else:
-        from app.services.lean_verification import (
-            extract_inline_acronym_expansions,
-            is_entity_supported_by_quotes,
-        )
+        from app.services.lean_verification import find_unsupported_inline_acronym_expansions
         if any(
-            not is_entity_supported_by_quotes(
-                exp,
+            find_unsupported_inline_acronym_expansions(
+                claim.text,
                 [draft.evidence[i - 1].quote for i in claim.evidence if draft.evidence[i - 1].quote],
             )
             for claim in kept
-            for exp in extract_inline_acronym_expansions(claim.text)
         ):
             return LeanAnswerResult(
                 None, rejection_reason="lean_unsupported_entity", dropped=tuple(dropped),
