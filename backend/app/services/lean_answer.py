@@ -1351,7 +1351,8 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
                    + f' However, when a claim\'s cited unit itself explicitly identifies "{target_subject}" '
                      f'(in its heading or body sentences), a conditional rule, threshold, derating/fallback value, '
                      f'or exception stated within that same cited unit still pertains to "{target_subject}" — '
-                     f'do NOT mark it supported=false merely because the atomic conditional claim omits repeating "{target_subject}".')
+                     f'do NOT mark it supported=false merely because the atomic conditional claim omits repeating "{target_subject}".'
+                     f' Always mark supported=true when cited text proves the claim\'s fact, including exceptions or fallbacks when a default limit does not apply.')
         if unit_citations:
             prompt += (' Server-verified request and source metadata may establish only which document or '
                        'subject a cited unit belongs to (document qualifiers such as a draft marker, document '
@@ -1373,7 +1374,7 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
                    'Never leave a proven field mapped to [] because another field is unfulfilled. '
                    'A claim supplies a field ONLY if it proves the exact property, condition, '
                    'and scope described in that field\'s description in answer_specification.requested_fields. '
-                   'When a requested_fields entry covers criteria, requirements, rules, guidelines, OR both a value and its conditions/exceptions, '
+                   'When a requested_fields entry covers criteria, requirements, rules, guidelines, conditions (including applicable_conditions), OR both a value and its conditions/exceptions, '
                    'map EVERY supported claim that states the core value/rule, applicability condition, qualifying threshold, derating/fallback limit when conditions are not met, exception, or coupled requirement in that provision to the matching requested field key(s) (never map only the primary condition or headline value claim). '
                    'Distinguish the exact requested property dimension from orthogonal attributes: '
                    'an entity grouping, category, family, or type does not substantiate an unmentioned classification tier, scale, level, rating, or secrecy degree; '

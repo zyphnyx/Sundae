@@ -807,3 +807,4 @@ def test_prompts_preserve_broad_criteria_conditions_and_independent_entity_menti
     assert "focused solely on the requested value" in planner._PROMPT
     assert "criteria, requirements, rules, standards, or guidelines" in planner._PROMPT
     assert 'do NOT invent a separate required "applicable_conditions" field' in planner._PROMPT
+    assert "exceptions or fallback rules when conditions are not met" in planner._PROMPT
