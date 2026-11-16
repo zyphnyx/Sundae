@@ -2192,6 +2192,80 @@ def generation_reference_invariant(payload: Mapping[str, Any]) -> dict[str, Any]
     return value
 
 
+_INLINE_PAREN_ACRONYM_RE = re.compile(r"\(\s*([A-Za-z0-9][A-Za-z0-9_.-]{1,15})\s*\)")
+_ACRONYM_TITLE_CONNECTORS = frozenset({
+    "of", "for", "and", "or", "in", "on", "at", "to", "by", "with", "the", "from", "de", "la", "du", "van", "der",
+})
+_ACRONYM_SENTENCE_OPENERS = frozenset({
+    "The", "A", "An", "This", "That", "These", "Those", "When", "Where", "While",
+    "If", "Unless", "Only", "All", "Each", "Every", "Any", "Some", "No", "For",
+    "In", "On", "At", "By", "With", "From", "Under", "During", "After", "Before",
+})
+_ACRONYM_INITIALISM_SKIP = frozenset({
+    "of", "the", "for", "and", "or", "in", "on", "at", "to", "by", "with", "from", "a", "an",
+})
+
+
+def extract_inline_acronym_expansions(claim_text: str) -> list[str]:
+    """Extract preceding Latin expansion phrases paired with parenthetical acronyms like `Space of Cameras (SoC)`."""
+    expansions: list[str] = []
+    text = claim_text or ""
+    for match in _INLINE_PAREN_ACRONYM_RE.finditer(text):
+        acronym = match.group(1).strip()
+        if sum("A" <= ch <= "Z" for ch in acronym) < 2:
+            continue
+        prefix = text[:match.start()].rstrip()
+        tail_match = re.search(r"[A-Za-z0-9'’./-]+(?:\s+[A-Za-z0-9'’./-]+){0,8}$", prefix)
+        if not tail_match:
+            continue
+        tokens = tail_match.group(0).split()
+        # Pass 1: backwards contiguous Title-Case / capitalized phrase before (ACR).
+        cap_tokens: list[str] = []
+        idx = len(tokens) - 1
+        while idx >= 0:
+            tok = tokens[idx]
+            if tok and "A" <= tok[0] <= "Z":
+                cap_tokens.append(tok)
+                idx -= 1
+                continue
+            if tok.lower() in _ACRONYM_TITLE_CONNECTORS and cap_tokens:
+                # Look left for another capitalized word before committing connector(s).
+                probe = idx - 1
+                while probe >= 0 and tokens[probe].lower() in _ACRONYM_TITLE_CONNECTORS:
+                    probe -= 1
+                if probe >= 0 and tokens[probe] and "A" <= tokens[probe][0] <= "Z":
+                    for step in range(idx, probe - 1, -1):
+                        cap_tokens.append(tokens[step])
+                    idx = probe - 1
+                    continue
+            break
+        cap_tokens.reverse()
+        while len(cap_tokens) > 1 and cap_tokens[0] in _ACRONYM_SENTENCE_OPENERS:
+            cap_tokens.pop(0)
+        if len(cap_tokens) >= 2 or (
+            len(cap_tokens) == 1
+            and len(cap_tokens[0]) >= 3
+            and any(ch.islower() for ch in cap_tokens[0])
+            and acronym[0].lower() == cap_tokens[0][0].lower()
+        ):
+            expansions.append(" ".join(cap_tokens))
+            continue
+        # Pass 2: lowercase/mixed-case trailing phrase whose initials match the parenthetical acronym.
+        acr_letters = "".join(ch.lower() for ch in acronym if ch.isalpha())
+        if len(acr_letters) < 2:
+            continue
+        for size in range(min(len(tokens), 8), 1, -1):
+            window = tokens[-size:]
+            if any(not re.search(r"[A-Za-z]", w) for w in window):
+                continue
+            all_initials = "".join(w[0].lower() for w in window)
+            non_stop_initials = "".join(w[0].lower() for w in window if w.lower() not in _ACRONYM_INITIALISM_SKIP)
+            if all_initials == acr_letters or non_stop_initials == acr_letters:
+                expansions.append(" ".join(window))
+                break
+    return list(dict.fromkeys(expansions))
+
+
 def source_spans_for_payload(request_payload: Mapping[str, Any]) -> list[dict]:
     spans = request_payload.get("source_spans")
     if spans is not None:

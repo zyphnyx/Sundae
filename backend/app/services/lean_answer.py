@@ -2775,6 +2775,45 @@ async def finalize_lean_response(
                 trace["lean_status"] = "not_found"
             _clear_final_error(trace)
             return LeanAnswerResult(None, refused=True)
+        from app.services.lean_verification import (
+            _is_thai_ocr_relaxed_entity_in_text,
+            extract_inline_acronym_expansions,
+            is_entity_supported_by_quotes,
+            is_split_query_compound_supported,
+            same_document_parent_texts,
+        )
+
+        def _is_parent_or_ocr_mention_supported(
+            mention: str,
+            *,
+            reviewed_supported: bool,
+            authored_keys: set[str],
+            quote_texts: list[str],
+            parent_texts: list[str],
+        ) -> bool:
+            if not reviewed_supported or _quote_match_key(mention) in authored_keys:
+                return False
+            unique_parents = list(dict.fromkeys(parent_texts))
+            if any(is_entity_supported_by_quotes(mention, [pt]) for pt in unique_parents):
+                return True
+            return any(
+                _is_thai_ocr_relaxed_entity_in_text(mention, t, allow_gapped_compound=True)
+                for t in [*quote_texts, *unique_parents]
+            )
+
+        def _claim_quote_and_parent_texts(claim: LeanClaim) -> tuple[list[str], list[str], list[str]]:
+            quotes = [reviewed.evidence[index - 1] for index in claim.evidence]
+            quote_texts = [quote.quote for quote in quotes if quote.quote]
+            parent_texts = [
+                parents[quote.source - 1].text
+                for quote in quotes
+                if 1 <= quote.source <= len(parents)
+            ]
+            same_doc_parents = same_document_parent_texts(
+                parents, [quote.source for quote in quotes],
+            )
+            return quote_texts, parent_texts, same_doc_parents
+
         if unit_citations and entity_mentions is not None:
             try:
                 entity_mentions, ignored_mentions = await _sanitize_entity_mentions(
@@ -2813,30 +2852,6 @@ async def finalize_lean_response(
                                      for value in request_context if isinstance(value, str)))
             request_keys = [_quote_match_key(value) for value in request_context
                             if isinstance(value, str) and value]
-            from app.services.lean_verification import (
-                _is_thai_ocr_relaxed_entity_in_text,
-                is_entity_supported_by_quotes,
-                is_split_query_compound_supported,
-                same_document_parent_texts,
-            )
-
-            def _is_parent_or_ocr_mention_supported(
-                mention: str,
-                *,
-                reviewed_supported: bool,
-                authored_keys: set[str],
-                quote_texts: list[str],
-                parent_texts: list[str],
-            ) -> bool:
-                if not reviewed_supported or _quote_match_key(mention) in authored_keys:
-                    return False
-                unique_parents = list(dict.fromkeys(parent_texts))
-                if any(is_entity_supported_by_quotes(mention, [pt]) for pt in unique_parents):
-                    return True
-                return any(
-                    _is_thai_ocr_relaxed_entity_in_text(mention, t, allow_gapped_compound=True)
-                    for t in [*quote_texts, *unique_parents]
-                )
 
             def _is_query_echo_after_review(
                 mention: str,
@@ -2862,18 +2877,11 @@ async def finalize_lean_response(
                 return False
 
             for claim_index, (claim, mentions) in enumerate(zip(kept, entity_mentions)):
-                quotes = [reviewed.evidence[index - 1] for index in claim.evidence]
-                quote_texts = [quote.quote for quote in quotes if quote.quote]
-                parent_texts = [
-                    parents[quote.source - 1].text
-                    for quote in quotes
-                    if 1 <= quote.source <= len(parents)
-                ]
-                same_doc_parents = same_document_parent_texts(
-                    parents, [quote.source for quote in quotes],
-                )
+                quote_texts, parent_texts, same_doc_parents = _claim_quote_and_parent_texts(claim)
                 authored_keys = {_quote_match_key(e) for e in claim.entities}
-                checked_mentions = list(dict.fromkeys([*claim.entities, *mentions]))
+                inline_expansions = extract_inline_acronym_expansions(claim.text)
+                inline_set = set(inline_expansions)
+                checked_mentions = list(dict.fromkeys([*claim.entities, *mentions, *inline_expansions]))
                 ungrounded = [
                     mention for mention in checked_mentions
                     if _quote_match_key(mention) in _quote_match_key(claim.text)
@@ -2881,7 +2889,8 @@ async def finalize_lean_response(
                 ]
                 question_echoes = [
                     mention for mention in ungrounded
-                    if _is_query_echo_after_review(
+                    if mention not in inline_set
+                    and _is_query_echo_after_review(
                         mention,
                         reviewed_supported=bool(review.supported[claim_index]),
                         quote_texts=quote_texts,
@@ -2894,7 +2903,7 @@ async def finalize_lean_response(
                     and not _is_parent_or_ocr_mention_supported(
                         mention,
                         reviewed_supported=bool(review.supported[claim_index]),
-                        authored_keys=authored_keys,
+                        authored_keys=(set() if mention in inline_set else authored_keys),
                         quote_texts=quote_texts,
                         parent_texts=parent_texts,
                     )
@@ -2908,7 +2917,26 @@ async def finalize_lean_response(
                 audit.append(finding)
             if trace is not None:
                 trace['lean_entity_audit'] = audit
-        verdicts = [ok and (entity_coverage[index] if unit_citations else True)
+        inline_expansion_coverage: list[bool] = []
+        for claim_index, claim in enumerate(kept):
+            expansions = extract_inline_acronym_expansions(claim.text)
+            if not expansions:
+                inline_expansion_coverage.append(True)
+                continue
+            quote_texts, parent_texts, _ = _claim_quote_and_parent_texts(claim)
+            inline_expansion_coverage.append(all(
+                is_entity_supported_by_quotes(exp, quote_texts)
+                or _is_parent_or_ocr_mention_supported(
+                    exp,
+                    reviewed_supported=bool(review.supported[claim_index]),
+                    authored_keys=set(),
+                    quote_texts=quote_texts,
+                    parent_texts=parent_texts,
+                )
+                for exp in expansions
+            ))
+        verdicts = [ok and inline_expansion_coverage[index]
+                    and (entity_coverage[index] if unit_citations else True)
                     and (all(item_verdicts[index]) if derived_counts else True)
                     for index, ok in enumerate(review.supported)]
         retained_indices = {index for index, ok in enumerate(verdicts, 1) if ok}
@@ -3044,6 +3072,21 @@ async def finalize_lean_response(
                 }
         verified_scope_complete = scope_complete
     else:
+        from app.services.lean_verification import (
+            extract_inline_acronym_expansions,
+            is_entity_supported_by_quotes,
+        )
+        if any(
+            not is_entity_supported_by_quotes(
+                exp,
+                [draft.evidence[i - 1].quote for i in claim.evidence if draft.evidence[i - 1].quote],
+            )
+            for claim in kept
+            for exp in extract_inline_acronym_expansions(claim.text)
+        ):
+            return LeanAnswerResult(
+                None, rejection_reason="lean_unsupported_entity", dropped=tuple(dropped),
+            )
         if trace is not None:
             trace["lean_support"] = "skipped"
         scope_complete = (not strict_scope and draft.status == "answered" and not draft.missing_fields

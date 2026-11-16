@@ -397,6 +397,24 @@ async def test_unrelated_cross_lingual_prohibition_without_numbers_is_blocked_wi
         ),
         (
             "ค่ามาตรฐานใช้เฉพาะเมื่อระดับประจุคงเหลือ (SoC) อยู่ระหว่าง 40% ถึง 60%",
+            "This standard applies when Space of Cameras (SoC) is between 40% and 60%.",
+            "SoC",
+            False,
+        ),
+        (
+            "ค่ามาตรฐานใช้เฉพาะเมื่อระดับประจุคงเหลือ (SoC) อยู่ระหว่าง 40% ถึง 60%",
+            "This standard applies when space of cameras (SoC) is between 40% and 60%.",
+            "SoC",
+            False,
+        ),
+        (
+            "ค่ามาตรฐานใช้เฉพาะเมื่อระดับประจุคงเหลือ (SoC) อยู่ระหว่าง 40% ถึง 60%",
+            "This standard applies when Space of Cameras (SoC) is between 40% and 60%.",
+            None,
+            False,
+        ),
+        (
+            "ค่ามาตรฐานใช้เฉพาะเมื่อระดับประจุคงเหลือ (SoC) อยู่ระหว่าง 40% ถึง 60%",
             "This standard applies when State of Charge (SoC) is between 40% and 60%.",
             "State of Charge",
             False,
@@ -418,7 +436,7 @@ async def test_unrelated_cross_lingual_prohibition_without_numbers_is_blocked_wi
 async def test_cross_lingual_parenthetical_acronym_gloss_and_negative_controls(
     monkeypatch, source, claim, mention, should_pass,
 ):
-    """P1 acronym expansion guard: grounded acronyms pass, expansions pass only with independent evidence, and invented expansions ('Space of Cameras (SoC)') fail closed."""
+    """P1 acronym expansion guard: grounded acronyms pass, expansions pass only with independent evidence, and invented expansions ('Space of Cameras (SoC)') fail closed even if reviewer lists only 'SoC' or []."""
     real_async_client = httpx.AsyncClient
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -433,7 +451,7 @@ async def test_cross_lingual_parenthetical_acronym_gloss_and_negative_controls(
                             "query_satisfied": True,
                             "scope_complete": True,
                             "entities_complete": [True],
-                            "entity_mentions": [[mention]],
+                            "entity_mentions": [[mention] if mention is not None else []],
                             "auxiliary_claims": [],
                             "auxiliary_drops": [],
                         }
@@ -558,6 +576,48 @@ async def test_bilingual_unconditional_rule_control_avoids_false_refusal_and_pla
     assert len(captured_review) == 1
     assert res.answer is not None and claim in res.answer
     assert res.rejection_reason is None
+
+
+@pytest.mark.asyncio
+async def test_invented_acronym_expansion_is_blocked_even_with_literal_quotes_and_disabled_review(monkeypatch):
+    """Invented expansion ('Space of Cameras (SoC)') is blocked and acronym-only survives even under literal-quote + disabled review."""
+    from types import SimpleNamespace
+
+    source = "ค่ามาตรฐานใช้เฉพาะเมื่อระดับประจุคงเหลือ (SoC) อยู่ระหว่าง 40% ถึง 60%"
+    p = _planned_with_fields(source, "Conditions?", (RequestedField("cond", "Applicable condition", True),))
+    real_settings = lean.get_settings()
+    monkeypatch.setattr(
+        lean,
+        "get_settings",
+        lambda: SimpleNamespace(
+            rag_lean_semantic_review=False,
+            rag_lean_max_claims=real_settings.rag_lean_max_claims,
+            ollama_num_ctx=real_settings.ollama_num_ctx,
+        ),
+    )
+    invented_draft = json.dumps(
+        {
+            "evidence": [{"source": 1, "quote": source}],
+            "claims": [{"text": "This standard applies when Space of Cameras (SoC) is between 40% and 60%.", "evidence": [1], "entities": []}],
+            "status": "answered",
+            "missing_fields": [],
+        },
+        ensure_ascii=False,
+    )
+    res_invented = await lean.finalize_lean_response(invented_draft, p)
+    assert res_invented.answer is None and res_invented.rejection_reason == "lean_unsupported_entity"
+
+    acronym_draft = json.dumps(
+        {
+            "evidence": [{"source": 1, "quote": source}],
+            "claims": [{"text": "This standard applies when SoC is between 40% and 60%.", "evidence": [1], "entities": []}],
+            "status": "answered",
+            "missing_fields": [],
+        },
+        ensure_ascii=False,
+    )
+    res_acronym = await lean.finalize_lean_response(acronym_draft, p)
+    assert res_acronym.answer is not None and res_acronym.rejection_reason is None
 
 
 def test_prompts_preserve_broad_criteria_conditions_and_independent_entity_mentions():
