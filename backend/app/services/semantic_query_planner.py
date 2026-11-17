@@ -17,6 +17,7 @@ from typing import Any, Awaitable, Callable, Mapping, Sequence
 import httpx
 
 from app.core.config import get_settings
+from app.services.answer_spec import supported_response_language
 from app.services.title_identity import (
     SourceTitleIdentity,
     active_title_identities,
@@ -127,6 +128,7 @@ class SemanticDecision:
     document_reference_kind: str = "unspecified"
     document_reference_text: str | None = None
     planner_retry: Mapping[str, Any] | None = None
+    response_language: str | None = None
 
 SemanticPlanFn = Callable[..., Awaitable[SemanticDecision]]
 
@@ -147,7 +149,11 @@ Required JSON keys:
 intent, operation, answer_shape, cardinality, evidence_domains,
 retrieval_query, standalone_query, subject, requested_fields, scope,
 qualifiers, relations, filters, document_handles, clarification_reason,
-comparison_terms, allow_partial, confidence, document_reference.
+comparison_terms, allow_partial, confidence, document_reference, response_language.
+
+Set response_language to the language explicitly requested for the answer, otherwise
+the language of the user's question. Use "th" or "en"; use "und" if uncertain or
+another language is requested. Names, quoted titles and source language do not set it.
 
 requested_fields items: {"key":"...","description":"...","required":true}
 qualifiers/relations items:
@@ -406,6 +412,7 @@ def _planner_schema(handles: Mapping[str, str]) -> dict[str, Any]:
         "operation": {"enum": ["extract", "explain", "summarize", "compare", "list", "show"]},
         "answer_shape": {"enum": ["scalar", "record", "records", "summary", "comparison"]},
         "cardinality": {"enum": ["one", "many"]},
+        "response_language": {"enum": ["th", "en", "und"]},
         "evidence_domains": {"type": "array", "minItems": 1,
             "items": {"enum": ["document_content", "document_metadata"]}},
         "retrieval_query": text, "standalone_query": text, "subject": optional_text,
@@ -871,6 +878,7 @@ def parse_semantic_decision(
         confidence=confidence,
         document_reference_kind=reference_kind,
         document_reference_text=reference_text,
+        response_language=supported_response_language(payload.get("response_language")),
     )
     return reconcile_document_selection(decision, user_query=user_query, authorized_documents=authorized_documents,
                                         selected_document_ids=selected_document_ids)

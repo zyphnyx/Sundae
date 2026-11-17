@@ -1425,6 +1425,7 @@ def _semantic_answer_spec(decision: SemanticDecision) -> AnswerSpecification:
     return AnswerSpecification(
         answer_shape=shape,
         operation=decision.operation,
+        response_language=decision.response_language,
         cardinality=decision.cardinality,
         requested_fields=tuple(
             RequestedField(

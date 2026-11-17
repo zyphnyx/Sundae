@@ -1117,16 +1117,21 @@ async def test_generation_inline_acronym_expansion_bounded_retry_via_mock_transp
 
 
 @pytest.mark.asyncio
-async def test_generation_language_mismatch_chained_with_inline_acronym_cleanup(monkeypatch):
+@pytest.mark.parametrize("question", [
+    "Under what conditions does the standard apply?",
+    "At สถานีเมฆ, under what conditions does the standard apply?",
+])
+async def test_generation_language_mismatch_chained_with_inline_acronym_cleanup(monkeypatch, question):
     """If a language_mismatch retry translates a foreign acronym phrase into `Phrase (ACR)`, one bounded follow-up cleans it to `ACR`."""
     from tests.test_lean_generation_retry import _mock_generation_transport
 
     thai_src = "ค่ามาตรฐานใช้เมื่อระดับประจุคงเหลือ (SoC) อยู่ระหว่าง 40% ถึง 60%"
     p = _planned_with_fields(
         thai_src,
-        "Under what conditions does the standard apply?",
+        question,
         (RequestedField("applicable_conditions", "Conditions and limits", True),),
     )
+    p = replace(p, plan=replace(p.plan, answer_spec=replace(p.plan.answer_spec, response_language="en")))
     thai_draft = json.dumps(
         {
             "claims": [{"text": "ค่ามาตรฐานใช้เมื่อระดับประจุคงเหลือ (SoC) อยู่ระหว่าง 40% ถึง 60%", "spans": ["s1.b1"], "entities": []}],
@@ -1165,6 +1170,108 @@ async def test_generation_language_mismatch_chained_with_inline_acronym_cleanup(
     assert len(calls) == 3
     assert trace["lean_retry"] == {"attempts": 2, "reason": "inline_acronym_expansion", "recovered": True}
     assert "state of charge (SoC)" in calls[2]["messages"][-1]["content"]
+    assert "strictly in English" in calls[2]["messages"][-1]["content"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("question,correct,other,language", [
+    ("ที่ Willow Station ต้องล็อกอะไรบ้าง", "ต้องล็อกลิ้นชักด้านซ้าย", "The left drawer must be locked.", "Thai"),
+    ("What must be locked at สถานีเมฆ?", "The left drawer must be locked.", "ต้องล็อกลิ้นชักด้านซ้าย", "English"),
+    ("Describe the rule in Thai.", "ต้องล็อกลิ้นชักด้านซ้าย", "The left drawer must be locked.", "Thai"),
+    ("ช่วยตอบเป็นภาษาอังกฤษ", "The left drawer must be locked.", "ต้องล็อกลิ้นชักด้านซ้าย", "English"),
+])
+@pytest.mark.parametrize("attempt", ["correct_first", "correct_after_retry", "still_wrong"])
+async def test_generation_uses_question_prose_with_foreign_name(monkeypatch, question, correct, other, language, attempt):
+    from tests.test_lean_generation_retry import _mock_generation_transport
+
+    p = _planned_with_fields(correct, question, (RequestedField("rule", "Locking rule", True),))
+    # A planner rewrite may use the source language; the user sets the reply language.
+    spec = replace(p.plan.answer_spec, response_language={"English": "en", "Thai": "th"}[language])
+    p = replace(p, plan=replace(p.plan, standalone_query=other, answer_spec=spec))
+    answers = {"correct_first": [correct], "correct_after_retry": [other, correct], "still_wrong": [other, other]}
+    responses = []
+    for text in answers[attempt]:
+        draft = {"claims": [{"text": text, "spans": ["s1.b1"], "entities": []}], "status": "answered", "missing_fields": []}
+        responses.append({"message": {"content": json.dumps(draft, ensure_ascii=False)}, "done_reason": "stop"})
+    calls = _mock_generation_transport(monkeypatch, responses)
+    trace = {}
+    raw = await lean.generate_lean_response(p, trace=trace)
+    assert f"The requested response language is {language}" in calls[0]["messages"][0]["content"]
+    assert trace["lean_language_source"] == "planner"
+    assert len(calls) == len(answers[attempt])
+    if len(calls) == 2:
+        assert f"strictly in {language}" in calls[1]["messages"][-1]["content"]
+    assert trace["lean_retry"]["recovered"] == (attempt == "correct_after_retry")
+    if attempt == "still_wrong":
+        assert raw == "" and trace["lean_error_code"] == "lean_generation_language_mismatch"
+    else:
+        assert json.loads(raw)["claims"][0]["text"] == correct
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["Will", "Will Rowan"])
+@pytest.mark.parametrize("body", [
+    "ต้องปิด valve ทุกครั้งไหม?",
+    "ควรตรวจ pump ก่อนใช้ไหม?",
+    "ต้องตรวจ pump ก่อนใช้ไหม?",
+])
+async def test_ambiguous_modified_loanword_keeps_first_thai_answer(monkeypatch, name, body):
+    from tests.test_lean_generation_retry import _mock_generation_transport
+
+    answer = "ต้องตรวจอุปกรณ์ก่อนใช้งานทุกครั้ง"
+    question = f"{name} {body}"
+    planned = _planned_with_fields(answer, question, (RequestedField("rule", "Equipment rule", True),))
+    draft = {"claims": [{"text": answer, "spans": ["s1.b1"], "entities": []}], "status": "answered", "missing_fields": []}
+    calls = _mock_generation_transport(monkeypatch, [
+        {"message": {"content": json.dumps(draft, ensure_ascii=False)}, "done_reason": "stop"}
+    ])
+    trace = {}
+    raw = await lean.generate_lean_response(planned, trace=trace)
+    assert len(calls) == 1 and trace["lean_retry"]["attempts"] == 0
+    assert trace["lean_language_source"] == "skipped"
+    assert json.loads(raw)["claims"][0]["text"] == answer
+
+
+@pytest.mark.parametrize("question,code,expected", [
+    ("Which drawer?", None, "English"),
+    ("ลิ้นชักไหน", None, "Thai"),
+    ("Which drawer at สถานีเมฆ?", None, None),
+    ("123", None, None),
+    ("Please answer in another language.", "und", None),
+])
+def test_response_language_without_a_supported_planner_decision(question, code, expected):
+    spec = AnswerSpecification(answer_shape=AnswerShape.SCALAR, response_language=code)
+    assert lean._response_language(question, spec) == (expected, "legacy_script" if expected else "skipped")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "query,wrong_language",
+    [
+        ("What must be locked?", "ต้องล็อกลิ้นชักด้านซ้ายทุกครั้ง"),
+        ("ต้องล็อกอะไรบ้าง", "The left drawer must be locked."),
+    ],
+)
+async def test_persistent_language_mismatch_exhausts_retry(monkeypatch, query, wrong_language):
+    from app.services.answer_outcome import retry_metadata
+    from tests.test_lean_generation_retry import _mock_generation_transport
+
+    p = _planned_with_fields(wrong_language, query, (RequestedField("rule", "Locking rule", True),))
+    draft = json.dumps({
+        "status": "answered",
+        "claims": [{"text": wrong_language, "spans": ["s1.b1"], "entities": []}],
+        "missing_fields": [],
+    }, ensure_ascii=False)
+    response = {"message": {"content": draft}, "done_reason": "stop"}
+    calls = _mock_generation_transport(monkeypatch, [response, response])
+    trace = {}
+    assert await lean.generate_lean_response(p, trace=trace) == ""
+    assert len(calls) == 2
+    assert trace["lean_retry"] == {"reason": "language_mismatch", "attempts": 1, "recovered": False}
+    assert trace["lean_language_source"] == "legacy_script"
+    metadata = retry_metadata(trace)
+    assert metadata["recovered_attempts"] == 0
+    assert metadata["final_error_code"] == "lean_generation_language_mismatch"
 
 
 @pytest.mark.asyncio

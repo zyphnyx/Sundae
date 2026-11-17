@@ -21,6 +21,12 @@ from app.utils.query_intent import AnswerContract, QueryClassification, QueryInt
 from app.utils.text_normalization import normalize_known_ocr_artifacts
 
 
+def supported_response_language(value: object) -> str | None:
+    if value is None:
+        return None  # Legacy plans have no language decision.
+    return value if isinstance(value, str) and value in ("th", "en") else "und"
+
+
 class AnswerShape(str, Enum):
     SCALAR = "scalar"
     RECORD = "record"
@@ -201,6 +207,7 @@ class AnswerSpecification:
     confidence: float = 0.0
     planner_reason: str = "fallback"
     render_style: str = "generic"
+    response_language: str | None = None
 
     @property
     def is_records(self) -> bool:
@@ -226,6 +233,7 @@ class AnswerSpecification:
             "confidence": self.confidence,
             "planner_reason": self.planner_reason,
             "render_style": self.render_style,
+            **({"response_language": self.response_language} if self.response_language is not None else {}),
         }
 
     def to_json(self) -> str:
@@ -280,6 +288,7 @@ def answer_spec_from_dict(payload: Mapping[str, Any]) -> AnswerSpecification:
         confidence=float(payload.get("confidence", 0.0)),
         planner_reason=str(payload.get("planner_reason") or "persisted"),
         render_style=str(payload.get("render_style") or "generic"),
+        response_language=supported_response_language(payload.get("response_language")),
     )
 
 

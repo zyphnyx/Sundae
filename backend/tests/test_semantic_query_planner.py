@@ -406,6 +406,31 @@ async def test_metadata_answer_skips_transform_retrieval_and_generation() -> Non
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("query,language", [
+    ("Please describe the drawer in Thai.", "th"),
+    ("ช่วยอธิบายลิ้นชักเป็นภาษาอังกฤษ", "en"),
+    ("Describe the drawer in another language.", "und"),
+])
+async def test_response_language_round_trip_from_planner_request(monkeypatch, query, language):
+    from app.services import semantic_query_planner as module
+
+    client = _PlannerClient([_planner_wire_payload(response_language=language)])
+    monkeypatch.setattr(module, "get_settings", lambda: _planner_settings(timeout=45.0))
+    monkeypatch.setattr(module.httpx, "AsyncClient", lambda **kwargs: client)
+    plan = await build_semantic_query_plan(
+        query, organization_id="org-1", bot_id="bot-1",
+        authorized_documents=(READY_DOCUMENT,), semantic_plan_fn=plan_semantic_query,
+    )
+    assert len(client.calls) == 1
+    schema = client.calls[0][1]["format"]
+    assert schema["properties"]["response_language"]["enum"] == ["th", "en", "und"]
+    assert "response_language" in schema["required"]
+    assert plan.answer_spec.response_language == language
+    restored = query_plan_from_metadata(original_query=query, metadata=plan.user_message_metadata)
+    assert restored.answer_spec.response_language == language
+
+
+@pytest.mark.asyncio
 async def test_semantic_plan_reconstructs_without_model_call() -> None:
     async def planner(**_kwargs):
         return _decision()
