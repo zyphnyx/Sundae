@@ -181,7 +181,7 @@ async def test_multi_claim_cross_bleed_repair_recovers_while_invented_mentions_f
     claims = [
         "ค่ามาตรฐานของ NordStar X9 คือ 18 ถึง 22 องศาเซลเซียส",
         "ใช้ได้เฉพาะเมื่อระดับประจุ (SoC) อยู่ระหว่าง 40% ถึง 60%",
-        "หากเก็บเกิน 72 ชั่วโมงต้องลดอุณหภูมิลงเหลือ 10 ถึง 14 องศาเซลเซียส",
+        "เมื่อเก็บนานกว่า 72 ชั่วโมงให้ลดอุณหภูมิเหลือ 10 ถึง 14 องศาเซลเซียส",
     ]
     fields = (
         RequestedField("temperature", "ค่าอุณหภูมิมาตรฐาน", True),
@@ -903,7 +903,7 @@ async def test_numeric_percentages_in_entity_repair_filter_to_empty_instead_of_s
     assert not is_generic_noun_entity("HarborRack T9")
 
     source = "หากเก็บประจุเต็ม 100% เกิน 72 ชั่วโมง ต้องลดอุณหภูมิเหลือ 10 ถึง 14 องศาเซลเซียส"
-    claim = "หากเก็บประจุเต็ม 100% เกิน 72 ชั่วโมง ต้องลดอุณหภูมิเหลือ 10 ถึง 14 องศาเซลเซียส"
+    claim = "เมื่อเก็บที่ประจุเต็ม 100% นานกว่า 72 ชั่วโมง ให้ลดอุณหภูมิเหลือ 10 ถึง 14 องศาเซลเซียส"
     p = _planned_with_fields(source, "เงื่อนไขการจัดเก็บ", (RequestedField("conditions", "เงื่อนไข", True),))
     real_async_client = httpx.AsyncClient
 

@@ -838,7 +838,8 @@ async def _chat_completion(
 ) -> _ChatCompletion:
     settings = get_settings()
     requested_output_tokens = output_tokens
-    model = (getattr(settings, 'reviewer_model', None) or settings.llm_model) if stage == 'review' else settings.llm_model
+    model = ((getattr(settings, 'reviewer_model', None) or settings.llm_model)
+             if stage in {'review', 'entity_mention_repair'} else settings.llm_model)
     estimated_prompt_tokens = _estimated_prompt_tokens(messages)
     available_output_tokens = settings.ollama_num_ctx - estimated_prompt_tokens
     output_tokens = min(output_tokens, available_output_tokens)
@@ -888,6 +889,13 @@ async def _chat_completion(
     if not isinstance(content, str):
         raise ValueError("lean_invalid_model_content")
     completion = _ChatCompletion(content.strip(), data.get("done_reason"))
+    if trace is not None and stage == "entity_mention_repair":
+        # Keep the original reply before truncation, JSON and grounding checks.
+        # Only the evaluation capture carries model text, never public metadata.
+        trace.setdefault("_lean_private_entity_repair_responses", []).append({
+            "output": content, "finish_reason": completion.finish_reason,
+            "claim_indices": trace["lean_entity_mention_repair"]["last_claim_indices"],
+        })
     if stage.startswith("generation"):
         _private_generation_attempt(trace, stage=stage, completion=completion)
     return completion
@@ -2081,7 +2089,7 @@ async def _request_repair_entity_batch(
     sub_pending: Sequence[tuple[int, LeanClaim, list[str]]],
     *,
     trace: dict[str, Any] | None = None,
-) -> tuple[list[list[str]], list[list[str]], int]:
+) -> tuple[list[list[str]], list[list[str]]]:
     """Run one bounded source-blind entity extraction call over sub_pending claims."""
     texts = [claim.text for _, claim, _ in sub_pending]
     prompt = ('Extract ONLY specific named people, organizations, products/models, places, and acronyms '
@@ -2108,8 +2116,14 @@ async def _request_repair_entity_batch(
     budget = min(384 + 104 * len(sub_pending), available)
     if budget < 256 + 32 * len(sub_pending):
         raise ValueError('insufficient_budget')
-    raw = await _chat(messages, schema, output_tokens=budget, trace=trace, stage='review')
-    parsed = json.loads(raw)
+    if trace is not None:
+        trace['lean_entity_mention_repair']['attempts'] += 1
+        trace['lean_entity_mention_repair']['last_claim_indices'] = [i + 1 for i, _, _ in sub_pending]
+    raw = await _chat(messages, schema, output_tokens=budget, trace=trace, stage='entity_mention_repair')
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError('invalid_entity_json') from exc
     if not isinstance(parsed, dict) or set(parsed) != {'entity_mentions'}:
         raise ValueError('invalid_entity_extraction')
     extracted = parsed['entity_mentions']
@@ -2124,7 +2138,7 @@ async def _request_repair_entity_batch(
          if not (_is_entity_type_label(name) and _quote_match_key(name) not in _quote_match_key(claim.text))]
         for names, (_, claim, _) in zip(extracted, sub_pending)
     ]
-    return raw_extracted, extracted, 1
+    return raw_extracted, extracted
 
 
 _PERCENT_PREFIXED_ACRONYM_RE = re.compile(
@@ -2153,8 +2167,8 @@ async def _sanitize_entity_mentions(
     A verbatim claim already proves its names in cited text. Otherwise one
     source-blind extraction-only repair restores the original name-audit
     contract; it cannot change support verdicts, field maps, claims or links.
-    Out-of-claim inventory entries require extraction even if present in a
-    source or another claim. Failed extraction is a reviewer protocol error.
+    For a paraphrase, out-of-claim entries still require extraction. A
+    failed extraction is a reviewer protocol error.
     """
     from app.services.lean_verification import is_entity_supported_by_quotes
     clean, ignored, pending = [], [], []
@@ -2176,29 +2190,29 @@ async def _sanitize_entity_mentions(
             continue
         clean.append(base_clean)
         ignored.append(list(addresses))
-        if outside:
-            pending.append((index, claim, list(dict.fromkeys([*echoes, *outside]))))
-            continue
-        wanted = _quote_match_key(normalize_ocr_acronym_lookalikes(claim.text))
         quotes = [draft.evidence[i - 1].quote for i in claim.evidence]
-        if (wanted and any(wanted in _quote_match_key(normalize_ocr_acronym_lookalikes(quote)) for quote in quotes)
-                or all(is_entity_supported_by_quotes(entry, quotes) for entry in echoes)):
+        canonical_claim = normalize_ocr_acronym_lookalikes(claim.text)
+        verbatim = any(quote and _is_quote_in_parent(canonical_claim, normalize_ocr_acronym_lookalikes(quote))
+                       for quote in quotes)
+        artifacts = list(dict.fromkeys([*echoes, *outside]))
+        if verbatim or (not outside and all(is_entity_supported_by_quotes(entry, quotes) for entry in echoes)):
             kept_clean, wrappers = _partition_clause_wrappers(
-                [entry for entry in clean[index] if entry not in echoes]
+                [entry for entry in clean[index] if entry not in artifacts]
             )
             clean[index] = kept_clean
-            ignored[index].extend([*echoes, *wrappers])
+            ignored[index].extend([*artifacts, *wrappers])
         else:
-            pending.append((index, claim, echoes))
+            pending.append((index, claim, artifacts))
     if not pending:
         return clean, ignored
     # Source text is intentionally absent: extract literal names from these
     # claims, never borrow a context name or rejudge factual support.
     status = 'failed_closed'
-    attempts = 0
+    diagnostic = {'attempts': 0, 'claim_indices': [index + 1 for index, _, _ in pending]}
+    if trace is not None:
+        trace['lean_entity_mention_repair'] = diagnostic
     try:
-        raw_extracted, extracted, batch_attempts = await _request_repair_entity_batch(pending, trace=trace)
-        attempts += batch_attempts
+        raw_extracted, extracted = await _request_repair_entity_batch(pending, trace=trace)
         claim_keys = [_quote_match_key(claim.text) for _, claim, _ in pending]
         off_claim = [
             (pos, name)
@@ -2216,14 +2230,13 @@ async def _sanitize_entity_mentions(
                 for pos, name in off_claim
             )
             if not pure_cross_bleed:
-                raise ValueError('invalid_entity_extraction')
+                raise ValueError('off_claim_entity')
             isolated_raw: list[list[str]] = []
             isolated_ext: list[list[str]] = []
             for item in pending:
-                one_raw, one_ext, one_attempts = await _request_repair_entity_batch([item], trace=trace)
-                attempts += one_attempts
+                one_raw, one_ext = await _request_repair_entity_batch([item], trace=trace)
                 if any(_quote_match_key(name) not in _quote_match_key(item[1].text) for name in one_ext[0]):
-                    raise ValueError('invalid_entity_extraction')
+                    raise ValueError('off_claim_entity')
                 isolated_raw.extend(one_raw)
                 isolated_ext.extend(one_ext)
             raw_extracted, extracted = isolated_raw, isolated_ext
@@ -2242,9 +2255,12 @@ async def _sanitize_entity_mentions(
             kept_names, wrapped_names = _partition_clause_wrappers(non_bad)
             filtered.append(kept_names)
             repair_wrappers.append(wrapped_names)
+        # An in-claim prose echo or wrapper may leave no names. Protocol
+        # labels, span addresses and formula-only inventories cannot serve as a repair.
         if any(
             raw_names and not kept and any(
-                not is_generic_noun_entity(name) or _quote_match_key(name) not in _quote_match_key(claim.text)
+                is_span_address_mention(name) or _is_formula_mention(name)
+                or _quote_match_key(name) not in _quote_match_key(claim.text)
                 for name in raw_names
             )
             for raw_names, kept, (_, claim, _) in zip(raw_extracted, filtered, pending)
@@ -2253,9 +2269,10 @@ async def _sanitize_entity_mentions(
         for extracted_names, names, wrapped_names, (index, claim, echoes) in zip(
             extracted, filtered, repair_wrappers, pending
         ):
-            skipped_generic = [
+            skipped_prose = [
                 name for name in extracted_names
-                if name not in names and name not in wrapped_names and is_generic_noun_entity(name)
+                if name not in names and name not in wrapped_names
+                and (is_generic_noun_entity(name) or is_entity_clause_echo(name, claim.text))
             ]
             superseded = [entry for entry in clean[index] if entry not in echoes
                           and _superseded_entity_fragment(entry, names, claim.text)]
@@ -2263,27 +2280,29 @@ async def _sanitize_entity_mentions(
                 entry for entry in clean[index] if entry not in echoes and entry not in superseded
             ] + names))[:32]
             merged_clean, merged_wrappers = _partition_clause_wrappers(merged)
+            if not merged_clean:
+                # Without individual mentions to audit, each repaired clause
+                # echo must be supported by this claim's own citations.
+                quotes = [draft.evidence[i - 1].quote for i in claim.evidence]
+                if any(is_entity_clause_echo(name, claim.text) and not is_entity_supported_by_quotes(name, quotes)
+                       for name in skipped_prose):
+                    raise ValueError('invalid_entity_extraction')
             clean[index] = merged_clean
-            ignored[index].extend([*echoes, *superseded, *skipped_generic, *wrapped_names, *merged_wrappers])
+            ignored[index].extend(dict.fromkeys([*echoes, *superseded, *skipped_prose, *wrapped_names, *merged_wrappers]))
         status = 'extracted'
-    except httpx.HTTPError:
-        raise
-    except ValidationError as exc:
-        raise ValueError('lean_review_malformed_response') from exc
     except ValueError as exc:
-        if str(exc) == 'insufficient_budget':
-            status = 'insufficient_budget'
-        elif str(exc).startswith('lean_') or isinstance(exc, json.JSONDecodeError):
-            raise ValueError(str(exc) if str(exc).startswith('lean_') else 'lean_review_malformed_response') from exc
-        else:
-            status = 'failed_closed'
-    except (KeyError, TypeError):
-        status = 'failed_closed'
-    if trace is not None:
-        trace['lean_entity_mention_repair'] = {'attempts': int(status != 'insufficient_budget') and max(1, attempts),
-            'claim_indices': [index + 1 for index, _, _ in pending], 'status': status}
-    if status != 'extracted':
-        raise ValueError('lean_review_malformed_response')
+        reason = str(exc)
+        if reason.startswith('lean_'):
+            raise
+        if reason in {'invalid_entity_json', 'invalid_entity_extraction', 'off_claim_entity', 'insufficient_budget'}:
+            diagnostic['reason'] = reason
+        if reason == 'insufficient_budget':
+            status = reason
+        raise ValueError('lean_review_malformed_response') from exc
+    except (KeyError, TypeError) as exc:
+        raise ValueError('lean_review_malformed_response') from exc
+    finally:
+        diagnostic['status'] = status
     return clean, ignored
 
 
@@ -3161,9 +3180,11 @@ async def finalize_lean_response(
                 code = (str(exc) if isinstance(exc, ValueError) and str(exc).startswith('lean_')
                         else 'lean_review_timeout' if isinstance(exc, httpx.TimeoutException)
                         else 'lean_review_transport_error')
-                _record_final_error(trace, stage='review', code=code, exc=exc)
+                _record_final_error(trace, stage='entity_mention_repair', code=code, exc=exc)
                 if trace is not None:
-                    trace['lean_entity_mention_repair'] = {'attempts': 1, 'status': 'system_error'}
+                    diagnostic = trace.setdefault('lean_entity_mention_repair', {'attempts': 0})
+                    diagnostic.setdefault('reason', code)
+                    diagnostic['status'] = 'system_error'
                 return LeanAnswerResult(None, rejection_reason='lean_support_review_failed', dropped=tuple(dropped))
             entity_coverage = []
             audit = []

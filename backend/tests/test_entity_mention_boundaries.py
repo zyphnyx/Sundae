@@ -192,7 +192,7 @@ EXAMPLES = [
     ('สภาสวนเปิดวันอังคาร', 'สภาสวน', 'สภาสวนเชียงใหม่'),
 ])
 async def test_repair_rejects_invented_candidate_even_with_valid_name(monkeypatch, claim, valid, invalid):
-    quote = lean.LeanQuote(source=1, quote=claim)
+    quote = lean.LeanQuote(source=1, quote=valid)
     draft = lean.LeanDraft(status='answered', missing_fields=[], evidence=[quote],
                            claims=[lean.LeanClaim(text=claim, evidence=[1], entities=[])])
     candidates = [invalid, valid]
@@ -209,7 +209,7 @@ async def test_repair_rejects_invented_candidate_even_with_valid_name(monkeypatc
     ('Owen', 'Owen is the harbor inspector every Thursday.'),
 ])
 async def test_repair_keeps_valid_name_alongside_clause_echo(monkeypatch, name, claim):
-    quote = lean.LeanQuote(source=1, quote=claim)
+    quote = lean.LeanQuote(source=1, quote=name)
     draft = lean.LeanDraft(status='answered', missing_fields=[], evidence=[quote],
                            claims=[lean.LeanClaim(text=claim, evidence=[1], entities=[])])
     monkeypatch.setattr(lean, '_chat', AsyncMock(return_value=json.dumps({'entity_mentions': [[claim, name]]})))
@@ -238,7 +238,7 @@ async def test_failed_repair_records_protocol_error(monkeypatch, name, source):
     ('Owen', 'Owen is the harbor inspector.', 'องค์กร/สกุลเงิน'),
 ])
 async def test_repair_discards_entity_type_labels_before_claim_check(monkeypatch, name, claim, label):
-    quote = lean.LeanQuote(source=1, quote=claim)
+    quote = lean.LeanQuote(source=1, quote=name)
     draft = lean.LeanDraft(status='answered', missing_fields=[], evidence=[quote],
                            claims=[lean.LeanClaim(text=claim, evidence=[1], entities=[])])
     monkeypatch.setattr(lean, '_chat', AsyncMock(return_value=json.dumps({'entity_mentions': [[label, name]]})))
@@ -254,7 +254,7 @@ def test_slash_in_proper_name_is_not_a_category_label():
 async def test_repair_caps_merged_entities_at_32(monkeypatch):
     names = [f'Name{index:02d}' for index in range(33)]
     claim = ' '.join(names)
-    quote = lean.LeanQuote(source=1, quote=claim)
+    quote = lean.LeanQuote(source=1, quote=', '.join(names))
     draft = lean.LeanDraft(status='answered', missing_fields=[], evidence=[quote],
                            claims=[lean.LeanClaim(text=claim, evidence=[1], entities=[])])
     monkeypatch.setattr(lean, '_chat', AsyncMock(return_value=json.dumps({'entity_mentions': [names]})))
@@ -334,7 +334,7 @@ async def test_conflated_phrase_is_never_automatically_reduced_to_matching_subst
 
 @pytest.mark.asyncio
 async def test_e2e_generic_only_repair_mentions_and_prompt_contracts_via_mock_transport(monkeypatch):
-    """_sanitize_entity_mentions allows generic-noun-only repair to filter cleanly to [] while still failing closed on echoes/500s."""
+    """Generic nouns can filter to an empty inventory. Unsupported echoes and HTTP failures fail closed."""
     import httpx
     from tests.test_lean_unit_citations import unit_draft
 
@@ -383,7 +383,7 @@ async def test_e2e_generic_only_repair_mentions_and_prompt_contracts_via_mock_tr
         assert claim in res.answer
         assert calls == 2
 
-    # Case 2: Undecomposed clause echo or HTTP 500 during entity repair MUST still fail closed.
+    # The repair repeats the paraphrase without extracting its names.
     p_fail = planned('Harbor Authority must inspect Pier 4 every Monday.', query='When must Harbor Authority inspect Pier 4?')
     draft_fail = unit_draft('Harbor Authority must inspect Pier 4 weekly.', [], address='s1.b1')
 
@@ -520,12 +520,12 @@ async def test_repair_records_generic_nouns_and_fails_closed_on_span_or_formula_
     real_async_client = httpx.AsyncClient
     cases = (
         (
-            'Northwind must log inspections under s1.b1 immediately.',
+            'Northwind must immediately log inspections under s1.b1.',
             'Northwind must log inspections under s1.b1.',
             ['s1.b1'],
         ),
         (
-            'Harbor tariff formula =A+B applies every quarter.',
+            'Every quarter the applicable Harbor tariff formula is =A+B.',
             'Harbor tariff formula =A+B applies.',
             ['=A+B'],
         ),
@@ -535,7 +535,7 @@ async def test_repair_records_generic_nouns_and_fails_closed_on_span_or_formula_
             ['ORGANIZATION'],
         ),
         (
-            'Visitors must register before the safety meeting begins.',
+            'Registration is required before the safety meeting begins.',
             'Visitors must register before the safety meeting begins.',
             ['ORGANIZATION', 'meeting'],
         ),

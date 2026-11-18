@@ -56,7 +56,7 @@ async def test_generator_declared_changed_name_still_fails_before_review():
 async def test_invented_audit_mention_fails_closed(monkeypatch):
     monkeypatch.setattr(lean, '_chat', AsyncMock(return_value='{"entity_mentions":[["Elena"]]}'))
     result = await lean.finalize_lean_response(response('Inspection lasts 9 days.'),
-        planned('Inspection lasts 9 days.'), review_fn=AsyncMock(return_value=lean.SupportReview(
+        planned('Inspection duration: 9 days.'), review_fn=AsyncMock(return_value=lean.SupportReview(
             supported=[True], entity_mentions=[['Elena']])))
     assert result.answer is None
 
