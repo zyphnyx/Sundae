@@ -3140,23 +3140,10 @@ async def finalize_lean_response(
             unique_parents = list(dict.fromkeys(parent_texts))
             if any(is_entity_supported_by_quotes(mention, [pt]) for pt in unique_parents):
                 return True
-            if any(
+            return any(
                 _is_thai_ocr_relaxed_entity_in_text(mention, t, allow_gapped_compound=True)
                 for t in [*quote_texts, *unique_parents]
-            ):
-                return True
-            stripped_mention = (mention or "").strip()
-            if (
-                re.fullmatch(r"[a-z]{2,}(?:\s+[a-z]{2,}){1,5}", stripped_mention)
-                and not re.search(
-                    r"\b(?:is|are|was|were|has|have|had|must|shall|should|can|will|may|might|does|do|did)\b",
-                    stripped_mention,
-                )
-                and quote_texts
-                and all(_is_thai(qt) and not re.search(r"\b[a-z]{3,}\b", qt) for qt in quote_texts)
-            ):
-                return True
-            return False
+            )
 
         def _claim_quote_and_parent_texts(claim: LeanClaim) -> tuple[list[str], list[str], list[str]]:
             quotes = [reviewed.evidence[index - 1] for index in claim.evidence]

@@ -1285,84 +1285,33 @@ async def test_persistent_language_mismatch_exhausts_retry(monkeypatch, query, w
 
 
 @pytest.mark.asyncio
-async def test_cross_lingual_reviewed_lowercase_noun_phrase_vs_english_source_control(monkeypatch):
-    """Reviewer-extracted lowercase translated English nouns pass only after cross-lingual Thai review, never on English sources or authored entities."""
-    thai_src = "ต้องปิดสวิตช์แยกวงจรหลักเมื่อใช้งาน"
-    claim_en = "The main power switch must be turned off during operation."
-    p_th = _planned_with_fields(thai_src, "What switch rule applies?", (RequestedField("rule", "Switch rule", True),))
-    real_async_client = httpx.AsyncClient
+@pytest.mark.parametrize(
+    "source,claim_noun,mentions,authored,rejection",
+    [
+        ("ต้องปิดสวิตช์แยกวงจรหลักเมื่อใช้งาน", "main power switch", [], [], None),
+        ("ต้องปิดสวิตช์แยกวงจรหลักเมื่อใช้งาน", "main power switch", ["main power switch"], [], "lean_claim_unsupported"),
+        ("ต้องปิดสวิตช์แยกวงจรหลักเมื่อใช้งาน", "plasma valve", ["plasma valve"], [], "lean_claim_unsupported"),
+        ("ต้องปิดสวิตช์แยกวงจรหลักเมื่อใช้งาน", "main power switch", ["main power switch"], ["main power switch"], "lean_unsupported_entity"),
+        ("The magnetic switch must be turned off during operation.", "catalytic switch", ["catalytic switch"], [], "lean_claim_unsupported"),
+        ("ต้องปิด magnetic switch เมื่อใช้งาน", "magnetic switch", ["magnetic switch"], [], None),
+    ],
+)
+async def test_lowercase_entity_mentions_require_grounding(monkeypatch, source, claim_noun, mentions, authored, rejection):
+    from tests.test_lean_generation_retry import _mock_generation_transport
 
-    def handler_th(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(
-            200,
-            json={
-                "message": {
-                    "content": json.dumps(
-                        {
-                            "absence_claims": [],
-                            "supported": [True],
-                            "field_support": {"rule": [1]},
-                            "query_satisfied": True,
-                            "scope_complete": True,
-                            "entities_complete": [True],
-                            "entity_mentions": [["main power switch"]],
-                            "auxiliary_claims": [],
-                            "auxiliary_drops": [],
-                        }
-                    )
-                }
-            },
-        )
-
-    monkeypatch.setattr(lean.httpx, "AsyncClient", lambda **kwargs: real_async_client(transport=httpx.MockTransport(handler_th), **kwargs))
-    res_ok = await lean.finalize_lean_response(_draft_json([claim_en]), p_th)
-    assert res_ok.answer is not None and res_ok.rejection_reason is None
-
-    # Negative 1: generator-authored lowercase entity in claims[].entities still fails closed on Thai source.
-    authored_draft = json.dumps(
-        {
-            "evidence": [{"source": 1, "span_id": "s1.b1"}],
-            "claims": [{"text": claim_en, "evidence": [1], "entities": ["main power switch"]}],
-            "status": "answered",
-            "missing_fields": [],
-        },
-        ensure_ascii=False,
-    )
-    res_authored = await lean.finalize_lean_response(authored_draft, p_th)
-    assert res_authored.answer is None and res_authored.rejection_reason == "lean_unsupported_entity"
-
-    # Negative 2: same-language English source MUST still reject ungrounded lowercase phrase ("catalytic switch").
-    en_src = "The magnetic switch must be turned off during operation."
-    p_en = _planned_with_fields(en_src, "What switch rule applies?", (RequestedField("rule", "Switch rule", True),))
-    claim_fake = "The catalytic switch must be turned off during operation."
-    monkeypatch.setattr(
-        lean.httpx,
-        "AsyncClient",
-        lambda **kwargs: real_async_client(
-            transport=httpx.MockTransport(
-                lambda req: httpx.Response(
-                    200,
-                    json={
-                        "message": {
-                            "content": json.dumps(
-                                {
-                                    "absence_claims": [],
-                                    "supported": [True],
-                                    "field_support": {"rule": [1]},
-                                    "query_satisfied": True,
-                                    "scope_complete": True,
-                                    "entities_complete": [True],
-                                    "entity_mentions": [["catalytic switch"]],
-                                    "auxiliary_claims": [],
-                                    "auxiliary_drops": [],
-                                }
-                            )
-                        }
-                    },
-                )
-            ),
-            **kwargs,
-        ),
-    )
-    res_en_fail = await lean.finalize_lean_response(_draft_json([claim_fake]), p_en)
-    assert res_en_fail.answer is None and res_en_fail.rejection_reason == "lean_claim_unsupported"
+    p = _planned_with_fields(source, "What switch rule applies?", (RequestedField("rule", "Switch rule", True),))
+    payload = json.loads(_draft_json([f"The {claim_noun} must be turned off during operation."]))
+    payload["claims"][0]["entities"] = authored
+    review = {
+        "absence_claims": [],
+        "supported": [True], "field_support": {"rule": [1]}, "entities_complete": [True],
+        "entity_mentions": [mentions], "auxiliary_claims": [], "scope_complete": True,
+        "query_satisfied": True, "auxiliary_drops": [],
+    }
+    _mock_generation_transport(monkeypatch, [{"message": {"content": json.dumps(review)}, "done_reason": "stop"}])
+    trace = {}
+    result = await lean.finalize_lean_response(json.dumps(payload), p, trace=trace)
+    assert result.rejection_reason == rejection
+    assert (result.answer is None) == (rejection is not None)
+    if rejection == "lean_claim_unsupported":
+        assert trace["lean_entity_audit"][0]["unsupported"] == mentions
