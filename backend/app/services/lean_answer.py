@@ -369,7 +369,7 @@ def estimate_tokens(text: str) -> int:
     prompt/evaluation counts are recorded separately, never treated as proof
     that this estimate bounds every tokenizer.
     """
-    thai = digits = latin = punctuation = spaces = other_bytes = 0
+    thai = digits = latin = punctuation = json_punctuation = spaces = other_bytes = 0
     for char in text:
         if char.isspace():
             spaces += 1
@@ -381,11 +381,17 @@ def estimate_tokens(text: str) -> int:
             latin += 1
         elif char.isascii() and char.isdigit():
             digits += 1
+        elif char in '{}[]":':
+            # JSON container and key delimiters merge across BPE tokens; preserve 1:1
+            # punctuation weighting on numeric/table separators such as ',', '.', '|'.
+            json_punctuation += 1
         elif char.isascii():
             punctuation += 1
         else:
             other_bytes += len(char.encode("utf-8"))
-    return math.ceil((thai / 3 + latin / 3.5 + digits + punctuation + spaces / 4 + other_bytes) * 1.1) + 8
+    return math.ceil(
+        (thai / 4 + latin / 4.5 + digits + punctuation + json_punctuation * 0.5 + spaces / 4 + other_bytes) * 1.1
+    ) + 8
 
 
 def _estimated_prompt_tokens(messages: list[dict]) -> int:
@@ -1568,7 +1574,7 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
     }
     if claim_evidence is not None:
         review_payload["claim_evidence"] = claim_evidence
-    content = json.dumps(review_payload, ensure_ascii=False)
+    content = json.dumps(review_payload, ensure_ascii=False, separators=(",", ":"))
     target_subject = None
     if spec and isinstance(spec.scope, dict):
         target_subject = spec.scope.get("subject") or spec.scope.get("organization") or spec.scope.get("entity")
@@ -1764,7 +1770,7 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
                             if quote.source == source['source'])):
                 removed_readings += int(source.pop('ocr_normalized_text', None) is not None)
         if removed_readings:
-            messages[-1]['content'] = json.dumps(review_payload, ensure_ascii=False)
+            messages[-1]['content'] = json.dumps(review_payload, ensure_ascii=False, separators=(",", ":"))
         available = get_settings().ollama_num_ctx - _estimated_prompt_tokens(messages)
         if available >= min_review_tokens:
             output_tokens = min(output_tokens, available)

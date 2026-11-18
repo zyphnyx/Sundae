@@ -60,3 +60,135 @@ async def test_generation_records_model_and_actual_token_counts(monkeypatch):
     assert entry["prompt_eval_count"] == 75 and entry["eval_count"] == 42
     assert entry["estimated_prompt_tokens"] >= 75
     assert entry["model"] and entry["num_ctx"] > 0
+
+
+@pytest.mark.parametrize(
+    "payload,measured",
+    [
+        (
+            json.dumps(
+                [{"evidence": i, "source": (i % 5) + 1, "span_id": f"s{(i % 5) + 1}.b{(i % 13) + 1}"} for i in range(1, 65)],
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ),
+            1166,
+        ),
+        (
+            json.dumps(
+                [{"evidence": i, "source": (i % 5) + 1, "span_id": f"s{(i % 5) + 1}.b{(i % 13) + 1}"} for i in range(1, 65)],
+                ensure_ascii=False,
+            ),
+            1549,
+        ),
+    ],
+    ids=["json-compact", "json-spaced"],
+)
+def test_estimator_covers_json_reference_inventory_without_delimiter_inflation(payload, measured):
+    est = lean.estimate_tokens(payload)
+    assert measured <= est <= measured * 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "lang,unit_template,claim_text,query",
+    [
+        (
+            "en",
+            "Harbor berth rule {n}: crane rails stay locked during wind alerts above 25 knots.",
+            "Harbor crane rails stay locked during wind alerts above 25 knots.",
+            "When do harbor crane rails stay locked?",
+        ),
+        (
+            "th",
+            "ระเบียบโรงเรือนข้อ {n}: การตรวจสอบระดับน้ำในรางเพาะชำต้องบันทึกทุกเช้าเวลาแปดนาฬิกา",
+            "การตรวจสอบระดับน้ำในรางเพาะชำต้องบันทึกทุกเช้าเวลาแปดนาฬิกา",
+            "ต้องบันทึกระดับน้ำในรางเพาะชำเมื่อใด",
+        ),
+    ],
+    ids=["en-64-spans", "th-64-spans"],
+)
+async def test_e2e_64_unit_draft_fits_review_under_12k_ctx_and_true_overflow_fails_closed(
+    monkeypatch, lang, unit_template, claim_text, query
+):
+    """REVIEW_JSON_TOKEN_OVERESTIMATE: 64-unit drafts fit 12288 review budget without dropping grounding."""
+    from dataclasses import replace
+    from app.services.answer_spec import AnswerShape, AnswerSpecification, RequestedField
+
+    blocks = [unit_template.format(n=i) for i in range(1, 65)]
+    sources = ["\n\n".join(blocks[i * 13:(i + 1) * 13]) for i in range(5)]
+    base = planned(*sources, query=query)
+    spec = AnswerSpecification(
+        AnswerShape.SCALAR,
+        operation="extract",
+        allow_partial=False,
+        requested_fields=(RequestedField("rule", "Applicable rule", required=True),),
+        response_language=lang,
+    )
+    p = replace(base, plan=replace(base.plan, answer_spec=spec))
+    span_ids = [f"s{s}.b{b}" for s in range(1, 6) for b in range(1, 14)][:64]
+    draft_json = json.dumps(
+        {
+            "status": "answered",
+            "missing_fields": [],
+            "claims": [{"text": claim_text, "spans": span_ids, "entities": []}],
+        },
+        ensure_ascii=False,
+    )
+
+    settings = lean.get_settings()
+    monkeypatch.setattr(settings, "ollama_base_url", "http://mock-ollama.local:11434")
+    monkeypatch.setattr(settings, "llm_model", "qwen3.5:9b")
+    monkeypatch.setattr(settings, "reviewer_model", None)
+    monkeypatch.setattr(settings, "ollama_num_ctx", 12288)
+    monkeypatch.setattr(settings, "rag_lean_output_tokens", 2048)
+    monkeypatch.setattr(settings, "rag_lean_semantic_review", True)
+
+    captured_requests = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        captured_requests.append((request.method, str(request.url), request.content, body))
+        verdict = {
+            "absence_claims": [],
+            "supported": [True],
+            "field_support": {"rule": [1]},
+            "entity_mentions": [[]],
+            "auxiliary_claims": [],
+        }
+        return httpx.Response(
+            200,
+            json={"message": {"content": json.dumps(verdict)}, "prompt_eval_count": 7200, "eval_count": 48, "done_reason": "stop"},
+        )
+
+    real_async_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        lean.httpx,
+        "AsyncClient",
+        lambda **kwargs: real_async_client(transport=httpx.MockTransport(handler), **kwargs),
+    )
+
+    trace = {}
+    res = await lean.finalize_lean_response(draft_json, p, trace=trace)
+    assert res.rejection_reason is None
+    assert res.answer and claim_text in res.answer
+    assert len(captured_requests) == 1
+    method, url, _raw_wire_bytes, req_body = captured_requests[0]
+    assert method == "POST" and url.endswith("/api/chat")
+    assert req_body["options"]["temperature"] == 0.0
+    assert req_body["options"]["num_ctx"] == 12288
+    assert isinstance(req_body.get("format"), dict) and "absence_claims" in req_body["format"].get("required", [])
+    user_json_str = req_body["messages"][-1]["content"]
+    assert '": ' not in user_json_str  # Compact wire serialization saved delimiter bloat.
+    sent_payload = json.loads(user_json_str)
+    assert len(sent_payload["draft"]["evidence"]) == 64
+    assert len(sent_payload["reference_mapping"]["evidence"]) == 64
+
+    # Negative: when num_ctx is genuinely too small, fail closed pre-dispatch with 0 HTTP calls.
+    captured_requests.clear()
+    monkeypatch.setattr(settings, "ollama_num_ctx", 4096)
+    overflow_trace = {}
+    res_overflow = await lean.finalize_lean_response(draft_json, p, trace=overflow_trace)
+    assert res_overflow.answer is None
+    assert res_overflow.rejection_reason == "lean_review_budget_exceeded"
+    assert len(captured_requests) == 0
+    assert overflow_trace["lean_budget"][-1]["status"] == "exceeded"
