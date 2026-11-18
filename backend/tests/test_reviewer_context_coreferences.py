@@ -65,6 +65,7 @@ async def test_unanchored_extra_audit_name_still_fails_closed(monkeypatch, name)
 @pytest.mark.asyncio
 async def test_reviewer_prompt_requires_literal_names_without_coreference(monkeypatch):
     calls = _mock_generation_transport(monkeypatch, [{'message': {'content': json.dumps({
+        "absence_claims": [],
         'supported': [True], 'entity_mentions': [[]]})}}])
     claim = 'The company opens at noon.'
     result = await lean.finalize_lean_response(response(claim), planned(claim))

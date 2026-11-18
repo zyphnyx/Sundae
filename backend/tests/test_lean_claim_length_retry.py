@@ -303,6 +303,7 @@ async def test_review_scales_entity_budget_and_recovers_truncation_within_headro
     requests_meta = []
     real_async_client = httpx.AsyncClient
     review_ok = {
+        "absence_claims": [],
         "supported": [True] * len(facts),
         "collection_complete": True,
         "entity_mentions": [[entity_name] for _ in facts],
@@ -377,6 +378,7 @@ async def test_review_truncation_fails_closed_when_headroom_exhausted_or_retry_t
 
     real_async_client = httpx.AsyncClient
     review_ok = {
+        "absence_claims": [],
         "supported": [True] * len(facts),
         "collection_complete": True,
         "entity_mentions": [[f"Pier {idx}"] for idx in range(1, len(facts) + 1)],

@@ -78,6 +78,11 @@ class LeanDraft(BaseModel):
 class SupportReview(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     supported: list[bool] = Field(max_length=20)
+    # An absence never supplies a factual field. Only absence indices also
+    # listed in auxiliary_claims describe wholly unrequested information.
+    # The default supports historical in-process reviewers; live wire responses
+    # must provide this list, including [] when every claim is substantive.
+    absence_claims: list[Annotated[int, Field(ge=1, le=20)]] = Field(default_factory=list, max_length=20)
     # Historical in-process reviewers may still provide these conservative
     # vetoes. The model-facing schema excludes them; new reviews leave them None.
     query_satisfied: bool | None = None
@@ -99,6 +104,8 @@ class SupportReview(BaseModel):
     # Explicit scope findings; these never rehabilitate a rejected fact.
     auxiliary_claims: list[Annotated[int, Field(ge=1, le=20)]] = Field(default_factory=list, max_length=20)
     auxiliary_drops: list[Annotated[int, Field(ge=1, le=20)]] = Field(default_factory=list, max_length=20)
+    # Indices into excluded_claims, a separate address space from absence_claims.
+    absence_drops: list[Annotated[int, Field(ge=1, le=20)]] = Field(default_factory=list, max_length=20)
 
 
 def verify_field_support(

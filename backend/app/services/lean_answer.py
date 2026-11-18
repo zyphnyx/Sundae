@@ -1437,6 +1437,11 @@ def _review_schema(claim_count: int, *, unit_citations: bool = False,
         schema['properties'].pop('collection_complete', None)
     schema["properties"]["supported"]["minItems"] = claim_count
     schema["properties"]["supported"]["maxItems"] = claim_count
+    schema["properties"]["absence_claims"] = {
+        "type": "array", "uniqueItems": True, "maxItems": claim_count,
+        "items": {"type": "integer", "minimum": 1, "maximum": claim_count},
+    }
+    schema["required"].append("absence_claims")
     if unit_citations:
         schema['properties']['entity_mentions'] = {'type': 'array',
             'items': {'type': 'array', 'maxItems': 32,
@@ -1476,14 +1481,15 @@ def _review_schema(claim_count: int, *, unit_citations: bool = False,
     }
     if required_fields:
         schema['required'].append('auxiliary_claims')
-    if excluded_count:
-        schema['properties']['auxiliary_drops'] = {
-            'type': 'array', 'uniqueItems': True, 'maxItems': excluded_count,
-            'items': {'type': 'integer', 'minimum': 1, 'maximum': max(1, excluded_count)},
-        }
-        schema['required'].append('auxiliary_drops')
-    else:
-        schema['properties'].pop('auxiliary_drops', None)
+    for field in ('auxiliary_drops', 'absence_drops'):
+        if excluded_count:
+            schema['properties'][field] = {
+                'type': 'array', 'uniqueItems': True, 'maxItems': excluded_count,
+                'items': {'type': 'integer', 'minimum': 1, 'maximum': excluded_count},
+            }
+            schema['required'].append(field)
+        else:
+            schema['properties'].pop(field, None)
     return schema
 
 
@@ -1517,6 +1523,9 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
         or spec.cardinality.casefold().startswith('exact:')) and not derived_counts
         and not is_single_record)
     request = json.loads(_user_payload(planned, planned.rag_result.parent_chunks))
+    original_question = getattr(planned.plan, "original_query", None)
+    if original_question and original_question != request["question"]:
+        request["original_question"] = original_question
     used_sources = {quote.source for quote in draft.evidence}
     request["sources"] = [source for source in request["sources"] if source["source"] in used_sources]
     draft_view = draft.model_dump()
@@ -1556,6 +1565,11 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
     if spec and isinstance(spec.scope, dict):
         target_subject = spec.scope.get("subject") or spec.scope.get("organization") or spec.scope.get("entity")
     prompt = _REVIEW_PROMPT + f"\nThere are exactly {claim_count} claims. You must return exactly {claim_count} booleans in the supported array."
+    prompt += ('\nList every evidence-absence notice in absence_claims regardless of supported. '
+               'Also list it in auxiliary_claims only if wholly unrequested by the user '
+               '(original_question when supplied); requested_fields may omit a request. '
+               'Absence supplies no field or citation. Grounded negative facts and requested quotations '
+               'are substantive. Use [] for no absences.')
     prompt += ('\nEvaluate surviving draft.claims independently for supported and field_support. '
                'excluded_claims and unfulfilled required fields cannot make another supported claim false '
                'or prevent mapping the fields it proves. Excluded claims remain rejected and cannot '
@@ -1577,16 +1591,18 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
                    'total is unmet, the source boundary is incomplete, or coverage cannot be established. '
                    'A populated field alone never proves a complete list. This finding cannot override '
                    'unsupported claims or missing required fields.')
-    prompt += ('\nReport 1-based auxiliary_claims for claims that, while factually supported by cited text, '
+    prompt += ('\nFor factual claims, report 1-based auxiliary_claims for claims that, while supported by cited text, '
                'do NOT directly answer the specific question or requested property asked by the user '
                '(such as background biography, installation/operating procedures, or peripheral details '
                'when only a specific title, temperature limit, date, or role was asked). '
                'Rejected requested facts, missing items, values, conditions and units are substantive, never auxiliary; '
                'applicability conditions, prerequisites, thresholds, and exceptions governing a requested value or rule '
                'are NEVER auxiliary when the question or requested_fields asks for criteria, requirements, rules, guidelines, conditions, or exceptions. '
-               'Use [] when all supported claims directly answer the request.')
+               'Use [] when no claims are auxiliary.')
     if excluded_claims:
-        prompt += ('\nReport 1-based auxiliary_drops (indices into excluded_claims) only for wholly UNREQUESTED topics. '
+        prompt += ('\nUse 1-based indices into excluded_claims for both lists: absence_drops for every '
+                   'evidence-absence notice, auxiliary_drops for wholly UNREQUESTED topics. '
+                   'An unrequested absence belongs in both lists. Use [] for no matches. '
                    'Excluded claims remain rejected; do not restore or use them as evidence.')
     if target_subject:
         prompt += (f'\nThe requested subject/entity is: "{target_subject}". '
@@ -1716,6 +1732,9 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
     output_tokens = ((512 + 64 * claim_count + entity_tokens)
         if unit_citations else 256 + 32 * claim_count)
     extra_tokens = 16 * len(excluded_claims)
+    output_tokens += estimate_tokens(json.dumps({"absence_claims": list(range(1, claim_count + 1))}))
+    if excluded_claims:
+        output_tokens += estimate_tokens(json.dumps({"absence_drops": list(range(1, len(excluded_claims) + 1))}))
     extra_tokens += (estimate_tokens(json.dumps({key: list(range(1, claim_count + 1))
                           for key in required_fields})) if required_fields else 0)
     extra_tokens += 16 if collection else 0
@@ -1806,6 +1825,18 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
             )
         try:
             parsed = SupportReview.model_validate_json(raw)
+            if excluded_claims:
+                for field in ('absence_drops', 'auxiliary_drops'):
+                    indices = getattr(parsed, field)
+                    if (field not in parsed.model_fields_set or len(set(indices)) != len(indices)
+                            or any(index > len(excluded_claims) for index in indices)):
+                        raise ValueError('lean_review_malformed_response')
+            elif 'absence_drops' in parsed.model_fields_set:
+                raise ValueError('lean_review_malformed_response')
+            if ('absence_claims' not in parsed.model_fields_set
+                    or len(set(parsed.absence_claims)) != len(parsed.absence_claims)
+                    or any(index > claim_count for index in parsed.absence_claims)):
+                raise ValueError('lean_review_malformed_response')
             if unit_citations and parsed.entity_mentions is None:
                 raise ValueError('lean_review_malformed_response')
             if collection and parsed.collection_complete is None:
@@ -3008,10 +3039,15 @@ async def finalize_lean_response(
         required_fields = tuple(field.key for field in spec.requested_fields if field.required) if spec else ()
         auxiliary_claims = set(getattr(review, 'auxiliary_claims', ()) or ())
         auxiliary_drops = set(getattr(review, 'auxiliary_drops', ()) or ())
+        absence_claims = set(getattr(review, 'absence_claims', ()) or ())
+        requested_absences = absence_claims - auxiliary_claims
+        absence_drops = set(getattr(review, 'absence_drops', ()) or ())
+        requested_absence_drops = absence_drops - auxiliary_drops
         mapped_fields = set().union(*(field_support or {}).values()) if field_support else set()
-        if (any(type(index) is not int or not 1 <= index <= len(kept) for index in auxiliary_claims)
-                or any(type(index) is not int or not 1 <= index <= len(dropped) for index in auxiliary_drops)
-                or auxiliary_claims.intersection(mapped_fields)):
+        if (any(type(index) is not int or not 1 <= index <= len(kept) for index in absence_claims)
+                or any(type(index) is not int or not 1 <= index <= len(kept) for index in auxiliary_claims)
+                or any(type(index) is not int or not 1 <= index <= len(dropped) for index in auxiliary_drops | absence_drops)
+                or (auxiliary_claims.intersection(mapped_fields) - absence_claims)):
             return LeanAnswerResult(None, rejection_reason='lean_review_malformed_response')
         derived_counts = any(claim.derivation is not None for claim in kept)
         if (field_support is not None and (
@@ -3029,6 +3065,27 @@ async def finalize_lean_response(
                 trace["lean_error_code"] = "lean_review_malformed_response"
             _record_final_error(trace, stage="review", code="lean_review_malformed_response")
             return LeanAnswerResult(None, rejection_reason="lean_review_malformed_response")
+        # ABSENCE_CLAIM_FIELD_SUPPORT_PROMOTION: a disposition veto precedes
+        # factual coverage. Preserve review indices and the raw verdict trace.
+        if field_support is not None:
+            field_support = {key: [index for index in indices if index not in absence_claims]
+                             for key, indices in field_support.items()}
+        factual_support = [ok and index not in absence_claims
+                           for index, ok in enumerate(review.supported, 1)]
+        if trace is not None:
+            trace["lean_absence_claims"] = sorted(absence_claims)
+            trace["lean_requested_absence_claims"] = sorted(requested_absences)
+            trace["lean_requested_absence_drops"] = sorted(requested_absence_drops)
+            trace["lean_effective_field_support"] = field_support
+        if strict_scope and requested_absence_drops:
+            return LeanAnswerResult(None, rejection_reason="lean_required_scope_incomplete", dropped=tuple(dropped))
+        if absence_claims and len(absence_claims) == len(kept):
+            if trace is not None:
+                trace["lean_status"] = "not_found"
+            _clear_final_error(trace)
+            return LeanAnswerResult(None, refused=True)
+        if strict_scope and requested_absences:
+            return LeanAnswerResult(None, rejection_reason="lean_required_scope_incomplete", dropped=tuple(dropped))
         if field_support is not None and spec and spec.requested_fields:
             from app.services.lean_verification import verify_field_support
             field_support = verify_field_support(
@@ -3098,7 +3155,7 @@ async def finalize_lean_response(
         if unit_citations and entity_mentions is not None:
             try:
                 entity_mentions, ignored_mentions = await _sanitize_entity_mentions(
-                    reviewed, entity_mentions, trace=trace, supported=review.supported,
+                    reviewed, entity_mentions, trace=trace, supported=factual_support,
                 )
             except (httpx.HTTPError, ValueError) as exc:
                 code = (str(exc) if isinstance(exc, ValueError) and str(exc).startswith('lean_')
@@ -3215,7 +3272,7 @@ async def finalize_lean_response(
         verdicts = [ok and inline_expansion_coverage[index]
                     and (entity_coverage[index] if unit_citations else True)
                     and (all(item_verdicts[index]) if derived_counts else True)
-                    for index, ok in enumerate(review.supported)]
+                    for index, ok in enumerate(factual_support)]
         retained_indices = {index for index, ok in enumerate(verdicts, 1) if ok}
         retained_fields_complete = (
             all(retained_indices.intersection(field_support[key]) for key in required_fields)
@@ -3225,11 +3282,13 @@ async def finalize_lean_response(
         non_substantive_pre_drops = sum(
             1
             for index, (_claim_text, reason) in enumerate(dropped, 1)
-            if reason == "incomplete_claim_fragment" and index not in auxiliary_drops
+            if reason == "incomplete_claim_fragment" and index not in auxiliary_drops and index not in absence_drops
         ) if (not legacy_review and bool(retained_indices) and retained_fields_complete) else 0
         substantive_drop_count = len(dropped) - len(auxiliary_drops) - non_substantive_pre_drops + sum(
-            not ok and index not in auxiliary_claims for index, ok in enumerate(verdicts, 1))
-        dropped.extend((claim.text, "claim_unsupported") for claim, ok in zip(kept, verdicts) if not ok)
+            not ok and index not in auxiliary_claims and index not in absence_claims
+            for index, ok in enumerate(verdicts, 1))
+        dropped.extend((claim.text, "evidence_absence" if index in absence_claims else "claim_unsupported")
+                       for index, (claim, ok) in enumerate(zip(kept, verdicts), 1) if not ok)
         if trace is not None:
             trace['lean_dropped_claims'] = list(dropped)
         selected = list(verdicts)
@@ -3305,6 +3364,7 @@ async def finalize_lean_response(
                           and getattr(review, 'status', None) != 'partial'
                           and (not collection or collection_complete is not False))
         scope_complete = (scope_complete
+                          and not (requested_absences or requested_absence_drops)
                           and retained_fields_complete)
         # The existing count contract requires a verified derivation. An
         # unrelated surviving fact cannot replace a rejected count.

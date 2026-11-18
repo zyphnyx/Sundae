@@ -24,7 +24,7 @@ def unit_draft(text, entities, *, source=1, address='s1.b1', status='answered'):
         'status':status,'missing_fields':[]},ensure_ascii=False)
 
 def unit_review(*supported, entities_complete=None, complete=True):
-    payload={'supported':list(supported),'query_satisfied':True,'scope_complete':complete,
+    payload={"absence_claims": [], 'supported':list(supported),'query_satisfied':True,'scope_complete':complete,
         'entities_complete':list(supported) if entities_complete is None else entities_complete}
     return AsyncMock(return_value=SimpleNamespace(**payload,model_dump=lambda:payload))
 
@@ -126,7 +126,7 @@ async def test_not_found_sanitization_retains_no_unit_facts():
 @pytest.mark.asyncio
 async def test_real_review_schema_requests_coverage_and_keeps_private_unit_mapping(monkeypatch):
     source,claim,entities=EXAMPLES[0];p=planned(source)
-    verdict={'supported':[True],'entity_mentions':[['Nora']],'query_satisfied':True,'scope_complete':True}
+    verdict={"absence_claims": [], 'supported':[True],'entity_mentions':[['Nora']],'query_satisfied':True,'scope_complete':True}
     calls=_mock_generation_transport(monkeypatch,[{'message':{'content':json.dumps(verdict)}}])
     result=await lean.finalize_lean_response(unit_draft(claim,entities),p)
     assert result.answer
@@ -413,6 +413,7 @@ async def test_entity_audit_accepts_thai_common_noun_with_ocr_tone_mark_omission
     raw = unit_draft(claim, [])
     real_async_client = httpx.AsyncClient
     transport = httpx.MockTransport(lambda _req: httpx.Response(200, json={'message': {'content': json.dumps({
+        "absence_claims": [],
         'supported': [True],
         'entities_complete': [True],
         'entity_mentions': [['ข้อมูลชีวมิติ']],
@@ -438,6 +439,7 @@ async def test_entity_audit_accepts_gapped_thai_compound_noun_with_layout_noise(
     raw = unit_draft(claim, [])
     real_async_client = httpx.AsyncClient
     transport = httpx.MockTransport(lambda _req: httpx.Response(200, json={'message': {'content': json.dumps({
+        "absence_claims": [],
         'supported': [True],
         'entities_complete': [True],
         'entity_mentions': [['น้ำมันดีเซล']],
@@ -477,6 +479,7 @@ async def test_single_newmm_token_query_echoed_thai_compound_supported_across_ro
         body_json = json.loads(req.content.decode('utf-8'))
         captured_requests.append((req.method, body_json))
         return httpx.Response(200, json={'message': {'content': json.dumps({
+            "absence_claims": [],
             'supported': [True],
             'entities_complete': [True],
             'entity_mentions': [['พิพิธภัณฑ์สัตว์น้ำ']],
@@ -532,6 +535,7 @@ async def test_single_newmm_token_query_echoed_thai_compound_supported_across_sa
         body_json = json.loads(req.content.decode('utf-8'))
         captured_requests.append((req.method, body_json))
         return httpx.Response(200, json={'message': {'content': json.dumps({
+            "absence_claims": [],
             'supported': [True],
             'entities_complete': [True],
             'entity_mentions': [['พิพิธภัณฑ์สัตว์น้ำ']],

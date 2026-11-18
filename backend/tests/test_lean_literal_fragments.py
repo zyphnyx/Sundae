@@ -111,7 +111,7 @@ async def test_semantic_controls_keep_full_context_and_refuse(monkeypatch, claim
         assert [q['quote'] for q in payload['draft']['evidence']] == [first, second]
         assert payload['draft']['claims'][0]['text'] == claim
         # Controlled reviewer verdict, not evidence of served model accuracy.
-        return json.dumps({'supported': [False], 'query_satisfied': True, 'scope_complete': True})
+        return json.dumps({'supported': [False], 'absence_claims': [], 'query_satisfied': True, 'scope_complete': True})
     chat = AsyncMock(side_effect=private_review)
     monkeypatch.setattr(lean, '_chat', chat)
     result = await lean.finalize_lean_response(draft(claim, source), planned(source))
@@ -243,7 +243,7 @@ async def test_fragmented_table_rows_do_not_license_wrong_cell_assignment(monkey
         assert len(quotes) == 2
         assert 'Workshop A' in quotes[0] and 'Workshop B' not in quotes[0]
         assert 'Workshop B' in quotes[1] and 'Workshop A' not in quotes[1]
-        return json.dumps({'supported': [False], 'query_satisfied': False, 'scope_complete': True})
+        return json.dumps({'supported': [False], 'absence_claims': [], 'query_satisfied': False, 'scope_complete': True})
     chat = AsyncMock(side_effect=private_review)
     monkeypatch.setattr(lean, '_chat', chat)
     result = await lean.finalize_lean_response(draft('Workshop A prohibits gloves.', source), planned(source))

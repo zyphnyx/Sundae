@@ -223,6 +223,7 @@ async def test_intra_parent_sibling_span_recovers_when_cited_span_has_unbalanced
         body_json = json.loads(req.content.decode("utf-8"))
         captured_requests.append((req.method, str(req.url), body_json))
         return httpx.Response(200, json={"message": {"content": json.dumps({
+            "absence_claims": [],
             "supported": [True],
             "entities_complete": [True],
             "entity_mentions": [[]],
@@ -278,6 +279,7 @@ async def test_intra_parent_sibling_span_links_matching_negative_constraint_body
         body_json = json.loads(req.content.decode("utf-8"))
         captured_requests.append((req.method, body_json))
         return httpx.Response(200, json={"message": {"content": json.dumps({
+            "absence_claims": [],
             "supported": [True],
             "entities_complete": [True],
             "entity_mentions": [[]],

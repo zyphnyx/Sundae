@@ -263,7 +263,7 @@ async def test_e2e_pua_source_emits_ocr_normalized_quote_and_passes_finalize(mon
         body = json.loads(request.content)
         captured_requests.append(body)
         return httpx.Response(200, json={"message": {"content": json.dumps({
-            "supported": [True],
+            "supported": [True], "absence_claims": [],
             "query_satisfied": True,
             "scope_complete": True,
             "entities_complete": [True],

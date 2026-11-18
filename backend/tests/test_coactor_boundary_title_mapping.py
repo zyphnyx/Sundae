@@ -139,6 +139,7 @@ async def test_title_metadata_field_maps_independently_without_restoring_exclude
         {'text': title + ' version ' + version + '.', 'spans': ['s1.b2'], 'entities': []},
         {'text': 'Invented Guild jointly authored this guide.', 'spans': ['s1.b2'], 'entities': ['Invented Guild']}]})
     calls = _mock_generation_transport(monkeypatch, [{'message': {'content': json.dumps({
+        'absence_claims': [], 'auxiliary_drops': [], 'absence_drops': [],
         'supported': [True], 'entity_mentions': [[title]], 'field_support': {'version': [1], 'partner': []}})}}])
     trace = {}; result = await lean.finalize_lean_response(raw, p, trace=trace)
     prompt = calls[0]['messages'][0]['content']
@@ -170,6 +171,7 @@ async def test_explicit_cover_attribute_can_complete_scalar_record(monkeypatch, 
     raw = json.dumps({'status': 'answered', 'missing_fields': [], 'claims': [
         {'text': text, 'spans': ['s1.b1'], 'entities': [title]}]})
     _mock_generation_transport(monkeypatch, [{'message': {'content': json.dumps({
+        'absence_claims': [],
         'supported': [True], 'entity_mentions': [[title]], 'field_support': {attribute: [1]}})}}])
     result = await lean.finalize_lean_response(raw, p)
     assert result.answer and not result.partial

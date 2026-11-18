@@ -95,7 +95,8 @@ async def test_surviving_review_is_independent_with_split_cover_and_excluded_cla
     raw=json.dumps({'status':'answered','missing_fields':[],'claims':[
         {'text':valid,'spans':['s1.b3'],'entities':[]},
         {'text':'Invented Council approved the tools.','spans':['s1.b3'],'entities':['Invented Council']}]})
-    calls=_mock_generation_transport(monkeypatch,[{'message':{'content':json.dumps({'supported':[True],
+    calls=_mock_generation_transport(monkeypatch,[{'message':{'content':json.dumps({"absence_claims": [], 'supported':[True],
+        'absence_drops': [], 'auxiliary_drops': [],
         'entity_mentions':[[title]],'field_support':{'version':[1],'partner':[]}})}}])
     trace={};result=await lean.finalize_lean_response(raw,p,trace=trace)
     assert trace['lean_support']['supported']==[True]and trace['lean_support']['field_support']['version']==[1]

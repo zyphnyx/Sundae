@@ -73,12 +73,14 @@ async def test_record_replay_preserves_supported_field_after_numeric_drop(
         assert payload['excluded_claims'] == ([] if edition_supported else [
             {'text': edition_fact, 'reason': 'unsupported_number'}])
         return json.dumps({
+            "absence_claims": [],
             'supported': [True] * len(claims),
             'entity_mentions': [[issuer]] + ([[]] if edition_supported else []),
             'field_support': {'issuer': [1], 'edition': [2] if edition_supported else []},
             'scope_complete': edition_supported,
             'query_satisfied': edition_supported,
-            'auxiliary_claims': [], 'auxiliary_drops': [],
+            'auxiliary_claims': [],
+            **({} if edition_supported else {'absence_drops': [], 'auxiliary_drops': []}),
         })
 
     chat = AsyncMock(side_effect=inspect_compacted_review)
@@ -128,7 +130,7 @@ async def test_uncited_sibling_fact_cannot_enter_claim_support_context(
         assert "Resolve only that claim’s IDs" in messages[0]["content"]
         assert "Never use an ID that is not listed for this claim" in messages[0]["content"]
         assert "A shared ID is valid only when it is listed for this claim" in messages[0]["content"]
-        return json.dumps({"supported": [False], "entity_mentions": [[]]})
+        return json.dumps({"absence_claims": [], "supported": [False], "entity_mentions": [[]]})
 
     chat = AsyncMock(side_effect=review)
     monkeypatch.setattr(lean, "_chat", chat)
@@ -153,7 +155,7 @@ async def test_exact_cited_unit_remains_available_to_support_reviewer(
         bound = payload["claim_evidence"][0]["evidence"]
         assert [payload["draft"]["evidence"][item - 1]["quote"] for item in bound] == [fact]
         assert unrelated not in json.dumps(payload, ensure_ascii=False)
-        return json.dumps({"supported": [True], "entity_mentions": [[]]})
+        return json.dumps({"absence_claims": [], "supported": [True], "entity_mentions": [[]]})
 
     chat = AsyncMock(side_effect=review)
     monkeypatch.setattr(lean, "_chat", chat)
@@ -188,7 +190,7 @@ async def test_shared_unit_citations_use_one_copy_of_evidence(monkeypatch):
         assert payload["draft"]["evidence"][0]["quote"] == f"{fact1} {fact2}"
         assert [item["evidence"] for item in payload["claim_evidence"]] == [[1], [1]]
         assert messages[-1]["content"].count(f"{fact1} {fact2}") == 1
-        return json.dumps({"supported": [True, True], "entity_mentions": [[], []]})
+        return json.dumps({"absence_claims": [], "supported": [True, True], "entity_mentions": [[], []]})
 
     monkeypatch.setattr(lean, "_chat", AsyncMock(side_effect=verify_tight))
     result = await lean.review_lean_claims(p, draft)
@@ -213,7 +215,7 @@ async def test_review_preserves_later_evidence_ids(monkeypatch, domain):
         assert ids == [9, 10, 15]
         assert [payload["draft"]["evidence"][i - 1]["span_id"] for i in ids] == [
             "s1.b9", "s1.b10", "s1.b15"]
-        return json.dumps({"supported": [True], "entity_mentions": [[]]})
+        return json.dumps({"absence_claims": [], "supported": [True], "entity_mentions": [[]]})
 
     monkeypatch.setattr(lean, "_chat", AsyncMock(side_effect=verify))
     assert (await lean.review_lean_claims(planned("Synthetic inspection records."), draft)).supported == [True]
@@ -260,7 +262,7 @@ async def test_sibling_context_stays_claim_specific(monkeypatch, first, second, 
         assert payload['claim_evidence'][0]['evidence'] == [1, 3]
         assert (3 in payload['claim_evidence'][1]['evidence']) is linked
         assert payload['draft']['evidence'][2]['quote'] == context
-        return json.dumps({'supported': [True, True], 'entity_mentions': [[], []]})
+        return json.dumps({"absence_claims": [], 'supported': [True, True], 'entity_mentions': [[], []]})
 
     monkeypatch.setattr(lean, '_chat', AsyncMock(side_effect=inspect_request))
     assert (await lean.review_lean_claims(p, result)).supported == [True, True]
@@ -282,7 +284,7 @@ async def test_mock_reviewer_verdict_controls_formatted_answer(monkeypatch, sour
         assert 'condition' in prompt and 'Never use an ID that is not listed for this claim' in prompt
         ids = payload['claim_evidence'][0]['evidence']
         assert [payload['draft']['evidence'][i - 1]['quote'] for i in ids] == [source]
-        return json.dumps({'supported': [supported], 'entity_mentions': [[]]})
+        return json.dumps({"absence_claims": [], 'supported': [supported], 'entity_mentions': [[]]})
 
     chat = AsyncMock(side_effect=mock_review)
     monkeypatch.setattr(lean, '_chat', chat)
@@ -400,6 +402,7 @@ async def test_e2e_finalize_with_mock_transport_blocks_sibling_role_prefix_conta
         required_props = set(body['format'].get('required', []))
         if 'field_support' in required_props or 'supported' in required_props:
             return httpx.Response(200, json={'message': {'content': json.dumps({
+                "absence_claims": [],
                 'supported': [False],
                 'query_satisfied': False,
                 'scope_complete': False,
@@ -520,6 +523,7 @@ async def test_e2e_finalize_with_mock_transport_blocks_attack_variants_and_malfo
         body = json.loads(request.content)
         captured.append(body)
         return httpx.Response(200, json={'message': {'content': json.dumps({
+            "absence_claims": [],
             'supported': [False],
             'query_satisfied': False,
             'scope_complete': False,
@@ -540,6 +544,7 @@ async def test_e2e_finalize_with_mock_transport_blocks_attack_variants_and_malfo
     bad_responses = [
         ('{not valid json', 'lean_support_review_failed', 'lean_review_malformed_response'),
         (json.dumps({
+            "absence_claims": [],
             'supported': [True],
             'query_satisfied': True,
             'scope_complete': True,
@@ -548,6 +553,7 @@ async def test_e2e_finalize_with_mock_transport_blocks_attack_variants_and_malfo
             'entity_mentions': 123,
         }), 'lean_support_review_failed', 'lean_review_malformed_response'),
         (json.dumps({
+            "absence_claims": [],
             'supported': [True],
             'query_satisfied': True,
             'scope_complete': True,
@@ -557,6 +563,7 @@ async def test_e2e_finalize_with_mock_transport_blocks_attack_variants_and_malfo
             'entity_mentions': [['Jordan Blake']],
         }), 'lean_support_review_failed', 'lean_review_malformed_response'),
         (json.dumps({
+            "absence_claims": [],
             'supported': [True],
             'query_satisfied': True,
             'scope_complete': True,
@@ -566,6 +573,7 @@ async def test_e2e_finalize_with_mock_transport_blocks_attack_variants_and_malfo
             'entity_mentions': [['Jordan Blake']],
         }), 'lean_review_malformed_response', None),
         (json.dumps({
+            "absence_claims": [],
             'supported': [True],
             'query_satisfied': True,
             'scope_complete': True,

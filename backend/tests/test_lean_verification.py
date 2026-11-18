@@ -307,7 +307,7 @@ async def test_multi_claim_unit_review_reserves_complete_entity_audit(monkeypatc
         RequestedField('recipients', 'Recipient names', True)))))
     payload = {'status': 'answered', 'missing_fields': [], 'claims': [
         {'text': text, 'entities': names[i], 'spans': [f's1.b{i + 1}']} for i, text in enumerate(facts)]}
-    response = json.dumps({'supported': [True] * claim_count, 'entity_mentions': names,
+    response = json.dumps({"absence_claims": [], 'supported': [True] * claim_count, 'entity_mentions': names,
         'field_support': {'suppliers': list(range(1, claim_count + 1)), 'recipients': list(range(1, claim_count + 1))},
         'collection_complete': True, 'auxiliary_claims': [], 'auxiliary_drops': []})
     required = lean.estimate_tokens(response)
@@ -335,7 +335,7 @@ async def test_legacy_review_budget_scales_with_claim_count(monkeypatch, claim_c
     raw = json.dumps({'status': 'answered', 'missing_fields': [],
         'evidence': [{'source': 1, 'quote': text} for text in facts],
         'claims': [{'text': text, 'evidence': [i + 1]} for i, text in enumerate(facts)]})
-    calls = _mock_generation_transport(monkeypatch, [{'message': {'content': json.dumps({'supported': [True] * claim_count})}}])
+    calls = _mock_generation_transport(monkeypatch, [{'message': {'content': json.dumps({"absence_claims": [], 'supported': [True] * claim_count})}}])
     result = await lean.finalize_lean_response(raw, p)
     assert result.answer and not result.dropped
     assert calls[0]['options']['num_predict'] >= 256 + 32 * claim_count
@@ -349,10 +349,12 @@ async def test_review_budget_accounts_for_excluded_claim_indices(monkeypatch, te
     quote._unit_citation = True
     draft = lean.LeanDraft(status='answered', missing_fields=[], evidence=[quote],
         claims=[lean.LeanClaim(text=text, evidence=[1])])
-    chat = AsyncMock(return_value=json.dumps({'supported': [True], 'entity_mentions': [[]]}))
+    chat = AsyncMock(return_value=json.dumps({"absence_claims": [], 'supported': [True], 'entity_mentions': [[]]}))
     monkeypatch.setattr(lean, '_chat', chat)
     await lean.review_lean_claims(p, draft)
     without = chat.await_args.kwargs['output_tokens']
+    chat.return_value = json.dumps({'supported': [True], 'entity_mentions': [[]],
+                                    'absence_claims': [], 'absence_drops': [], 'auxiliary_drops': []})
     await lean.review_lean_claims(p, draft, excluded_claims=(('Unrequested color.', 'unsupported_entity'),
         ('Unrequested shape.', 'claim_unsupported')))
     assert chat.await_args.kwargs['output_tokens'] >= without + 32
@@ -374,7 +376,7 @@ def _verbose_review_fixture(domain, count):
     draft = lean.LeanDraft(status='answered', missing_fields=[], evidence=quotes,
         claims=[lean.LeanClaim(text=fact, evidence=[i + 1], entities=[verbose, verbose])
                 for i, fact in enumerate(facts)])
-    response = json.dumps({'supported': [False] * count, 'entity_mentions': [[] for _ in facts],
+    response = json.dumps({"absence_claims": [], 'supported': [False] * count, 'entity_mentions': [[] for _ in facts],
         'field_support': {'devices': []}, 'collection_complete': False,
         'auxiliary_claims': [], 'auxiliary_drops': []})
     return p, draft, response

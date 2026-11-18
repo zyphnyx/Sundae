@@ -94,6 +94,7 @@ async def test_cross_lingual_negative_condition_delegates_to_semantic_review_via
                 "message": {
                     "content": json.dumps(
                         {
+                            "absence_claims": [],
                             "supported": [True],
                             "field_support": {field_key: [1]},
                             "query_satisfied": True,
@@ -208,6 +209,7 @@ async def test_multi_claim_cross_bleed_repair_recovers_while_invented_mentions_f
                     "message": {
                         "content": json.dumps(
                             {
+                                "absence_claims": [],
                                 "supported": [True, True, True],
                                 "field_support": {"temperature": [1, 3], "conditions": [2, 3]},
                                 "query_satisfied": True,
@@ -260,6 +262,7 @@ async def test_multi_claim_cross_bleed_repair_recovers_while_invented_mentions_f
                     "message": {
                         "content": json.dumps(
                             {
+                                "absence_claims": [],
                                 "supported": [True, True, True],
                                 "field_support": {"temperature": [1, 3], "conditions": [2, 3]},
                                 "query_satisfied": True,
@@ -348,6 +351,7 @@ async def test_unrelated_cross_lingual_prohibition_without_numbers_is_blocked_wi
                 "message": {
                     "content": json.dumps(
                         {
+                            "absence_claims": [],
                             "supported": [False],
                             "field_support": {"storage_rule": []},
                             "query_satisfied": False,
@@ -446,6 +450,7 @@ async def test_cross_lingual_parenthetical_acronym_gloss_and_negative_controls(
                 "message": {
                     "content": json.dumps(
                         {
+                            "absence_claims": [],
                             "supported": [True],
                             "field_support": {"cond": [1]},
                             "query_satisfied": True,
@@ -557,6 +562,7 @@ async def test_bilingual_unconditional_rule_control_avoids_false_refusal_and_pla
                 "message": {
                     "content": json.dumps(
                         {
+                            "absence_claims": [],
                             "supported": [True],
                             "field_support": {field_key: [1]},
                             "query_satisfied": True,
@@ -734,6 +740,7 @@ async def test_inline_acronym_pair_binding_thai_gloss_and_word_order_boundary(
                 "message": {
                     "content": json.dumps(
                         {
+                            "absence_claims": [],
                             "supported": [True],
                             "field_support": {"cond": [1]},
                             "query_satisfied": True,
@@ -911,6 +918,7 @@ async def test_numeric_percentages_in_entity_repair_filter_to_empty_instead_of_s
                     "message": {
                         "content": json.dumps(
                             {
+                                "absence_claims": [],
                                 "supported": [True],
                                 "field_support": {"conditions": [1]},
                                 "query_satisfied": True,
@@ -951,6 +959,7 @@ async def test_percent_prefixed_acronym_normalizes_to_acronym_while_fake_acronym
                 "message": {
                     "content": json.dumps(
                         {
+                            "absence_claims": [],
                             "supported": [True],
                             "field_support": {"cond": [1]},
                             "query_satisfied": True,
@@ -979,6 +988,7 @@ async def test_percent_prefixed_acronym_normalizes_to_acronym_while_fake_acronym
                 "message": {
                     "content": json.dumps(
                         {
+                            "absence_claims": [],
                             "supported": [True],
                             "field_support": {"cond": [1]},
                             "query_satisfied": True,
@@ -1289,6 +1299,7 @@ async def test_cross_lingual_reviewed_lowercase_noun_phrase_vs_english_source_co
                 "message": {
                     "content": json.dumps(
                         {
+                            "absence_claims": [],
                             "supported": [True],
                             "field_support": {"rule": [1]},
                             "query_satisfied": True,
@@ -1335,6 +1346,7 @@ async def test_cross_lingual_reviewed_lowercase_noun_phrase_vs_english_source_co
                         "message": {
                             "content": json.dumps(
                                 {
+                                    "absence_claims": [],
                                     "supported": [True],
                                     "field_support": {"rule": [1]},
                                     "query_satisfied": True,

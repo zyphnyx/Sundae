@@ -109,11 +109,11 @@ async def test_refusal_prefix_does_not_hide_a_substantive_answer():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("source,question,absence", EXAMPLES)
 async def test_real_review_schema_requests_semantic_checks_only(monkeypatch, source, question, absence):
-    value = {"supported": [True]}
+    value = {"supported": [True], "absence_claims": []}
     calls = _mock_generation_transport(monkeypatch, [{"message": {"content": json.dumps(value)}}])
     result = await lean.finalize_lean_response(draft(source, source), planned(source, query='What does the notice say?'))
     assert result.answer and result.rejection_reason is None
-    assert calls[0]['format']['required'] == ['supported']
+    assert calls[0]['format']['required'] == ['supported', 'absence_claims']
     for key in ('status', 'query_satisfied', 'scope_complete'):
         assert key not in calls[0]['format']['properties']
 

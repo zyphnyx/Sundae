@@ -267,7 +267,7 @@ async def test_repair_caps_merged_entities_at_32(monkeypatch):
 @pytest.mark.parametrize('repair', [False, True])
 async def test_exact_name_boundaries_survive_main_review_and_bounded_repair(monkeypatch, name, source, claim, repair):
     entries = [name, 'Unrelated background'] if repair else [name]
-    replies = [json.dumps({'supported': [True], 'entity_mentions': [entries]})]
+    replies = [json.dumps({"absence_claims": [], 'supported': [True], 'entity_mentions': [entries]})]
     if repair:
         replies.append(json.dumps({'entity_mentions': [[name]]}))
     chat = AsyncMock(side_effect=replies)
@@ -291,7 +291,7 @@ async def test_exact_name_boundaries_survive_main_review_and_bounded_repair(monk
 async def test_misspelled_name_after_boundary_extraction_still_fails(monkeypatch, name, source, claim):
     altered = name + 'x'
     claim = claim.replace(name, altered)
-    chat = AsyncMock(return_value=json.dumps({'supported': [True], 'entity_mentions': [[altered]]}))
+    chat = AsyncMock(return_value=json.dumps({"absence_claims": [], 'supported': [True], 'entity_mentions': [[altered]]}))
     monkeypatch.setattr(lean, '_chat', chat)
     trace = {}
     result = await lean.finalize_lean_response(response(claim), planned(source), trace=trace)
@@ -305,6 +305,7 @@ async def test_official_multiword_names_are_checked_whole(monkeypatch, name, acc
     source = 'Draft Safety Board issued the procedure.'
     claim = f'{name} issued the procedure.'
     monkeypatch.setattr(lean, '_chat', AsyncMock(return_value=json.dumps({
+        "absence_claims": [],
         'supported': [True], 'entity_mentions': [[name]]})))
     result = await lean.finalize_lean_response(response(claim), planned(source))
     assert bool(result.answer) is accepted
@@ -314,6 +315,7 @@ async def test_official_multiword_names_are_checked_whole(monkeypatch, name, acc
 async def test_correct_name_inventory_cannot_override_unsupported_authority(monkeypatch):
     claim = 'Harbor Board approved the procedure.'
     monkeypatch.setattr(lean, '_chat', AsyncMock(return_value=json.dumps({
+        "absence_claims": [],
         'supported': [False], 'entity_mentions': [['Harbor Board']]})))
     result = await lean.finalize_lean_response(response(claim),
         planned('Harbor Board reviewed the procedure; approval remains pending.'))
@@ -324,6 +326,7 @@ async def test_correct_name_inventory_cannot_override_unsupported_authority(monk
 async def test_conflated_phrase_is_never_automatically_reduced_to_matching_substring(monkeypatch):
     claim = 'The draft handbook from HBD is revision 4.'
     monkeypatch.setattr(lean, '_chat', AsyncMock(return_value=json.dumps({
+        "absence_claims": [],
         'supported': [True], 'entity_mentions': [['draft handbook from HBD']]})))
     result = await lean.finalize_lean_response(response(claim), planned(EXAMPLES[0][1]))
     assert not result.answer and result.rejection_reason == 'lean_claim_unsupported'
@@ -361,6 +364,7 @@ async def test_e2e_generic_only_repair_mentions_and_prompt_contracts_via_mock_tr
             required = set(body['format'].get('required', []))
             if 'supported' in required:
                 return httpx.Response(200, json={'message': {'content': json.dumps({
+                    "absence_claims": [],
                     'supported': [True],
                     'query_satisfied': True,
                     'scope_complete': True,
@@ -388,6 +392,7 @@ async def test_e2e_generic_only_repair_mentions_and_prompt_contracts_via_mock_tr
         required = set(body['format'].get('required', []))
         if 'supported' in required:
             return httpx.Response(200, json={'message': {'content': json.dumps({
+                "absence_claims": [],
                 'supported': [True],
                 'query_satisfied': True,
                 'scope_complete': True,
@@ -411,6 +416,7 @@ async def test_e2e_generic_only_repair_mentions_and_prompt_contracts_via_mock_tr
         required = set(body['format'].get('required', []))
         if 'supported' in required:
             return httpx.Response(200, json={'message': {'content': json.dumps({
+                "absence_claims": [],
                 'supported': [True],
                 'query_satisfied': True,
                 'scope_complete': True,
@@ -465,6 +471,7 @@ async def test_e2e_generic_only_repair_mentions_and_prompt_contracts_via_mock_tr
         body = json.loads(request.content)
         captured_rev.append(body)
         return httpx.Response(200, json={'message': {'content': json.dumps({
+            "absence_claims": [],
             'supported': [True, True],
             'query_satisfied': True,
             'scope_complete': True,
@@ -542,6 +549,7 @@ async def test_repair_records_generic_nouns_and_fails_closed_on_span_or_formula_
             required = set(body['format'].get('required', []))
             if 'supported' in required:
                 return httpx.Response(200, json={'message': {'content': json.dumps({
+                    "absence_claims": [],
                     'supported': [True],
                     'query_satisfied': True,
                     'scope_complete': True,
@@ -608,6 +616,7 @@ async def test_short_unframed_request_acronym_echo_passes_end_to_end(
         req = json.loads(request.content)
         captured.append(req)
         return httpx.Response(200, json={'message': {'content': json.dumps({
+            "absence_claims": [],
             'supported': [True],
             'field_support': {'definition': [1]},
             'query_satisfied': True,
@@ -661,6 +670,7 @@ async def test_short_unframed_generator_entity_outside_cited_unit_survives_via_r
     def respond_ok(request: httpx.Request) -> httpx.Response:
         captured.append(json.loads(request.content))
         return httpx.Response(200, json={'message': {'content': json.dumps({
+            "absence_claims": [],
             'supported': [True],
             'field_support': {'definition': [1]},
             'query_satisfied': True,
@@ -721,6 +731,7 @@ async def test_short_unframed_substring_or_stopword_is_rejected_end_to_end(
     transport = httpx.MockTransport(lambda req: (
         captured.append(json.loads(req.content))
         or httpx.Response(200, json={'message': {'content': json.dumps({
+            "absence_claims": [],
             'supported': [True],
             'field_support': {'definition': [1]},
             'query_satisfied': True,
@@ -751,6 +762,7 @@ async def test_short_unframed_echo_cannot_override_negative_reviewer_verdict(mon
 
     real_async_client = httpx.AsyncClient
     transport = httpx.MockTransport(lambda _req: httpx.Response(200, json={'message': {'content': json.dumps({
+        "absence_claims": [],
         'supported': [False],
         'field_support': {'definition': []},
         'entity_mentions': [['มปพ.']],
@@ -813,6 +825,7 @@ async def test_framed_trailing_scope_and_multiclause_echoes_pass_end_to_end(
     transport = httpx.MockTransport(lambda req: (
         captured.append(json.loads(req.content))
         or httpx.Response(200, json={'message': {'content': json.dumps({
+            "absence_claims": [],
             'supported': [True],
             'field_support': {'definition': [1]},
             'query_satisfied': True,
@@ -860,6 +873,7 @@ async def test_framed_trailing_truncation_or_internal_word_remains_rejected(
 
     real_async_client = httpx.AsyncClient
     transport = httpx.MockTransport(lambda _req: httpx.Response(200, json={'message': {'content': json.dumps({
+        "absence_claims": [],
         'supported': [True],
         'field_support': {'definition': [1]},
         'query_satisfied': True,
@@ -889,6 +903,7 @@ async def test_framed_trailing_echo_cannot_override_negative_reviewer_verdict(mo
 
     real_async_client = httpx.AsyncClient
     transport = httpx.MockTransport(lambda _req: httpx.Response(200, json={'message': {'content': json.dumps({
+        "absence_claims": [],
         'supported': [False],
         'field_support': {'definition': []},
         'entity_mentions': [['ผู้กำกับดูแล', 'ในเขตบริหารส่วนภูมิภาค']],
@@ -938,6 +953,7 @@ async def test_redundant_clause_wrapper_suppressed_end_to_end_when_target_kept(
         if 'supported' in required:
             mentions = [[wrapper, 'OutsideAlias']] if via_repair else [[wrapper, target]]
             return httpx.Response(200, json={'message': {'content': json.dumps({
+                "absence_claims": [],
                 'supported': [True],
                 'field_support': {'definition': [1]},
                 'query_satisfied': True,
@@ -1006,6 +1022,7 @@ async def test_clause_wrapper_with_unextracted_target_or_proper_head_stays_rejec
         required = set(body['format'].get('required', []))
         if 'supported' in required:
             return httpx.Response(200, json={'message': {'content': json.dumps({
+                "absence_claims": [],
                 'supported': [True],
                 'field_support': {'definition': [1]},
                 'query_satisfied': True,

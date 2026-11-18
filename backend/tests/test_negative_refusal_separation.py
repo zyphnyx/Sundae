@@ -10,6 +10,213 @@ from app.services.refusal_utils import is_pure_refusal
 from tests.test_lean_answer import planned
 from tests.test_lean_unit_citations import unit_review
 from tests.test_reviewer_consistency import response, request, verdict, EXAMPLES
+from app.services.answer_outcome import AnswerOutcome
+from app.services.grounded_answer import finalize_response_for_path
+from tests.test_lean_generation_retry import _mock_generation_transport
+
+
+# ABSENCE_CLAIM_FIELD_SUPPORT_PROMOTION. The semantic disposition comes from
+# the mock reviewer; assertions exercise the production wire and final outcome.
+ABSENCE_CONTROLS = [
+    ("The nursery shelves are green.", "What are the visitor admission rules?",
+     "Visitor admission details remain unspecified in the supplied material."),
+    ("ชั้นวางในเรือนเพาะชำมีสีเขียว", "เรือนเพาะชำอนุญาตให้เข้าชมยามค่ำหรือไม่",
+     "ไม่พบข้อมูลในเอกสารที่ระบุว่าเรือนเพาะชำอนุญาตให้เข้าชมยามค่ำ"),
+]
+
+
+def _absence_plan(source, query, *, mixed=False, allow_partial=False):
+    fields = (RequestedField("admission", "Visitor admission rules", True),)
+    if mixed:
+        fields += (RequestedField("shelf", "Shelf description", True),)
+    p = planned(source, query=query)
+    return replace(p, plan=replace(p.plan, answer_spec=AnswerSpecification(
+        AnswerShape.RECORD, requested_fields=fields, allow_partial=allow_partial)))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source,query,absence", ABSENCE_CONTROLS)
+@pytest.mark.parametrize("mapped", [False, True])
+async def test_semantic_absence_overrides_supported_and_field_mapping(monkeypatch, source, query, absence, mapped):
+    value = {"supported": [True], "absence_claims": [1],
+             "field_support": {"admission": [1] if mapped else []}, "entity_mentions": [[]]}
+    calls = _mock_generation_transport(monkeypatch, [{"message": {"content": json.dumps(value)}}])
+    trace = {}
+    result = await finalize_response_for_path(
+        response(absence), _absence_plan(source, query), generation_trace=trace)
+    assert len(calls) == 1
+    assert "absence_claims" in calls[0]["format"]["required"]
+    assert "absence_drops" not in calls[0]["format"]["properties"]
+    assert result.outcome is AnswerOutcome.REFUSED
+    assert result.parent_chunks == () and result.rejection_reason is None
+    assert trace["lean_effective_field_support"] == {"admission": []}
+    assert trace["lean_status"] == "not_found"
+    assert trace["lean_support"]["supported"] == [True]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source,query,absence", ABSENCE_CONTROLS)
+@pytest.mark.parametrize("allow_partial", [False, True])
+async def test_mixed_absence_cannot_complete_required_scope(monkeypatch, source, query, absence, allow_partial):
+    payload = json.loads(response(absence))
+    payload["claims"].append({"text": source, "spans": ["s1.b1"], "entities": []})
+    value = {"supported": [True, True], "absence_claims": [1],
+             "field_support": {"admission": [1], "shelf": [2]}, "entity_mentions": [[], []]}
+    calls = _mock_generation_transport(monkeypatch, [{"message": {"content": json.dumps(value)}}])
+    trace = {}
+    result = await finalize_response_for_path(
+        json.dumps(payload), _absence_plan(source, query, mixed=True, allow_partial=allow_partial),
+        generation_trace=trace)
+    assert len(calls) == 1
+    assert trace["lean_effective_field_support"] == {"admission": [], "shelf": [2]}
+    assert result.outcome is AnswerOutcome.INSUFFICIENT_EVIDENCE
+    assert result.rejection_reason == (
+        "lean_query_unsatisfied" if allow_partial else "lean_required_scope_incomplete")
+    assert result.parent_chunks == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source,shelf_question,both_questions,absence", [
+    ("The nursery shelves are green.", "What color are the shelves?",
+     "What color are the shelves and what are the admission rules?", ABSENCE_CONTROLS[0][2]),
+    ("ชั้นวางในเรือนเพาะชำมีสีเขียว", "ชั้นวางมีสีอะไร",
+     "ชั้นวางมีสีอะไรและมีกฎการเข้าชมอย่างไร", ABSENCE_CONTROLS[1][2]),
+])
+@pytest.mark.parametrize("declares_shelf", [False, True])
+@pytest.mark.parametrize("asks_admission,allow_partial,outcome", [
+    (True, False, AnswerOutcome.INSUFFICIENT_EVIDENCE),
+    (True, True, AnswerOutcome.PARTIAL),
+    (False, False, AnswerOutcome.ANSWERED),
+])
+async def test_mixed_absence_uses_user_scope_when_fields_are_incomplete(
+    monkeypatch, source, shelf_question, both_questions, absence, declares_shelf,
+    asks_admission, allow_partial, outcome,
+):
+    question = both_questions if asks_admission else shelf_question
+    p = planned("Nursery inventory.", source, query=question)
+    fields = (RequestedField("shelf", "Shelf description", True),) if declares_shelf else ()
+    p = replace(p, plan=replace(p.plan, standalone_query=shelf_question,
+        answer_spec=AnswerSpecification(AnswerShape.RECORD, requested_fields=fields, allow_partial=allow_partial)))
+    payload = json.loads(response(absence))
+    payload["claims"].append({"text": source, "spans": ["s2.b1"], "entities": []})
+    value = {"supported": [True, True], "absence_claims": [1],
+             "auxiliary_claims": [] if asks_admission else [1], "entity_mentions": [[], []]}
+    if declares_shelf:
+        value["field_support"] = {"shelf": [2]}
+    calls = _mock_generation_transport(monkeypatch, [{"message": {"content": json.dumps(value)}}])
+    trace = {}
+    result = await finalize_response_for_path(json.dumps(payload), p, generation_trace=trace)
+    assert len(calls) == 1
+    request = json.loads(calls[0]["messages"][-1]["content"])["request"]
+    assert request.get("original_question", request["question"]) == question
+    assert trace["lean_requested_absence_claims"] == ([1] if asks_admission else [])
+    assert result.outcome is outcome
+    if outcome is AnswerOutcome.INSUFFICIENT_EVIDENCE:
+        assert result.rejection_reason == "lean_required_scope_incomplete"
+        assert result.parent_chunks == ()
+    else:
+        assert source in result.answer and absence not in result.answer
+        assert result.parent_chunks == (p.rag_result.parent_chunks[1],)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fact,short_query,full_query,venue,notice", [
+    ("The nursery shelves are green.", "What color are the shelves?",
+     "What color are the shelves and what are the entry rules for Cedar Hall?",
+     "Cedar Hall", "Entry rules for Cedar Hall are unspecified in the supplied material."),
+    ("ชั้นวางในเรือนเพาะชำมีสีเขียว", "ชั้นวางมีสีอะไร",
+     "ชั้นวางมีสีอะไรและกฎการเข้าชมหอเมฆมีอะไรบ้าง",
+     "หอเมฆ", "ไม่พบข้อมูลในเอกสารที่ระบุกฎการเข้าชมหอเมฆ"),
+])
+@pytest.mark.parametrize("reason", ["unsupported_entity", "incomplete_claim_fragment"])
+@pytest.mark.parametrize("requested,allow_partial,expected", [
+    (True, False, AnswerOutcome.INSUFFICIENT_EVIDENCE),
+    (True, True, AnswerOutcome.PARTIAL),
+    (False, False, AnswerOutcome.ANSWERED),
+    (False, True, AnswerOutcome.ANSWERED),
+])
+async def test_excluded_absence_preserves_requested_scope(monkeypatch, fact, short_query, full_query,
+                                                          venue, notice, reason, requested, allow_partial, expected):
+    p = planned("Nursery inventory.", fact, query=full_query if requested else short_query)
+    p = replace(p, plan=replace(p.plan, standalone_query=short_query, answer_spec=AnswerSpecification(
+        AnswerShape.RECORD, cardinality="one", allow_partial=allow_partial,
+        requested_fields=(RequestedField("shelf", "Shelf description", True),))))
+    if reason == "incomplete_claim_fragment":
+        notice += " ("
+    draft = json.loads(response(notice, [venue]))
+    draft["claims"].append({"text": fact, "spans": ["s2.b1"], "entities": []})
+    value = {"supported": [True], "entity_mentions": [[]], "field_support": {"shelf": [1]},
+             "absence_claims": [], "auxiliary_claims": [], "absence_drops": [1],
+             "auxiliary_drops": [] if requested else [1]}
+    calls = _mock_generation_transport(monkeypatch, [{"message": {"content": json.dumps(value)}}])
+    trace = {}
+    result = await finalize_response_for_path(json.dumps(draft), p, generation_trace=trace)
+    assert len(calls) == 1
+    payload = json.loads(calls[0]["messages"][-1]["content"])
+    assert payload["excluded_claims"] == [{"text": notice, "reason": reason}]
+    assert [claim["text"] for claim in payload["draft"]["claims"]] == [fact]
+    assert "absence_drops" in calls[0]["format"]["required"]
+    assert trace["lean_requested_absence_drops"] == ([1] if requested else [])
+    assert result.outcome is expected
+    if expected is AnswerOutcome.INSUFFICIENT_EVIDENCE:
+        assert result.rejection_reason == "lean_required_scope_incomplete"
+        assert result.parent_chunks == ()
+    else:
+        assert trace["lean_scope_completeness"]["scope_complete"] is (not requested)
+        assert fact in result.answer and venue not in result.answer
+        assert result.parent_chunks == (p.rag_result.parent_chunks[1],)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("indices", [None, [0], [2], [1, 1], [True], ["1"]])
+async def test_excluded_absence_wire_requires_unique_valid_indices(monkeypatch, indices):
+    fact = "The shelves are green."
+    draft = json.loads(response("Entry rules for Cedar Hall are unspecified.", ["Cedar Hall"]))
+    draft["claims"].append({"text": fact, "spans": ["s1.b1"], "entities": []})
+    value = {"supported": [True], "entity_mentions": [[]], "absence_claims": [],
+             "field_support": {"admission": []}, "auxiliary_claims": [], "auxiliary_drops": []}
+    if indices is not None:
+        value["absence_drops"] = indices
+    calls = _mock_generation_transport(monkeypatch, [{"message": {"content": json.dumps(value)}}])
+    result = await finalize_response_for_path(json.dumps(draft), _absence_plan(fact, "What are the entry rules?"),
+                                              generation_trace={})
+    assert len(calls) == 1 and calls[0]["format"]["properties"]["absence_drops"]["maxItems"] == 1
+    assert result.outcome is AnswerOutcome.SYSTEM_ERROR
+    assert result.rejection_reason == "lean_support_review_failed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source,query", [
+    ("Visitors must not enter the seed vault.", "Can visitors enter the seed vault?"),
+    ("ห้ามผู้เข้าชมเข้าไปในห้องเก็บเมล็ด", "ผู้เข้าชมเข้าห้องเก็บเมล็ดได้หรือไม่"),
+    ("No visitor information was found.", "Quote the notice."),
+    ("ไม่พบข้อมูลผู้เข้าชม", "คัดลอกข้อความบนป้าย"),
+])
+async def test_negative_fact_and_requested_notice_remain_answers(monkeypatch, source, query):
+    value = {"supported": [True], "absence_claims": [],
+             "field_support": {"admission": [1]}, "entity_mentions": [[]]}
+    calls = _mock_generation_transport(monkeypatch, [{"message": {"content": json.dumps(value)}}])
+    result = await finalize_response_for_path(
+        response(source), _absence_plan(source, query), generation_trace={})
+    assert len(calls) == 1
+    assert result.outcome is AnswerOutcome.ANSWERED
+    assert source in result.answer and len(result.parent_chunks) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("indices", [None, [0], [2], [True], ["1"], [1, 1]])
+async def test_absence_wire_disposition_is_required_and_bounded(monkeypatch, indices):
+    source = "Visitors may enter the nursery."
+    value = {"supported": [True], "entity_mentions": [[]], "field_support": {"admission": [1]}}
+    if indices is not None:
+        value["absence_claims"] = indices
+    calls = _mock_generation_transport(monkeypatch, [{"message": {"content": json.dumps(value)}}])
+    result = await finalize_response_for_path(
+        response(source), _absence_plan(source, "Can visitors enter the nursery?"), generation_trace={})
+    assert len(calls) == 1
+    assert result.outcome is AnswerOutcome.SYSTEM_ERROR
+    assert result.rejection_reason == "lean_support_review_failed"
+    assert result.parent_chunks == ()
 
 
 @pytest.mark.parametrize('text,query', [
