@@ -341,6 +341,7 @@ async def test_entity_repair_trigger_stopped_before_dispatch(temp_artifact_dir):
             "entities_complete": [True],
             "entity_mentions": [["outside_unrelated_entity_xyz"]],
             "items_supported": [],
+            "absence_claims": [],
             "auxiliary_claims": [],
             "auxiliary_drops": [],
         }
@@ -389,6 +390,7 @@ async def test_shared_retry_allowance_exhaustion(temp_artifact_dir):
             "entities_complete": [True],
             "entity_mentions": [["CardioPulse"]],
             "items_supported": [],
+            "absence_claims": [],
             "auxiliary_claims": [],
             "auxiliary_drops": [],
         }
@@ -454,6 +456,7 @@ async def test_shared_retry_allowance_exhaustion_across_e1_and_e2(temp_artifact_
             "entities_complete": [True],
             "entity_mentions": [["CardioPulse"]],
             "items_supported": [],
+            "absence_claims": [],
             "auxiliary_claims": [],
             "auxiliary_drops": [],
         }
@@ -496,6 +499,7 @@ async def test_entity_repair_trigger_in_e1_marks_experiment_incomplete(temp_arti
                 "entities_complete": [True],
                 "entity_mentions": [["unrelated_outside_name"]],
                 "items_supported": [],
+                "absence_claims": [],
                 "auxiliary_claims": [],
                 "auxiliary_drops": [],
             }
@@ -506,6 +510,7 @@ async def test_entity_repair_trigger_in_e1_marks_experiment_incomplete(temp_arti
                 "entities_complete": [True],
                 "entity_mentions": [["CardioPulse"]],
                 "items_supported": [],
+                "absence_claims": [],
                 "auxiliary_claims": [],
                 "auxiliary_drops": [],
             }
@@ -535,6 +540,7 @@ async def test_auxiliary_requests_file_persisted_separately_on_disk(temp_artifac
             "entities_complete": [True],
             "entity_mentions": [["unrelated_outside_name"]],
             "items_supported": [],
+            "absence_claims": [],
             "auxiliary_claims": [],
             "auxiliary_drops": [],
         }
@@ -586,6 +592,7 @@ async def test_production_request_parity_at_http_boundary(temp_artifact_dir):
             "entities_complete": [True],
             "entity_mentions": [["CardioPulse"]],
             "items_supported": [],
+            "absence_claims": [],
             "auxiliary_claims": [],
             "auxiliary_drops": [],
         }
@@ -661,6 +668,7 @@ async def test_supported_123_classified_as_parse_failure(temp_artifact_dir):
             "entities_complete": [True],
             "entity_mentions": [["CardioPulse"]],
             "items_supported": [],
+            "absence_claims": [],
             "auxiliary_claims": [],
             "auxiliary_drops": [],
         }
@@ -691,6 +699,7 @@ async def test_empty_and_wrong_length_verdict_arrays_classified_as_parse_failure
                 "entities_complete": [True],
                 "entity_mentions": [["CardioPulse"]],
                 "items_supported": [],
+                "absence_claims": [],
                 "auxiliary_claims": [],
                 "auxiliary_drops": [],
             }
@@ -719,6 +728,7 @@ async def test_invalid_field_references_classified_as_parse_failure(temp_artifac
             "entities_complete": [True],
             "entity_mentions": [["CardioPulse"]],
             "items_supported": [],
+            "absence_claims": [],
             "auxiliary_claims": [],
             "auxiliary_drops": [],
         }
@@ -804,6 +814,7 @@ async def test_finalizer_unhandled_exception_does_not_leak_as_semantic_verdict(t
             "entities_complete": [True],
             "entity_mentions": [["CardioPulse"]],
             "items_supported": [],
+            "absence_claims": [],
             "auxiliary_claims": [],
             "auxiliary_drops": [],
         }
@@ -1241,6 +1252,7 @@ async def test_authorized_live_code_path_with_mocked_adapters(temp_artifact_dir,
                 "entities_complete": [True],
                 "entity_mentions": entities,
                 "items_supported": [],
+                "absence_claims": [],
                 "auxiliary_claims": [],
                 "auxiliary_drops": [],
             }
@@ -1251,6 +1263,7 @@ async def test_authorized_live_code_path_with_mocked_adapters(temp_artifact_dir,
                 "entities_complete": [True],
                 "entity_mentions": entities,
                 "items_supported": [],
+                "absence_claims": [],
                 "auxiliary_claims": [],
                 "auxiliary_drops": [],
             }
@@ -1337,6 +1350,7 @@ async def test_endpoint_routing_all_destinations_target_verified_diagnostic_endp
             "entities_complete": [True],
             "entity_mentions": [["CardioPulse"]],
             "items_supported": [],
+            "absence_claims": [],
             "auxiliary_claims": [],
             "auxiliary_drops": [],
         }
@@ -1785,6 +1799,7 @@ async def test_actual_request_bytes_independently_captured_and_byte_for_byte_ver
             "entities_complete": [True],
             "entity_mentions": [["CardioPulse"]],
             "items_supported": [],
+            "absence_claims": [],
             "auxiliary_claims": [],
             "auxiliary_drops": [],
         }
@@ -1896,6 +1911,7 @@ async def test_honest_settings_effective_settings_unknown_unless_runtime_evidenc
             "entities_complete": [True],
             "entity_mentions": [["CardioPulse"]],
             "items_supported": [],
+            "absence_claims": [],
             "auxiliary_claims": [],
             "auxiliary_drops": [],
         }
@@ -1937,6 +1953,7 @@ async def test_model_drift_digest_change_after_request_stops_before_next_inferen
             "entities_complete": [True],
             "entity_mentions": [["CardioPulse"]],
             "items_supported": [],
+            "absence_claims": [],
             "auxiliary_claims": [],
             "auxiliary_drops": [],
         }
@@ -2033,6 +2050,7 @@ async def test_exclusivity_acquisition_failure_and_loss(temp_artifact_dir):
             "entities_complete": [True],
             "entity_mentions": [["CardioPulse"]],
             "items_supported": [],
+            "absence_claims": [],
             "auxiliary_claims": [],
             "auxiliary_drops": [],
         }
@@ -2131,6 +2149,7 @@ async def test_drift_during_e3_trial_aborts_before_next_inference_and_preserves_
             "entities_complete": [True],
             "entity_mentions": [["CardioPulse"]],
             "items_supported": [],
+            "absence_claims": [],
             "auxiliary_claims": [],
             "auxiliary_drops": [],
         }
@@ -2482,6 +2501,7 @@ async def test_loss_of_previously_verified_control_latches_abort_and_dispatches_
             "entities_complete": [True],
             "entity_mentions": [["CardioPulse"]],
             "items_supported": [],
+            "absence_claims": [],
             "auxiliary_claims": [],
             "auxiliary_drops": [],
         }
@@ -2607,6 +2627,7 @@ async def test_loss_of_simulated_verification_latches_abort_and_stops_subsequent
             "entities_complete": [True],
             "entity_mentions": [["CardioPulse"]],
             "items_supported": [],
+            "absence_claims": [],
             "auxiliary_claims": [],
             "auxiliary_drops": [],
         }

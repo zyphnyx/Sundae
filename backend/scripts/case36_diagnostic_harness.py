@@ -1603,6 +1603,7 @@ class DiagnosticHarness:
                                 "entities_complete": [True],
                                 "entity_mentions": [ctx.fixture.get("entities", [])],
                                 "items_supported": [],
+                                "absence_claims": [],
                                 "auxiliary_claims": [],
                                 "auxiliary_drops": [],
                             }
@@ -1613,6 +1614,7 @@ class DiagnosticHarness:
                                 "entities_complete": [True],
                                 "entity_mentions": [ctx.fixture.get("entities", [])],
                                 "items_supported": [],
+                                "absence_claims": [],
                                 "auxiliary_claims": [],
                                 "auxiliary_drops": [],
                             }

@@ -78,6 +78,7 @@ def _planner_payload(**overrides):
         "allow_partial": False,
         "confidence": 0.98,
         "document_reference": {"kind": "none", "text": None},
+        "response_language": "en",
     }
     payload.update(overrides)
     return payload
