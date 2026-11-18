@@ -1579,11 +1579,18 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
     if spec and isinstance(spec.scope, dict):
         target_subject = spec.scope.get("subject") or spec.scope.get("organization") or spec.scope.get("entity")
     prompt = _REVIEW_PROMPT + f"\nThere are exactly {claim_count} claims. You must return exactly {claim_count} booleans in the supported array."
-    prompt += ('\nList every evidence-absence notice in absence_claims regardless of supported. '
-               'Also list it in auxiliary_claims only if wholly unrequested by the user '
+    prompt += ('\nList every evidence-absence notice in absence_claims (1-based claim indices), including when you mark '
+               'supported=false (never leave absence_claims=[] merely because supported=false!). '
+               'An evidence-absence notice is any statement asserting that information is missing, not found, '
+               'unspecified, or not mentioned/stated in the documents or supplied sources (such as "remains unspecified '
+               'in the supplied material", "no information in the document states...", or "ไม่พบข้อมูลในเอกสาร..." — '
+               'even when the cited sources truly omit that topic, you MUST list that claim index in absence_claims). '
+               'By contrast, a grounded negative fact (where cited text explicitly asserts a prohibition, denial, '
+               'non-existence, or "not/ไม่" rule as a domain fact) and a requested literal quotation are substantive '
+               'and MUST NOT go in absence_claims. '
+               'Also list an absence claim in auxiliary_claims only if wholly unrequested by the user '
                '(original_question when supplied); requested_fields may omit a request. '
-               'Absence supplies no field or citation. Grounded negative facts and requested quotations '
-               'are substantive. Use [] for no absences.')
+               'Absence supplies no field or citation. Use [] for no absences.')
     prompt += ('\nEvaluate surviving draft.claims independently for supported and field_support. '
                'excluded_claims and unfulfilled required fields cannot make another supported claim false '
                'or prevent mapping the fields it proves. Excluded claims remain rejected and cannot '

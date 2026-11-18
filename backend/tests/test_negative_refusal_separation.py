@@ -343,3 +343,30 @@ async def test_thai_absence_followed_by_negative_fact_is_not_pure_refusal(claim,
 ])
 def test_thai_multiple_absences_remain_refusals(text, query):
     assert is_pure_refusal(text, query_text=query)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source,query,absence", ABSENCE_CONTROLS)
+async def test_absence_with_supported_false_refuses_and_wire_prompt_requires_disposition(
+    monkeypatch, source, query, absence
+):
+    """ABSENCE_CLAIM_LIVE_MISCLASSIFICATION: absence_claims still determines refusal when supported=false."""
+    value = {
+        "supported": [False],
+        "absence_claims": [1],
+        "field_support": {"admission": []},
+        "entity_mentions": [[]],
+    }
+    calls = _mock_generation_transport(monkeypatch, [{"message": {"content": json.dumps(value)}}])
+    trace = {}
+    result = await finalize_response_for_path(
+        response(absence), _absence_plan(source, query), generation_trace=trace
+    )
+    assert len(calls) == 1
+    sys_prompt = calls[0]["messages"][0]["content"]
+    assert "including when you mark supported=false" in sys_prompt
+    assert "evidence-absence notice" in sys_prompt
+    assert "grounded negative fact" in sys_prompt
+    assert result.outcome is AnswerOutcome.REFUSED
+    assert result.rejection_reason is None and result.parent_chunks == ()
+    assert trace["lean_status"] == "not_found"
