@@ -980,6 +980,8 @@ async def test_redundant_clause_wrapper_suppressed_end_to_end_when_target_kept(
     for req_body in captured:
         assert req_body['options']['temperature'] == 0.0
         assert 'preceding generic category and relative/purpose phrase' in req_body['messages'][0]['content']
+        assert 'numbered section/part headings' in req_body['messages'][0]['content']
+        assert 'กลไกที่รองรับ X' in req_body['messages'][0]['content']
     assert result.answer
     assert result.rejection_reason is None
     assert target in trace['lean_entity_audit'][0]['mentions']

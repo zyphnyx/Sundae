@@ -1509,11 +1509,12 @@ def _review_schema(claim_count: int, *, unit_citations: bool = False,
 
 _ENTITY_MENTION_BOUNDARY_GUIDANCE = (
     ' Identify the exact boundaries of each proper name or acronym in the claim. '
-    'Surrounding document-type, draft/final qualifiers, role and relationship descriptions are '
+    'Surrounding document-type, draft/final qualifiers, numbered section/part headings '
+    '(e.g. "Part 1", "ส่วนที่ 1"), role and relationship descriptions are '
     'ordinary prose unless they belong to the official name. An adjacent description and '
     'acronym are not one combined name. Do not wrap a named project, program, or system inside a '
-    'preceding generic category and relative/purpose phrase (e.g. a system/measure supporting or '
-    'covering X); list only X itself when the preceding phrase is generic prose. '
+    'preceding generic category and relative/purpose phrase (e.g. "key mechanism supporting X", '
+    '"กลไกที่รองรับ X", or "มาตรการที่กำกับดูแล X"); list only the proper name X itself when the preceding phrase is generic prose. '
     'Preserve the entire official multiword name, including descriptive-looking words that '
     'actually belong to it. Never shorten or split an official name merely to obtain an evidence '
     'match. Excluding surrounding prose from the name inventory does not remove its factual '
