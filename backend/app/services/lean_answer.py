@@ -57,7 +57,7 @@ from app.services.lean_verification import (
     review_reference_mapping,
 )
 from app.services.vector_search import RetrievedParentChunk
-from app.services.refusal_utils import is_pure_refusal
+from app.services.refusal_utils import has_negative_proposition, is_pure_refusal
 from app.utils.document_structure import build_locator_plan
 from app.utils.query_intent import AnswerContract, QueryIntent
 
@@ -109,15 +109,16 @@ _GENERATION_PROMPT = (
     "Align paired parallel/interleaved signature columns (role/name/date/condition) by position, never crossing adjacent rows; cite each name's role, title, date and note. "
     "Physical/textual proximity alone does not establish authority or note ownership; if ambiguous, leave unconfirmed. "
     "Include conditions, exceptions, negation, units and entity ownership without citation markers. "
-    "A question's premise is not evidence. If unsupported, use status not_found with empty evidence/claims; "
-    "absence notices are not factual answers. "
+    'A question\'s premise is not evidence. If unsupported, use status not_found with empty evidence/claims; '
+    'absence notices are not factual answers. When the supplied sources omit or do not state any rule, decision, or recommendation about the asked topic, premise, article, or condition (including yes/no questions asking whether a document requires, recommends, or decides something absent from all sources), you MUST return {"claims":[],"status":"not_found","missing_fields":[]}. '
+    "NEVER return status='answered' with omission or inferred-denial prose in claims[] (such as '<Document/Article> does not state/mention/require/recommend...', '<เอกสาร/ระเบียบ> ไม่ได้ระบุ/ไม่ได้กำหนด/ไม่แนะนำ...', or 'ไม่พบ...'), and do NOT substitute loosely related advice from the sources for an absent premise. "
     "Do not invent boolean denial claims (e.g. 'key: ไม่' or 'key: ไม่มี') when missing; "
-    "negative facts require a self-contained subject and condition explicitly negated in cited text, never inferred from omission. "
+    "use status='answered' for a negative fact ONLY when a cited span explicitly states a prohibition, denial, or exclusion rule (e.g. 'must not', 'prohibited', 'ห้าม', 'ไม่อนุญาต') for that exact subject and condition, copying that source negation wording verbatim rather than paraphrasing it or inferring it from omission. "
     "Before status='answered': check every Source 1..N sentence so EVERY requested_fields fact, condition, exception, and alternative/derated limit (even when a primary limit is exceeded) appears in claims[]; write claims[].text in the requested response language (not differing source language); use partial/missing_fields if incomplete, never claiming exhaustion from a sample. "
-    'Return only JSON of this shape: {"claims":[{"text":"supported factual answer",'
-    '"spans":["s1.b1"],"entities":[]}],'
-    '"status":"answered","missing_fields":[]}. '
-    'For not_found return claims:[], missing_fields:[].'
+    'Return only JSON matching either '
+    '{"claims":[{"text":"supported factual answer","spans":["s1.b1"],"entities":[]}],"status":"answered","missing_fields":[]} '
+    'or (when the asked premise/topic is absent from all sources) '
+    '{"claims":[],"status":"not_found","missing_fields":[]}.'
 )
 _COUNT_GENERATION_GUIDANCE = (
     "Arithmetic is unsupported except counting distinct items explicitly enumerated in your cited evidence. "
@@ -1146,6 +1147,68 @@ def _inline_acronym_retry_instruction(
     )
 
 
+def _unsupported_negative_retry_instruction(
+    draft: LeanDraft,
+    planned: Any,
+    spans: Sequence[Mapping[str, Any]],
+    target_language: str | None = None,
+) -> str | None:
+    """Retry once when a unit-cited draft fails deterministic negative/number grounding on a negative claim."""
+    if (
+        draft.status not in {"answered", "partial"}
+        or not draft.claims
+        or not any(getattr(quote, "_unit_citation", False) for quote in draft.evidence)
+    ):
+        return None
+    parents = planned.rag_result.parent_chunks
+    question = planned.plan.standalone_query or ""
+    if _QUOTATION_REQUEST.search(question):
+        return None
+    try:
+        resolved_draft, valid_quotes = _resolve_evidence_spans(
+            draft,
+            list(spans),
+            {index: parent.text for index, parent in enumerate(parents, 1)},
+            trace={},
+            stage="generation_guard",
+            parents=parents,
+            allow_literal_fragments=False,
+        )
+    except ValueError:
+        return None
+    question_numbers = (
+        _numbers(question) | _thai_word_numbers(question) | _english_word_numbers(question)
+    )
+    failed_negatives: list[tuple[str, str]] = []
+    for claim in resolved_draft.claims:
+        if not has_negative_proposition(claim.text) or is_pure_refusal(claim.text, query_text=question):
+            continue
+        checked, reason = _check_claim(
+            claim,
+            resolved_draft,
+            valid_quotes,
+            parents,
+            question_numbers,
+            planned_question=question,
+        )
+        if checked is None and reason in {"unsupported_negative_assertion", "unsupported_number"}:
+            failed_negatives.append((claim.text[:160], reason))
+    if not failed_negatives:
+        return None
+    sample = "; ".join(f"{text!r} ({reason})" for text, reason in failed_negatives[:2])
+    target_lang = target_language or "the requested language"
+    return (
+        f"Verification failed on negative/omission claim(s): {sample}. "
+        "Re-check the supplied sources strictly: "
+        "(1) If the asked topic, premise, article, number, or rule is NOT explicitly stated or prohibited in the sources, "
+        'you MUST return {"claims":[],"status":"not_found","missing_fields":[]} — NEVER infer a denial from omission '
+        "(such as 'ไม่ได้ระบุ', 'ไม่ได้กำหนด', 'ไม่แนะนำ', 'does not state/require/recommend'). "
+        "(2) ONLY if a cited span explicitly states a prohibition, denial, or exclusion rule (e.g. 'ห้าม', 'must not', 'prohibited', 'ไม่อนุญาต'), "
+        f"return status='answered' in {target_lang} using the exact source negation wording verbatim without paraphrasing it or introducing unsupported numbers. "
+        "(3) If other positive claims in the sources answer the question, keep only explicitly supported claims and remove any extrapolated negative claim."
+    )
+
+
 async def generate_lean_response(
     planned: Any,
     *,
@@ -1247,7 +1310,17 @@ async def generate_lean_response(
                         if lang_instruction is None and original_protocol.draft is not None
                         else None
                     )
-                    guard_instruction = lang_instruction or acronym_instruction
+                    neg_instruction = (
+                        _unsupported_negative_retry_instruction(
+                            original_protocol.draft,
+                            planned,
+                            spans,
+                            language,
+                        )
+                        if lang_instruction is None and acronym_instruction is None and original_protocol.draft is not None
+                        else None
+                    )
+                    guard_instruction = lang_instruction or acronym_instruction or neg_instruction
                     if guard_instruction is None:
                         _clear_final_error(trace)
                         return json.dumps(original_protocol.payload, ensure_ascii=False)
@@ -1266,6 +1339,8 @@ async def generate_lean_response(
                         "language_mismatch"
                         if lang_instruction is not None
                         else "inline_acronym_expansion"
+                        if acronym_instruction is not None
+                        else "unsupported_negative_claim"
                     )
                     retry_messages = candidate_guard_messages
                 elif not original_protocol.repairable or original_protocol.payload is None:
@@ -1326,6 +1401,8 @@ async def generate_lean_response(
                     if retry_reason == "language_mismatch"
                     else "generation_inline_acronym_retry"
                     if retry_reason == "inline_acronym_expansion"
+                    else "generation_negative_retry"
+                    if retry_reason == "unsupported_negative_claim"
                     else "generation_concise_retry"
                     if retry_reason in {"truncation", "length_violation"}
                     else "generation_protocol_repair"

@@ -409,3 +409,98 @@ async def test_unsupported_ordinary_factual_claim_does_not_trigger_absence_refus
     assert trace["lean_requested_absence_claims"] == []
     assert trace["lean_requested_absence_drops"] == []
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source,query", [
+    (
+        "Article 12 of the Harbor Code states that boats must register within 14 days.",
+        "Does Article 99 of the Harbor Code require fishing boats to be painted solid gold?",
+    ),
+    (
+        "ข้อบังคับการจัดซื้อพัสดุของท่าเรือระบุวิธีประกวดราคาและวิธีเฉพาะเจาะจง",
+        "ตามข้อบังคับการจัดซื้อพัสดุของท่าเรือ สามารถใช้วิธีทอยลูกเต๋าตัดสินผู้ชนะได้หรือไม่?",
+    ),
+])
+async def test_generation_prompt_requires_not_found_for_absent_premise_and_finalizes_refused(
+    monkeypatch, source, query
+):
+    """GENERATION_ABSENCE_STATUS_BYPASS: absent premise generation emits not_found and finalizes REFUSED."""
+    plan = _absence_plan(source, query)
+    calls = _mock_generation_transport(
+        monkeypatch,
+        [{"message": {"content": json.dumps({"claims": [], "status": "not_found", "missing_fields": []})}, "done_reason": "stop"}],
+    )
+    gen_trace = {}
+    raw = await lean.generate_lean_response(plan, trace=gen_trace)
+    assert len(calls) == 1
+    assert calls[0]["options"]["temperature"] == 0.0
+    sys_prompt = calls[0]["messages"][0]["content"]
+    assert "If unsupported, use status not_found" in sys_prompt
+    assert '{"claims":[],"status":"not_found","missing_fields":[]}' in sys_prompt
+    assert "NEVER return status='answered' with omission or inferred-denial prose" in sys_prompt
+
+    fin_trace = {}
+    result = await finalize_response_for_path(raw, plan, generation_trace=fin_trace)
+    assert len(calls) == 1
+    assert result.outcome is AnswerOutcome.REFUSED
+    assert result.rejection_reason is None and result.parent_chunks == ()
+    assert fin_trace["lean_status"] == "not_found"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source,query,bad_claim,recovery_payload,review_payload,expected_outcome", [
+    (
+        "Article 12 of the Harbor Code states that boats must register within 14 days.",
+        "Does Article 99 of the Harbor Code require boats to be painted gold?",
+        "Article 99 of the Harbor Code does not require boats to be painted gold.",
+        {"claims": [], "status": "not_found", "missing_fields": []},
+        None,
+        AnswerOutcome.REFUSED,
+    ),
+    (
+        "ข้อบังคับการจัดซื้อพัสดุของท่าเรือระบุวิธีประกวดราคาและวิธีเฉพาะเจาะจง",
+        "ตามข้อบังคับการจัดซื้อพัสดุของท่าเรือ สามารถใช้วิธีทอยลูกเต๋าได้หรือไม่?",
+        "ข้อบังคับท่าเรือไม่ได้กำหนดให้ทอยลูกเต๋าเพื่อตัดสินผู้ชนะ",
+        {"claims": [], "status": "not_found", "missing_fields": []},
+        None,
+        AnswerOutcome.REFUSED,
+    ),
+    (
+        "ห้ามผู้เข้าชมนำภาชนะที่ไม่ได้ปิดผนึกเข้าห้องเก็บเมล็ดพันธุ์",
+        "ผู้เข้าชมสามารถนำภาชนะที่ไม่ได้ปิดผนึกเข้าห้องเก็บเมล็ดพันธุ์ได้หรือไม่?",
+        "ผู้เข้าชมไม่สามารถนำภาชนะที่ไม่ได้ปิดผนึกเข้าห้องเก็บเมล็ดพันธุ์ได้",
+        {"claims": [{"text": "ห้ามผู้เข้าชมนำภาชนะที่ไม่ได้ปิดผนึกเข้าห้องเก็บเมล็ดพันธุ์", "spans": ["s1.b1"], "entities": []}], "status": "answered", "missing_fields": []},
+        {"supported": [True], "absence_claims": [], "field_support": {"admission": [1]}, "entity_mentions": [[]]},
+        AnswerOutcome.ANSWERED,
+    ),
+])
+async def test_unsupported_negative_claim_triggers_bounded_generation_retry_to_refused_or_verbatim(
+    monkeypatch, source, query, bad_claim, recovery_payload, review_payload, expected_outcome
+):
+    """Unit-cited omission/paraphrased negative claims trigger one bounded retry before finalization."""
+    plan = _absence_plan(source, query)
+    replies = [
+        {"message": {"content": json.dumps({"claims": [{"text": bad_claim, "spans": ["s1.b1"], "entities": []}], "status": "answered", "missing_fields": []})}, "done_reason": "stop"},
+        {"message": {"content": json.dumps(recovery_payload, ensure_ascii=False)}, "done_reason": "stop"},
+    ]
+    if review_payload is not None:
+        replies.append({"message": {"content": json.dumps(review_payload)}, "done_reason": "stop"})
+    calls = _mock_generation_transport(monkeypatch, replies)
+    trace = {}
+    raw = await lean.generate_lean_response(plan, trace=trace)
+    assert len(calls) == 2
+    assert trace["lean_generation_retry"] == {"attempted": True, "reason": "unsupported_negative_claim"}
+    retry_user_prompt = calls[1]["messages"][-1]["content"]
+    assert "Verification failed on negative/omission claim(s)" in retry_user_prompt
+    assert '{"claims":[],"status":"not_found","missing_fields":[]}' in retry_user_prompt
+
+    result = await finalize_response_for_path(raw, plan, generation_trace=trace)
+    assert result.outcome is expected_outcome
+    if expected_outcome is AnswerOutcome.REFUSED:
+        assert len(calls) == 2
+        assert result.rejection_reason is None and result.parent_chunks == ()
+    else:
+        assert len(calls) == 3
+        assert result.parent_chunks
+
+
