@@ -1209,6 +1209,53 @@ def _unsupported_negative_retry_instruction(
     )
 
 
+def _uncovered_collection_retry_instruction(
+    draft: LeanDraft,
+    planned: Any,
+    spans: Sequence[Mapping[str, Any]],
+    target_language: str | None = None,
+) -> str | None:
+    """Retry once when an answered collection draft omits siblings in an evidenced list."""
+    spec = getattr(planned.plan, "answer_spec", None)
+    if (
+        draft.status != "answered"
+        or not draft.claims
+        or not any(getattr(quote, "_unit_citation", False) for quote in draft.evidence)
+        or not _is_collection_spec(spec)
+    ):
+        return None
+    parents = planned.rag_result.parent_chunks
+    try:
+        resolved_draft, _valid_quotes = _resolve_evidence_spans(
+            draft,
+            list(spans),
+            {index: parent.text for index, parent in enumerate(parents, 1)},
+            trace={},
+            stage="generation_guard",
+            parents=parents,
+            allow_literal_fragments=False,
+        )
+    except ValueError:
+        return None
+    span_list = list(spans)
+    missing_spans = _uncovered_enumerated_span_ids(
+        resolved_draft.claims,
+        parents,
+        span_list,
+        resolved_draft.evidence,
+    )
+    if not missing_spans:
+        return None
+    span_preview = ", ".join(missing_spans[:12])
+    max_claims = min(20, get_settings().rag_lean_max_claims)
+    target_lang = target_language or "the requested language"
+    return (
+        f"Incomplete enumerated collection: your previous draft cited part of an enumerated list but omitted sibling item span(s): {span_preview}. "
+        f"Regenerate the complete list in {target_lang} across Source 1..N so EVERY eligible item from that evidenced sequence is included and its exact span_id is cited in claims[].spans "
+        f"(keep total claims <= {max_claims}; group adjacent sub-items into a single claim citing all of their span_id values only if needed to fit within {max_claims})."
+    )
+
+
 async def generate_lean_response(
     planned: Any,
     *,
@@ -1320,7 +1367,24 @@ async def generate_lean_response(
                         if lang_instruction is None and acronym_instruction is None and original_protocol.draft is not None
                         else None
                     )
-                    guard_instruction = lang_instruction or acronym_instruction or neg_instruction
+                    collection_instruction = (
+                        _uncovered_collection_retry_instruction(
+                            original_protocol.draft,
+                            planned,
+                            spans,
+                            language,
+                        )
+                        if (
+                            lang_instruction is None
+                            and acronym_instruction is None
+                            and neg_instruction is None
+                            and original_protocol.draft is not None
+                        )
+                        else None
+                    )
+                    guard_instruction = (
+                        lang_instruction or acronym_instruction or neg_instruction or collection_instruction
+                    )
                     if guard_instruction is None:
                         _clear_final_error(trace)
                         return json.dumps(original_protocol.payload, ensure_ascii=False)
@@ -1341,6 +1405,8 @@ async def generate_lean_response(
                         else "inline_acronym_expansion"
                         if acronym_instruction is not None
                         else "unsupported_negative_claim"
+                        if neg_instruction is not None
+                        else "uncovered_collection_items"
                     )
                     retry_messages = candidate_guard_messages
                 elif not original_protocol.repairable or original_protocol.payload is None:
@@ -1403,6 +1469,8 @@ async def generate_lean_response(
                     if retry_reason == "inline_acronym_expansion"
                     else "generation_negative_retry"
                     if retry_reason == "unsupported_negative_claim"
+                    else "generation_collection_retry"
+                    if retry_reason == "uncovered_collection_items"
                     else "generation_concise_retry"
                     if retry_reason in {"truncation", "length_violation"}
                     else "generation_protocol_repair"
@@ -2850,15 +2918,23 @@ _COLLECTION_ORDINAL = re.compile(
 )
 
 
-def _has_uncovered_enumerated_items(
-    kept: list[LeanClaim], parents: list[RetrievedParentChunk],
-    spans: list[dict[str, Any]], evidence: list[LeanQuote],
-) -> bool:
-    """Veto observable omissions in an evidenced sibling sequence, never prove completeness.
+def _is_collection_spec(spec: Any) -> bool:
+    is_single_record = bool(
+        spec and getattr(getattr(spec, 'answer_shape', None), 'value', getattr(spec, 'answer_shape', None)) == 'record'
+    )
+    return bool(
+        spec
+        and (spec.cardinality.casefold() in {'many', 'all'}
+             or spec.cardinality.casefold().startswith('exact:'))
+        and not is_single_record
+    )
 
-    Restarted lists, headings, distinct sources/runs and physical gaps terminate
-    a sequence. Ordinals are positions, never item counts or document aliases.
-    """
+
+def _uncovered_enumerated_span_ids(
+    kept: Sequence[LeanClaim], parents: list[RetrievedParentChunk] | tuple[RetrievedParentChunk, ...],
+    spans: list[dict[str, Any]], evidence: list[LeanQuote],
+) -> list[str]:
+    """Return omitted item span IDs in evidenced sibling sequences, preserving order."""
     from app.services.lean_source_spans import starts_new_plain_block
 
     references: dict[tuple[int, str | None], list[LeanClaim]] = {}
@@ -2879,14 +2955,23 @@ def _has_uncovered_enumerated_items(
             parent.document_id and parent.ingestion_run_id) else ('', str(source))
         documents.setdefault(key, []).append((source, parent))
 
-    def omitted(sequence):
+    def collect_omitted(sequence) -> list[str]:
         coverage = {}
+        span_by_ordinal = {}
         anchored = False
-        for ordinal, _style, _body, referenced, covered in sequence:
+        for ordinal, _style, _body, referenced, covered, span_id in sequence:
             anchored = anchored or referenced
             coverage[ordinal] = coverage.get(ordinal, False) or covered
-        return len(coverage) >= 2 and anchored and not all(coverage.values())
+            span_by_ordinal.setdefault(ordinal, span_id)
+        if not (len(coverage) >= 2 and anchored and not all(coverage.values())):
+            return []
+        return [
+            span_by_ordinal[ordinal]
+            for ordinal, ok in coverage.items()
+            if not ok and span_by_ordinal.get(ordinal)
+        ]
 
+    uncovered: list[str] = []
     for rows in documents.values():
         if not any(source in quotes_by_source for source, _ in rows):
             continue
@@ -2895,8 +2980,7 @@ def _has_uncovered_enumerated_items(
         for source, parent in sorted(rows, key=lambda row: (row[1].chunk_index, row[0])):
             adjacent = previous_chunk is not None and parent.chunk_index == previous_chunk + 1
             if not adjacent:
-                if omitted(sequence):
-                    return True
+                uncovered.extend(collect_omitted(sequence))
                 sequence = []
             previous_chunk = parent.chunk_index
             for unit_index, span in enumerate(units_by_source.get(source, [])):
@@ -2908,13 +2992,11 @@ def _has_uncovered_enumerated_items(
                     # A first body fragment may finish the last item of the
                     # physically preceding chunk; a new heading may not.
                     if not (unit_index == 0 and adjacent and not starts_new_plain_block(text)):
-                        if omitted(sequence):
-                            return True
+                        uncovered.extend(collect_omitted(sequence))
                         sequence = []
                     continue
                 if text[:markers[0].start()].strip():
-                    if omitted(sequence):
-                        return True
+                    uncovered.extend(collect_omitted(sequence))
                     sequence = []
                 linked = references.get((source, span['span_id']), [])
                 for index, marker in enumerate(markers):
@@ -2936,13 +3018,23 @@ def _has_uncovered_enumerated_items(
                     if sequence and (style != sequence[-1][1] or (
                             ordinal != sequence[-1][0] + 1
                             and not (ordinal == sequence[-1][0] and key == sequence[-1][2]))):
-                        if omitted(sequence):
-                            return True
+                        uncovered.extend(collect_omitted(sequence))
                         sequence = []
-                    sequence.append((ordinal, style, key, anchored, cited or mentioned or literal))
-        if omitted(sequence):
-            return True
-    return False
+                    sequence.append((ordinal, style, key, anchored, cited or mentioned or literal, span['span_id']))
+        uncovered.extend(collect_omitted(sequence))
+    return list(dict.fromkeys(uncovered))
+
+
+def _has_uncovered_enumerated_items(
+    kept: list[LeanClaim], parents: list[RetrievedParentChunk],
+    spans: list[dict[str, Any]], evidence: list[LeanQuote],
+) -> bool:
+    """Veto observable omissions in an evidenced sibling sequence, never prove completeness.
+
+    Restarted lists, headings, distinct sources/runs and physical gaps terminate
+    a sequence. Ordinals are positions, never item counts or document aliases.
+    """
+    return bool(_uncovered_enumerated_span_ids(kept, parents, spans, evidence))
 
 
 async def finalize_lean_response(
@@ -3472,12 +3564,7 @@ async def finalize_lean_response(
         if not query_satisfied:
             return LeanAnswerResult(None, rejection_reason="lean_query_unsatisfied", dropped=tuple(dropped))
         verified_query_satisfied = True
-        is_single_record = bool(
-            spec and getattr(getattr(spec, 'answer_shape', None), 'value', getattr(spec, 'answer_shape', None)) == 'record'
-        )
-        collection = bool(spec and (spec.cardinality.casefold() in {'many', 'all'}
-            or spec.cardinality.casefold().startswith('exact:'))
-            and not is_single_record)
+        collection = _is_collection_spec(spec)
         scope_complete = ((bool(review.scope_complete) if legacy_review else review.scope_complete is not False)
                           and getattr(review, 'status', None) != 'partial'
                           and (not collection or collection_complete is not False))
