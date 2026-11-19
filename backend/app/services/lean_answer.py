@@ -1147,25 +1147,19 @@ def _inline_acronym_retry_instruction(
     )
 
 
-def _unsupported_negative_retry_instruction(
+def _resolve_generation_guard_draft(
     draft: LeanDraft,
     planned: Any,
     spans: Sequence[Mapping[str, Any]],
-    target_language: str | None = None,
-) -> str | None:
-    """Retry once when a unit-cited draft fails deterministic negative/number grounding on a negative claim."""
+) -> tuple[LeanDraft, set[int]] | None:
     if (
-        draft.status not in {"answered", "partial"}
-        or not draft.claims
+        not draft.claims
         or not any(getattr(quote, "_unit_citation", False) for quote in draft.evidence)
     ):
         return None
     parents = planned.rag_result.parent_chunks
-    question = planned.plan.standalone_query or ""
-    if _QUOTATION_REQUEST.search(question):
-        return None
     try:
-        resolved_draft, valid_quotes = _resolve_evidence_spans(
+        return _resolve_evidence_spans(
             draft,
             list(spans),
             {index: parent.text for index, parent in enumerate(parents, 1)},
@@ -1176,6 +1170,25 @@ def _unsupported_negative_retry_instruction(
         )
     except ValueError:
         return None
+
+
+def _unsupported_negative_retry_instruction(
+    draft: LeanDraft,
+    planned: Any,
+    spans: Sequence[Mapping[str, Any]],
+    target_language: str | None = None,
+) -> str | None:
+    """Retry once when a unit-cited draft fails deterministic negative/number grounding on a negative claim."""
+    if draft.status not in {"answered", "partial"}:
+        return None
+    question = planned.plan.standalone_query or ""
+    if _QUOTATION_REQUEST.search(question):
+        return None
+    resolved = _resolve_generation_guard_draft(draft, planned, spans)
+    if resolved is None:
+        return None
+    resolved_draft, valid_quotes = resolved
+    parents = planned.rag_result.parent_chunks
     question_numbers = (
         _numbers(question) | _thai_word_numbers(question) | _english_word_numbers(question)
     )
@@ -1209,6 +1222,57 @@ def _unsupported_negative_retry_instruction(
     )
 
 
+def _unsupported_entity_retry_instruction(
+    draft: LeanDraft,
+    planned: Any,
+    spans: Sequence[Mapping[str, Any]],
+    target_language: str | None = None,
+) -> str | None:
+    """Retry once when a unit-cited draft fails deterministic entity grounding on claims[].entities."""
+    if draft.status not in {"answered", "partial"}:
+        return None
+    resolved = _resolve_generation_guard_draft(draft, planned, spans)
+    if resolved is None:
+        return None
+    resolved_draft, valid_quotes = resolved
+    parents = planned.rag_result.parent_chunks
+    question = planned.plan.standalone_query or ""
+    question_numbers = (
+        _numbers(question) | _thai_word_numbers(question) | _english_word_numbers(question)
+    )
+    failed_entities: list[tuple[str, list[str], list[str | None]]] = []
+    for claim in resolved_draft.claims:
+        checked, reason = _check_claim(
+            claim,
+            resolved_draft,
+            valid_quotes,
+            parents,
+            question_numbers,
+            planned_question=question,
+        )
+        if checked is None and reason == "unsupported_entity":
+            span_ids = [
+                resolved_draft.evidence[i - 1].span_id
+                for i in claim.evidence
+                if 1 <= i <= len(resolved_draft.evidence)
+            ]
+            failed_entities.append((claim.text[:140], list(claim.entities[:4]), span_ids))
+    if not failed_entities:
+        return None
+    sample = "; ".join(
+        f"claim={text!r} entities={ents!r} spans={sids!r}"
+        for text, ents, sids in failed_entities[:2]
+    )
+    target_lang = target_language or "the requested language"
+    return (
+        f"Entity/span grounding check failed: {sample}. "
+        f"Regenerate cleanly in {target_lang}: "
+        "(1) Re-check the exact span_id for each claim across Source 1..N so the cited span(s) actually contain that claim's facts and terms (do NOT cite an adjacent span from another section). "
+        "(2) In claims[].entities, list ONLY specific proper names or acronyms copied verbatim from the cited span(s); leave entities: [] for ordinary common nouns, economic indicators, general categories, or descriptive phrases. "
+        "(3) Keep every claim strictly grounded to the exact subject stated in its cited span (never attribute one subject's factor or cause to another subject)."
+    )
+
+
 def _uncovered_collection_retry_instruction(
     draft: LeanDraft,
     planned: Any,
@@ -1217,26 +1281,13 @@ def _uncovered_collection_retry_instruction(
 ) -> str | None:
     """Retry once when an answered collection draft omits siblings in an evidenced list."""
     spec = getattr(planned.plan, "answer_spec", None)
-    if (
-        draft.status != "answered"
-        or not draft.claims
-        or not any(getattr(quote, "_unit_citation", False) for quote in draft.evidence)
-        or not _is_collection_spec(spec)
-    ):
+    if draft.status != "answered" or not _is_collection_spec(spec):
         return None
+    resolved = _resolve_generation_guard_draft(draft, planned, spans)
+    if resolved is None:
+        return None
+    resolved_draft, _valid_quotes = resolved
     parents = planned.rag_result.parent_chunks
-    try:
-        resolved_draft, _valid_quotes = _resolve_evidence_spans(
-            draft,
-            list(spans),
-            {index: parent.text for index, parent in enumerate(parents, 1)},
-            trace={},
-            stage="generation_guard",
-            parents=parents,
-            allow_literal_fragments=False,
-        )
-    except ValueError:
-        return None
     span_list = list(spans)
     missing_spans = _uncovered_enumerated_span_ids(
         resolved_draft.claims,
@@ -1367,8 +1418,8 @@ async def generate_lean_response(
                         if lang_instruction is None and acronym_instruction is None and original_protocol.draft is not None
                         else None
                     )
-                    collection_instruction = (
-                        _uncovered_collection_retry_instruction(
+                    entity_instruction = (
+                        _unsupported_entity_retry_instruction(
                             original_protocol.draft,
                             planned,
                             spans,
@@ -1382,8 +1433,28 @@ async def generate_lean_response(
                         )
                         else None
                     )
+                    collection_instruction = (
+                        _uncovered_collection_retry_instruction(
+                            original_protocol.draft,
+                            planned,
+                            spans,
+                            language,
+                        )
+                        if (
+                            lang_instruction is None
+                            and acronym_instruction is None
+                            and neg_instruction is None
+                            and entity_instruction is None
+                            and original_protocol.draft is not None
+                        )
+                        else None
+                    )
                     guard_instruction = (
-                        lang_instruction or acronym_instruction or neg_instruction or collection_instruction
+                        lang_instruction
+                        or acronym_instruction
+                        or neg_instruction
+                        or entity_instruction
+                        or collection_instruction
                     )
                     if guard_instruction is None:
                         _clear_final_error(trace)
@@ -1406,6 +1477,8 @@ async def generate_lean_response(
                         if acronym_instruction is not None
                         else "unsupported_negative_claim"
                         if neg_instruction is not None
+                        else "unsupported_entity_claim"
+                        if entity_instruction is not None
                         else "uncovered_collection_items"
                     )
                     retry_messages = candidate_guard_messages
@@ -1469,6 +1542,8 @@ async def generate_lean_response(
                     if retry_reason == "inline_acronym_expansion"
                     else "generation_negative_retry"
                     if retry_reason == "unsupported_negative_claim"
+                    else "generation_entity_retry"
+                    if retry_reason == "unsupported_entity_claim"
                     else "generation_collection_retry"
                     if retry_reason == "uncovered_collection_items"
                     else "generation_concise_retry"

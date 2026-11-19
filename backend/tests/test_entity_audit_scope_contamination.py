@@ -237,3 +237,61 @@ async def test_left_and_right_truncated_comma_entity_fragment_superseded_only_at
         assert result.outcome is AnswerOutcome.INSUFFICIENT_EVIDENCE
         assert trace["lean_entity_audit"][0]["unsupported"] == [fragment]
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sources,query,bad_claim,good_claim,review_mentions,expected_answered", [
+    (
+        ("Fiscal Office allocates annual budgets.", "Harbor Authority enforces berth safety."),
+        "Which agency enforces berth safety?",
+        {"text": "Harbor Authority enforces berth safety.", "spans": ["s1.b1"], "entities": ["Harbor Authority"]},
+        {"text": "Harbor Authority enforces berth safety.", "spans": ["s2.b1"], "entities": ["Harbor Authority"]},
+        [["Harbor Authority"]],
+        True,
+    ),
+    (
+        ("นโยบายการคลังช่วยบรรเทาค่าครองชีพระยะสั้น", "สินเชื่อเกษตรกรและ ธพ. มีมาตรการปรับโครงสร้างหนี้เกษตรกรอย่างต่อเนื่อง"),
+        "มาตรการปรับโครงสร้างหนี้เกษตรกรเกี่ยวข้องกับหน่วยงานใด?",
+        {"text": "มาตรการปรับโครงสร้างหนี้เกษตรกรของ ธพ. ช่วยเหลือลูกหนี้", "spans": ["s1.b1"], "entities": ["ธพ.", "หนี้เกษตรกร"]},
+        {"text": "สินเชื่อเกษตรกรและ ธพ. มีมาตรการปรับโครงสร้างหนี้เกษตรกรอย่างต่อเนื่อง", "spans": ["s2.b1"], "entities": ["ธพ."]},
+        [["ธพ."]],
+        True,
+    ),
+    (
+        ("Fiscal Office allocates annual budgets.", "Harbor Authority enforces berth safety."),
+        "Which agency enforces berth safety?",
+        {"text": "Atlantis Board enforces berth safety.", "spans": ["s1.b1"], "entities": ["Atlantis Board"]},
+        {"text": "Atlantis Board enforces berth safety.", "spans": ["s2.b1"], "entities": ["Atlantis Board"]},
+        None,
+        False,
+    ),
+])
+async def test_unsupported_entity_triggers_bounded_generation_retry_and_preserves_fail_closed(
+    monkeypatch, sources, query, bad_claim, good_claim, review_mentions, expected_answered,
+):
+    """UNSUPPORTED_ENTITY_GENERATION_RETRY: wrong span/entity triggers 1 retry; fake entities fail closed."""
+    p = planned(*sources, query=query)
+    replies = [
+        {"message": {"content": json.dumps({"claims": [bad_claim], "status": "answered", "missing_fields": []}, ensure_ascii=False)}, "done_reason": "stop"},
+        {"message": {"content": json.dumps({"claims": [good_claim], "status": "answered", "missing_fields": []}, ensure_ascii=False)}, "done_reason": "stop"},
+    ]
+    if review_mentions is not None:
+        replies.append({"message": {"content": json.dumps({"supported": [True], "absence_claims": [], "entity_mentions": review_mentions}, ensure_ascii=False)}, "done_reason": "stop"})
+    calls = _mock_generation_transport(monkeypatch, replies)
+    trace = {}
+    raw = await lean.generate_lean_response(p, trace=trace)
+    assert len(calls) == 2
+    assert trace["lean_generation_retry"] == {"attempted": True, "reason": "unsupported_entity_claim"}
+    retry_msg = calls[1]["messages"][-1]["content"]
+    assert "Entity/span grounding check failed" in retry_msg
+    assert "leave entities: []" in retry_msg
+
+    result = await finalize_response_for_path(raw, p, generation_trace=trace)
+    if expected_answered:
+        assert len(calls) == 3
+        assert result.outcome is AnswerOutcome.ANSWERED
+    else:
+        assert len(calls) == 2
+        assert result.outcome is AnswerOutcome.INSUFFICIENT_EVIDENCE
+        assert result.rejection_reason == "lean_unsupported_entity"
+
+
