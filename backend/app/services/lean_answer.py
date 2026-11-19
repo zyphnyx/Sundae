@@ -1906,9 +1906,10 @@ def _is_entity_type_label(value: str) -> bool:
 def _superseded_entity_fragment(entry: str, names: Sequence[str], claim: str) -> bool:
     """Discard only evidenced repair fragments; distinct names remain audited.
 
-    Comma lists require exact repaired names for every complete item; only the
-    final item may be a truncated prefix. Single slices must occur exclusively
-    inside complete repaired names, never as an independent claim mention.
+    Comma lists require exact repaired names for interior items; the leading
+    item may be an exact name or truncated suffix and the final item may be an
+    exact name or truncated prefix of a repaired name enclosing the span.
+    Single slices must occur exclusively inside complete repaired names.
     """
     wanted = _quote_match_key(entry)
     repaired = [_quote_match_key(name) for name in names]
@@ -1917,12 +1918,29 @@ def _superseded_entity_fragment(entry: str, names: Sequence[str], claim: str) ->
         return False
     parts = [_quote_match_key(part) for part in re.split(r'[,，、]', entry)]
     if len(parts) > 1:
-        return (all(part and part in repaired for part in parts[:-1])
-                and len(parts[-1]) >= 4
-                and all(any(name.startswith(parts[-1])
-                            and text.startswith(name, match.end() - len(parts[-1]))
-                            for name in repaired)
-                        for match in re.finditer(re.escape(wanted), text)))
+        head, middle, tail = parts[0], parts[1:-1], parts[-1]
+        if not head or not tail or any(not part or part not in repaired for part in middle):
+            return False
+        head_exact = head in repaired
+        tail_exact = tail in repaired
+        if (not head_exact and len(head) < 4) or (not tail_exact and len(tail) < 4):
+            return False
+
+        def _matches_edges(match: re.Match[str]) -> bool:
+            head_ok = head_exact or any(
+                name.endswith(head)
+                and match.start() >= len(name) - len(head)
+                and text.startswith(name, match.start() - (len(name) - len(head)))
+                for name in repaired
+            )
+            tail_ok = tail_exact or any(
+                name.startswith(tail)
+                and text.startswith(name, match.end() - len(tail))
+                for name in repaired
+            )
+            return head_ok and tail_ok
+
+        return all(_matches_edges(match) for match in re.finditer(re.escape(wanted), text))
     if len(wanted) < 4:
         return False
     positions = [m.start() for m in re.finditer(re.escape(wanted), text)]

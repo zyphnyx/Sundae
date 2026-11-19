@@ -182,3 +182,58 @@ async def test_repair_cannot_erase_existing_local_unsupported_name(monkeypatch, 
             supported=[True], entity_mentions=[['Elina', 'Outside Registry']])))
     assert not result.answer and result.rejection_reason == 'lean_claim_unsupported'
     repair.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source,claim,fragment,trigger_off_claim,repaired_names,expected_answered", [
+    (
+        "The permit is overseen by (1) Orchard Inspection Board (2) Harbor Basin Commission (3) Valley Irrigation Authority.",
+        "The permit is overseen by Orchard Inspection Board, Harbor Basin Commission, Valley Irrigation Authority.",
+        "Inspection Board, Harbor Basin Commission, Valley Irrigation",
+        "North Harbor Annex",
+        ["Orchard Inspection Board", "Harbor Basin Commission", "Valley Irrigation Authority"],
+        True,
+    ),
+    (
+        "หน่วยงานที่กำกับดูแลได้แก่ (1) กรมส่งเสริมเกษตรกรรม (2) กองทุนพัฒนาสวนผลไม้ (3) สถาบันวิจัยดินแห่งชาติ",
+        "หน่วยงานที่กำกับดูแลได้แก่ กรมส่งเสริมเกษตรกรรม, กองทุนพัฒนาสวนผลไม้, สถาบันวิจัยดินแห่งชาติ",
+        "เกษตรกรรม, กองทุนพัฒนาสวนผลไม้, สถาบันวิจัยดิน",
+        "ศูนย์ข้อมูลกลาง",
+        ["กรมส่งเสริมเกษตรกรรม", "กองทุนพัฒนาสวนผลไม้", "สถาบันวิจัยดินแห่งชาติ"],
+        True,
+    ),
+    (
+        "The permit is overseen by (1) Orchard Inspection Board (2) Harbor Basin Commission (3) Valley Irrigation Authority.",
+        "The permit is overseen by Orchard Inspection Board, Harbor Basin Commission, Valley Irrigation Authority.",
+        "ard, Harbor Basin Commission, Valley Irrigation",
+        "North Harbor Annex",
+        ["Orchard Inspection Board", "Harbor Basin Commission", "Valley Irrigation Authority"],
+        False,
+    ),
+])
+async def test_left_and_right_truncated_comma_entity_fragment_superseded_only_at_true_suffix(
+    monkeypatch, source, claim, fragment, trigger_off_claim, repaired_names, expected_answered,
+):
+    replies = [
+        {"supported": [True], "absence_claims": [], "entity_mentions": [[trigger_off_claim, fragment]]},
+        {"entity_mentions": [repaired_names]},
+    ]
+    calls = _mock_generation_transport(monkeypatch, [
+        {"message": {"content": json.dumps(reply)}, "done_reason": "stop"} for reply in replies
+    ])
+    trace = {}
+    result = await finalize_response_for_path(
+        response(claim),
+        planned(source, query="Which agencies oversee the permit?"),
+        generation_trace=trace,
+    )
+    assert len(calls) == 2
+    assert trace["lean_entity_mention_repair"]["status"] == "extracted"
+    if expected_answered:
+        assert result.outcome is AnswerOutcome.ANSWERED
+        assert trace["lean_entity_audit"][0]["unsupported"] == []
+        assert fragment in trace["lean_entity_audit"][0]["ignored_mentions"]
+    else:
+        assert result.outcome is AnswerOutcome.INSUFFICIENT_EVIDENCE
+        assert trace["lean_entity_audit"][0]["unsupported"] == [fragment]
+
