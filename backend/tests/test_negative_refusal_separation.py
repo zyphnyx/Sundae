@@ -370,3 +370,42 @@ async def test_absence_with_supported_false_refuses_and_wire_prompt_requires_dis
     assert result.outcome is AnswerOutcome.REFUSED
     assert result.rejection_reason is None and result.parent_chunks == ()
     assert trace["lean_status"] == "not_found"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source,query,claim", [
+    (
+        "Harbor Seed Guild published the coastal manual.",
+        "Who published the coastal manual?",
+        "Mountain Seed Guild published the coastal manual.",
+    ),
+    (
+        "สมาคมพฤกษศาสตร์ชายฝั่งเป็นผู้จัดทำคู่มือเพาะชำ",
+        "ใครเป็นผู้จัดทำคู่มือเพาะชำ",
+        "สมาคมพฤกษศาสตร์ภูเขาเป็นผู้จัดทำคู่มือเพาะชำ",
+    ),
+])
+async def test_unsupported_ordinary_factual_claim_does_not_trigger_absence_refusal_prompt_or_outcome(
+    monkeypatch, source, query, claim
+):
+    """ABSENCE_CLAIM_FALSE_POSITIVE_ON_UNSUPPORTED_FACT: unsupported factual claims stay insufficient_evidence."""
+    value = {
+        "supported": [False],
+        "absence_claims": [],
+        "field_support": {"admission": []},
+        "entity_mentions": [[]],
+    }
+    calls = _mock_generation_transport(monkeypatch, [{"message": {"content": json.dumps(value)}}])
+    trace = {}
+    result = await finalize_response_for_path(
+        response(claim), _absence_plan(source, query), generation_trace=trace
+    )
+    assert len(calls) == 1
+    sys_prompt = calls[0]["messages"][0]["content"]
+    assert "never omit an evidence-absence notice from absence_claims merely because supported=false" in sys_prompt
+    assert "ordinary factual claim that is simply unsupported" in sys_prompt
+    assert result.outcome is AnswerOutcome.INSUFFICIENT_EVIDENCE
+    assert result.rejection_reason == "lean_claim_unsupported" and result.parent_chunks == ()
+    assert trace["lean_requested_absence_claims"] == []
+    assert trace["lean_requested_absence_drops"] == []
+
