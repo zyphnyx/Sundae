@@ -1172,6 +1172,92 @@ def _resolve_generation_guard_draft(
         return None
 
 
+_SPAN_MATCH_STOPWORDS = frozenset({
+    "the", "a", "an", "of", "in", "on", "at", "to", "for", "and", "or",
+    "is", "are", "was", "were", "be", "by", "with", "from", "as", "that", "this",
+    "การ", "ความ", "ใน", "ของ", "ที่", "และ", "หรือ", "จาก", "เพื่อ", "โดย",
+    "ให้", "ได้", "มี", "เป็น", "จะ", "ต้อง", "ซึ่ง", "เช่น", "ตาม", "อย่าง", "ไม่",
+})
+
+
+def _span_content_terms(text: str) -> set[str]:
+    from app.utils.text_normalization import semantic_terms
+
+    return {
+        term
+        for term in semantic_terms(normalize_ocr_acronym_lookalikes(text or ""))
+        if term not in _SPAN_MATCH_STOPWORDS and len(term) >= 2
+    }
+
+
+def _same_script(left: str, right: str) -> bool:
+    return bool(_THAI_CHAR.search(left or "")) == bool(_THAI_CHAR.search(right or ""))
+
+
+def _mismatched_sibling_span_hints(
+    resolved_draft: LeanDraft,
+    parents: Sequence[RetrievedParentChunk],
+    spans: Sequence[Mapping[str, Any]],
+) -> list[tuple[str, list[str], str]]:
+    """Find unit-cited claims citing a low-overlap sibling span when another span in the same source strongly matches."""
+    span_by_source: dict[int, list[tuple[str, str]]] = {}
+    span_text_map: dict[tuple[int, str], str] = {}
+    for sp in spans:
+        source = int(sp["source"])
+        if not 1 <= source <= len(parents):
+            continue
+        text = parents[source - 1].text[int(sp["start"]):int(sp["end"])]
+        sid = str(sp["span_id"])
+        span_by_source.setdefault(source, []).append((sid, text))
+        span_text_map[(source, sid)] = text
+
+    hints: list[tuple[str, list[str], str]] = []
+    for claim in resolved_draft.claims:
+        cited_quotes = [
+            resolved_draft.evidence[i - 1]
+            for i in claim.evidence
+            if 1 <= i <= len(resolved_draft.evidence)
+            and getattr(resolved_draft.evidence[i - 1], "_unit_citation", False)
+            and resolved_draft.evidence[i - 1].span_id is not None
+        ]
+        if not cited_quotes:
+            continue
+        sources = {q.source for q in cited_quotes}
+        if len(sources) != 1:
+            continue
+        source = next(iter(sources))
+        cited_sids = list(dict.fromkeys(str(q.span_id) for q in cited_quotes))
+        cited_text = " ".join(span_text_map.get((source, sid), "") for sid in cited_sids)
+        if not cited_text or not _same_script(claim.text, cited_text):
+            continue
+        claim_terms = _span_content_terms(claim.text)
+        if len(claim_terms) < 4:
+            continue
+        cited_ratio = len(claim_terms & _span_content_terms(cited_text)) / len(claim_terms)
+        if cited_ratio >= 0.30:
+            continue
+        candidates: list[tuple[float, int, str]] = []
+        cited_set = set(cited_sids)
+        for sid, sibling_text in span_by_source.get(source, ()):
+            if sid in cited_set or not _same_script(claim.text, sibling_text):
+                continue
+            overlap = claim_terms & _span_content_terms(sibling_text)
+            candidates.append((len(overlap) / len(claim_terms), len(overlap), sid))
+        if not candidates:
+            continue
+        candidates.sort(reverse=True)
+        best_ratio, best_count, best_sid = candidates[0]
+        second_ratio = candidates[1][0] if len(candidates) > 1 else 0.0
+        if (
+            best_count >= 3
+            and best_ratio >= 0.65
+            and best_ratio >= cited_ratio + 0.40
+            and best_ratio >= second_ratio + 0.15
+        ):
+            hints.append((claim.text[:140], cited_sids, best_sid))
+    return hints
+
+
 def _unsupported_negative_retry_instruction(
     draft: LeanDraft,
     planned: Any,
@@ -1263,6 +1349,16 @@ def _unsupported_entity_retry_instruction(
         f"claim={text!r} entities={ents!r} spans={sids!r}"
         for text, ents, sids in failed_entities[:2]
     )
+    span_hints = _mismatched_sibling_span_hints(resolved_draft, parents, spans)
+    hint_note = ""
+    if span_hints:
+        hint_text = "; ".join(
+            f"claim={text!r} cited {cited!r} (mismatched text) — matching unit in the same source is {best!r}"
+            for text, cited, best in span_hints[:2]
+        )
+        hint_note = (
+            f" Wrong-span hint: {hint_text}. You MUST update claims[].spans to cite the matching span_id (do NOT merely clear entities: [] while keeping a mismatched span_id!)."
+        )
     target_lang = target_language or "the requested language"
     return (
         f"Entity/span grounding check failed: {sample}. "
@@ -1270,6 +1366,35 @@ def _unsupported_entity_retry_instruction(
         "(1) Re-check the exact span_id for each claim across Source 1..N so the cited span(s) actually contain that claim's facts and terms (do NOT cite an adjacent span from another section). "
         "(2) In claims[].entities, list ONLY specific proper names or acronyms copied verbatim from the cited span(s); leave entities: [] for ordinary common nouns, economic indicators, general categories, or descriptive phrases. "
         "(3) Keep every claim strictly grounded to the exact subject stated in its cited span (never attribute one subject's factor or cause to another subject)."
+        + hint_note
+    )
+
+
+def _mismatched_sibling_span_retry_instruction(
+    draft: LeanDraft,
+    planned: Any,
+    spans: Sequence[Mapping[str, Any]],
+    target_language: str | None = None,
+) -> str | None:
+    """Retry once when a unit-cited claim points to a low-overlap sibling span in the same source."""
+    if draft.status not in {"answered", "partial"}:
+        return None
+    resolved = _resolve_generation_guard_draft(draft, planned, spans)
+    if resolved is None:
+        return None
+    resolved_draft, _valid_quotes = resolved
+    hints = _mismatched_sibling_span_hints(resolved_draft, planned.rag_result.parent_chunks, spans)
+    if not hints:
+        return None
+    hint_text = "; ".join(
+        f"claim={text!r} cited {cited!r} instead of matching {best!r}"
+        for text, cited, best in hints[:2]
+    )
+    target_lang = target_language or "the requested language"
+    return (
+        f"Wrong sibling span citation detected: {hint_text}. "
+        f"Regenerate cleanly in {target_lang}: update claims[].spans to cite the exact matching span_id(s) for each claim, "
+        "keep every factual claim strictly supported by its cited span(s), and copy only specific proper names/acronyms verbatim into claims[].entities (or [] for common nouns)."
     )
 
 
@@ -1433,8 +1558,8 @@ async def generate_lean_response(
                         )
                         else None
                     )
-                    collection_instruction = (
-                        _uncovered_collection_retry_instruction(
+                    span_instruction = (
+                        _mismatched_sibling_span_retry_instruction(
                             original_protocol.draft,
                             planned,
                             spans,
@@ -1449,11 +1574,29 @@ async def generate_lean_response(
                         )
                         else None
                     )
+                    collection_instruction = (
+                        _uncovered_collection_retry_instruction(
+                            original_protocol.draft,
+                            planned,
+                            spans,
+                            language,
+                        )
+                        if (
+                            lang_instruction is None
+                            and acronym_instruction is None
+                            and neg_instruction is None
+                            and entity_instruction is None
+                            and span_instruction is None
+                            and original_protocol.draft is not None
+                        )
+                        else None
+                    )
                     guard_instruction = (
                         lang_instruction
                         or acronym_instruction
                         or neg_instruction
                         or entity_instruction
+                        or span_instruction
                         or collection_instruction
                     )
                     if guard_instruction is None:
@@ -1479,6 +1622,8 @@ async def generate_lean_response(
                         if neg_instruction is not None
                         else "unsupported_entity_claim"
                         if entity_instruction is not None
+                        else "wrong_sibling_span"
+                        if span_instruction is not None
                         else "uncovered_collection_items"
                     )
                     retry_messages = candidate_guard_messages
@@ -1544,6 +1689,8 @@ async def generate_lean_response(
                     if retry_reason == "unsupported_negative_claim"
                     else "generation_entity_retry"
                     if retry_reason == "unsupported_entity_claim"
+                    else "generation_span_retry"
+                    if retry_reason == "wrong_sibling_span"
                     else "generation_collection_retry"
                     if retry_reason == "uncovered_collection_items"
                     else "generation_concise_retry"
