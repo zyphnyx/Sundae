@@ -202,6 +202,21 @@ _TABLE_ROW = re.compile(
 )
 _LINE = re.compile(r"[^\r\n]*(?:\r\n|\r|\n|$)")
 _ENUMERATED_ITEM = re.compile(r'^\s*(?:\(\d+\)|\([ก-ฮa-zA-Z]+\)|\d+(?:\.\d+)*[.)])\s+')
+_THAI_STATUTORY_BODY_LEAD = re.compile(
+    r'^\s*(?:มาตรา|ข้อ)\s+[0-9๐-๙]+(?:\.[0-9๐-๙]+)*\s+\S.{14,}$'
+)
+_EN_STATUTORY_BODY_LEAD = re.compile(
+    r'^\s*(?:Article|Section|Clause)\s+\d+(?:\.\d+)*\s+\S',
+    re.IGNORECASE,
+)
+_THAI_NEW_PARAGRAPH_OPENER = re.compile(
+    r'^\s*(?:ให้|ห้าม|ในกรณีที่|กรณีที่|หลักเกณฑ์|ทั้งนี้|การ(?:ดำเนินการ|จัดทำ|ประกาศ)|ผู้ใด)'
+)
+_WRAPPED_PREPOSITIONAL_TAIL = re.compile(
+    r'^\s*(?:ตาม(?:มาตรา|ข้อ|วรรค|อนุมาตรา|กฎหมาย|พระราชบัญญัติ|ระเบียบ|ประกาศ|ที่กำหนด)'
+    r'|(?:under|pursuant\s+to|in\s+accordance\s+with)\s+(?:Article|Section|Clause|paragraph)\b)',
+    re.IGNORECASE,
+)
 CAUSAL_CONNECTOR = re.compile(
     r'อันเนื่องจาก|เนื่องจาก|เพราะว่า|เพราะ|เหตุจาก|'
     r'\bbecause(?:\s+of)?\b|\bsince\b|\bdue\s+to\b', re.IGNORECASE,
@@ -339,10 +354,31 @@ def _plain_blocks(text: str, start: int, end: int) -> list[_SourceBlock]:
 
         if blank_pending and block_start is not None:
             current = text[block_start:block_end].strip()
-            single_item_line = (len(current.splitlines()) == 1 and _ENUMERATED_ITEM.match(current)
-                                and not re.search(r'[.!?。]$', current))
+            next_stripped = line.strip()
+            no_terminal_punct = not re.search(r'[.!?。:：]$', current)
+            single_line = len(current.splitlines()) == 1
+            single_item_line = (
+                single_line
+                and bool(_ENUMERATED_ITEM.match(current))
+                and not re.search(r'[.!?。]$', current)
+            )
+            single_statutory_lead = (
+                single_line and no_terminal_punct and (
+                    (bool(_THAI_STATUTORY_BODY_LEAD.match(current))
+                     and not _THAI_NEW_PARAGRAPH_OPENER.match(next_stripped))
+                    or (bool(_EN_STATUTORY_BODY_LEAD.match(current))
+                        and bool(re.match(r'^[a-z,;]', next_stripped)))
+                )
+            )
+            wrapped_statutory_tail = (
+                no_terminal_punct
+                and len(next_stripped) <= 80
+                and not re.search(r'[.!?。]\s+\S', next_stripped)
+                and bool(_WRAPPED_PREPOSITIONAL_TAIL.match(next_stripped))
+            )
             if not (block_role is None and not starts_new_plain_block(line)
-                    and (single_item_line or incomplete_fragment_reason(current))):
+                    and (single_item_line or single_statutory_lead or wrapped_statutory_tail
+                         or incomplete_fragment_reason(current))):
                 flush()
         blank_pending = False
 
