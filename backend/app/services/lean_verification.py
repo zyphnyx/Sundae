@@ -1677,12 +1677,21 @@ def _causal_clauses_supported(text: str, quotes: Sequence[str]) -> bool:
         return True
     from app.utils.text_normalization import semantic_terms
 
-    function_words = {'the', 'a', 'an', 'of', 'is', 'are', 'was', 'were', 'to',
-                      'การ', 'ที่', 'เป็น', 'มี'}
+    function_words = {
+        'the', 'a', 'an', 'of', 'is', 'are', 'was', 'were', 'be', 'been', 'being',
+        'to', 'in', 'on', 'at', 'for', 'by', 'with', 'from', 'as', 'that', 'which',
+        'will', 'would', 'can', 'could', 'may', 'might', 'should', 'must', 'have', 'has', 'had',
+        'การ', 'ความ', 'ที่', 'ซึ่ง', 'เป็น', 'มี', 'จะ', 'ได้', 'ให้', 'ทำให้', 'เกิด', 'ทำให้เกิด',
+        'อาจ', 'สามารถ', 'ต้อง', 'โดย', 'ใน', 'ของ', 'และ', 'หรือ', 'อย่าง', 'เช่น',
+    }
     terms = lambda value: set(semantic_terms(value)) - function_words
     # Keep distinct sentences/clauses separate rather than assembling a cause
     # from words scattered across the retrieved unit or unrelated parent text.
-    sentences = lambda value: re.split(r'[;\r\n]|(?<=[.!?。])\s+', value)
+    sentences = lambda value: re.split(
+        r'[;\r\n]|(?<=[.!?。])\s+|ในขณะที่|ขณะที่|อย่างไรก็ตาม|\b(?:whereas|while|however)\b',
+        value,
+        flags=re.IGNORECASE,
+    )
     support = []
     for quote in quotes:
         for sentence in sentences(quote):
@@ -1755,6 +1764,134 @@ def _cross_lingual_negative_supported(proposition: str, negative_support: Sequen
         return True
     opposite_nums = {tok for sup in opposite for tok in _all_numeric_tokens(sup)}
     return prop_nums <= opposite_nums and any(prop_nums & _all_numeric_tokens(sup) for sup in opposite)
+
+
+_EXCEPTION_POLARITY_RE = re.compile(
+    r"\b(?:unless|except(?:\s+(?:where|when|if))?|exempt(?:ed|ion)?\s+from)\b|เว้นแต่",
+    re.IGNORECASE,
+)
+_NEG_PARAPHRASE_STOPWORDS = frozenset({
+    "not", "no", "never", "neither", "nor", "without", "unless", "except", "exempt",
+    "the", "a", "an", "of", "in", "on", "at", "to", "for", "by", "with", "from", "as",
+    "is", "are", "was", "were", "be", "been", "being", "have", "has", "had", "having",
+    "do", "does", "did", "shall", "should", "must", "may", "might", "can", "could",
+    "will", "would", "if", "when", "where", "that", "which", "who", "this", "these",
+    "those", "it", "its", "such", "required", "applicable", "apply", "applies",
+    "ไม่", "มิได้", "ไม่ได้", "ห้าม", "ยกเว้น", "เว้นแต่", "การ", "ความ", "ที่", "ซึ่ง", "อัน",
+    "เป็น", "คือ", "มี", "ได้", "จะ", "ต้อง", "ควร", "อาจ", "สามารถ", "ให้", "มา", "ไป",
+    "อยู่", "ไว้", "ด้วย", "โดย", "ใน", "ของ", "แก่", "ต่อ", "กับ", "และ", "หรือ", "แต่",
+    "หาก", "ถ้า", "เมื่อ", "กรณี", "กรณีที่", "ในกรณีที่", "เนื่องจาก", "เพราะ", "ว่า",
+    "นี้", "นั้น", "ดังกล่าว", "อย่าง", "เช่น", "ตาม", "เพื่อ", "สำหรับ", "ใช้", "มาใช้",
+    "ทำ", "ทำให้", "เกิด", "ทำให้เกิด", "ท่าน", "ของท่าน",
+})
+
+
+def _exception_polarity_fragments(text: str) -> tuple[str, ...]:
+    """Extract explicit exception clauses (`unless`, `except`, `เว้นแต่`) from normalized text."""
+    fragments: list[str] = []
+    for block in re.split(r"\n\s*\n|[;|]+", text or ""):
+        normalized = " ".join(block.split())
+        for clause in re.split(r"(?<=[.!?])\s+", normalized):
+            for match in _EXCEPTION_POLARITY_RE.finditer(clause):
+                fragments.append(clause[match.start():].strip())
+    return tuple(fragments)
+
+
+def _conditional_negated_clauses(raw_text: str) -> tuple[str, ...]:
+    """Extract subclauses where a conditional antecedent ends in a negative predicate."""
+    from app.services.refusal_utils import _NEGATION_MARKER_RE
+
+    units: list[str] = []
+    for block in re.split(r"\n\s*\n|[;|]+", unicodedata.normalize("NFKC", raw_text or "")):
+        normalized = " ".join(block.split())
+        for sentence in re.split(r"(?<=[.!?])\s+", normalized):
+            for sub in re.split(
+                r"\b(?:and|or|but|however)\b|และ|แต่|หรือ|อย่างไรก็ตาม",
+                sentence,
+                flags=re.IGNORECASE,
+            ):
+                candidate = sub.strip()
+                if not candidate or not _NEGATION_MARKER_RE.search(candidate):
+                    continue
+                match = re.search(
+                    r"(?:ในกรณีที่|กรณีที่|หาก|ถ้า|\bif\b|\bwhen\b|\bwhere\b).{2,140}?"
+                    r"(?:ไม่\s*(?:เพียงพอ|เหมาะสม|ได้|มี|ครบ|เกิน)|\bnot\s+[a-z]{3,})",
+                    candidate,
+                    re.IGNORECASE,
+                )
+                if match:
+                    units.append(match.group(0).strip())
+    return tuple(units)
+
+
+def _term_matches_support(term: str, sup_terms: set[str]) -> bool:
+    if term in sup_terms:
+        return True
+    if term.isascii() and len(term) >= 5:
+        return any(s.isascii() and len(s) >= 5 and s[:5] == term[:5] for s in sup_terms)
+    return False
+
+
+def _same_script_negative_paraphrase_supported(
+    proposition: str,
+    claim_text: str,
+    negative_support: Sequence[str],
+    quotes: Sequence[str],
+) -> bool:
+    """Delegate same-script negative paraphrases to semantic review when bounded polarity fragments match."""
+    from app.utils.text_normalization import semantic_terms
+
+    prop_thai = _has_thai_script(proposition)
+    support_pool = [sup for sup in negative_support if sup and _has_thai_script(sup) == prop_thai]
+    for quote in quotes:
+        support_pool.extend(
+            frag for frag in _exception_polarity_fragments(quote_key(quote))
+            if frag and _has_thai_script(frag) == prop_thai
+        )
+        support_pool.extend(
+            unit for unit in _conditional_negated_clauses(quote)
+            if unit and _has_thai_script(unit) == prop_thai
+        )
+    if not support_pool:
+        return False
+
+    prop_terms = {
+        t for t in semantic_terms(proposition)
+        if len(t) >= 2 and t not in _NEG_PARAPHRASE_STOPWORDS
+    }
+    if len(prop_terms) >= 2:
+        target_terms = prop_terms
+        target_nums = _all_numeric_tokens(proposition)
+    else:
+        claim_units = _conditional_negated_clauses(claim_text)
+        prop_compact = quote_key(proposition)
+        enclosing = next(
+            (unit for unit in claim_units if prop_compact in quote_key(unit) or quote_key(unit) in prop_compact),
+            None,
+        )
+        if enclosing is None:
+            qk_claim = quote_key(claim_text)
+            clauses = [s.strip() for s in re.split(r"[;\r\n]|(?<=[.!?])\s+", qk_claim) if s.strip()]
+            enclosing = next((s for s in clauses if prop_compact in s), qk_claim)
+        target_terms = {
+            t for t in semantic_terms(enclosing)
+            if len(t) >= 2 and t not in _NEG_PARAPHRASE_STOPWORDS
+        }
+        if len(target_terms) < 2:
+            return False
+        target_nums = _all_numeric_tokens(enclosing)
+
+    for sup in support_pool:
+        if not target_nums <= _all_numeric_tokens(sup):
+            continue
+        sup_terms = {
+            t for t in semantic_terms(sup)
+            if len(t) >= 2 and t not in _NEG_PARAPHRASE_STOPWORDS
+        }
+        matched = sum(1 for t in target_terms if _term_matches_support(t, sup_terms))
+        if matched >= 2 and (matched / len(target_terms)) >= 0.75:
+            return True
+    return False
 
 
 def check_claim(
@@ -2103,7 +2240,10 @@ def check_claim(
                         for q_frag in question_cond_negatives
                     ))):
                 continue
-            if _cross_lingual_negative_supported(proposition, negative_support):
+            if (_cross_lingual_negative_supported(proposition, negative_support)
+                    or _same_script_negative_paraphrase_supported(
+                        proposition, text, negative_support, quotes,
+                    )):
                 requires_semantic_review = True
                 continue
             return None, 'unsupported_negative_assertion'

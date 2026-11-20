@@ -4,6 +4,7 @@ import json
 from unittest.mock import AsyncMock
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from app.services import lean_answer as lean
@@ -449,3 +450,147 @@ async def test_review_never_restores_parent_reading_outside_cited_unit(monkeypat
                   if payload['draft']['evidence'][item['evidence'][0] - 1]['source'] == 2]
     assert source_two and all('unnamed device' in item['quote'] for item in source_two)
     assert [parent.text for parent in p.rag_result.parent_chunks] == snapshots
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('source,claim,query,field_desc', [
+    (
+        'Inspectors shall notify the harbor master without undue delay and, where feasible, not later than 24 hours after having become aware of a spill, unless the spill is unlikely to contaminate the harbor basin.',
+        'Notification is not required unless the spill is unlikely to contaminate the harbor basin.',
+        'When is spill notification exempt?',
+        'Spill notification exemption conditions',
+    ),
+    (
+        'Inspectors shall notify the harbor master not later than 24 hours after having become aware of a spill.',
+        'Inspectors must notify the harbor master not later than 24 hours after becoming aware of a spill.',
+        'What is the spill notification deadline?',
+        'Spill notification timeframe',
+    ),
+    (
+        'ไม่ควรผสมสารเคมีสูตร A และ B สองชนิดร่วมกันมาใช้ เนื่องจากจะเกิดความร้อนสะสมในถังเก็บ',
+        'เหตุผลที่ไม่ควรผสมสารเคมีสูตร A และ B 2 ชนิดร่วมกันคือจะเกิดความร้อนสะสมในถังเก็บ',
+        'เหตุใดจึงไม่ควรผสมสารเคมีสูตร A และ B ร่วมกัน',
+        'เหตุผลที่ไม่ควรผสมสารเคมีร่วมกัน',
+    ),
+    (
+        'ในกรณีที่คลังปลายทางมีมาตรฐานความปลอดภัยไม่เพียงพอ เจ้าหน้าที่จะจัดทำข้อตกลงเพิ่มเติม',
+        'หากคลังปลายทางมีมาตรฐานความปลอดภัยไม่เพียงพอ, เจ้าหน้าที่จะจัดทำข้อตกลงเพิ่มเติม',
+        'หากคลังปลายทางมีมาตรฐานไม่เพียงพอต้องดำเนินการอย่างไร',
+        'มาตรการเมื่อคลังปลายทางมีมาตรฐานไม่เพียงพอ',
+    ),
+])
+async def test_same_script_negative_paraphrase_delegates_to_semantic_review_e2e(
+    monkeypatch, source, claim, query, field_desc,
+):
+    """NEGATIVE_PARAPHRASE_AND_CAUSAL_LEXICAL_OVERGATING: valid same-script negative paraphrases reach semantic review and pass."""
+    captured = []
+    real_async_client = httpx.AsyncClient
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content))
+        return httpx.Response(200, json={'message': {'content': json.dumps({
+            'absence_claims': [],
+            'supported': [True],
+            'field_support': {'rule': [1]},
+            'entity_mentions': [[]],
+            'auxiliary_claims': [],
+            'auxiliary_drops': [],
+        })}})
+
+    transport = httpx.MockTransport(handler)
+    monkeypatch.setattr(lean.httpx, 'AsyncClient', lambda **kwargs: real_async_client(transport=transport, **kwargs))
+
+    p = planned(source, query=query)
+    p = replace(p, plan=replace(p.plan, answer_spec=AnswerSpecification(
+        AnswerShape.SCALAR, operation='extract', cardinality='one',
+        requested_fields=(RequestedField('rule', field_desc, True),),
+    )))
+    raw = json.dumps({
+        'evidence': [{'source': 1, 'span_id': 's1.b1'}],
+        'claims': [{'text': claim, 'evidence': [1], 'entities': []}],
+        'status': 'answered',
+        'missing_fields': [],
+    }, ensure_ascii=False)
+    result = await lean.finalize_lean_response(raw, p)
+
+    assert len(captured) == 1
+    req = captured[0]
+    assert req['options']['temperature'] == 0.0
+    assert 'properties' in req['format'] and 'supported' in req['format']['required']
+    user_payload = json.loads(req['messages'][1]['content'])
+    assert user_payload['request']['answer_specification']['requested_fields'][0]['description'] == field_desc
+    assert user_payload['draft']['evidence'][0]['span_id'] == 's1.b1'
+    assert result.answer and claim in result.answer
+    assert result.rejection_reason is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('source,claim', [
+    ('The orchard gate remains open during harvest.', 'The orchard gate is not open during harvest.'),
+    ('Staff must not smoke near the nursery. Cargo loading is available.', 'Cargo loading is not available.'),
+    ('Do not smoke near the service cabinet.', 'Do not open the service cabinet.'),
+    (
+        'Routine inspection window is 48 hours. Emergency notice must not exceed 24 hours after becoming aware.',
+        'Emergency notice must not exceed 48 hours after becoming aware.',
+    ),
+])
+async def test_same_script_negative_paraphrase_blocks_adversarial_negations_pre_review(monkeypatch, source, claim):
+    """Positive sources, unrelated clauses, swapped negated verbs, and mismatched numbers stay blocked with 0 HTTP calls."""
+    dispatches = []
+    real_async_client = httpx.AsyncClient
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        dispatches.append(request.url)
+        return httpx.Response(500, json={'error': 'unexpected dispatch'})
+
+    transport = httpx.MockTransport(handler)
+    monkeypatch.setattr(lean.httpx, 'AsyncClient', lambda **kwargs: real_async_client(transport=transport, **kwargs))
+
+    p = planned(source, query='What rule applies?')
+    p = replace(p, plan=replace(p.plan, answer_spec=AnswerSpecification(
+        AnswerShape.SCALAR, operation='extract', cardinality='one',
+        requested_fields=(RequestedField('rule', 'Applicable rule', True),),
+    )))
+    raw = json.dumps({
+        'evidence': [{'source': 1, 'span_id': 's1.b1'}],
+        'claims': [{'text': claim, 'evidence': [1], 'entities': []}],
+        'status': 'answered',
+        'missing_fields': [],
+    }, ensure_ascii=False)
+    result = await lean.finalize_lean_response(raw, p)
+
+    assert dispatches == []
+    assert result.answer is None
+    assert result.rejection_reason == 'lean_unsupported_negative_assertion'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('source,claim', [
+    (
+        'เครื่องสูบหลักหยุดได้ทันทีเนื่องจากเป็นระบบสำรอง ขณะที่เครื่องกังหันไม่สามารถหยุดทันทีได้เนื่องจากมีแรงเฉื่อยสูง',
+        'เครื่องสูบหลักหยุดได้ทันทีเพราะเป็นระบบสำรอง ขณะที่เครื่องกังหันไม่สามารถหยุดได้ทันทีเนื่องจากอาจทำให้เกิดแรงเฉื่อยสูง',
+    ),
+    (
+        'Crate dispatch slows because the crane overheated, whereas cold storage stays steady because backup coils remained active.',
+        'Crate dispatch will slow because the crane overheated, whereas cold storage can stay steady because backup coils remained active.',
+    ),
+])
+async def test_contrastive_and_auxiliary_causal_paraphrases_reach_review(source, claim):
+    """Contrastive clause boundaries and grammatical auxiliaries do not block valid causal synthesis."""
+    reviewer = unit_review(True)
+    result = await lean.finalize_lean_response(unit_draft(claim, []), planned(source), review_fn=reviewer)
+    assert result.answer and claim in result.answer
+    assert result.rejection_reason is None
+    reviewer.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_contrastive_causal_clause_still_rejects_unbacked_second_cause():
+    """Splitting contrastive clauses must still reject an invented cause in the second clause."""
+    source = 'Crate dispatch slows because the crane overheated, whereas cold storage stays steady because backup coils remained active.'
+    claim = 'Crate dispatch slows because the crane overheated, whereas cold storage stays steady because battery packs cooled down.'
+    reviewer = unit_review(True)
+    result = await lean.finalize_lean_response(unit_draft(claim, []), planned(source), review_fn=reviewer)
+    assert result.answer is None
+    assert result.rejection_reason == 'lean_unsupported_causal_clause'
+    reviewer.assert_not_awaited()
