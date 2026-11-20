@@ -844,3 +844,253 @@ async def test_query_orchestrator_end_to_end_mixed_parenthesized_and_thai_statut
     else:
         assert plan.resolved_documents == ()
         assert plan.clarification_reason == expected_reason
+
+
+def _cross_lingual_synthetic_inventory() -> tuple[AuthorizedDocument, ...]:
+    return (
+        _document('d-ver', '2.-คู่มือการปฏิบัติงาน-v.06.pdf', 'คู่มือการปฏิบัติงาน'),
+        _document('d-date', '20260324-harbor-report-2025-th.pdf', 'รายงานประจำปี 2568', run_id='run-2'),
+        _document('d-form', '56-1_One_Report_2567.pdf', 'แบบ 56-1 One Report ประจำปี 2567', run_id='run-3'),
+        _document('d-code', 'T_0052.pdf', 'มาตรฐานการท่าเรือ', run_id='run-4'),
+        _document('d-iso', '2026-03-24-orchard-report-2025-th.pdf', 'รายงานสวนผลไม้ 2568', run_id='run-5'),
+        _document('d-paren', 'Harbor Policy (Revised).pdf', 'นโยบายท่าเรือปรับปรุง', run_id='run-6'),
+        _document('d-plain', 'harbor_charter.pdf', 'ข้อบังคับท่าเรือ', run_id='run-7'),
+    )
+
+
+@pytest.mark.parametrize(('query', 'ref_text', 'expected'), [
+    (
+        'In the Harbor Annual Report 2025 (20260324-harbor-report-2025-th.pdf), what was cargo?',
+        'Harbor Annual Report 2025 (20260324-harbor-report-2025-th.pdf)',
+        ('d-date',),
+    ),
+    (
+        'In Form 56-1 One Report 2024 (56-1_One_Report_2567.pdf), who is director?',
+        'Form 56-1 One Report 2024 (56-1_One_Report_2567.pdf)',
+        ('d-form',),
+    ),
+    (
+        'In the Orchard Report 2025 (2026-03-24-orchard-report-2025-th.pdf), what is yield?',
+        'Orchard Report 2025 (2026-03-24-orchard-report-2025-th.pdf)',
+        ('d-iso',),
+    ),
+    (
+        'According to the file T_0052.pdf, what is clearance?',
+        'the file T_0052.pdf',
+        ('d-code',),
+    ),
+    (
+        'According to T_0052.pdf file, what is clearance?',
+        'T_0052.pdf file',
+        ('d-code',),
+    ),
+    (
+        'In Harbor Standard: T_0052.pdf, what is clearance?',
+        'Harbor Standard: T_0052.pdf',
+        ('d-code',),
+    ),
+    (
+        'In Harbor Standard - T_0052.pdf, what is clearance?',
+        'Harbor Standard - T_0052.pdf',
+        ('d-code',),
+    ),
+    (
+        'In Harbor Policy (Harbor Policy (Revised).pdf), what is rule 1?',
+        'Harbor Policy (Harbor Policy (Revised).pdf)',
+        ('d-paren',),
+    ),
+    (
+        'In the Operations Manual (2.-คู่มือการปฏิบัติงาน-v.06.pdf), what is step 1?',
+        'Operations Manual',
+        ('d-ver',),
+    ),
+    (
+        'In the Harbor Standard (filename: T_0052.pdf), what is clearance?',
+        'Harbor Standard',
+        ('d-code',),
+    ),
+    (
+        'In 2025, T_0052.pdf states what rule?',
+        'T_0052.pdf',
+        ('d-code',),
+    ),
+    (
+        'According to T_0052.pdf, 2025 targets are what?',
+        'T_0052.pdf',
+        ('d-code',),
+    ),
+])
+def test_cross_lingual_explicit_filename_positive_controls(query, ref_text, expected):
+    assert matching_document_ids(query, _cross_lingual_synthetic_inventory(), reference_text=ref_text) == expected
+
+
+@pytest.mark.parametrize(('query', 'ref_text'), [
+    (
+        'In the Harbor Annual Report 2026 (20260324-harbor-report-2025-th.pdf), what was cargo?',
+        'Harbor Annual Report 2026 (20260324-harbor-report-2025-th.pdf)',
+    ),
+    (
+        'In the Orchard Report 2026 (2026-03-24-orchard-report-2025-th.pdf), what is yield?',
+        'Orchard Report 2026 (2026-03-24-orchard-report-2025-th.pdf)',
+    ),
+    (
+        'In the Operations Manual Version 7 (2.-คู่มือการปฏิบัติงาน-v.06.pdf), what is step 1?',
+        'Operations Manual Version 7 (2.-คู่มือการปฏิบัติงาน-v.06.pdf)',
+    ),
+    (
+        'In the Operations Manual (2.-คู่มือการปฏิบัติงาน-v.06.docx), what is step 1?',
+        'Operations Manual (2.-คู่มือการปฏิบัติงาน-v.06.docx)',
+    ),
+    (
+        'In missing_harbor.pdf, what is rule 1?',
+        'missing_harbor.pdf',
+    ),
+    (
+        'In นโยบายท่าเรือปรับปรุง (T_0052.pdf), what is clearance?',
+        'นโยบายท่าเรือปรับปรุง (T_0052.pdf)',
+    ),
+    (
+        'Summarize Harbor Emergency Guide, not T_0052.pdf.',
+        'Harbor Emergency Guide, not T_0052.pdf',
+    ),
+    (
+        'According to the 2025 harbor_charter.pdf, what is rule 3?',
+        'harbor_charter.pdf',
+    ),
+])
+def test_cross_lingual_explicit_filename_negative_controls(query, ref_text):
+    assert matching_document_ids(query, _cross_lingual_synthetic_inventory(), reference_text=ref_text) == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('query', 'ref_text', 'scope', 'expected_id', 'expected_reason'), [
+    (
+        'In the Operations Manual (2.-คู่มือการปฏิบัติงาน-v.06.pdf), what is step 1?',
+        'Operations Manual',
+        {},
+        'd-ver',
+        None,
+    ),
+    (
+        'In the Harbor Standard, specifically T_0052.pdf, what is voltage?',
+        'Harbor Standard',
+        {'document': 'T_0052.pdf'},
+        'd-code',
+        None,
+    ),
+    (
+        'In Form 56-1 One Report 2024 (56-1_One_Report_2567.pdf), who is director?',
+        'Form 56-1 One Report 2024 (56-1_One_Report_2567.pdf)',
+        {'document': 'Form 56-1 One Report 2024 (56-1_One_Report_2567.pdf)'},
+        'd-form',
+        None,
+    ),
+    (
+        'In the Harbor Annual Report 2026 (20260324-harbor-report-2025-th.pdf), what was cargo?',
+        'Harbor Annual Report 2026 (20260324-harbor-report-2025-th.pdf)',
+        {'document': 'Harbor Annual Report 2026 (20260324-harbor-report-2025-th.pdf)'},
+        None,
+        'document_not_found',
+    ),
+    (
+        'In Operations Manual (2.-คู่มือการปฏิบัติงาน-v.06.docx), what is step 1?',
+        'Operations Manual (2.-คู่มือการปฏิบัติงาน-v.06.docx)',
+        {'document': 'Operations Manual (2.-คู่มือการปฏิบัติงาน-v.06.docx)'},
+        None,
+        'document_not_found',
+    ),
+])
+async def test_query_orchestrator_cross_lingual_explicit_filename_routing(
+    query, ref_text, scope, expected_id, expected_reason,
+):
+    documents = _cross_lingual_synthetic_inventory()
+
+    async def planner(**kwargs):
+        return SemanticDecision(
+            intent='fact_qa',
+            operation='extract',
+            answer_shape='scalar',
+            cardinality='one',
+            evidence_domains=('document_content',),
+            retrieval_query=query,
+            standalone_query='What is step 1 in Operations Manual?',
+            requested_fields=(PlannedField('rule', 'Requested rule'),),
+            document_reference_kind='named',
+            document_reference_text=ref_text,
+            subject='rule',
+            scope=scope,
+            confidence=0.98,
+        )
+
+    plan = await build_semantic_query_plan(
+        query,
+        organization_id='org-a',
+        bot_id='bot-a',
+        authorized_documents=documents,
+        semantic_plan_fn=planner,
+    )
+    if expected_id:
+        assert tuple(d.id for d in plan.resolved_documents) == (expected_id,)
+        assert plan.verified_document_ids == (expected_id,)
+        assert plan.clarification_reason is None
+    else:
+        assert plan.resolved_documents == ()
+        assert plan.clarification_reason == expected_reason
+
+
+@pytest.mark.asyncio
+async def test_narrow_locator_by_ownership_preserves_verified_document_ids_when_standalone_drops_filename():
+    from app.services.answer_spec import AnswerShape, AnswerSpecification
+    from app.services.lean_retrieval import _narrow_locator_by_ownership
+    from app.services.locator_resolver import resolve_locator_plan_against_parents
+    from app.services.query_orchestrator import QueryPlan
+    from app.services.vector_search import RetrievedParentChunk
+    from app.utils.document_structure import build_locator_plan
+    from app.utils.query_intent import QueryClassification, QueryIntent
+
+    doc = _document('d-ver', '2.-คู่มือการปฏิบัติงาน-v.06.pdf', 'คู่มือการปฏิบัติงาน')
+    other = _document('d-other', 'other.pdf', 'Other Guide', run_id='run-2')
+    p_ver = RetrievedParentChunk(
+        id='p-v1',
+        document_id='d-ver',
+        document_name='2.-คู่มือการปฏิบัติงาน-v.06.pdf',
+        ingestion_run_id='run-1',
+        chunk_index=0,
+        page_start=1,
+        text='Section 2 Safety\nCheck harbor valves before sailing.',
+    )
+    p_other = RetrievedParentChunk(
+        id='p-o1',
+        document_id='d-other',
+        document_name='other.pdf',
+        ingestion_run_id='run-2',
+        chunk_index=0,
+        page_start=1,
+        text='Section 2 Safety\nUnrelated other guide.',
+    )
+    standalone = 'According to Operations Manual, what does Section 2 state?'
+    locator = resolve_locator_plan_against_parents(build_locator_plan(standalone), [p_ver, p_other])
+    plan = QueryPlan(
+        original_query='According to Operations Manual (2.-คู่มือการปฏิบัติงาน-v.06.pdf), what does Section 2 state?',
+        standalone_query=standalone,
+        classification=QueryClassification(intent=QueryIntent.SECTION_LOOKUP, confidence=0.95, reason='test'),
+        effective_classification=QueryClassification(intent=QueryIntent.SECTION_LOOKUP, confidence=0.95, reason='test'),
+        answer_spec=AnswerSpecification(AnswerShape.RECORD, scope={'document': 'Operations Manual'}),
+        resolved_documents=(doc, other),
+        verified_document_ids=('d-ver',),
+    )
+    trace: dict = {'candidate_decisions': []}
+    proofs: dict = {}
+    narrowed = await _narrow_locator_by_ownership(
+        locator=locator,
+        parents=[p_ver, p_other],
+        plan=plan,
+        authorized_document_ids=('d-ver', 'd-other'),
+        trace=trace,
+        proof_context=proofs,
+        organization_id='org-a',
+        bot_id='bot-a',
+        supabase=None,
+    )
+    assert narrowed is not None
+    assert [a.document_id for a in narrowed.resolutions[0].selected] == ['d-ver']

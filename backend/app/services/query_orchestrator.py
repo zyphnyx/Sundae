@@ -102,13 +102,18 @@ from app.services.semantic_query_planner import (
     plan_semantic_query,
 )
 from app.services.title_identity import (
+    _FILENAME_EXT_RE,
+    _KNOWN_FILE_EXT_RE,
     TITLE_IDENTITY_VERSION,
     SourceTitleIdentity,
+    active_title_identities,
     document_edition_reference_in_query,
+    filename_identity_surfaces,
     is_page_furniture_title,
     literal_reference_in_query,
     matching_document_ids,
     normalize_title_identity,
+    split_title_period,
     title_phrase_in_query,
 )
 from app.utils.overview_evidence import extract_overview_topics, overview_topic_key
@@ -1771,6 +1776,31 @@ async def build_semantic_query_plan(
                                  else decision.retrieval_query))
     identity_matches = matching_document_ids(user_query, documents,
         reference_text=effective_reference_text)
+    if (
+        not identity_matches
+        and scope_reference
+        and scope_reference != effective_reference_text
+        and _FILENAME_EXT_RE.search(scope_reference.strip(" '\"“”‘’"))
+    ):
+        eff_clean = (effective_reference_text or "").strip(" '\"“”‘’")
+        eff_base = split_title_period(eff_clean)[0] if eff_clean else ""
+        eff_key = normalize_title_identity(eff_base) if eff_base else ""
+        eff_conflicts = bool(_KNOWN_FILE_EXT_RE.search(eff_clean)) or (
+            bool(eff_key)
+            and any(
+                normalize_title_identity(split_title_period(surf)[0]) == eff_key
+                for doc in documents
+                for surf in (
+                    *filename_identity_surfaces(str(getattr(doc, "name", "") or "")),
+                    *(str(getattr(ident, "title", "") or "") for ident in active_title_identities(doc)),
+                )
+            )
+        )
+        if not eff_conflicts:
+            scope_matches = matching_document_ids(user_query, documents, reference_text=scope_reference)
+            if len(scope_matches) == 1:
+                identity_matches = scope_matches
+                effective_reference_text = scope_reference
     if decision.document_reference_kind == "topical" and not identity_matches and not edition_req:
         # A document name proposed from inventory is not identity evidence for
         # a topical request. Retain any name the user actually wrote so an
@@ -1801,7 +1831,7 @@ async def build_semantic_query_plan(
         # Keep the source-backed base in document scope for downstream ownership;
         # retain the written edition reference without requiring every chunk to
         # repeat it as part of the lexical document title.
-        from app.services.title_identity import split_title_period, composite_document_title
+        from app.services.title_identity import composite_document_title
         base_ref = effective_reference_text or (edition_req[0] if edition_req else None)
         if base_ref:
             base_title, periods = split_title_period(base_ref)

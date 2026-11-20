@@ -497,6 +497,49 @@ def _extract_period_sets(tail: str) -> list[tuple[tuple[str, str], ...]]:
     return period_sets
 
 
+_ISO_DATE_STAMP_RE = re.compile(
+    r"(?<![0-9])[12]\d{3}[-_/.](?:0[1-9]|1[0-2])[-_/.](?:0[1-9]|[12]\d|3[01])(?![0-9])"
+)
+_KNOWN_FILE_EXT_RE = re.compile(
+    r"\.(?:pdf|docx?|xlsx?|pptx?|csv|tsv|txt|md|markdown|html?|json|ya?ml|xml|rtf|odt|ods|odp|zip|png|jpe?g|tiff?|webp)(?=$|[\s'\"”’`),.;:!?])",
+    re.IGNORECASE,
+)
+_NEGATION_EXCLUSION_RE = re.compile(
+    r"(?:\b(?:not|excluding|except|instead\s+of|rather\s+than|other\s+than|unlike|vs\.?|versus)\b|ไม่ใช่|ไม่เอา|ยกเว้น|แทนที่จะ|ต่างจาก)",
+    re.IGNORECASE,
+)
+
+
+def _canonical_year(value: str) -> str:
+    """Normalize 4-digit Thai Buddhist Era years (2400-2699) to CE."""
+    text = str(value or "").strip()
+    if len(text) == 4 and text.isdigit():
+        year = int(text)
+        if 2400 <= year <= 2699:
+            return str(year - 543)
+    return text
+
+
+def _filename_stem_period_values(stem: str) -> list[tuple[str, str]]:
+    """Extract period/edition tokens appearing anywhere inside a filename stem (excluding ISO date stamps)."""
+    masked = _ISO_DATE_STAMP_RE.sub(" ", str(stem or ""))
+    results: list[tuple[str, str]] = []
+    for match in _PERIOD_TOKEN.finditer(_period_surface(masked)):
+        results.extend(_period_values(match))
+    return results
+
+
+def _extract_embedded_period_values(text: str) -> tuple[tuple[str, str], ...]:
+    """Extract trailing or embedded period qualifiers from a wrapped title text."""
+    base_periods = list(split_title_period(text)[1])
+    masked = _ISO_DATE_STAMP_RE.sub(" ", str(text or ""))
+    for match in _PERIOD_TOKEN.finditer(_period_surface(masked)):
+        for kv in _period_values(match):
+            if kv not in base_periods:
+                base_periods.append(kv)
+    return tuple(base_periods)
+
+
 def _period_scan_key(value: str) -> str:
     """Normalize text for period scanning while preserving digit-dot-digit identifiers."""
     normalized = _expand_thai_statutory_prefixes(value).casefold()
@@ -507,20 +550,40 @@ def _period_scan_key(value: str) -> str:
     return _THAI_SPACE_RE.sub("", normalized)
 
 
+def _period_scan_with_clause_breaks(value: str) -> str:
+    """Normalize text for period scanning while keeping clause-break sentinels."""
+    normalized = _expand_thai_statutory_prefixes(value).casefold()
+    normalized = normalized.translate(str.maketrans("๐๑๒๓๔๕๖๗๘๙", "0123456789"))
+    normalized = re.sub(r"(?<!\d)\.(?!\d)", " ", normalized)
+    normalized = re.sub(r"[;:\n?!]+", " \ufff0 ", normalized)
+    normalized = re.sub(r",+", " \ufff1 ", normalized)
+    normalized = re.sub(r"[^0-9a-z\u0e00-\u0e7f.\ufff0\ufff1]+", " ", normalized)
+    normalized = " ".join(normalized.split())
+    return _THAI_SPACE_RE.sub("", normalized)
+
+
 def _all_period_sets_for_title(query: str, base: str) -> list[tuple[tuple[str, str], ...]]:
     """Extract all alternative period sets contiguous to title mentions or acronyms in query."""
-    query_key, base_key = _period_scan_key(query), _period_scan_key(base)
+    broken_query = _period_scan_with_clause_breaks(query)
+    base_key = _period_scan_key(base)
     if not base_key:
         return []
+    base_pat = r"\s+".join(re.escape(tok) for tok in base_key.split())
     all_sets: list[tuple[tuple[str, str], ...]] = []
-    start = 0
-    while True:
-        pos = query_key.find(base_key, start)
-        if pos < 0:
-            break
-        tail = _period_surface(query_key[pos + len(base_key):].lstrip())
+    for match_base in re.finditer(base_pat, broken_query):
+        tail_raw = broken_query[match_base.end():].lstrip()
+        if tail_raw.startswith(("\ufff0", "\ufff1")):
+            tail_raw = ""
+        elif "\ufff0" in tail_raw:
+            tail_raw = tail_raw.split("\ufff0", 1)[0].strip()
+        tail = _period_surface(tail_raw.replace("\ufff1", " "))
         tail_sets = _extract_period_sets(tail)
-        head = _period_surface(query_key[:pos].rstrip())
+
+        head_raw = broken_query[:match_base.start()].rstrip()
+        last_break = max(head_raw.rfind("\ufff0"), head_raw.rfind("\ufff1"))
+        if last_break >= 0:
+            head_raw = head_raw[last_break + 1:].strip()
+        head = _period_surface(head_raw)
         end = len(head)
         head_qualifiers = []
         for match in reversed(list(_PERIOD_TOKEN.finditer(head))):
@@ -538,13 +601,18 @@ def _all_period_sets_for_title(query: str, base: str) -> list[tuple[tuple[str, s
             all_sets.extend(tail_sets)
         elif head_set:
             all_sets.append(head_set)
-        start = pos + len(base_key)
 
     for acronym in _computed_title_acronyms(base):
         for m in re.finditer(rf"(?<![A-Za-z0-9]){re.escape(acronym)}(?![A-Za-z0-9])", query, re.IGNORECASE):
-            tail = _period_surface(query[m.end():].lstrip())
+            tail_raw = query[m.end():].lstrip()
+            if tail_raw[:1] in ",;:?!\n":
+                tail_raw = ""
+            else:
+                tail_raw = re.split(r"[;:\n?!]", tail_raw, maxsplit=1)[0]
+            tail = _period_surface(tail_raw)
             tail_sets = _extract_period_sets(tail)
-            head = _period_surface(query[:m.start()].rstrip())
+            head_raw = re.split(r"[,;:\n?!]", query[:m.start()].rstrip())[-1]
+            head = _period_surface(head_raw.rstrip())
             end = len(head)
             head_qualifiers = []
             for match in reversed(list(_PERIOD_TOKEN.finditer(head))):
@@ -786,12 +854,113 @@ def _parenthesized_reference_matches_document(
     return matching_self_title if inner_verified else None
 
 
+def _normalize_apposition_text(value: str) -> str:
+    text = unicodedata.normalize("NFKC", normalize_known_ocr_artifacts(str(value or "")))
+    text = text.translate(str.maketrans("๐๑๒๓๔๕๖๗๘๙", "0123456789")).casefold()
+    return " ".join(text.split())
+
+
+def _explicit_filename_reference_matches_document(
+    query: str,
+    document: Any,
+    documents: Sequence[Any],
+    reference_text: str | None,
+) -> tuple[str, tuple[tuple[str, str], ...]] | None:
+    """Resolve explicit filenames wrapped with descriptive titles or adjacent in query."""
+    if not reference_text or not literal_reference_in_query(reference_text, query):
+        return None
+    file_surfaces = filename_identity_surfaces(str(getattr(document, "name", "")))
+    if not file_surfaces or not _FILENAME_EXT_RE.search(file_surfaces[0]):
+        return None
+    full_filename = file_surfaces[0]
+
+    def _other_doc_matches_text(candidate_text: str) -> bool:
+        cleaned = re.sub(r"\(\s*\)", " ", str(candidate_text or ""))
+        cleaned = re.sub(r"[\"'“”‘’`]+", " ", cleaned)
+        cleaned = " ".join(cleaned.strip(" \t:;-–—,.").split())
+        if not cleaned:
+            return False
+        cand_base, _ = split_title_period(cleaned)
+        cand_key = normalize_title_identity(cand_base)
+        if not cand_key:
+            return False
+
+        def _doc_matches_key(doc_obj: Any) -> bool:
+            surfaces = (
+                *filename_identity_surfaces(str(getattr(doc_obj, "name", "") or "")),
+                *(str(getattr(ident, "title", "") or "") for ident in active_title_identities(doc_obj)),
+            )
+            return any(
+                (surf_base := split_title_period(surf)[0]) and normalize_title_identity(surf_base) == cand_key
+                for surf in surfaces
+            )
+
+        if _doc_matches_key(document):
+            return False
+        return any(
+            getattr(other, "id", None) != getattr(document, "id", None) and _doc_matches_key(other)
+            for other in documents
+        )
+
+    norm_ref = _normalize_apposition_text(reference_text)
+    norm_file = _normalize_apposition_text(full_filename)
+    file_pattern = r"\s+".join(re.escape(part) for part in norm_file.split()) if norm_file else ""
+    exact_file_match = (
+        re.search(
+            rf"(?<![a-z0-9\u0e00-\u0e7f._-]){file_pattern}(?![a-z0-9\u0e00-\u0e7f])",
+            norm_ref,
+        )
+        if file_pattern
+        else None
+    )
+    if exact_file_match is not None and _phrase_in_query(full_filename, reference_text, require_distinctive=False):
+        before_file = norm_ref[max(0, exact_file_match.start() - 40):exact_file_match.start()]
+        if _NEGATION_EXCLUSION_RE.search(before_file):
+            return None
+        remainder = (norm_ref[:exact_file_match.start()] + " " + norm_ref[exact_file_match.end():]).strip()
+        if _KNOWN_FILE_EXT_RE.search(remainder):
+            return None
+        if _other_doc_matches_text(remainder):
+            return None
+        cleaned_rem = re.sub(r"\(\s*\)", " ", remainder)
+        cleaned_rem = re.sub(r"[\"'“”‘’`]+", " ", cleaned_rem)
+        cleaned_rem = " ".join(cleaned_rem.strip(" \t:;-–—,.").split())
+        extra_periods = _extract_embedded_period_values(cleaned_rem)
+        return full_filename, extra_periods
+
+    if (
+        not _KNOWN_FILE_EXT_RE.search(norm_ref)
+        and not _other_doc_matches_text(reference_text)
+        and exact_file_match is None
+        and _phrase_in_query(full_filename, query, require_distinctive=False)
+    ):
+        norm_query = _normalize_apposition_text(query)
+        ref_clean = norm_ref.strip("'\"“”‘’` ")
+        if not ref_clean or not file_pattern:
+            return None
+        ref_pat = r"\s+".join(re.escape(part) for part in ref_clean.split())
+        apposition_patterns = (
+            rf"{ref_pat}\s*['\"”’`]?\s*\(\s*(?:(?:in\s+)?(?:the\s+)?(?:file(?:name)?|document|pdf|ไฟล์|เอกสาร)\s*[:：]?\s*)?['\"“‘`]?\s*{file_pattern}\s*['\"”’`]?\s*\)",
+            rf"{file_pattern}\s*['\"”’`]?\s*\(\s*['\"“‘`]?\s*{ref_pat}\s*['\"”’`]?\s*\)",
+        )
+        for pat in apposition_patterns:
+            app_match = re.search(pat, norm_query)
+            if app_match is None:
+                continue
+            lead_window = norm_query[max(0, app_match.start() - 30):app_match.start()]
+            if _NEGATION_EXCLUSION_RE.search(app_match.group(0)) or _NEGATION_EXCLUSION_RE.search(lead_window):
+                return None
+            return full_filename, _extract_embedded_period_values(reference_text)
+    return None
+
+
 def matching_document_ids(query: str, documents: Sequence[Any], *, reference_text: str | None = None) -> tuple[str, ...]:
     """Return every document with an exact normalized identity in ``query``."""
 
     matches: list[str] = []
     for document in documents:
-        surfaces = [*filename_identity_surfaces(str(getattr(document, "name", "")))]
+        file_surfaces = filename_identity_surfaces(str(getattr(document, "name", "")))
+        surfaces = [*file_surfaces]
         surfaces.extend(
             str(getattr(identity, "title", "") or "")
             for identity in active_title_identities(document)
@@ -800,18 +969,30 @@ def matching_document_ids(query: str, documents: Sequence[Any], *, reference_tex
         paren_base = _parenthesized_reference_matches_document(
             query, document, documents, reference_text,
         )
+        wrapped_file_result = _explicit_filename_reference_matches_document(
+            query, document, documents, reference_text,
+        )
+        wrapped_file_base = wrapped_file_result[0] if wrapped_file_result else None
+        wrapped_extra_periods = wrapped_file_result[1] if wrapped_file_result else ()
         observed: dict[str, set[str]] = {}
         for surface in surfaces:
             for key, value in split_title_period(surface)[1]:
                 observed.setdefault(key, set()).add(value)
+        if file_surfaces:
+            for key, value in _filename_stem_period_values(file_surfaces[-1]):
+                observed.setdefault(key, set()).add(value)
         for surface in surfaces:
             base, _ = split_title_period(surface)
             reference_base, requested = split_title_period(reference_text) if reference_text else (base, ())
+            wrapped_match = bool(
+                wrapped_file_base and normalize_title_identity(base) == normalize_title_identity(wrapped_file_base)
+            )
             if not base or (
                 normalize_title_identity(base) != normalize_title_identity(reference_base)
                 and not _reference_names_title(reference_base, base)
                 and not (composite_base and normalize_title_identity(base) == normalize_title_identity(composite_base))
                 and not (paren_base and normalize_title_identity(base) == normalize_title_identity(paren_base))
+                and not wrapped_match
             ):
                 continue
             # An unsegmented Thai suffix can adjoin the base title. The full
@@ -825,9 +1006,15 @@ def matching_document_ids(query: str, documents: Sequence[Any], *, reference_tex
 
             def _period_match(k: str, v: str) -> bool:
                 obs_set = observed.get(k, set())
+                if k == 'year':
+                    canon_obs = {_canonical_year(obs) for obs in obs_set}
+                    canon_v = _canonical_year(v)
+                    if canon_obs == {canon_v}:
+                        return True
+                    if len(v) == 2 and len(canon_obs) == 1 and any(obs.endswith(v) for obs in (obs_set | canon_obs)):
+                        return True
+                    return False
                 if obs_set == {v}:
-                    return True
-                if k == 'year' and len(v) == 2 and any(obs.endswith(v) for obs in obs_set):
                     return True
                 return False
 
@@ -843,14 +1030,18 @@ def matching_document_ids(query: str, documents: Sequence[Any], *, reference_tex
                 if ref_req:
                     req_sets = [tuple(dict.fromkeys(group + ref_req))
                                 for group in (req_sets or [()])]
+                if wrapped_match and wrapped_extra_periods:
+                    req_sets = [tuple(dict.fromkeys(group + wrapped_extra_periods))
+                                for group in (req_sets or [()])]
 
+            combined_requested = tuple(dict.fromkeys((*requested, *(wrapped_extra_periods if wrapped_match else ()))))
             if req_sets:
                 if any(all(_period_match(key, value) for key, value in p_set) for p_set in req_sets):
                     matches.append(str(document.id))
                     break
             else:
-                if requested:
-                    if all(_period_match(key, value) for key, value in requested):
+                if combined_requested:
+                    if all(_period_match(key, value) for key, value in combined_requested):
                         matches.append(str(document.id))
                         break
                 else:

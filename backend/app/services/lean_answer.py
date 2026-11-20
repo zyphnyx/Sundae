@@ -314,7 +314,7 @@ def _user_payload(planned: Any, parents: list | tuple, *, unit_ids: bool = False
 
 
 def _context_unit_key(parent: RetrievedParentChunk) -> tuple[str, str]:
-    return (parent.id, parent.structural_slice_id or "")
+    return (parent.id, getattr(parent, "structural_slice_id", None) or "")
 
 
 def _parent_ownership(planned: Any, parent: RetrievedParentChunk):
@@ -322,9 +322,10 @@ def _parent_ownership(planned: Any, parent: RetrievedParentChunk):
     scope = spec.scope if spec else {}
     authorized = tuple(document.id for document in planned.plan.resolved_documents)
     proofs = (planned.rag_result.retrieval_trace or {}).get("ownership_proofs_by_parent_id", {})
+    slice_id = getattr(parent, "structural_slice_id", None)
     proof = (
-        proofs.get(parent.structural_slice_id)
-        if parent.structural_slice_id
+        proofs.get(slice_id)
+        if slice_id
         else None
     ) or proofs.get(parent.id, {})
     if (
@@ -494,7 +495,7 @@ def prepare_lean_context(planned: Any, system_prompt: str | None = None) -> Any:
         matches = by_id_list.get(parent_id, ())
         if not matches:
             return None
-        unsliced = next((item for item in matches if not item.structural_slice_id), None)
+        unsliced = next((item for item in matches if not getattr(item, "structural_slice_id", None)), None)
         if unsliced is not None:
             return unsliced
         return matches[0] if len(matches) == 1 else None
@@ -512,14 +513,14 @@ def prepare_lean_context(planned: Any, system_prompt: str | None = None) -> Any:
                 boundary_siblings[_context_unit_key(sibling)] = anchor
     if not boundary_siblings and not required_slots:
         chunks_by_pos = {
-            (p.document_id, p.ingestion_run_id, p.structural_scope_id or "", p.chunk_index): p
+            (p.document_id, p.ingestion_run_id, getattr(p, "structural_scope_id", None) or "", p.chunk_index): p
             for p in selection_order
             if p.document_id and p.ingestion_run_id
         }
         for anchor in selection_order:
             anchor_key = _context_unit_key(anchor)
             if anchor_key not in boundary_siblings and anchor.document_id and anchor.ingestion_run_id:
-                sibling = chunks_by_pos.get((anchor.document_id, anchor.ingestion_run_id, anchor.structural_scope_id or "", anchor.chunk_index + 1))
+                sibling = chunks_by_pos.get((anchor.document_id, anchor.ingestion_run_id, getattr(anchor, "structural_scope_id", None) or "", anchor.chunk_index + 1))
                 if sibling is not None and _context_unit_key(sibling) != anchor_key:
                     boundary_siblings[anchor_key] = sibling
 
