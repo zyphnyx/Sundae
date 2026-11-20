@@ -3646,6 +3646,41 @@ async def finalize_lean_response(
                     )
                 return False
 
+            thai_proper_classifier_re = re.compile(
+                r"(?:บริษัท|ห้างหุ้นส่วน|สมาคม|มูลนิธิ|กระทรวง|กรม|สำนักงาน|ธนาคาร|มหาวิทยาลัย|"
+                r"คณะกรรมการ|กองทุน|องค์การ|สถาบัน|โรงเรียน|โรงพยาบาล|จังหวัด|อำเภอ|ตำบล|เทศบาล|"
+                r"ประเทศ|ราชอาณาจักร|พระราชบัญญัติ|พระราชกำหนด|พระราชกฤษฎีกา|"
+                r"พ\.ร\.บ\.|พ\.ร\.ก\.|พ\.ร\.ฎ\.|นาย|นาง|นางสาว|ดร\.|ศ\.|รศ\.|ผศ\.|พล\.|คุณ)"
+            )
+            thai_descriptive_prefix_re = re.compile(
+                r"^(?:การ|ความ|กิจกรรม|มาตรการ|ขั้นตอน|เงื่อนไข|หลักเกณฑ์|สิทธิ|หน้าที่|"
+                r"บริการ|ผลิตภัณฑ์|กระบวนการ|ระบบ|อุปกรณ์|ข้อมูล|กรณี|ผู้)"
+            )
+
+            def _is_cross_lingual_descriptive_thai_phrase(
+                mention: str,
+                quote_texts: list[str],
+                *,
+                reviewed_supported: bool,
+                authored_keys: set[str],
+            ) -> bool:
+                stripped = (mention or "").strip()
+                if not reviewed_supported or _quote_match_key(stripped) in authored_keys:
+                    return False
+                if (
+                    not quote_texts
+                    or any(_is_thai(q) for q in quote_texts)
+                    or not any(re.search(r"[A-Za-z]", q) for q in quote_texts)
+                ):
+                    return False
+                if (
+                    not _is_thai(stripped)
+                    or re.search(r"[A-Za-z0-9\u0e50-\u0e59]", stripped)
+                    or thai_proper_classifier_re.search(stripped)
+                ):
+                    return False
+                return len(stripped) >= 8 and bool(thai_descriptive_prefix_re.match(stripped))
+
             for claim_index, (claim, mentions) in enumerate(zip(kept, entity_mentions)):
                 quote_texts, parent_texts, same_doc_parents = _claim_quote_and_parent_texts(claim)
                 authored_keys = {_quote_match_key(e) for e in claim.entities}
@@ -3670,26 +3705,37 @@ async def finalize_lean_response(
                     parent_texts,
                     reviewed_supported=bool(review.supported[claim_index]),
                 )
+                non_echo_ungrounded = [
+                    mention for mention in ungrounded
+                    if mention not in question_echoes
+                    and not _is_parent_or_ocr_mention_supported(
+                        mention,
+                        reviewed_supported=bool(review.supported[claim_index]),
+                        authored_keys=authored_keys,
+                        quote_texts=quote_texts,
+                        parent_texts=parent_texts,
+                    )
+                ]
+                cross_lingual_ignored = [
+                    mention for mention in non_echo_ungrounded
+                    if _is_cross_lingual_descriptive_thai_phrase(
+                        mention,
+                        quote_texts,
+                        reviewed_supported=bool(review.supported[claim_index]),
+                        authored_keys=authored_keys,
+                    )
+                ]
                 unsupported = list(dict.fromkeys([
-                    *(
-                        mention for mention in ungrounded
-                        if mention not in question_echoes
-                        and not _is_parent_or_ocr_mention_supported(
-                            mention,
-                            reviewed_supported=bool(review.supported[claim_index]),
-                            authored_keys=authored_keys,
-                            quote_texts=quote_texts,
-                            parent_texts=parent_texts,
-                        )
-                    ),
+                    *(mention for mention in non_echo_ungrounded if mention not in cross_lingual_ignored),
                     *unsupported_expansions,
                 ]))
                 entity_coverage.append(not unsupported)
                 finding = {'mentions': mentions, 'unsupported': unsupported, 'not_in_claim': []}
                 if question_echoes:
                     finding['question_echo_mentions'] = question_echoes
-                if ignored_mentions[claim_index]:
-                    finding['ignored_mentions'] = ignored_mentions[claim_index]
+                all_ignored = list(dict.fromkeys([*ignored_mentions[claim_index], *cross_lingual_ignored]))
+                if all_ignored:
+                    finding['ignored_mentions'] = all_ignored
                 audit.append(finding)
             if trace is not None:
                 trace['lean_entity_audit'] = audit

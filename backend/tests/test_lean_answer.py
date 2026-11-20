@@ -5,6 +5,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 
 from app.services.answer_rollout import choose_answer_path
@@ -404,3 +405,119 @@ async def test_truncation_error_code_preserved_over_invalid_schema():
     p = planned(source)
     result = await finalize_lean_response("", p, trace=trace, review_fn=reviewer(True))
     assert result.rejection_reason == "lean_output_truncated"
+
+
+def _mock_unit_review_transport(monkeypatch, *, supported: list[bool], entity_mentions: list[list[str]], field_key: str = "rule"):
+    captured: list[dict] = []
+    real_async_client = httpx.AsyncClient
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content))
+        return httpx.Response(200, json={
+            "message": {
+                "content": json.dumps({
+                    "absence_claims": [],
+                    "supported": supported,
+                    "field_support": {field_key: [1]} if any(supported) else {field_key: []},
+                    "entity_mentions": entity_mentions,
+                    "auxiliary_claims": [],
+                    "auxiliary_drops": [],
+                }, ensure_ascii=False),
+            },
+        })
+
+    transport = httpx.MockTransport(handler)
+    monkeypatch.setattr("app.services.lean_answer.httpx.AsyncClient", lambda **kwargs: real_async_client(transport=transport, **kwargs))
+    return captured
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source,claim,extracted_mentions", [
+    (
+        "This regulation does not apply to purely personal or household activity with no connection to a professional or commercial activity.",
+        "ข้อกำหนดนี้ไม่ใช้บังคับกับการดำเนินการที่เป็นกิจกรรมส่วนตัวหรือกิจกรรมภายในครัวเรือนอย่างแท้จริงและไม่มีส่วนเกี่ยวข้องกับกิจกรรมทางวิชาชีพหรือเชิงพาณิชย์",
+        [["กิจกรรมส่วนตัวหรือกิจกรรมภายในครัวเรือนอย่างแท้จริง", "กิจกรรมทางวิชาชีพหรือเชิงพาณิชย์"]],
+    ),
+    (
+        "The coolant valve closes automatically during emergency thermal overload.",
+        "วาล์วหล่อเย็นจะปิดอัตโนมัติในกรณีความร้อนเกินฉุกเฉิน",
+        [["กรณีความร้อนเกินฉุกเฉิน"]],
+    ),
+])
+async def test_cross_lingual_descriptive_thai_phrase_passes_after_positive_review(
+    monkeypatch, source, claim, extracted_mentions,
+):
+    """CROSS_LINGUAL_COMMON_NOUN_ENTITY_FALSE_POSITIVE: English-only cited quotes exempt positively reviewed descriptive Thai noun phrases."""
+    from app.services.answer_spec import RequestedField
+
+    captured = _mock_unit_review_transport(
+        monkeypatch, supported=[True], entity_mentions=extracted_mentions,
+    )
+    p = planned(source, query="หลักเกณฑ์และข้อยกเว้นนี้มีอะไรบ้าง")
+    p = replace(p, plan=replace(p.plan, answer_spec=AnswerSpecification(
+        AnswerShape.SCALAR, operation="extract", cardinality="one",
+        requested_fields=(RequestedField("rule", "เงื่อนไขและหลักเกณฑ์ที่เกี่ยวข้อง", True),),
+    )))
+    raw = json.dumps({
+        "evidence": [{"source": 1, "span_id": "s1.b1"}],
+        "claims": [{"text": claim, "evidence": [1], "entities": []}],
+        "status": "answered",
+        "missing_fields": [],
+    }, ensure_ascii=False)
+    trace: dict = {}
+    result = await finalize_lean_response(raw, p, trace=trace)
+
+    assert len(captured) == 1
+    assert captured[0]["options"]["temperature"] == 0.0
+    assert result.answer and claim in result.answer
+    assert result.rejection_reason is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source,claim,invented_mention", [
+    (
+        "This regulation does not apply to purely personal or household activity.",
+        "ข้อกำหนดนี้ไม่ใช้บังคับกับบริษัท ออชาร์ด โลจิสติกส์ จำกัด ในกิจกรรมส่วนตัว",
+        "บริษัท ออชาร์ด โลจิสติกส์ จำกัด",
+    ),
+    (
+        "The coolant valve closes automatically during emergency thermal overload.",
+        "นายกานต์ ใจดี ระบุว่าวาล์วหล่อเย็นจะปิดอัตโนมัติ",
+        "นายกานต์ ใจดี",
+    ),
+    (
+        "HBR Holdings recorded emergency overload shutdowns across all berths.",
+        "ระบบของ HBRX บันทึกการปิดฉุกเฉินอัตโนมัติ",
+        "HBRX",
+    ),
+    (
+        "ประตูคลังสินค้าหมายเลข 2 เปิดระหว่างเวลาทำงานปกติเท่านั้น",
+        "ประตูคลังสินค้าจะปิดในกรณีความร้อนเกินฉุกเฉิน",
+        "กรณีความร้อนเกินฉุกเฉิน",
+    ),
+])
+async def test_cross_lingual_entity_exemption_still_rejects_invented_names_and_same_language_claims(
+    monkeypatch, source, claim, invented_mention,
+):
+    """Named orgs, people, Latin identifiers, and Thai-source claims must still fail lean_claim_unsupported."""
+    from app.services.answer_spec import RequestedField
+
+    captured = _mock_unit_review_transport(
+        monkeypatch, supported=[True], entity_mentions=[[invented_mention]],
+    )
+    p = planned(source, query="ระบบทำงานอย่างไร")
+    p = replace(p, plan=replace(p.plan, answer_spec=AnswerSpecification(
+        AnswerShape.SCALAR, operation="extract", cardinality="one",
+        requested_fields=(RequestedField("rule", "ข้อมูลการทำงานของระบบ", True),),
+    )))
+    raw = json.dumps({
+        "evidence": [{"source": 1, "span_id": "s1.b1"}],
+        "claims": [{"text": claim, "evidence": [1], "entities": []}],
+        "status": "answered",
+        "missing_fields": [],
+    }, ensure_ascii=False)
+    result = await finalize_lean_response(raw, p)
+
+    assert len(captured) == 1
+    assert result.answer is None
+    assert result.rejection_reason == "lean_claim_unsupported"
