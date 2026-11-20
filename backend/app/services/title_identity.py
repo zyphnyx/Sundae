@@ -131,10 +131,24 @@ class SourceTitleIdentity:
         return payload
 
 
+_THAI_STATUTORY_PREFIX_LB = r"(?:(?<![ก-ฮ\u0e30-\u0e4e])|(?<=ตาม)|(?<=ใน)|(?<=จาก)|(?<=ของ)|(?<=แห่ง)|(?<=ภายใต้))"
+_THAI_STATUTORY_ABBREV_RULES = (
+    (re.compile(rf"(?:พ\.\s*ร\.\s*บ\.?|{_THAI_STATUTORY_PREFIX_LB}พรบ(?:\.|\s+))"), " พระราชบัญญัติ "),
+    (re.compile(rf"(?:พ\.\s*ร\.\s*ก\.?|{_THAI_STATUTORY_PREFIX_LB}พรก(?:\.|\s+))"), " พระราชกำหนด "),
+    (re.compile(rf"(?:พ\.\s*ร\.\s*ฎ\.?|{_THAI_STATUTORY_PREFIX_LB}พรฎ(?:\.|\s+))"), " พระราชกฤษฎีกา "),
+)
+
+
+def _expand_thai_statutory_prefixes(value: str) -> str:
+    text = unicodedata.normalize("NFKC", normalize_known_ocr_artifacts(str(value or "")))
+    for pattern, replacement in _THAI_STATUTORY_ABBREV_RULES:
+        text = pattern.sub(replacement, text)
+    return unicodedata.normalize("NFKC", text)
+
+
 def _presentation_phrase(value: str) -> str:
-    normalized = unicodedata.normalize(
-        "NFKC", normalize_known_ocr_artifacts(str(value or ""))
-    ).casefold()
+    normalized = _expand_thai_statutory_prefixes(value).casefold()
+    normalized = normalized.translate(str.maketrans("๐๑๒๓๔๕๖๗๘๙", "0123456789"))
     normalized = re.sub(r"[^0-9a-z\u0e00-\u0e7f]+", " ", normalized)
     return " ".join(normalized.split())
 
@@ -483,9 +497,21 @@ def _extract_period_sets(tail: str) -> list[tuple[tuple[str, str], ...]]:
     return period_sets
 
 
+def _period_scan_key(value: str) -> str:
+    """Normalize text for period scanning while preserving digit-dot-digit identifiers."""
+    normalized = _expand_thai_statutory_prefixes(value).casefold()
+    normalized = normalized.translate(str.maketrans("๐๑๒๓๔๕๖๗๘๙", "0123456789"))
+    normalized = re.sub(r"(?<!\d)\.(?!\d)", " ", normalized)
+    normalized = re.sub(r"[^0-9a-z\u0e00-\u0e7f.]+", " ", normalized)
+    normalized = " ".join(normalized.split())
+    return _THAI_SPACE_RE.sub("", normalized)
+
+
 def _all_period_sets_for_title(query: str, base: str) -> list[tuple[tuple[str, str], ...]]:
     """Extract all alternative period sets contiguous to title mentions or acronyms in query."""
-    query_key, base_key = normalize_title_identity(query), normalize_title_identity(base)
+    query_key, base_key = _period_scan_key(query), _period_scan_key(base)
+    if not base_key:
+        return []
     all_sets: list[tuple[tuple[str, str], ...]] = []
     start = 0
     while True:
@@ -567,6 +593,11 @@ def document_edition_reference_in_query(
         # Preserve the full composite identity while collecting qualifiers on
         # both sides of it and around its independently verified base title.
         parts = [*req, *_period_for_title_mention(query, ref_base)]
+        paren_split = _split_parenthesized_reference(reference_text)
+        if paren_split:
+            outer_base, _inner = split_title_period(paren_split[0])[0], paren_split[1]
+            if outer_base:
+                parts.extend(_period_for_title_mention(query, outer_base))
         for document in documents:
             base = composite_document_title(query, document, reference_text)
             if base:
@@ -650,6 +681,111 @@ def composite_document_title(query: str, document: Any, reference_text: str | No
     return None
 
 
+_PARENTHESIZED_REF_RE = re.compile(
+    r"^\s*['\"“‘]?(?P<outer>.+?)['\"”’]?\s*\((?P<inner>[^()]+)\)\s*$"
+)
+_FILENAME_EXT_RE = re.compile(r"\.[a-z0-9]{1,12}$", re.IGNORECASE)
+
+
+def _split_parenthesized_reference(reference_text: str | None) -> tuple[str, str] | None:
+    if not reference_text:
+        return None
+    match = _PARENTHESIZED_REF_RE.fullmatch(str(reference_text).strip())
+    if match is None:
+        return None
+    outer = match.group("outer").strip().strip("'\"“”‘’")
+    inner = match.group("inner").strip()
+    if not outer or not inner or not split_title_period(inner)[0]:
+        return None
+    return outer, inner
+
+
+def _parenthesized_reference_matches_document(
+    query: str,
+    document: Any,
+    documents: Sequence[Any],
+    reference_text: str | None,
+) -> str | None:
+    """Resolve `Title (filename_or_subname)` strictly within one verified document."""
+    split_ref = _split_parenthesized_reference(reference_text)
+    if split_ref is None or not reference_text or not literal_reference_in_query(reference_text, query):
+        return None
+    outer, inner_clean = split_ref
+    outer_base, _ = split_title_period(outer)
+    if not outer_base:
+        return None
+    outer_key = normalize_title_identity(outer_base)
+    file_surfaces = filename_identity_surfaces(str(getattr(document, "name", "")))
+    active_titles = [
+        str(getattr(identity, "title", "") or "")
+        for identity in active_title_identities(document)
+    ]
+
+    if _FILENAME_EXT_RE.search(inner_clean):
+        if not file_surfaces or normalize_title_identity(inner_clean) != normalize_title_identity(file_surfaces[0]):
+            return None
+        matching_self_title = next(
+            (
+                split_title_period(title)[0]
+                for title in active_titles
+                if normalize_title_identity(split_title_period(title)[0]) == outer_key
+            ),
+            None,
+        )
+        outer_matches_self = matching_self_title is not None or any(
+            normalize_title_identity(split_title_period(surface)[0]) == outer_key
+            for surface in file_surfaces
+        )
+        outer_matches_other = any(
+            getattr(other, "id", None) != getattr(document, "id", None)
+            and any(
+                normalize_title_identity(split_title_period(surface)[0]) == outer_key
+                for surface in (
+                    *filename_identity_surfaces(str(getattr(other, "name", ""))),
+                    *(str(getattr(i, "title", "") or "") for i in active_title_identities(other)),
+                )
+            )
+            for other in documents
+        )
+        if outer_matches_other and not outer_matches_self:
+            return None
+        return matching_self_title or file_surfaces[0]
+
+    matching_self_title = next(
+        (
+            split_title_period(title)[0]
+            for title in active_titles
+            if normalize_title_identity(split_title_period(title)[0]) == outer_key
+        ),
+        None,
+    )
+    if (not matching_self_title
+            or not _distinctive(matching_self_title)
+            or not title_phrase_in_query(matching_self_title, query)):
+        return None
+
+    inner_base, _ = split_title_period(inner_clean)
+    inner_key = normalize_title_identity(inner_clean)
+    inner_base_key = normalize_title_identity(inner_base)
+    same_doc_surfaces = (*file_surfaces, *active_titles)
+    inner_verified = any(
+        normalize_title_identity(surface) in {inner_key, inner_base_key}
+        or normalize_title_identity(split_title_period(surface)[0]) in {inner_key, inner_base_key}
+        for surface in same_doc_surfaces
+    ) or any(_reference_names_title(inner_clean, title) for title in active_titles)
+    if not inner_verified:
+        stem = file_surfaces[-1] if file_surfaces else ""
+        filename_tokens = {tok for tok in re.split(r"[^a-z0-9\u0e00-\u0e7f]+", stem.casefold()) if tok}
+        active_tokens = {
+            tok for title in active_titles for tok in _presentation_phrase(title).split() if tok
+        }
+        doc_tokens = filename_tokens | active_tokens
+        inner_tokens = [tok for tok in _presentation_phrase(inner_clean).split() if len(tok) >= 2]
+        if inner_tokens and all(tok in doc_tokens for tok in inner_tokens):
+            inner_verified = True
+    return matching_self_title if inner_verified else None
+
+
 def matching_document_ids(query: str, documents: Sequence[Any], *, reference_text: str | None = None) -> tuple[str, ...]:
     """Return every document with an exact normalized identity in ``query``."""
 
@@ -661,6 +797,9 @@ def matching_document_ids(query: str, documents: Sequence[Any], *, reference_tex
             for identity in active_title_identities(document)
         )
         composite_base = composite_document_title(query, document, reference_text)
+        paren_base = _parenthesized_reference_matches_document(
+            query, document, documents, reference_text,
+        )
         observed: dict[str, set[str]] = {}
         for surface in surfaces:
             for key, value in split_title_period(surface)[1]:
@@ -672,6 +811,7 @@ def matching_document_ids(query: str, documents: Sequence[Any], *, reference_tex
                 normalize_title_identity(base) != normalize_title_identity(reference_base)
                 and not _reference_names_title(reference_base, base)
                 and not (composite_base and normalize_title_identity(base) == normalize_title_identity(composite_base))
+                and not (paren_base and normalize_title_identity(base) == normalize_title_identity(paren_base))
             ):
                 continue
             # An unsegmented Thai suffix can adjoin the base title. The full

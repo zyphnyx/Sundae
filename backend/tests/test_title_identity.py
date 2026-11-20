@@ -701,3 +701,146 @@ async def test_scope_only_composite_preserves_surrounding_year_and_edition(title
         assert ref in plan.answer_spec.scope['document_edition_reference']
     else:
         assert plan.clarification_reason == 'document_not_found'
+
+
+def test_parenthesized_title_and_decimal_filename_resolves_without_bogus_year_mismatch():
+    doc = _document('doc-harbor', '1804.09215v3.pdf', 'Harbor Operations Manual')
+    other = _document('doc-other', 'orchard-guide.pdf', 'Orchard Operations Manual', run_id='run-2')
+    reference = "'Harbor Operations Manual' (1804.09215v3.pdf)"
+    query = f"In {reference}, which valve sequence is specified?"
+
+    assert matching_document_ids(query, (doc, other), reference_text=reference) == ('doc-harbor',)
+    from app.services.title_identity import document_edition_reference_in_query
+    assert document_edition_reference_in_query(query, (doc, other), reference_text=reference) is None
+
+
+def test_parenthesized_wrong_extension_is_rejected():
+    doc = _document('doc-harbor', '1804.09215v3.pdf', 'Harbor Operations Manual')
+    reference = "'Harbor Operations Manual' (1804.09215v3.docx)"
+    query = f"In {reference}, which valve sequence is specified?"
+    assert matching_document_ids(query, (doc,), reference_text=reference) == ()
+
+
+@pytest.mark.parametrize('inner,expected', [
+    ('HP Catalog', ('doc-th',)),
+    ('HSN', ('doc-th',)),
+    ('ZX Unknown', ()),
+])
+def test_parenthesized_subtitle_or_acronym_requires_same_document_ownership(inner, expected):
+    from dataclasses import replace
+
+    doc = _document('doc-th', 'hp_catalog_guide.pdf', 'คู่มือระบบบัญชีท่าเรือ')
+    doc = replace(
+        doc,
+        title_identities=(
+            _identity('คู่มือระบบบัญชีท่าเรือ'),
+            _identity('Harbor Service Network'),
+        ),
+    )
+    reference = f"คู่มือระบบบัญชีท่าเรือ ({inner})"
+    query = f"ตาม{reference} มีขั้นตอนตรวจรับอย่างไร"
+    assert matching_document_ids(query, (doc,), reference_text=reference) == expected
+
+
+def test_parenthesized_conflicting_outer_and_inner_document_is_rejected():
+    doc_a = _document('doc-a', '1804.09215v3.pdf', 'Harbor Operations Manual')
+    doc_b = _document('doc-b', 'orchard-guide.pdf', 'Orchard Operations Manual', run_id='run-2')
+    reference = "'Orchard Operations Manual' (1804.09215v3.pdf)"
+    query = f"In {reference}, which valve sequence is specified?"
+    assert matching_document_ids(query, (doc_a, doc_b), reference_text=reference) == ()
+
+
+@pytest.mark.parametrize('active_title,ref_title,query', [
+    (
+        'พระราชบัญญัติคุ้มครองท่าเรือ พ.ศ. 2565',
+        'พ.ร.บ. คุ้มครองท่าเรือ พ.ศ. ๒๕๖๕',
+        'ตามพ.ร.บ.คุ้มครองท่าเรือ พ.ศ. 2565 กำหนดหน้าที่ไว้อย่างไร',
+    ),
+    (
+        'พระราชกำหนดการเดินเรือพาณิชย์ พ.ศ. 2564',
+        'พ.ร.ก. การเดินเรือพาณิชย์ พ.ศ. 2564',
+        'พ.ร.ก. การเดินเรือพาณิชย์ พ.ศ. 2564 ใช้บังคับกับเรือประเภทใด',
+    ),
+    (
+        'พระราชกฤษฎีกาจัดตั้งนิคมท่าเรือ พ.ศ. 2563',
+        'พ.ร.ฎ. จัดตั้งนิคมท่าเรือ พ.ศ. ๒๕๖๓',
+        'ตามพ.ร.ฎ. จัดตั้งนิคมท่าเรือ พ.ศ. ๒๕๖๓ มีคณะกรรมการกี่คน',
+    ),
+])
+def test_thai_statutory_abbreviations_and_digit_scripts_match_active_titles(active_title, ref_title, query):
+    doc = _document('doc-law', 'harbor-statute.pdf', active_title)
+    assert matching_document_ids(query, (doc,), reference_text=ref_title) == ('doc-law',)
+
+
+def test_thai_statutory_abbreviation_still_enforces_edition_year():
+    doc = _document('doc-law', 'harbor-statute.pdf', 'พระราชบัญญัติคุ้มครองท่าเรือ พ.ศ. 2565')
+    ref = 'พ.ร.บ. คุ้มครองท่าเรือ พ.ศ. 2566'
+    query = f'ตาม{ref} กำหนดหน้าที่ไว้อย่างไร'
+    assert matching_document_ids(query, (doc,), reference_text=ref) == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('query,ref_text,expected_id,expected_reason', [
+    (
+        "In 'Harbor Operations Manual' (1804.09215v3.pdf), which valve sequence is specified?",
+        "'Harbor Operations Manual' (1804.09215v3.pdf)",
+        'doc-harbor',
+        None,
+    ),
+    (
+        "In 'Harbor Operations Manual' (1804.09215v3.docx), which valve sequence is specified?",
+        "'Harbor Operations Manual' (1804.09215v3.docx)",
+        None,
+        'document_not_found',
+    ),
+    (
+        'ตามพ.ร.บ. คุ้มครองท่าเรือ พ.ศ. 2565 กำหนดหน้าที่ไว้อย่างไร',
+        'พ.ร.บ. คุ้มครองท่าเรือ พ.ศ. 2565',
+        'doc-law',
+        None,
+    ),
+    (
+        'ตามพ.ร.บ. คุ้มครองท่าเรือ พ.ศ. 2566 กำหนดหน้าที่ไว้อย่างไร',
+        'พ.ร.บ. คุ้มครองท่าเรือ พ.ศ. 2566',
+        None,
+        'document_not_found',
+    ),
+])
+async def test_query_orchestrator_end_to_end_mixed_parenthesized_and_thai_statutory(
+    query, ref_text, expected_id, expected_reason,
+):
+    documents = (
+        _document('doc-harbor', '1804.09215v3.pdf', 'Harbor Operations Manual'),
+        _document('doc-law', 'harbor-statute.pdf', 'พระราชบัญญัติคุ้มครองท่าเรือ พ.ศ. 2565', run_id='run-2'),
+    )
+
+    async def planner(**kwargs):
+        return SemanticDecision(
+            intent='fact_qa',
+            operation='extract',
+            answer_shape='scalar',
+            cardinality='one',
+            evidence_domains=('document_content',),
+            retrieval_query=query,
+            standalone_query=query,
+            requested_fields=(PlannedField('rule', 'Requested rule'),),
+            document_reference_kind='named',
+            document_reference_text=ref_text,
+            subject='rule',
+            scope={'document': ref_text},
+            confidence=0.98,
+        )
+
+    plan = await build_semantic_query_plan(
+        query,
+        organization_id='org-a',
+        bot_id='bot-a',
+        authorized_documents=documents,
+        semantic_plan_fn=planner,
+    )
+    if expected_id:
+        assert tuple(d.id for d in plan.resolved_documents) == (expected_id,)
+        assert plan.clarification_reason is None
+    else:
+        assert plan.resolved_documents == ()
+        assert plan.clarification_reason == expected_reason
