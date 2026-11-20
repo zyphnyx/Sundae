@@ -261,7 +261,7 @@ _QUOTE_AND_DASH = str.maketrans({
 _SUPERSCRIPT_DIGITS = str.maketrans("⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻", "0123456789+-")
 _DIGIT_TO_SUPERSCRIPT = str.maketrans("0123456789+-", "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻")
 _SCI_POWER_OF_TEN_RE = re.compile(
-    r"(?<![0-9.])10\s*(?:(?:\^|\*\*)\s*([+-]?\d{1,3})|([⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]{1,3}))(?![0-9.])"
+    r"(?<![0-9.])(?:10\s*(?:(?:\^|\*\*)\s*([+-]?\d{1,3})|([⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]{1,3}))|1[eE]([+-]?\d{1,3}))(?![0-9]|\.\d)"
 )
 _THOUSANDS_GROUP = re.compile(r"(?<![\d,.])\d{1,3}(?:,\d{3})+(?![\d,])")
 _THAI_NUMBER_WORD = re.compile(
@@ -406,17 +406,19 @@ def _flattened_scientific_notation_numbers(claim_text: str, evidence_text: str) 
     ev_norm = normalize_thai_pdf_pua(evidence_text or "").translate(_THAI_DIGITS).translate(_QUOTE_AND_DASH)
     recovered: set[str] = set()
     for match in _SCI_POWER_OF_TEN_RE.finditer(claim_norm):
-        exp_raw = match.group(1) or (match.group(2) or "").translate(_SUPERSCRIPT_DIGITS)
+        exp_raw = match.group(1) or (match.group(2) or "").translate(_SUPERSCRIPT_DIGITS) or match.group(3)
         if not exp_raw:
             continue
         exp_int = int(exp_raw)
         exp_clean = exp_raw.lstrip("+")
         exp_super = exp_clean.translate(_DIGIT_TO_SUPERSCRIPT)
         if (
-            re.search(rf"(?<![0-9.])10(?:\^|\*\*)?\s*{re.escape(exp_clean)}(?![0-9.])", ev_norm)
+            re.search(rf"(?<![0-9.])10(?:\^|\*\*)?\s*{re.escape(exp_clean)}(?![0-9]|\.\d)", ev_norm)
             or f"10{exp_super}" in ev_norm
         ):
             recovered |= numbers(f"10 {exp_int}") | numbers(str(abs(exp_int)))
+            if abs(exp_int) <= 30:
+                recovered |= numbers(f"1e{exp_int}")
     return recovered
 
 
@@ -1682,7 +1684,7 @@ def _causal_clauses_supported(text: str, quotes: Sequence[str]) -> bool:
         'to', 'in', 'on', 'at', 'for', 'by', 'with', 'from', 'as', 'that', 'which',
         'will', 'would', 'can', 'could', 'may', 'might', 'should', 'must', 'have', 'has', 'had',
         'การ', 'ความ', 'ที่', 'ซึ่ง', 'เป็น', 'มี', 'จะ', 'ได้', 'ให้', 'ทำให้', 'เกิด', 'ทำให้เกิด',
-        'อาจ', 'สามารถ', 'ต้อง', 'โดย', 'ใน', 'ของ', 'และ', 'หรือ', 'อย่าง', 'เช่น',
+        'ดำเนินการ', 'อาจ', 'สามารถ', 'ต้อง', 'โดย', 'ใน', 'ของ', 'และ', 'หรือ', 'อย่าง', 'เช่น',
     }
     terms = lambda value: set(semantic_terms(value)) - function_words
     # Keep distinct sentences/clauses separate rather than assembling a cause
@@ -1782,7 +1784,7 @@ _NEG_PARAPHRASE_STOPWORDS = frozenset({
     "อยู่", "ไว้", "ด้วย", "โดย", "ใน", "ของ", "แก่", "ต่อ", "กับ", "และ", "หรือ", "แต่",
     "หาก", "ถ้า", "เมื่อ", "กรณี", "กรณีที่", "ในกรณีที่", "เนื่องจาก", "เพราะ", "ว่า",
     "นี้", "นั้น", "ดังกล่าว", "อย่าง", "เช่น", "ตาม", "เพื่อ", "สำหรับ", "ใช้", "มาใช้",
-    "ทำ", "ทำให้", "เกิด", "ทำให้เกิด", "ท่าน", "ของท่าน",
+    "ทำ", "ทำให้", "เกิด", "ทำให้เกิด", "ดำเนินการ", "ท่าน", "ของท่าน",
 })
 
 

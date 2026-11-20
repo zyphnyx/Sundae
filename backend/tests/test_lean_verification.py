@@ -594,3 +594,42 @@ async def test_contrastive_causal_clause_still_rejects_unbacked_second_cause():
     assert result.answer is None
     assert result.rejection_reason == 'lean_unsupported_causal_clause'
     reviewer.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('claim,accepted,expected_reason', [
+    ('Sensor tolerance is 10^-9.', True, None),
+    ('Sensor tolerance is 1e-9.', True, None),
+    ('Sensor tolerance is 10^-8.', False, 'lean_unsupported_number'),
+    ('Sensor tolerance is 10^-9.5.', False, 'lean_unsupported_number'),
+])
+async def test_sentence_final_flattened_unicode_minus_power_of_ten(claim, accepted, expected_reason):
+    """SCIENTIFIC_POWER_OF_TEN_PERIOD_AND_THAI_LIGHT_VERB_PARAPHRASE: flattened 10−9. accepts equivalent 10^-9./1e-9. and rejects wrong exponents."""
+    source = 'Calibrated sensor tolerance α = 10−9. Next step verifies the harbor gauge.'
+    reviewer = unit_review(True)
+    result = await lean.finalize_lean_response(unit_draft(claim, []), planned(source), review_fn=reviewer)
+    assert bool(result.answer) is accepted
+    if accepted:
+        assert result.rejection_reason is None
+        reviewer.assert_awaited_once()
+    else:
+        assert result.rejection_reason == expected_reason
+        reviewer.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('claim,accepted', [
+    ('หากคลังปลายทางมีมาตรฐานไม่เพียงพอ พนักงานจะดำเนินการโดยดูแลให้มั่นใจว่าเป็นไปตามระเบียบ', True),
+    ('หากคลังปลายทางมีมาตรฐานไม่เพียงพอ พนักงานจะยกเลิกโดยไม่ต้องปฏิบัติตามระเบียบ', False),
+])
+async def test_thai_light_verb_doen_noen_kan_paraphrase_vs_substantive_action_swap(claim, accepted):
+    source = 'ในกรณีที่คลังปลายทางมีมาตรฐานไม่เพียงพอ พนักงานจะดูแลให้มั่นใจว่าเป็นไปตามระเบียบ'
+    reviewer = unit_review(True)
+    result = await lean.finalize_lean_response(unit_draft(claim, []), planned(source), review_fn=reviewer)
+    assert bool(result.answer) is accepted
+    if accepted:
+        assert result.rejection_reason is None
+        reviewer.assert_awaited_once()
+    else:
+        assert result.rejection_reason == 'lean_unsupported_negative_assertion'
+        reviewer.assert_not_awaited()
