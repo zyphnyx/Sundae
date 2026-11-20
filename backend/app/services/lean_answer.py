@@ -313,12 +313,20 @@ def _user_payload(planned: Any, parents: list | tuple, *, unit_ids: bool = False
     }, ensure_ascii=False)
 
 
+def _context_unit_key(parent: RetrievedParentChunk) -> tuple[str, str]:
+    return (parent.id, parent.structural_slice_id or "")
+
+
 def _parent_ownership(planned: Any, parent: RetrievedParentChunk):
     spec = planned.plan.answer_spec
     scope = spec.scope if spec else {}
     authorized = tuple(document.id for document in planned.plan.resolved_documents)
     proofs = (planned.rag_result.retrieval_trace or {}).get("ownership_proofs_by_parent_id", {})
-    proof = proofs.get(parent.id, {})
+    proof = (
+        proofs.get(parent.structural_slice_id)
+        if parent.structural_slice_id
+        else None
+    ) or proofs.get(parent.id, {})
     if (
         proof.get("accepted") is True
         and proof.get("parent_id") == parent.id
@@ -470,49 +478,71 @@ def prepare_lean_context(planned: Any, system_prompt: str | None = None) -> Any:
     reserve = _lean_context_reserve_tokens(settings.rag_lean_output_tokens)
     required_slots = tuple(getattr(getattr(planned.plan, 'evidence_slot_plan', None), 'required_slots', ()))
     selection_order = list(planned.rag_result.parent_chunks)
-    by_id = {parent.id: parent for parent in selection_order}
-    boundary_siblings = {}
+    by_key = {_context_unit_key(parent): parent for parent in selection_order}
+    by_id_list: dict[str, list[RetrievedParentChunk]] = {}
+    for parent in selection_order:
+        by_id_list.setdefault(parent.id, []).append(parent)
+
+    def _resolve_continuation_unit(
+        parent_id: str | None,
+        slice_id: str | None,
+    ) -> RetrievedParentChunk | None:
+        if not parent_id:
+            return None
+        if slice_id:
+            return by_key.get((parent_id, slice_id))
+        matches = by_id_list.get(parent_id, ())
+        if not matches:
+            return None
+        unsliced = next((item for item in matches if not item.structural_slice_id), None)
+        if unsliced is not None:
+            return unsliced
+        return matches[0] if len(matches) == 1 else None
+
+    boundary_siblings: dict[tuple[str, str], RetrievedParentChunk] = {}
     for decision in (planned.rag_result.retrieval_trace or {}).get('boundary_continuations', []):
-        anchor, sibling = by_id.get(decision.get('anchor_id')), by_id.get(decision.get('continuation_id'))
+        anchor = _resolve_continuation_unit(decision.get('anchor_id'), decision.get('anchor_slice_id'))
+        sibling = _resolve_continuation_unit(decision.get('continuation_id'), decision.get('continuation_slice_id'))
         if (decision.get('included') and anchor and sibling and anchor.ingestion_run_id
                 and sibling.document_id == anchor.document_id
                 and sibling.ingestion_run_id == anchor.ingestion_run_id):
             if sibling.chunk_index == anchor.chunk_index + 1:
-                boundary_siblings[anchor.id] = sibling
+                boundary_siblings[_context_unit_key(anchor)] = sibling
             elif sibling.chunk_index == anchor.chunk_index - 1:
-                boundary_siblings[sibling.id] = anchor
+                boundary_siblings[_context_unit_key(sibling)] = anchor
     if not boundary_siblings and not required_slots:
         chunks_by_pos = {
-            (p.document_id, p.ingestion_run_id, p.chunk_index): p
+            (p.document_id, p.ingestion_run_id, p.structural_scope_id or "", p.chunk_index): p
             for p in selection_order
             if p.document_id and p.ingestion_run_id
         }
         for anchor in selection_order:
-            if anchor.id not in boundary_siblings and anchor.document_id and anchor.ingestion_run_id:
-                sibling = chunks_by_pos.get((anchor.document_id, anchor.ingestion_run_id, anchor.chunk_index + 1))
-                if sibling is not None and sibling.id != anchor.id:
-                    boundary_siblings[anchor.id] = sibling
+            anchor_key = _context_unit_key(anchor)
+            if anchor_key not in boundary_siblings and anchor.document_id and anchor.ingestion_run_id:
+                sibling = chunks_by_pos.get((anchor.document_id, anchor.ingestion_run_id, anchor.structural_scope_id or "", anchor.chunk_index + 1))
+                if sibling is not None and _context_unit_key(sibling) != anchor_key:
+                    boundary_siblings[anchor_key] = sibling
 
     def with_continuations(parents):
         # Budget acquired physical siblings with their anchors before secondary
         # slot/global fill. This grants no additional context-window capacity.
         result, seen = [], set()
-        parent_ids = {parent.id for parent in parents}
+        parent_keys = {_context_unit_key(parent) for parent in parents}
         predecessors = {
-            sibling.id: by_id[anchor_id]
-            for anchor_id, sibling in boundary_siblings.items()
-            if anchor_id in parent_ids and sibling.id in parent_ids
+            _context_unit_key(sibling): by_key[anchor_key]
+            for anchor_key, sibling in boundary_siblings.items()
+            if anchor_key in parent_keys and _context_unit_key(sibling) in parent_keys
         }
         for parent in parents:
-            if parent.id in seen:
+            if _context_unit_key(parent) in seen:
                 continue
             item = parent
-            while item.id in predecessors and predecessors[item.id].id not in seen:
-                item = predecessors[item.id]
-            while item is not None and item.id in parent_ids and item.id not in seen:
+            while _context_unit_key(item) in predecessors and _context_unit_key(predecessors[_context_unit_key(item)]) not in seen:
+                item = predecessors[_context_unit_key(item)]
+            while item is not None and _context_unit_key(item) in parent_keys and _context_unit_key(item) not in seen:
                 result.append(item)
-                seen.add(item.id)
-                item = boundary_siblings.get(item.id)
+                seen.add(_context_unit_key(item))
+                item = boundary_siblings.get(_context_unit_key(item))
         return result
 
     if len(required_slots) > 1 and not planned.locator_plan.mentions:
@@ -525,8 +555,8 @@ def prepare_lean_context(planned: Any, system_prompt: str | None = None) -> Any:
         reserved = _select_with_required_slot_coverage(parents=selection_order, ranked=selection_order,
             required_slots=required_slots, limit=len(selection_order), fits_fn=fits_sources,
             per_slot_candidates=(planned.rag_result.retrieval_trace or {}).get('per_slot_candidate_ids', {}))
-        reserved_ids = {parent.id for parent in reserved}
-        selection_order = [*reserved, *(parent for parent in selection_order if parent.id not in reserved_ids)]
+        reserved_keys = {_context_unit_key(parent) for parent in reserved}
+        selection_order = [*reserved, *(parent for parent in selection_order if _context_unit_key(parent) not in reserved_keys)]
     selection_order = with_continuations(selection_order)
     for parent in selection_order:
         candidate = [*selected, parent]
@@ -540,6 +570,7 @@ def prepare_lean_context(planned: Any, system_prompt: str | None = None) -> Any:
         if fits:
             selected.append(parent)
     omitted = len(selected) != len(planned.rag_result.parent_chunks)
+    selected_keys = {_context_unit_key(parent) for parent in selected}
     rag = replace(
         planned.rag_result,
         parent_chunks=selected,
@@ -548,7 +579,7 @@ def prepare_lean_context(planned: Any, system_prompt: str | None = None) -> Any:
         context_chars_used=sum(len(parent.text) for parent in selected),
         context_budget_status="lean_whole_units_selected" if omitted else "within_budget",
         context_omitted_parent_ids=tuple(parent.id for parent in planned.rag_result.parent_chunks
-                                         if parent not in selected),
+                                         if _context_unit_key(parent) not in selected_keys),
         retrieval_trace={**(planned.rag_result.retrieval_trace or {}),
                          "context_budget": {"window_tokens": settings.ollama_num_ctx,
                                             "candidate_decisions": decisions,

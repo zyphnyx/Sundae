@@ -521,3 +521,196 @@ async def test_cross_lingual_entity_exemption_still_rejects_invented_names_and_s
     assert len(captured) == 1
     assert result.answer is None
     assert result.rejection_reason == "lean_claim_unsupported"
+
+
+def _mock_json_review_transport(monkeypatch, *, verdicts_factory):
+    captured: list[dict] = []
+    real_async_client = httpx.AsyncClient
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        req_body = json.loads(request.content)
+        captured.append({"method": request.method, "url": str(request.url), "body": req_body})
+        payload = verdicts_factory(req_body)
+        return httpx.Response(200, json={"message": {"content": json.dumps(payload, ensure_ascii=False)}})
+
+    transport = httpx.MockTransport(handler)
+    monkeypatch.setattr(
+        "app.services.lean_answer.httpx.AsyncClient",
+        lambda **kwargs: real_async_client(transport=transport, **kwargs),
+    )
+    return captured
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("query", "doc_name", "parent_id", "shared_text", "first_claim", "second_claim"),
+    [
+        (
+            "In harbor_charter.pdf, compare Article 11 and Article 12.",
+            "harbor_charter.pdf",
+            "p-harbor-shared",
+            (
+                "Article 11 Berth Allocation\n"
+                "Vessels carrying grain, timber,\n"
+                "and refrigerated crates dock at Pier North.\n"
+                "Article 12 Pilotage Fees\n"
+                "Standard pilotage fee is 1200 THB per transit."
+            ),
+            "Article 11 applies to grain, timber, and refrigerated crates docking at Pier North.",
+            "Article 12 sets the standard pilotage fee at 1200 THB per transit.",
+        ),
+        (
+            "ในคู่มือสวน orchard_manual.pdf ข้อ 4 และ ข้อ 5 กำหนดอะไรบ้าง",
+            "orchard_manual.pdf",
+            "p-orchard-shared",
+            (
+                "ข้อ 4 การรดน้ำแปลงต้นกล้า\n"
+                "ให้รดน้ำในตอนเช้า และ\n"
+                "ช่วงเย็นรวมวันละ 2 ครั้ง\n"
+                "ข้อ 5 การใส่ปุ๋ยบำรุง\n"
+                "ใส่ปุ๋ยอินทรีย์ทุก 14 วัน"
+            ),
+            "ข้อ 4 กำหนดให้รดน้ำตอนเช้าและช่วงเย็นรวมวันละ 2 ครั้ง",
+            "ข้อ 5 กำหนดให้ใส่ปุ๋ยอินทรีย์ทุก 14 วัน",
+        ),
+    ],
+)
+async def test_duplicate_parent_locator_slices_survive_end_to_end_and_deliver_both_claims(
+    monkeypatch,
+    query: str,
+    doc_name: str,
+    parent_id: str,
+    shared_text: str,
+    first_claim: str,
+    second_claim: str,
+) -> None:
+    """DUPLICATE_PARENT_LOCATOR_SLICE_DROP: two locators sharing one parent keep distinct slices through generation & review."""
+    from app.services.answer_spec import RequestedField
+    from app.services.evidence_ownership import assess_evidence_ownership
+    from app.services.lean_retrieval import _ownership_proofs_for_parents
+    from app.services.locator_navigation import merge_structural_evidence, navigate_locator_plan
+    from app.services.locator_resolver import resolve_locator_plan_against_parents
+    from app.services.semantic_query_planner import AuthorizedDocument
+    from app.utils.document_structure import build_locator_plan
+
+    parent = RetrievedParentChunk(
+        id=parent_id,
+        document_id="doc-shared",
+        document_name=doc_name,
+        ingestion_run_id="run-1",
+        chunk_index=0,
+        text=shared_text,
+        page_start=1,
+        page_end=1,
+    )
+    locator = resolve_locator_plan_against_parents(build_locator_plan(query), [parent])
+    navigation = await navigate_locator_plan(
+        locator,
+        organization_id="org-1",
+        bot_id="bot-1",
+        context_budget_chars=10_000,
+    )
+    assert len(navigation.parent_chunks) == 2
+    assert navigation.parent_chunks[0].id == navigation.parent_chunks[1].id == parent_id
+    assert navigation.parent_chunks[0].structural_slice_id != navigation.parent_chunks[1].structural_slice_id
+
+    merged = merge_structural_evidence(
+        RerankedResult(parent_chunks=[], surviving_texts=[]),
+        navigation,
+        context_budget_chars=10_000,
+    )
+    assert len(merged.parent_chunks) == 2
+
+    doc = AuthorizedDocument(id="doc-shared", name=doc_name, status="ready", active_ingestion_run_id="run-1")
+    spec = AnswerSpecification(
+        AnswerShape.RECORD,
+        operation="extract",
+        cardinality="many",
+        scope={"document": doc_name},
+        requested_fields=(
+            RequestedField("first_rule", "First locator rule", True),
+            RequestedField("second_rule", "Second locator rule", True),
+        ),
+    )
+    plan = replace(
+        build_query_plan(query),
+        answer_spec=spec,
+        resolved_documents=(doc,),
+        verified_document_ids=("doc-shared",),
+        locator_plan=locator,
+    )
+    proofs = _ownership_proofs_for_parents(
+        parents=merged.parent_chunks,
+        plan=plan,
+        authorized_document_ids=("doc-shared",),
+    )
+    merged = replace(merged, retrieval_trace={"ownership_proofs_by_parent_id": proofs})
+    planned_retrieval = PlannedRetrieval(
+        plan=plan,
+        transformed_query=fallback_transformed_query(query, "test"),
+        query_embedding=[],
+        rag_result=merged,
+        locator_plan=locator,
+        structural_navigation=navigation,
+        answer_path="lean",
+    )
+
+    bounded = prepare_lean_context(planned_retrieval)
+    assert len(bounded.rag_result.parent_chunks) == 2
+    assert bounded.rag_result.context_omitted_parent_ids == ()
+    assert bounded.rag_result.parent_chunks[0].structural_slice_id != bounded.rag_result.parent_chunks[1].structural_slice_id
+    assert second_claim not in bounded.rag_result.parent_chunks[0].text
+    assert first_claim not in bounded.rag_result.parent_chunks[1].text
+
+    from app.services.lean_source_spans import catalog_source_spans
+    spans = catalog_source_spans(bounded.rag_result.parent_chunks)
+    s1_span = next(s["span_id"] for s in spans if s["source"] == 1)
+    s2_span = next(s["span_id"] for s in spans if s["source"] == 2)
+    raw_draft = json.dumps({
+        "status": "answered",
+        "missing_fields": [],
+        "evidence": [
+            {"source": 1, "span_id": s1_span},
+            {"source": 2, "span_id": s2_span},
+        ],
+        "claims": [
+            {"text": first_claim, "evidence": [1], "entities": []},
+            {"text": second_claim, "evidence": [2], "entities": []},
+        ],
+    }, ensure_ascii=False)
+
+    captured = _mock_json_review_transport(
+        monkeypatch,
+        verdicts_factory=lambda _body: {
+            "absence_claims": [],
+            "supported": [True, True],
+            "field_support": {"first_rule": [1], "second_rule": [2]},
+            "entity_mentions": [[], []],
+            "auxiliary_claims": [],
+            "auxiliary_drops": [],
+        },
+    )
+    trace: dict = {}
+    result = await finalize_lean_response(raw_draft, bounded, trace=trace)
+
+    assert len(captured) == 1
+    req = captured[0]
+    assert req["method"] == "POST"
+    assert req["body"]["options"]["temperature"] == 0.0
+    assert "format" in req["body"] and isinstance(req["body"]["format"], dict)
+    assert result.rejection_reason is None
+    assert result.grounded is True
+    assert result.answer is not None
+    assert "[1]" in result.answer and "[2]" in result.answer
+    assert first_claim in result.answer and second_claim in result.answer
+
+    # Also ensure ownership helper accepts both distinct slices cleanly
+    assert assess_evidence_ownership(
+        scope=spec.scope,
+        document_id="doc-shared",
+        document_name=doc_name,
+        text_surfaces=(bounded.rag_result.parent_chunks[1].text,),
+        query_text=query,
+        resolved_document_ids=("doc-shared",),
+        verified_document_ids=("doc-shared",),
+    ).accepted

@@ -219,6 +219,10 @@ def _structural_ownership_related(left: Any, right: Any) -> bool:
     )
 
 
+def _parent_unit_key(parent: RetrievedParentChunk) -> tuple[str, str]:
+    return (parent.id, parent.structural_slice_id or "")
+
+
 def _ownership_proofs_for_parents(
     *,
     parents: Sequence[RetrievedParentChunk],
@@ -241,8 +245,8 @@ def _ownership_proofs_for_parents(
         for document_id in getattr(plan, "verified_document_ids", ())
         if document_id in set(authorized_document_ids)
     )
-    direct: dict[str, Any] = {
-        parent.id: assess_evidence_ownership(
+    direct: dict[tuple[str, str], Any] = {
+        _parent_unit_key(parent): assess_evidence_ownership(
             scope=scope,
             document_id=parent.document_id,
             document_name=parent.document_name,
@@ -256,14 +260,16 @@ def _ownership_proofs_for_parents(
     }
     proofs: dict[str, dict[str, Any]] = {}
     for parent in parents:
-        decision = direct[parent.id]
+        parent_key = _parent_unit_key(parent)
+        decision = direct[parent_key]
         proof_kind = "direct"
         inherited_from_parent_id: str | None = None
         if not decision.accepted:
             for owner in parents:
-                owner_decision = direct[owner.id]
+                owner_key = _parent_unit_key(owner)
+                owner_decision = direct[owner_key]
                 if (
-                    owner.id == parent.id
+                    owner_key == parent_key
                     or not owner_decision.accepted
                     or not owner_decision.subject_owned
                     or not _structural_ownership_related(owner, parent)
@@ -284,8 +290,9 @@ def _ownership_proofs_for_parents(
                     proof_kind = "hierarchical_inheritance"
                     inherited_from_parent_id = owner.id
                     break
-        proofs[parent.id] = {
+        proof = {
             "parent_id": parent.id,
+            **({"structural_slice_id": parent.structural_slice_id} if parent.structural_slice_id else {}),
             "document_id": parent.document_id,
             "ingestion_run_id": parent.ingestion_run_id,
             "scope": dict(scope),
@@ -293,6 +300,11 @@ def _ownership_proofs_for_parents(
             "inherited_from_parent_id": inherited_from_parent_id,
             **decision.to_dict(),
         }
+        if parent.structural_slice_id:
+            proofs[parent.structural_slice_id] = proof
+        existing_by_id = proofs.get(parent.id)
+        if existing_by_id is None or (not existing_by_id.get("accepted") and proof.get("accepted")):
+            proofs[parent.id] = proof
     return proofs
 
 
@@ -314,11 +326,12 @@ def _merge_parent_chunks(
     additions: Iterable[RetrievedParentChunk],
 ) -> list[RetrievedParentChunk]:
     merged = list(existing)
-    positions = {parent.id: index for index, parent in enumerate(merged)}
+    positions = {_parent_unit_key(parent): index for index, parent in enumerate(merged)}
     for parent in additions:
-        position = positions.get(parent.id)
+        unit_key = _parent_unit_key(parent)
+        position = positions.get(unit_key)
         if position is None:
-            positions[parent.id] = len(merged)
+            positions[unit_key] = len(merged)
             merged.append(parent)
             continue
         current = merged[position]
@@ -570,8 +583,14 @@ async def _narrow_locator_by_ownership(
                 parent for parent in parents
                 if parent.document_id == anchor.document_id
                 and parent.ingestion_run_id == anchor.ingestion_run_id
-                and (parent.id in {anchor.parent_id, *anchor.continuation_parent_ids}
-                     or any(_parent_in_complete_scope(parent, item) for item in anchor_scopes))
+                and (
+                    any(_parent_in_complete_scope(parent, item) for item in anchor_scopes)
+                    if (parent.structural_slice_id and anchor_scopes)
+                    else (
+                        parent.id in {anchor.parent_id, *anchor.continuation_parent_ids}
+                        or any(_parent_in_complete_scope(parent, item) for item in anchor_scopes)
+                    )
+                )
             ]
             document = documents.get(anchor.document_id)
             if document is not None and anchor.ingestion_run_id != document.active_ingestion_run_id:
@@ -691,9 +710,11 @@ async def _narrow_locator_by_ownership(
             ))
             if decision.accepted:
                 eligible.append(anchor)
-                eligible_proofs[anchor.anchor_id] = {
-                    parent.id: {
+                anchor_proofs: dict[str, dict[str, Any]] = {}
+                for parent in matching_parents:
+                    entry = {
                         "parent_id": parent.id,
+                        **({"structural_slice_id": parent.structural_slice_id} if parent.structural_slice_id else {}),
                         "document_id": parent.document_id,
                         "ingestion_run_id": parent.ingestion_run_id,
                         "scope": dict(scope),
@@ -707,8 +728,12 @@ async def _narrow_locator_by_ownership(
                         "document_context_parent_id": opening_parent_id,
                         **decision.to_dict(),
                     }
-                    for parent in matching_parents
-                }
+                    if parent.structural_slice_id:
+                        anchor_proofs[parent.structural_slice_id] = entry
+                    existing_entry = anchor_proofs.get(parent.id)
+                    if existing_entry is None or (not existing_entry.get("accepted") and entry.get("accepted")):
+                        anchor_proofs[parent.id] = entry
+                eligible_proofs[anchor.anchor_id] = anchor_proofs
         if len(owned_documents) == 1:
             trace["locator_context_owned_document_ids"] = list(owned_documents)
             if len(eligible) > 1:
@@ -762,9 +787,16 @@ def _locator_owned_parents(locator: Any, parents: Sequence[RetrievedParentChunk]
         if any(
             parent.document_id == anchor.document_id
             and parent.ingestion_run_id == anchor.ingestion_run_id
-            and (parent.id in {anchor.parent_id, *anchor.continuation_parent_ids}
-                 or any(scope.anchor.anchor_id == anchor.anchor_id and _parent_in_complete_scope(parent, scope)
-                        for scope in scopes))
+            and (
+                any(scope.anchor.anchor_id == anchor.anchor_id and _parent_in_complete_scope(parent, scope)
+                    for scope in scopes)
+                if (parent.structural_slice_id and scopes)
+                else (
+                    parent.id in {anchor.parent_id, *anchor.continuation_parent_ids}
+                    or any(scope.anchor.anchor_id == anchor.anchor_id and _parent_in_complete_scope(parent, scope)
+                           for scope in scopes)
+                )
+            )
             for anchor in selected
         )
     ]
@@ -1400,7 +1432,7 @@ async def _include_boundary_continuations(
     # Ranking's chunk limit may be full. Permit one extra physical continuation
     # without evicting a sole property carrier or relaxing the character budget.
     max_chunks = len(result) + 1
-    seen = {parent.id for parent in result}
+    seen = {_parent_unit_key(parent) for parent in result}
     decisions = trace.setdefault('boundary_continuations', [])
     authorized = _authorized_document_ids(plan)
     _dangling_heading_re = re.compile(
@@ -1419,7 +1451,12 @@ async def _include_boundary_continuations(
         or bool(_dangling_heading_re.search((parent.text or "").strip()))
     ]
     for anchor in anchors[:_MAX_BOUNDARY_CONTINUATIONS]:
-        decision = {'anchor_id': anchor.id, 'included': False}
+        anchor_key = _parent_unit_key(anchor)
+        decision = {
+            'anchor_id': anchor.id,
+            **({'anchor_slice_id': anchor.structural_slice_id} if anchor.structural_slice_id else {}),
+            'included': False,
+        }
         decisions.append(decision)
         if not anchor.ingestion_run_id:
             decision['reason'] = 'active_run_unknown'
@@ -1445,16 +1482,32 @@ async def _include_boundary_continuations(
             decision['reason'] = 'adjacent_active_source_unavailable'
             continue
         decision['continuation_id'] = sibling.id
+        if sibling.structural_slice_id:
+            decision['continuation_slice_id'] = sibling.structural_slice_id
         is_dangling_heading = bool(_dangling_heading_re.search((anchor.text or "").strip()))
         proof = _ownership_proofs_for_parents(parents=[sibling], plan=plan,
             authorized_document_ids=authorized)[sibling.id]
         if (not proof['accepted'] and not is_dangling_heading) or (authorized and sibling.document_id not in authorized):
             decision['reason'] = 'continuation_ownership_unproven'
             continue
-        if sibling.id in seen:
-            result.remove(next(parent for parent in result if parent.id == sibling.id))
-            result.insert(next(i for i, parent in enumerate(result) if parent.id == anchor.id) + 1, sibling)
+        sibling_key = _parent_unit_key(sibling)
+        if sibling_key in seen:
+            result.remove(next(parent for parent in result if _parent_unit_key(parent) == sibling_key))
+            result.insert(next(i for i, parent in enumerate(result) if _parent_unit_key(parent) == anchor_key) + 1, sibling)
             decision.update(included=True, reason='already_selected')
+            continue
+        existing_slice = next(
+            (
+                parent for parent in result
+                if parent.id == sibling.id and parent.structural_slice_id
+                and (not anchor.structural_scope_id or parent.structural_scope_id == anchor.structural_scope_id)
+            ),
+            None,
+        )
+        if sibling.structural_slice_id is None and existing_slice is not None:
+            result.remove(existing_slice)
+            result.insert(next(i for i, parent in enumerate(result) if _parent_unit_key(parent) == anchor_key) + 1, existing_slice)
+            decision.update(included=True, reason='already_selected', continuation_slice_id=existing_slice.structural_slice_id)
             continue
         if len(result) >= max_chunks:
             decision['reason'] = 'boundary_extra_chunk_limit'
@@ -1462,12 +1515,13 @@ async def _include_boundary_continuations(
         if context_budget_chars > 0 and sum(len(p.text) for p in result) + len(sibling.text) > context_budget_chars:
             decision['reason'] = 'context_budget_exceeded'
             continue
-        result.insert(next(i for i, parent in enumerate(result) if parent.id == anchor.id) + 1, sibling)
-        seen.add(sibling.id)
+        result.insert(next(i for i, parent in enumerate(result) if _parent_unit_key(parent) == anchor_key) + 1, sibling)
+        seen.add(sibling_key)
         decision.update(included=True, reason='adjacent_source_included')
     for anchor in selected:
         if len(result) >= max_chunks or not anchor.ingestion_run_id or (anchor.chunk_index or 0) <= 0:
             continue
+        anchor_key = _parent_unit_key(anchor)
         row_match = _orphan_table_row_re.search(anchor.text or "")
         if row_match is None:
             continue
@@ -1491,15 +1545,24 @@ async def _include_boundary_continuations(
                 prev_sibling = None
         if prev_sibling is None or header_tag not in (prev_sibling.text or "").casefold():
             continue
-        if (authorized and prev_sibling.document_id not in authorized) or prev_sibling.id in seen:
+        prev_key = _parent_unit_key(prev_sibling)
+        if (authorized and prev_sibling.document_id not in authorized) or prev_key in seen:
+            continue
+        if prev_sibling.structural_slice_id is None and any(
+            parent.id == prev_sibling.id and parent.structural_slice_id
+            and (not anchor.structural_scope_id or parent.structural_scope_id == anchor.structural_scope_id)
+            for parent in result
+        ):
             continue
         if context_budget_chars > 0 and sum(len(p.text) for p in result) + len(prev_sibling.text) > context_budget_chars:
             continue
-        result.insert(next(i for i, parent in enumerate(result) if parent.id == anchor.id), prev_sibling)
-        seen.add(prev_sibling.id)
+        result.insert(next(i for i, parent in enumerate(result) if _parent_unit_key(parent) == anchor_key), prev_sibling)
+        seen.add(prev_key)
         decisions.append({
             'anchor_id': anchor.id,
+            **({'anchor_slice_id': anchor.structural_slice_id} if anchor.structural_slice_id else {}),
             'continuation_id': prev_sibling.id,
+            **({'continuation_slice_id': prev_sibling.structural_slice_id} if prev_sibling.structural_slice_id else {}),
             'included': True,
             'reason': 'preceding_table_header_included',
         })
@@ -1513,6 +1576,7 @@ async def _include_boundary_continuations(
     )
     backward_max_chunks = len(result) + 1
     for anchor in selected:
+        anchor_key = _parent_unit_key(anchor)
         leading_text = (anchor.text or "").lstrip()
         if (
             not anchor.ingestion_run_id
@@ -1535,6 +1599,7 @@ async def _include_boundary_continuations(
             except Exception as exc:
                 decisions.append({
                     'anchor_id': anchor.id,
+                    **({'anchor_slice_id': anchor.structural_slice_id} if anchor.structural_slice_id else {}),
                     'included': False,
                     'reason': 'continuation_fetch_failed',
                     'error_type': type(exc).__name__,
@@ -1545,16 +1610,25 @@ async def _include_boundary_continuations(
         if authorized and prev_sibling.document_id not in authorized:
             decisions.append({
                 'anchor_id': anchor.id,
+                **({'anchor_slice_id': anchor.structural_slice_id} if anchor.structural_slice_id else {}),
                 'continuation_id': prev_sibling.id,
                 'included': False,
                 'reason': 'continuation_ownership_unproven',
             })
             continue
-        if prev_sibling.id in seen:
+        prev_key = _parent_unit_key(prev_sibling)
+        if prev_key in seen:
+            continue
+        if prev_sibling.structural_slice_id is None and any(
+            parent.id == prev_sibling.id and parent.structural_slice_id
+            and (not anchor.structural_scope_id or parent.structural_scope_id == anchor.structural_scope_id)
+            for parent in result
+        ):
             continue
         if len(result) >= backward_max_chunks:
             decisions.append({
                 'anchor_id': anchor.id,
+                **({'anchor_slice_id': anchor.structural_slice_id} if anchor.structural_slice_id else {}),
                 'continuation_id': prev_sibling.id,
                 'included': False,
                 'reason': 'boundary_extra_chunk_limit',
@@ -1563,16 +1637,19 @@ async def _include_boundary_continuations(
         if context_budget_chars > 0 and sum(len(p.text) for p in result) + len(prev_sibling.text) > context_budget_chars:
             decisions.append({
                 'anchor_id': anchor.id,
+                **({'anchor_slice_id': anchor.structural_slice_id} if anchor.structural_slice_id else {}),
                 'continuation_id': prev_sibling.id,
                 'included': False,
                 'reason': 'context_budget_exceeded',
             })
             continue
-        result.insert(next(i for i, parent in enumerate(result) if parent.id == anchor.id), prev_sibling)
-        seen.add(prev_sibling.id)
+        result.insert(next(i for i, parent in enumerate(result) if _parent_unit_key(parent) == anchor_key), prev_sibling)
+        seen.add(prev_key)
         decisions.append({
             'anchor_id': anchor.id,
+            **({'anchor_slice_id': anchor.structural_slice_id} if anchor.structural_slice_id else {}),
             'continuation_id': prev_sibling.id,
+            **({'continuation_slice_id': prev_sibling.structural_slice_id} if prev_sibling.structural_slice_id else {}),
             'included': True,
             'reason': 'preceding_continuation_included',
         })
@@ -1702,16 +1779,33 @@ async def plan_lean_retrieval(
         selected_proofs: dict[str, dict[str, Any]] = {}
         requested_scope = _scope(plan)
         for parent in filtered:
-            stored = proof_context.get(parent.id)
+            stored = (
+                proof_context.get(parent.structural_slice_id)
+                if parent.structural_slice_id
+                else None
+            ) or proof_context.get(parent.id)
             if not (
                 stored
                 and stored.get("parent_id") == parent.id
+                and (
+                    not parent.structural_slice_id
+                    or not stored.get("structural_slice_id")
+                    or stored.get("structural_slice_id") == parent.structural_slice_id
+                )
                 and stored.get("document_id") == parent.document_id
                 and stored.get("ingestion_run_id") == parent.ingestion_run_id
                 and stored.get("scope") == requested_scope
             ):
-                stored = generated_proofs[parent.id]
-            selected_proofs[parent.id] = stored
+                stored = (
+                    generated_proofs.get(parent.structural_slice_id)
+                    if parent.structural_slice_id
+                    else None
+                ) or generated_proofs[parent.id]
+            if parent.structural_slice_id:
+                selected_proofs[parent.structural_slice_id] = stored
+            existing_selected = selected_proofs.get(parent.id)
+            if existing_selected is None or (not existing_selected.get("accepted") and stored.get("accepted")):
+                selected_proofs[parent.id] = stored
         trace["ownership_proofs_by_parent_id"] = selected_proofs
         trace["postselection_parent_ids"] = [parent.id for parent in filtered]
         trace["postselection_metadata"] = [_retrieval_metadata(parent) for parent in filtered]

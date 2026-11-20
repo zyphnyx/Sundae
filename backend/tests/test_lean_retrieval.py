@@ -1264,3 +1264,128 @@ async def test_full_name_overview_excludes_other_authorized_document_from_initia
     assert wrong_first.id not in result.rag_result.retrieval_trace["postselection_parent_ids"]
     assert result.rag_result.retrieval_trace["owned_document_ids"] == [target_id]
     assert fetch.await_args.kwargs["document_ids"] == [target_id]
+
+
+@pytest.mark.asyncio
+async def test_plan_lean_retrieval_preserves_duplicate_parent_locator_slices_through_hybrid_recovery(
+    monkeypatch,
+) -> None:
+    """DUPLICATE_PARENT_LOCATOR_SLICE_DROP: hybrid locator recovery and continuation preserve both slices of one parent."""
+    from app.services.locator_navigation import navigate_locator_plan
+    from app.services.locator_resolver import resolve_locator_plan_against_parents
+    from app.utils.document_structure import build_locator_plan
+
+    query = "In harbor_rules.pdf, explain Article 8 and Article 9."
+    doc = _ready_document("doc-harbor", "harbor_rules.pdf")
+    p0 = RetrievedParentChunk(
+        id="p-shared",
+        document_id="doc-harbor",
+        document_name="harbor_rules.pdf",
+        ingestion_run_id="active",
+        chunk_index=0,
+        page_start=1,
+        text=(
+            "Article 8 Berth Lights\n"
+            "All barges must keep starboard beacons lit.\n"
+            "Article 9 Mooring Ropes\n"
+            "Inspect hemp lines for wear and"
+        ),
+    )
+    p1 = RetrievedParentChunk(
+        id="p-next",
+        document_id="doc-harbor",
+        document_name="harbor_rules.pdf",
+        ingestion_run_id="active",
+        chunk_index=1,
+        page_start=2,
+        text="replace frayed coils before departure.\nArticle 10 Fuel Storage\nKeep valves shut.",
+    )
+    unresolved = build_locator_plan(query)
+    resolved = resolve_locator_plan_against_parents(unresolved, [p0, p1])
+    plan = replace(
+        build_query_plan(query),
+        answer_spec=AnswerSpecification(
+            AnswerShape.RECORD,
+            operation="extract",
+            scope={"document": "harbor_rules.pdf"},
+            requested_fields=(RequestedField("rules", "Article 8 and Article 9", True),),
+        ),
+        resolved_documents=(doc,),
+        verified_document_ids=("doc-harbor",),
+        locator_plan=unresolved,
+    )
+
+    monkeypatch.setattr(
+        "app.services.lean_retrieval.search_parent_chunks_hybrid",
+        AsyncMock(return_value=[p0, p1]),
+    )
+    async def resolver_sufficient(loc_plan, **_kwargs):
+        return resolved
+
+    # Exercise direct sufficient navigation first
+    result = await plan_and_retrieve(
+        user_query=query,
+        query_plan=plan,
+        organization_id="org",
+        bot_id="bot",
+        answer_path="lean",
+        embedding_service_factory=_embedding,
+        locator_resolver_fn=resolver_sufficient,
+        locator_navigation_fn=lambda loc, **kw: navigate_locator_plan(
+            loc,
+            organization_id=kw["organization_id"],
+            bot_id=kw["bot_id"],
+            context_budget_chars=kw["context_budget_chars"],
+        ),
+    )
+    chunks = result.rag_result.parent_chunks
+    slice_ids = [c.structural_slice_id for c in chunks]
+    assert len(slice_ids) == len(set(slice_ids))
+    assert any("Berth Lights" in c.text for c in chunks)
+    assert any("Mooring Ropes" in c.text for c in chunks)
+    assert any("replace frayed coils" in c.text for c in chunks)
+    proofs = result.rag_result.retrieval_trace["ownership_proofs_by_parent_id"]
+    for c in chunks:
+        assert c.structural_slice_id in proofs
+        assert proofs[c.structural_slice_id]["accepted"] is True
+
+    # Also exercise hybrid locator recovery -> _narrow_locator_by_ownership -> _include_boundary_continuations
+    other_p0 = RetrievedParentChunk(
+        id="p-other-shared",
+        document_id="doc-other",
+        document_name="other_rules.pdf",
+        ingestion_run_id="active",
+        chunk_index=0,
+        page_start=1,
+        text="Article 8 Other\nOther text.\nArticle 9 Other\nMore other text.",
+    )
+    ambiguous = resolve_locator_plan_against_parents(unresolved, [p0, p1, other_p0])
+    async def resolver_ambiguous(loc_plan, **_kwargs):
+        return ambiguous
+
+    hybrid_plan = replace(
+        plan,
+        resolved_documents=(doc, _ready_document("doc-other", "other_rules.pdf")),
+    )
+    recovery_result = await plan_and_retrieve(
+        user_query=query,
+        query_plan=hybrid_plan,
+        organization_id="org",
+        bot_id="bot",
+        answer_path="lean",
+        embedding_service_factory=_embedding,
+        locator_resolver_fn=resolver_ambiguous,
+        locator_navigation_fn=lambda loc, **kw: navigate_locator_plan(
+            loc,
+            organization_id=kw["organization_id"],
+            bot_id=kw["bot_id"],
+            context_budget_chars=kw["context_budget_chars"],
+        ),
+    )
+    assert recovery_result.rag_result.decision == "lean_hybrid_locator_recovery"
+    rec_chunks = recovery_result.rag_result.parent_chunks
+    assert len(rec_chunks) == 3
+    assert [c.id for c in rec_chunks] == ["p-shared", "p-shared", "p-next"]
+    assert rec_chunks[0].structural_slice_id != rec_chunks[1].structural_slice_id
+    assert any("Berth Lights" in c.text for c in rec_chunks)
+    assert any("Mooring Ropes" in c.text for c in rec_chunks)

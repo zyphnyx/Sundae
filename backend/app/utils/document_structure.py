@@ -1058,6 +1058,8 @@ def _line_anchor_occurrences(
     line_start = 0
     is_toc_source = is_navigational_toc_chunk(source.text)
     for raw_with_ending in source.text.splitlines(keepends=True):
+        current_line_start = line_start
+        line_start += len(raw_with_ending)
         raw_line = raw_with_ending.rstrip("\r\n")
         undecorated = _LEADING_HEADING_DECORATION_RE.sub(
             "",
@@ -1087,7 +1089,7 @@ def _line_anchor_occurrences(
                     continue
                 # A subsection qualifier or comma immediately following the locator
                 # denotes a running-sentence citation, not a structural heading.
-                tail = compact_line[marker_index + len(mention.raw_text):]
+                tail = undecorated[marker_index + len(mention.raw_text):]
                 if _RUNNING_CITATION_TAIL_RE.match(tail):
                     continue
                 raw_marker_index = raw_line.casefold().find(
@@ -1121,8 +1123,8 @@ def _line_anchor_occurrences(
                         page_end=source.page_end,
                         structural_level=structural_level_for_kind(mention.kind),
                         detection_source=detection_source,
-                        char_offset=line_start + raw_marker_index,
-                        line_end_offset=line_start + len(raw_line),
+                        char_offset=current_line_start + raw_marker_index,
+                        line_end_offset=current_line_start + len(raw_line),
                         parent_order=parent_order,
                         normalized_title=normalized_heading_key(title),
                     )
@@ -1151,13 +1153,12 @@ def _line_anchor_occurrences(
                         page_end=source.page_end,
                         structural_level=max(1, hash_count),
                         detection_source="markdown_heading",
-                        char_offset=line_start + len(raw_line) - len(raw_line.lstrip()),
-                        line_end_offset=line_start + len(raw_line),
+                        char_offset=current_line_start + len(raw_line) - len(raw_line.lstrip()),
+                        line_end_offset=current_line_start + len(raw_line),
                         parent_order=parent_order,
                         normalized_title=normalized_heading_key(title),
                     )
                 )
-        line_start += len(raw_with_ending)
 
     # ``splitlines(keepends=True)`` returns no rows for an empty source and
     # correctly accounts for a final line without a newline. No fallback anchor
@@ -1237,6 +1238,35 @@ def _deduplicate_continuation_anchors(
     return tuple(canonical)
 
 
+def _is_ordinal_subordinate(
+    current: StructuralAnchor,
+    candidate: StructuralAnchor,
+) -> bool:
+    """Return True when candidate ordinal is nested inside a dotted ordinal heading."""
+    if not (
+        current.kind == "ordinal"
+        and candidate.kind == "ordinal"
+        and current.ordinal
+        and candidate.ordinal
+        and "." in current.ordinal
+    ):
+        return False
+    if candidate.ordinal.startswith(current.ordinal + "."):
+        return True
+    current_parts = current.ordinal.split(".")
+    if "." in candidate.ordinal:
+        cand_parts = candidate.ordinal.split(".")
+        return (
+            len(cand_parts) > len(current_parts)
+            and cand_parts[0] == current_parts[0]
+        )
+    return (
+        candidate.ordinal.isdigit()
+        and current_parts[0].isdigit()
+        and int(candidate.ordinal) <= int(current_parts[0])
+    )
+
+
 def _next_scope_boundary(
     anchors: Sequence[StructuralAnchor],
     index: int,
@@ -1244,6 +1274,8 @@ def _next_scope_boundary(
     current = anchors[index]
     current_level = current.structural_level or 100
     for candidate in anchors[index + 1 :]:
+        if _is_ordinal_subordinate(current, candidate):
+            continue
         candidate_level = candidate.structural_level or 100
         if candidate_level <= current_level:
             return candidate
@@ -1382,7 +1414,10 @@ def build_document_structure_index(
             candidate.anchor_id
             for candidate in scoped_anchors[anchor_index + 1 :]
             if candidate.source_order < boundary_order
-            and (candidate.structural_level or 100) > current_level
+            and (
+                (candidate.structural_level or 100) > current_level
+                or _is_ordinal_subordinate(anchor, candidate)
+            )
         )
         reason_code = (
             StructuralReasonCode.STRUCTURE_FOUND
