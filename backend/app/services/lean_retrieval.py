@@ -70,6 +70,7 @@ _OWNERSHIP_SCOPE_KEYS = _DOCUMENT_SCOPE_KEYS | frozenset({"entity", "organizatio
 _MAX_SLOT_RETRIEVALS = 8
 _MAX_SLOT_CANDIDATES = 3
 _MAX_OWNED_DOCUMENT_POOL = 48
+_MAX_SLOT_RERANK_POOL = 12
 _MAX_OVERVIEW_CANDIDATES = 48
 _MAX_BOUNDARY_CONTINUATIONS = 4
 _OVERVIEW_HEADING_PREFIX_RE = re.compile(
@@ -962,6 +963,35 @@ def _slot_acquisition_query(plan: Any, slot: Any, required_slots: Sequence[Any])
     return ' '.join(dict.fromkeys(part.strip() for part in [*context, description] if part.strip()))
 
 
+def _lexical_shortlist_parents(
+    query: str,
+    candidates: Sequence[RetrievedParentChunk],
+    *,
+    limit: int,
+) -> list[RetrievedParentChunk]:
+    """Rank candidates by lightweight lexical/identifier overlap before CPU CrossEncoder reranking."""
+    from app.utils.text_normalization import extract_normalized_identifiers, semantic_terms
+
+    q_norm = (query or "").translate(_THAI_DIGIT_TABLE)
+    q_terms = {t for t in semantic_terms(q_norm) if len(t) >= 2}
+    q_ids = set(extract_normalized_identifiers(q_norm))
+    q_nums = set(re.findall(r"\d+(?:\.\d+)?", q_norm))
+
+    def _score(parent: RetrievedParentChunk) -> tuple[int, float, int]:
+        p_norm = (parent.text or "").translate(_THAI_DIGIT_TABLE)
+        p_terms = set(semantic_terms(p_norm))
+        hits = len(q_terms & p_terms)
+        if q_ids:
+            hits += 2 * len(q_ids & set(extract_normalized_identifiers(p_norm)))
+        if q_nums:
+            hits += len(q_nums & set(re.findall(r"\d+(?:\.\d+)?", p_norm)))
+        hybrid = float(getattr(parent, "best_hybrid_score", 0.0) or 0.0)
+        chunk_idx = int(getattr(parent, "chunk_index", 0) or 0)
+        return (hits, hybrid, -chunk_idx)
+
+    return sorted(candidates, key=_score, reverse=True)[:limit]
+
+
 async def _retrieve_missing_slots(
     *,
     plan: Any,
@@ -973,6 +1003,8 @@ async def _retrieve_missing_slots(
     authorized_document_ids: Sequence[str],
     trace: dict[str, Any],
     proof_context: dict[str, dict[str, Any]],
+    embedding_service: Any = None,
+    standalone_score_cache: dict[str, float] | None = None,
 ) -> tuple[list[RetrievedParentChunk], int]:
     target_ids = set(owned_document_ids)
     if not target_ids:
@@ -1055,53 +1087,184 @@ async def _retrieve_missing_slots(
     )
     trace["owned_document_pool_ids"] = [parent.id for parent in pool]
     trace['per_slot_acquisition_queries'] = {slot.slot_id: queries[slot.slot_id] for slot in missing}
+
+    use_shortlist = len(pool) > _MAX_SLOT_RERANK_POOL
+    slot_hybrid_hits: dict[str, list[RetrievedParentChunk]] = {}
+    if use_shortlist and supabase is not None and embedding_service is not None and hasattr(embedding_service, "embed_texts"):
+        unique_queries = list(dict.fromkeys(
+            q_norm for slot in missing
+            if (q_norm := " ".join(queries[slot.slot_id].split()))
+        ))
+        if unique_queries:
+            target_doc = next(
+                (doc for doc in (getattr(plan, "resolved_documents", ()) or ())
+                 if str(getattr(doc, "id", "")) == target_document_id),
+                None,
+            )
+            target_run_id = (
+                str(getattr(target_doc, "active_ingestion_run_id", "") or "").strip()
+                if target_doc is not None else ""
+            )
+            target_doc_runs = ((target_document_id, target_run_id),) if target_run_id else None
+            try:
+                slot_embeddings = await embedding_service.embed_texts(unique_queries)
+            except Exception:
+                slot_embeddings = []
+            for q_text, slot_emb in zip(unique_queries, slot_embeddings):
+                try:
+                    hits = await search_parent_chunks_hybrid(
+                        query_embedding=slot_emb,
+                        query_text=q_text,
+                        organization_id=organization_id,
+                        bot_id=bot_id,
+                        document_ids=(target_document_id,),
+                        document_runs=target_doc_runs,
+                        top_k=10,
+                        supabase=supabase,
+                    )
+                except Exception:
+                    hits = []
+                valid_hits = [h for h in hits if h.document_id == target_document_id]
+                new_hits = [h for h in valid_hits if h.id not in pool_proofs]
+                if new_hits:
+                    pool_proofs.update(_ownership_proofs_for_parents(
+                        parents=new_hits,
+                        plan=plan,
+                        authorized_document_ids=authorized_document_ids,
+                    ))
+                    pool = _merge_parent_chunks(pool, new_hits)
+                slot_hybrid_hits[q_text.casefold()] = valid_hits
+
+    eligible = [
+        p for p in pool
+        if p.document_id == target_document_id and pool_proofs.get(p.id, {}).get("accepted")
+    ]
+    initial_accepted = [
+        p for p in parents
+        if p.document_id == target_document_id and pool_proofs.get(p.id, {}).get("accepted")
+    ]
+    standalone_norm = " ".join(str(getattr(plan, "standalone_query", "") or "").split()).casefold()
+    dedup_accepted: dict[str, list[RetrievedParentChunk]] = {}
+    dedup_hits = 0
+    shortlist_sizes: dict[str, int] = {}
+
     for slot in missing:
         query = queries[slot.slot_id]
-        if not query:
+        if not query or (use_shortlist and not eligible):
             per_slot_candidates[slot.slot_id] = []
             continue
-        try:
-            rankings = await get_reranker_service().rerank(
-                query=query,
-                passages=[parent.text for parent in pool],
-                top_k=max(1, min(_MAX_SLOT_CANDIDATES, len(pool))),
-                score_threshold=0.0,
+        q_norm = " ".join(query.split()).casefold()
+        if q_norm in dedup_accepted:
+            accepted_for_query = dedup_accepted[q_norm]
+            dedup_hits += 1
+            for parent in accepted_for_query:
+                proof = pool_proofs[parent.id]
+                trace["candidate_decisions"].append({
+                    "stage": f"slot_ownership:{slot.slot_id}",
+                    "candidate_id": parent.id,
+                    **proof,
+                    "accepted": True,
+                    "reason": proof["reason"],
+                })
+                proof_context[parent.id] = proof
+        else:
+            if use_shortlist:
+                shortlist_by_id: dict[str, RetrievedParentChunk] = {}
+                for h in slot_hybrid_hits.get(q_norm, ()):
+                    if len(shortlist_by_id) >= 8:
+                        break
+                    if pool_proofs.get(h.id, {}).get("accepted"):
+                        shortlist_by_id.setdefault(h.id, h)
+                for p in initial_accepted:
+                    if len(shortlist_by_id) >= _MAX_SLOT_RERANK_POOL:
+                        break
+                    if len([k for k in shortlist_by_id if k in {x.id for x in initial_accepted}]) >= 4:
+                        break
+                    shortlist_by_id.setdefault(p.id, p)
+                for p in _lexical_shortlist_parents(query, eligible, limit=_MAX_SLOT_RERANK_POOL):
+                    if len(shortlist_by_id) >= _MAX_SLOT_RERANK_POOL:
+                        break
+                    shortlist_by_id.setdefault(p.id, p)
+                slot_passages = list(shortlist_by_id.values())[:_MAX_SLOT_RERANK_POOL]
+            else:
+                slot_passages = pool
+
+            shortlist_sizes[slot.slot_id] = len(slot_passages)
+            cache_scores = standalone_score_cache is not None and q_norm == standalone_norm
+            rerank_top = (
+                len(slot_passages)
+                if cache_scores
+                else max(1, min(_MAX_SLOT_CANDIDATES, len(slot_passages)))
             )
-        except RuntimeError:
-            rankings = []
-        candidates: list[RetrievedParentChunk] = []
-        seen_indexes: set[int] = set()
-        for ranking in rankings:
-            index = getattr(ranking, "original_index", None)
-            if (
-                isinstance(index, int)
-                and not isinstance(index, bool)
-                and 0 <= index < len(pool)
-                and index not in seen_indexes
-            ):
-                seen_indexes.add(index)
-                candidates.append(pool[index])
-        accepted: list[RetrievedParentChunk] = []
-        for parent in candidates:
-            proof = pool_proofs[parent.id]
-            in_owned_document = parent.document_id == target_document_id
-            trace["candidate_decisions"].append({
-                "stage": f"slot_ownership:{slot.slot_id}",
-                "candidate_id": parent.id,
-                **proof,
-                "accepted": bool(proof["accepted"]) and in_owned_document,
-                "reason": proof["reason"] if in_owned_document else "outside_owned_document",
-            })
-            if not proof["accepted"] or not in_owned_document:
-                continue
-            proof_context[parent.id] = proof
-            accepted.append(replace(
+            try:
+                rankings = await get_reranker_service().rerank(
+                    query=query,
+                    passages=[parent.text for parent in slot_passages],
+                    top_k=rerank_top,
+                    score_threshold=0.0,
+                )
+            except RuntimeError:
+                rankings = []
+
+            if cache_scores:
+                for ranking in rankings:
+                    idx = getattr(ranking, "original_index", None)
+                    sc = getattr(ranking, "score", None)
+                    if (
+                        isinstance(idx, int)
+                        and not isinstance(idx, bool)
+                        and 0 <= idx < len(slot_passages)
+                        and isinstance(sc, (int, float))
+                        and not isinstance(sc, bool)
+                        and math.isfinite(sc)
+                        and 0 <= sc <= 1
+                    ):
+                        standalone_score_cache[slot_passages[idx].id] = float(sc)
+
+            candidates: list[RetrievedParentChunk] = []
+            seen_indexes: set[int] = set()
+            for ranking in rankings[:max(1, min(_MAX_SLOT_CANDIDATES, len(slot_passages)))]:
+                index = getattr(ranking, "original_index", None)
+                if (
+                    isinstance(index, int)
+                    and not isinstance(index, bool)
+                    and 0 <= index < len(slot_passages)
+                    and index not in seen_indexes
+                ):
+                    seen_indexes.add(index)
+                    candidates.append(slot_passages[index])
+
+            accepted_for_query = []
+            for parent in candidates:
+                proof = pool_proofs[parent.id]
+                in_owned_document = parent.document_id == target_document_id
+                trace["candidate_decisions"].append({
+                    "stage": f"slot_ownership:{slot.slot_id}",
+                    "candidate_id": parent.id,
+                    **proof,
+                    "accepted": bool(proof["accepted"]) and in_owned_document,
+                    "reason": proof["reason"] if in_owned_document else "outside_owned_document",
+                })
+                if not proof["accepted"] or not in_owned_document:
+                    continue
+                proof_context[parent.id] = proof
+                accepted_for_query.append(parent)
+            dedup_accepted[q_norm] = accepted_for_query
+
+        accepted = [
+            replace(
                 parent,
                 evidence_slot_ids=tuple(dict.fromkeys((*parent.evidence_slot_ids, slot.slot_id))),
-            ))
+            )
+            for parent in accepted_for_query
+        ]
         per_slot_candidates[slot.slot_id] = [parent.id for parent in accepted]
         merged = _merge_parent_chunks(merged, accepted)
 
+    if shortlist_sizes:
+        trace["slot_rerank_shortlist_sizes"] = shortlist_sizes
+    if dedup_hits:
+        trace["slot_rerank_dedup_hits"] = dedup_hits
     trace["per_slot_candidate_ids"] = per_slot_candidates
     trace["slots_without_ranked_candidates"] = [
         slot.slot_id for slot in missing if not per_slot_candidates.get(slot.slot_id)
@@ -2055,6 +2218,7 @@ async def plan_lean_retrieval(
             context_budget_chars=context_budget_chars, trace=trace)
         return result(selected, "lean_ranked_candidates", retrieved=retrieved, embedding=embedding)
 
+    standalone_score_cache: dict[str, float] = {}
     parents, slot_observations = await _retrieve_missing_slots(
         plan=plan,
         parents=parents,
@@ -2065,6 +2229,8 @@ async def plan_lean_retrieval(
         authorized_document_ids=authorized_document_ids,
         trace=trace,
         proof_context=proof_context,
+        embedding_service=embedding_service,
+        standalone_score_cache=standalone_score_cache,
     )
     retrieved += slot_observations
 
@@ -2086,32 +2252,70 @@ async def plan_lean_retrieval(
         if (required_slots or has_mixed_body_and_toc or retrieve_fn is not retrieve_and_rerank)
         else max(1, rerank_top_k)
     )
-    try:
-        rankings = await get_reranker_service().rerank(
-            query=plan.standalone_query,
-            passages=[parent.text for parent in parents],
-            top_k=global_rerank_limit,
-            score_threshold=0.0,
-        )
-    except RuntimeError:
-        rankings = []
-    ranked: list[RetrievedParentChunk] = []
-    seen: set[int] = set()
-    invalid_score = False
-    for ranking in rankings:
-        index = getattr(ranking, "original_index", None)
-        score = getattr(ranking, "score", None)
-        valid_score = (
+    def _is_valid_rerank_score(score: Any) -> bool:
+        return (
             isinstance(score, (int, float))
             and not isinstance(score, bool)
             and math.isfinite(score)
             and 0 <= score <= 1
         )
-        if not valid_score:
-            invalid_score = True
-        if isinstance(index, int) and not isinstance(index, bool) and 0 <= index < len(parents) and index not in seen:
-            ranked.append(replace(parents[index], reranker_score=score if valid_score else None))
-            seen.add(index)
+
+    ranked: list[RetrievedParentChunk] = []
+    seen: set[int] = set()
+    invalid_score = False
+    if standalone_score_cache and parents:
+        cached_indices = [i for i, parent in enumerate(parents) if parent.id in standalone_score_cache]
+        uncached_indices = [i for i, parent in enumerate(parents) if parent.id not in standalone_score_cache]
+        trace["global_rerank_cache_hits"] = len(cached_indices)
+        scored_pairs: list[tuple[int, Any, bool]] = [
+            (i, standalone_score_cache[parents[i].id], True) for i in cached_indices
+        ]
+        if uncached_indices:
+            try:
+                uncached_rankings = await get_reranker_service().rerank(
+                    query=plan.standalone_query,
+                    passages=[parents[i].text for i in uncached_indices],
+                    top_k=len(uncached_indices),
+                    score_threshold=0.0,
+                )
+            except RuntimeError:
+                uncached_rankings = []
+            for ranking in uncached_rankings:
+                local_idx = getattr(ranking, "original_index", None)
+                score = getattr(ranking, "score", None)
+                valid_score = _is_valid_rerank_score(score)
+                if not valid_score:
+                    invalid_score = True
+                if (
+                    isinstance(local_idx, int)
+                    and not isinstance(local_idx, bool)
+                    and 0 <= local_idx < len(uncached_indices)
+                ):
+                    scored_pairs.append((uncached_indices[local_idx], score, valid_score))
+        scored_pairs.sort(key=lambda item: (-(float(item[1]) if item[2] else -1.0), item[0]))
+        for index, score, valid_score in scored_pairs[:global_rerank_limit]:
+            if index not in seen:
+                ranked.append(replace(parents[index], reranker_score=score if valid_score else None))
+                seen.add(index)
+    else:
+        try:
+            rankings = await get_reranker_service().rerank(
+                query=plan.standalone_query,
+                passages=[parent.text for parent in parents],
+                top_k=global_rerank_limit,
+                score_threshold=0.0,
+            )
+        except RuntimeError:
+            rankings = []
+        for ranking in rankings:
+            index = getattr(ranking, "original_index", None)
+            score = getattr(ranking, "score", None)
+            valid_score = _is_valid_rerank_score(score)
+            if not valid_score:
+                invalid_score = True
+            if isinstance(index, int) and not isinstance(index, bool) and 0 <= index < len(parents) and index not in seen:
+                ranked.append(replace(parents[index], reranker_score=score if valid_score else None))
+                seen.add(index)
     if not is_toc_query and ranked:
         body_ranked = [p for p in ranked if not _is_navigational_toc_chunk(p.text)]
         toc_ranked = [p for p in ranked if _is_navigational_toc_chunk(p.text)]

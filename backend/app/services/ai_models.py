@@ -22,7 +22,9 @@ Usage:
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
 import logging
+import os
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import List, Optional
@@ -203,7 +205,24 @@ class RerankerService:
                 model_kwargs = {"device": self._device}
                 if self.revision:
                     model_kwargs["revision"] = self.revision
-                self._model = CrossEncoder(self.model_name, **model_kwargs)
+                try:
+                    self._model = CrossEncoder(self.model_name, local_files_only=True, **model_kwargs)
+                except Exception:
+                    self._model = CrossEncoder(self.model_name, **model_kwargs)
+                device_obj = getattr(self._model, "device", None)
+                device_type = getattr(device_obj, "type", device_obj) or self._device
+                if device_type == "cpu":
+                    try:
+                        import torch
+                        cpu_threads = os.cpu_count()
+                        if (
+                            isinstance(cpu_threads, int)
+                            and cpu_threads > 0
+                            and torch.get_num_threads() < cpu_threads
+                        ):
+                            torch.set_num_threads(cpu_threads)
+                    except Exception:
+                        pass
             except Exception as exc:
                 logger.error("Failed to load reranker model '%s': %s", self.model_name, exc)
                 raise RuntimeError(f"Reranker model failed to load: {exc}") from exc
@@ -242,25 +261,32 @@ class RerankerService:
         try:
             # Failure class: CPU_RERANK_PADDING_OVERHEAD. Keep every pair;
             # only its inference order changes, never document scope or text.
+            try:
+                import torch
+                inference_ctx = torch.inference_mode()
+            except Exception:
+                inference_ctx = nullcontext()
+
             pairs = [[query, passage] for passage in passages]
             device = getattr(model, "device", None)
-            if getattr(device, "type", device) == "cpu":
-                tokens = model.tokenizer(pairs, padding=False, truncation=True)["input_ids"]
-                if len(tokens) != len(pairs):
-                    raise ValueError("Reranker token count mismatch")
-                order = sorted(range(len(pairs)), key=lambda i: (len(tokens[i]), i))
-                ordered_scores = model.predict(
-                    [pairs[i] for i in order], batch_size=8, show_progress_bar=False,
-                )
-                if len(ordered_scores) != len(pairs):
-                    raise ValueError("Reranker score count mismatch")
-                scores = [None] * len(pairs)
-                for index, score in zip(order, ordered_scores):
-                    scores[index] = score
-            else:
-                scores = model.predict(pairs, show_progress_bar=False)
-                if len(scores) != len(pairs):
-                    raise ValueError("Reranker score count mismatch")
+            with inference_ctx:
+                if getattr(device, "type", device) == "cpu":
+                    tokens = model.tokenizer(pairs, padding=False, truncation=True)["input_ids"]
+                    if len(tokens) != len(pairs):
+                        raise ValueError("Reranker token count mismatch")
+                    order = sorted(range(len(pairs)), key=lambda i: (len(tokens[i]), i))
+                    ordered_scores = model.predict(
+                        [pairs[i] for i in order], batch_size=8, show_progress_bar=False,
+                    )
+                    if len(ordered_scores) != len(pairs):
+                        raise ValueError("Reranker score count mismatch")
+                    scores = [None] * len(pairs)
+                    for index, score in zip(order, ordered_scores):
+                        scores[index] = score
+                else:
+                    scores = model.predict(pairs, show_progress_bar=False)
+                    if len(scores) != len(pairs):
+                        raise ValueError("Reranker score count mismatch")
 
             # Build results with original index tracking
             results: List[RerankResult] = []
