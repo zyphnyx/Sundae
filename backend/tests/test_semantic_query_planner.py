@@ -1292,8 +1292,11 @@ async def test_plan_semantic_query_num_predict_and_configured_timeout(monkeypatc
     )
 
     assert len(client.calls) == 2
-    assert client.calls[0][1]["options"]["num_predict"] == 768
-    assert client.calls[1][1]["options"]["num_predict"] == 768
+    # Intended behavior change (PLANNER_OUTPUT_BUDGET_AND_STRUCTURE_REPAIR):
+    # num_predict raised from 768 to 1536 so multi-attribute/table bilingual plans
+    # do not truncate mid-JSON on local 9B models.
+    assert client.calls[0][1]["options"]["num_predict"] == 1536
+    assert client.calls[1][1]["options"]["num_predict"] == 1536
     # Planning and its bounded repair honor the configured budget, without a 30s cap.
     assert captured_timeouts == [45.0]
 
@@ -1724,3 +1727,161 @@ def test_anchored_deictic_stopword_version_and_planner_mislabel_guards() -> None
     assert ("thai_phrase", "การรับรอง") in cues_multi_conn
     assert ("year", "2025") in cues_multi_conn
     assert all("สำหรับ" not in cue and "เพื่อ" not in cue for _, cue in cues_multi_conn)
+
+
+@pytest.mark.asyncio
+async def test_planner_structure_repair_recovers_truncated_json_and_format_errors(monkeypatch) -> None:
+    """PLANNER_OUTPUT_BUDGET_AND_STRUCTURE_REPAIR: Harbor & Orchard synthetic recovery via httpx.MockTransport."""
+    import httpx
+    from app.services import semantic_query_planner as module
+
+    harbor_doc = AuthorizedDocument(
+        id="doc-harbor-grid",
+        name="Harbor_Operations_2025.pdf",
+        status="ready",
+        active_ingestion_run_id="run-harbor-1",
+    )
+    orchard_doc = AuthorizedDocument(
+        id="doc-orchard-audit",
+        name="Orchard_Safety_Manual.pdf",
+        status="ready",
+        active_ingestion_run_id="run-orchard-1",
+    )
+
+    # Synthetic Example 1 (Harbor): truncated JSON on call 1 -> bounded structure repair recovers.
+    harbor_valid = _planner_wire_payload(
+        authorized_documents=(harbor_doc,),
+        document_ids=[harbor_doc.id],
+        standalone_query="List Harbor berth voltage, fee, and shift limits.",
+        retrieval_query="Harbor berth voltage fee shift limits",
+        document_reference={"kind": "topical", "text": None},
+    )
+    harbor_responses = [
+        '{"intent": "fact_qa", "operation": "list", "requested_fields": [{"key": "voltage"',
+        json.dumps(harbor_valid),
+    ]
+    harbor_requests: list[dict] = []
+
+    def harbor_handler(request: httpx.Request) -> httpx.Response:
+        harbor_requests.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, json={"message": {"content": harbor_responses.pop(0)}})
+
+    real_async_client = httpx.AsyncClient
+    monkeypatch.setattr(module, "get_settings", lambda: _planner_settings(timeout=45.0))
+    monkeypatch.setattr(
+        module.httpx,
+        "AsyncClient",
+        lambda **kw: real_async_client(transport=httpx.MockTransport(harbor_handler), **kw),
+    )
+
+    decision_harbor = await plan_semantic_query(
+        user_query="List Harbor berth voltage, fee, and shift limits.",
+        previous_query=None,
+        authorized_documents=(harbor_doc,),
+    )
+    assert len(harbor_requests) == 2
+    assert harbor_requests[0]["options"]["num_predict"] == 1536
+    assert harbor_requests[1]["options"]["num_predict"] == 1536
+    assert "invalid_json" in harbor_requests[1]["messages"][-1]["content"]
+    assert decision_harbor.planner_retry["reason"] == "semantic_planner_structure_repair"
+    assert decision_harbor.planner_retry["recovered"] is True
+
+    # Synthetic Example 2 (Orchard): unexpected_document_reference_text on topical ref -> repaired once.
+    orchard_bad_ref = _planner_wire_payload(
+        authorized_documents=(orchard_doc,),
+        document_ids=[orchard_doc.id],
+        standalone_query="Compare Orchard irrigation and drainage schedules.",
+        retrieval_query="Orchard irrigation drainage schedules",
+        document_reference={"kind": "topical", "text": "Orchard Safety Manual"},
+    )
+    orchard_good = _planner_wire_payload(
+        authorized_documents=(orchard_doc,),
+        document_ids=[orchard_doc.id],
+        standalone_query="Compare Orchard irrigation and drainage schedules.",
+        retrieval_query="Orchard irrigation drainage schedules",
+        document_reference={"kind": "topical", "text": None},
+    )
+    orchard_responses = [json.dumps(orchard_bad_ref), json.dumps(orchard_good)]
+    orchard_requests: list[dict] = []
+
+    def orchard_handler(request: httpx.Request) -> httpx.Response:
+        orchard_requests.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, json={"message": {"content": orchard_responses.pop(0)}})
+
+    monkeypatch.setattr(
+        module.httpx,
+        "AsyncClient",
+        lambda **kw: real_async_client(transport=httpx.MockTransport(orchard_handler), **kw),
+    )
+    decision_orchard = await plan_semantic_query(
+        user_query="Compare Orchard irrigation and drainage schedules.",
+        previous_query=None,
+        authorized_documents=(orchard_doc,),
+    )
+    assert len(orchard_requests) == 2
+    assert "unexpected_document_reference_text" in orchard_requests[1]["messages"][-1]["content"]
+    assert decision_orchard.planner_retry["reason"] == "semantic_planner_structure_repair"
+    assert decision_orchard.planner_retry["recovered"] is True
+
+
+@pytest.mark.asyncio
+async def test_planner_structure_repair_blocks_handle_tampering_and_never_retries_unauthorized_handles(monkeypatch) -> None:
+    """Security boundary: unauthorized handles fail immediately with 0 retries; structure repair cannot alter handles."""
+    import httpx
+    from app.services import semantic_query_planner as module
+
+    doc_a = AuthorizedDocument(id="doc-harbor-a", name="HarborA.pdf", status="ready", active_ingestion_run_id="run-1")
+    doc_b = AuthorizedDocument(id="doc-orchard-b", name="OrchardB.pdf", status="ready", active_ingestion_run_id="run-1")
+    real_async_client = httpx.AsyncClient
+    monkeypatch.setattr(module, "get_settings", lambda: _planner_settings(timeout=45.0))
+
+    # Adversarial 1: unauthorized_document_handle must NEVER trigger a repair retry.
+    unauth_payload = _planner_wire_payload(authorized_documents=(doc_a,), document_ids=[doc_a.id])
+    unauth_payload["document_handles"] = ["d99:forgedhandle"]
+    unauth_calls = 0
+
+    def unauth_handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal unauth_calls
+        unauth_calls += 1
+        return httpx.Response(200, json={"message": {"content": json.dumps(unauth_payload)}})
+
+    monkeypatch.setattr(
+        module.httpx,
+        "AsyncClient",
+        lambda **kw: real_async_client(transport=httpx.MockTransport(unauth_handler), **kw),
+    )
+    with pytest.raises(SemanticPlannerError, match="unauthorized_document_handle"):
+        await plan_semantic_query(
+            user_query="What is HarborA's inspection cadence?",
+            previous_query=None,
+            authorized_documents=(doc_a,),
+        )
+    assert unauth_calls == 1
+
+    # Adversarial 2: structure repair changing document_handles must fail closed.
+    bad_ref = _planner_wire_payload(
+        authorized_documents=(doc_a, doc_b),
+        document_ids=[doc_a.id],
+        document_reference={"kind": "topical", "text": "HarborA"},
+    )
+    tampered = _planner_wire_payload(
+        authorized_documents=(doc_a, doc_b),
+        document_ids=[doc_a.id, doc_b.id],
+        document_reference={"kind": "topical", "text": None},
+    )
+    tamper_responses = [json.dumps(bad_ref), json.dumps(tampered)]
+
+    def tamper_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"message": {"content": tamper_responses.pop(0)}})
+
+    monkeypatch.setattr(
+        module.httpx,
+        "AsyncClient",
+        lambda **kw: real_async_client(transport=httpx.MockTransport(tamper_handler), **kw),
+    )
+    with pytest.raises(SemanticPlannerError, match="structure_repair_changed_document_handles"):
+        await plan_semantic_query(
+            user_query="What is HarborA's inspection cadence?",
+            previous_query=None,
+            authorized_documents=(doc_a, doc_b),
+        )

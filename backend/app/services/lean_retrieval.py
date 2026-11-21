@@ -1044,7 +1044,7 @@ async def _retrieve_missing_slots(
     trace: dict[str, Any],
     proof_context: dict[str, dict[str, Any]],
     embedding_service: Any = None,
-    standalone_score_cache: dict[str, float] | None = None,
+    standalone_score_cache: dict[tuple[str, str], float] | None = None,
 ) -> tuple[list[RetrievedParentChunk], int]:
     target_ids = set(owned_document_ids)
     if not target_ids:
@@ -1198,7 +1198,8 @@ async def _retrieve_missing_slots(
             accepted_for_query = dedup_accepted[q_norm]
             dedup_hits += 1
             for parent in accepted_for_query:
-                proof = pool_proofs[parent.id]
+                slice_id = getattr(parent, "structural_slice_id", None)
+                proof = (pool_proofs.get(slice_id) if slice_id else None) or pool_proofs[parent.id]
                 trace["candidate_decisions"].append({
                     "stage": f"slot_ownership:{slot.slot_id}",
                     "candidate_id": parent.id,
@@ -1206,26 +1207,33 @@ async def _retrieve_missing_slots(
                     "accepted": True,
                     "reason": proof["reason"],
                 })
-                proof_context[parent.id] = proof
+                if slice_id:
+                    proof_context[slice_id] = proof
+                existing_pc = proof_context.get(parent.id)
+                if existing_pc is None or (not existing_pc.get("accepted") and proof.get("accepted")):
+                    proof_context[parent.id] = proof
         else:
             if use_shortlist:
-                shortlist_by_id: dict[str, RetrievedParentChunk] = {}
+                shortlist_by_key: dict[tuple[str, str], RetrievedParentChunk] = {}
                 for h in slot_hybrid_hits.get(q_norm, ()):
-                    if len(shortlist_by_id) >= 8:
+                    if len(shortlist_by_key) >= 8:
                         break
-                    if pool_proofs.get(h.id, {}).get("accepted"):
-                        shortlist_by_id.setdefault(h.id, h)
+                    h_slice = getattr(h, "structural_slice_id", None)
+                    h_proof = (pool_proofs.get(h_slice) if h_slice else None) or pool_proofs.get(h.id, {})
+                    if h_proof.get("accepted"):
+                        shortlist_by_key.setdefault(_parent_unit_key(h), h)
+                initial_keys = {_parent_unit_key(x) for x in initial_accepted}
                 for p in initial_accepted:
-                    if len(shortlist_by_id) >= _MAX_SLOT_RERANK_POOL:
+                    if len(shortlist_by_key) >= _MAX_SLOT_RERANK_POOL:
                         break
-                    if len([k for k in shortlist_by_id if k in {x.id for x in initial_accepted}]) >= 4:
+                    if len([k for k in shortlist_by_key if k in initial_keys]) >= 4:
                         break
-                    shortlist_by_id.setdefault(p.id, p)
+                    shortlist_by_key.setdefault(_parent_unit_key(p), p)
                 for p in _lexical_shortlist_parents(query, eligible, limit=_MAX_SLOT_RERANK_POOL):
-                    if len(shortlist_by_id) >= _MAX_SLOT_RERANK_POOL:
+                    if len(shortlist_by_key) >= _MAX_SLOT_RERANK_POOL:
                         break
-                    shortlist_by_id.setdefault(p.id, p)
-                slot_passages = list(shortlist_by_id.values())[:_MAX_SLOT_RERANK_POOL]
+                    shortlist_by_key.setdefault(_parent_unit_key(p), p)
+                slot_passages = list(shortlist_by_key.values())[:_MAX_SLOT_RERANK_POOL]
             else:
                 slot_passages = pool
 
@@ -1259,7 +1267,7 @@ async def _retrieve_missing_slots(
                         and math.isfinite(sc)
                         and 0 <= sc <= 1
                     ):
-                        standalone_score_cache[slot_passages[idx].id] = float(sc)
+                        standalone_score_cache[_parent_unit_key(slot_passages[idx])] = float(sc)
 
             candidates: list[RetrievedParentChunk] = []
             seen_indexes: set[int] = set()
@@ -1276,7 +1284,8 @@ async def _retrieve_missing_slots(
 
             accepted_for_query = []
             for parent in candidates:
-                proof = pool_proofs[parent.id]
+                slice_id = getattr(parent, "structural_slice_id", None)
+                proof = (pool_proofs.get(slice_id) if slice_id else None) or pool_proofs[parent.id]
                 in_owned_document = parent.document_id == target_document_id
                 trace["candidate_decisions"].append({
                     "stage": f"slot_ownership:{slot.slot_id}",
@@ -1287,7 +1296,11 @@ async def _retrieve_missing_slots(
                 })
                 if not proof["accepted"] or not in_owned_document:
                     continue
-                proof_context[parent.id] = proof
+                if slice_id:
+                    proof_context[slice_id] = proof
+                existing_pc = proof_context.get(parent.id)
+                if existing_pc is None or (not existing_pc.get("accepted") and proof.get("accepted")):
+                    proof_context[parent.id] = proof
                 accepted_for_query.append(parent)
             dedup_accepted[q_norm] = accepted_for_query
 
@@ -1342,10 +1355,13 @@ def _select_with_required_slot_coverage(
         if body_ord:
             ordered = body_ord + toc_ord
     if len(required_slots) > 1:
-        by_id = {parent.id: parent for parent in ordered}
-        def fits(ids):
-            candidates = [by_id[key] for key in ids]
-            return (len(ids) <= limit and (context_budget_chars <= 0
+        by_key = {_parent_unit_key(parent): parent for parent in ordered}
+        keys_by_parent_id: dict[str, list[tuple[str, str]]] = {}
+        for parent in ordered:
+            keys_by_parent_id.setdefault(parent.id, []).append(_parent_unit_key(parent))
+        def fits(keys):
+            candidates = [by_key[key] for key in keys]
+            return (len(keys) <= limit and (context_budget_chars <= 0
                 or sum(len(parent.text) for parent in candidates) <= context_budget_chars)
                 and (fits_fn is None or fits_fn(candidates)))
         # Bounded reservation search keeps lower-cost alternatives alive until
@@ -1353,22 +1369,33 @@ def _select_with_required_slot_coverage(
         states = [((), 0, 0)]
         slot_preferences = {}
         for slot in required_slots[:_MAX_SLOT_RETRIEVALS]:
-            preferences = list(dict.fromkeys(key for key in (per_slot_candidates or {}).get(slot.slot_id, ())
-                                            if key in by_id))
+            raw_pref_ids = (per_slot_candidates or {}).get(slot.slot_id, ())
+            preferences = list(dict.fromkeys(
+                unit_key
+                for raw_id in raw_pref_ids
+                for unit_key in (
+                    (raw_id,) if isinstance(raw_id, tuple) and raw_id in by_key
+                    else keys_by_parent_id.get(str(raw_id), ())
+                )
+            ))
             if not preferences:
-                preferences = [parent.id for parent in ordered if slot.slot_id in _parent_slot_ids(parent)]
+                preferences = [
+                    _parent_unit_key(parent)
+                    for parent in ordered
+                    if slot.slot_id in _parent_slot_ids(parent)
+                ]
             if not is_toc_query and preferences:
-                preferences.sort(key=lambda key: 1 if _is_navigational_toc_chunk(by_id[key].text) else 0)
+                preferences.sort(key=lambda key: 1 if _is_navigational_toc_chunk(by_key[key].text) else 0)
             slot_preferences[slot.slot_id] = preferences
             choices = preferences[:_MAX_SLOT_CANDIDATES]
             if preferences:
-                cheapest = min(preferences, key=lambda key: len(by_id[key].text))
+                cheapest = min(preferences, key=lambda key: len(by_key[key].text))
                 if cheapest not in choices:
                     choices.append(cheapest)
             expanded = {}
-            for ids, covered_count, rank_cost in states:
+            for keys, covered_count, rank_cost in states:
                 for key in [*choices, None]:
-                    proposed = ids if key is None or key in ids else (*ids, key)
+                    proposed = keys if key is None or key in keys else (*keys, key)
                     if not fits(proposed):
                         continue
                     state = (proposed, covered_count + (key is not None),
@@ -1378,30 +1405,31 @@ def _select_with_required_slot_coverage(
                     if previous is None or (-state[1], state[2]) < (-previous[1], previous[2]):
                         expanded[identity] = state
             states = sorted(expanded.values(), key=lambda state: (
-                -state[1], state[2], sum(len(by_id[key].text) for key in state[0])))[:64]
-        ids = states[0][0] if states else ()
+                -state[1], state[2], sum(len(by_key[key].text) for key in state[0])))[:64]
+        selected_keys_tuple = states[0][0] if states else ()
         for rank_index in range(1, _MAX_SLOT_CANDIDATES):
             pending = list(required_slots[:_MAX_SLOT_RETRIEVALS])
-            while pending and len(ids) < limit:
+            while pending and len(selected_keys_tuple) < limit:
                 # Recompute after every addition: shared candidates may also
                 # cover another property. Equal coverage keeps planner order.
                 slot = min(pending, key=lambda slot: sum(
                     key in slot_preferences[slot.slot_id]
-                    or slot.slot_id in _parent_slot_ids(by_id[key]) for key in ids))
+                    or slot.slot_id in _parent_slot_ids(by_key[key]) for key in selected_keys_tuple))
                 pending.remove(slot)
                 preferences = slot_preferences[slot.slot_id]
                 if rank_index >= len(preferences):
                     continue
                 key = preferences[rank_index]
-                if key not in ids and fits((*ids, key)):
-                    ids = (*ids, key)
+                if key not in selected_keys_tuple and fits((*selected_keys_tuple, key)):
+                    selected_keys_tuple = (*selected_keys_tuple, key)
         fill_order = ordered
         for parent in fill_order:
-            if parent.id not in ids and fits((*ids, parent.id)):
-                ids = (*ids, parent.id)
-        return [by_id[key] for key in ids]
+            unit_key = _parent_unit_key(parent)
+            if unit_key not in selected_keys_tuple and fits((*selected_keys_tuple, unit_key)):
+                selected_keys_tuple = (*selected_keys_tuple, unit_key)
+        return [by_key[key] for key in selected_keys_tuple]
     selected: list[RetrievedParentChunk] = []
-    selected_ids: set[str] = set()
+    selected_keys: set[tuple[str, str]] = set()
     for slot in required_slots:
         candidate = next(
             (parent for parent in ordered if slot.slot_id in _parent_slot_ids(parent)),
@@ -1409,17 +1437,19 @@ def _select_with_required_slot_coverage(
         )
         if candidate is None:
             continue
-        if candidate.id not in selected_ids:
+        cand_key = _parent_unit_key(candidate)
+        if cand_key not in selected_keys:
             selected.append(candidate)
-            selected_ids.add(candidate.id)
+            selected_keys.add(cand_key)
         if len(selected) >= limit:
             return selected
     fill_order = ordered
     for parent in fill_order:
-        if parent.id in selected_ids:
+        unit_key = _parent_unit_key(parent)
+        if unit_key in selected_keys:
             continue
         selected.append(parent)
-        selected_ids.add(parent.id)
+        selected_keys.add(unit_key)
         if len(selected) >= limit:
             break
     return selected
@@ -2191,7 +2221,8 @@ async def plan_lean_retrieval(
     )
     scoped_parents: list[RetrievedParentChunk] = []
     for parent in parents:
-        proof = semantic_proofs[parent.id]
+        slice_id = getattr(parent, "structural_slice_id", None)
+        proof = (semantic_proofs.get(slice_id) if slice_id else None) or semantic_proofs[parent.id]
         trace["candidate_decisions"].append({
             "stage": "semantic_candidate_ownership",
             "candidate_id": parent.id,
@@ -2199,7 +2230,11 @@ async def plan_lean_retrieval(
         })
         if not proof["accepted"]:
             continue
-        proof_context[parent.id] = proof
+        if slice_id:
+            proof_context[slice_id] = proof
+        existing_pc = proof_context.get(parent.id)
+        if existing_pc is None or (not existing_pc.get("accepted") and proof.get("accepted")):
+            proof_context[parent.id] = proof
         scoped_parents.append(parent)
         if proof["document_owned"]:
             owned_document_ids.add(parent.document_id)
@@ -2329,7 +2364,7 @@ async def plan_lean_retrieval(
             context_budget_chars=context_budget_chars, trace=trace)
         return result(selected, "lean_ranked_candidates", retrieved=retrieved, embedding=embedding)
 
-    standalone_score_cache: dict[str, float] = {}
+    standalone_score_cache: dict[tuple[str, str], float] = {}
     parents, slot_observations = await _retrieve_missing_slots(
         plan=plan,
         parents=parents,
@@ -2375,11 +2410,17 @@ async def plan_lean_retrieval(
     seen: set[int] = set()
     invalid_score = False
     if standalone_score_cache and parents:
-        cached_indices = [i for i, parent in enumerate(parents) if parent.id in standalone_score_cache]
-        uncached_indices = [i for i, parent in enumerate(parents) if parent.id not in standalone_score_cache]
+        cached_indices = [
+            i for i, parent in enumerate(parents)
+            if _parent_unit_key(parent) in standalone_score_cache
+        ]
+        uncached_indices = [
+            i for i, parent in enumerate(parents)
+            if _parent_unit_key(parent) not in standalone_score_cache
+        ]
         trace["global_rerank_cache_hits"] = len(cached_indices)
         scored_pairs: list[tuple[int, Any, bool]] = [
-            (i, standalone_score_cache[parents[i].id], True) for i in cached_indices
+            (i, standalone_score_cache[_parent_unit_key(parents[i])], True) for i in cached_indices
         ]
         if uncached_indices:
             try:

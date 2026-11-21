@@ -30,6 +30,7 @@ SEMANTIC_PLAN_VERSION = "semantic-v1"
 MAX_PLANNER_TEXT = 1200
 MAX_REQUESTED_FIELDS = 8
 MAX_CONSTRAINTS = 12
+PLANNER_NUM_PREDICT = 1536
 _DEICTIC_REFERENCE_RE = re.compile(
     r"\b(?:this|the\s+attached|attached)\s+(?:document|file|pdf|deck)\b"
     r"|\b(?:this\s+one|here)\b"
@@ -44,6 +45,12 @@ _DEICTIC_REFERENCE_RE = re.compile(
 _REPAIRABLE_CONSTRAINT_ERRORS = {
     "incomplete_qualifiers_constraint",
     "incomplete_relations_constraint",
+}
+_REPAIRABLE_STRUCTURE_ERRORS = {
+    "invalid_json",
+    "unexpected_document_reference_text",
+    "comparison_terms_required",
+    "invalid_requested_fields",
 }
 
 
@@ -929,7 +936,7 @@ async def plan_semantic_query(
         "format": _planner_schema(handles),
         "options": {
             "temperature": 0,
-            "num_predict": 768,
+            "num_predict": PLANNER_NUM_PREDICT,
             "num_ctx": int(getattr(settings, "ollama_num_ctx", 8192)),
         },
         "keep_alive": "4h",
@@ -944,10 +951,11 @@ async def plan_semantic_query(
                 response = await client.post(f"{settings.ollama_base_url}/api/chat", json=payload)
                 response.raise_for_status()
                 content = response.json().get("message", {}).get("content", "")
-                parsed = _parse_json_object(content)
-                if "document_reference" not in parsed or parsed["document_reference"] is None:
-                    raise SemanticPlannerError("missing_document_reference")
+                parsed = None
                 try:
+                    parsed = _parse_json_object(content)
+                    if "document_reference" not in parsed or parsed["document_reference"] is None:
+                        raise SemanticPlannerError("missing_document_reference")
                     return parse_semantic_decision(
                         parsed,
                         user_query=user_query,
@@ -958,32 +966,54 @@ async def plan_semantic_query(
                 except SemanticPlannerError as exc:
                     original_error_code = str(exc)
                     rejected("original", content, original_error_code)
-                    if str(exc) not in _REPAIRABLE_CONSTRAINT_ERRORS:
+                    if original_error_code not in (
+                        _REPAIRABLE_CONSTRAINT_ERRORS | _REPAIRABLE_STRUCTURE_ERRORS
+                    ):
                         raise
-                    repair_error = str(exc)
+                    repair_error = original_error_code
 
+                is_constraint_repair = repair_error in _REPAIRABLE_CONSTRAINT_ERRORS
+                repair_instruction = (
+                    (
+                        "Repair the full JSON object and return JSON only. "
+                        f"Validation error: {repair_error}. Complete the partially "
+                        "populated qualifier or relation without dropping "
+                        "conditions, exclusions, zero values, or changing "
+                        "document_handles. Do not add facts or document access."
+                    )
+                    if is_constraint_repair
+                    else (
+                        "Repair the full JSON object and return compact valid JSON only. "
+                        f"Validation error: {repair_error}. Keep field and constraint "
+                        f"descriptions concise, emit at most {MAX_REQUESTED_FIELDS} "
+                        "requested_fields, set document_reference.text to null unless "
+                        "document_reference.kind is 'named' with a literal document name "
+                        "from the user query, include at least 2 comparison_terms "
+                        "whenever intent is 'comparison', and never add facts or change "
+                        "document_handles."
+                    )
+                )
+                repair_reason = (
+                    "semantic_planner_constraint_repair"
+                    if is_constraint_repair
+                    else "semantic_planner_structure_repair"
+                )
                 repair_payload = {
                     **payload,
                     "options": {
                         **payload.get("options", {}),
-                        "num_predict": 768,
+                        "num_predict": PLANNER_NUM_PREDICT,
                     },
                     "messages": [
                         *payload["messages"],
                         {"role": "assistant", "content": content},
                         {
                             "role": "user",
-                            "content": (
-                                "Repair the full JSON object and return JSON only. "
-                                f"Validation error: {repair_error}. Complete the partially "
-                                "populated qualifier or relation without dropping "
-                                "conditions, exclusions, zero values, or changing "
-                                "document_handles. Do not add facts or document access."
-                            ),
+                            "content": repair_instruction,
                         },
                     ],
                 }
-                planner_retry = {"attempts": 1, "reason": "semantic_planner_constraint_repair",
+                planner_retry = {"attempts": 1, "reason": repair_reason,
                     "recovered": False, "recovered_attempts": 0, "final_error_code": None}
                 response = await client.post(
                     f"{settings.ollama_base_url}/api/chat",
@@ -994,10 +1024,17 @@ async def plan_semantic_query(
                 repaired = _parse_json_object(repaired_content)
                 if "document_reference" not in repaired or repaired["document_reference"] is None:
                     raise SemanticPlannerError("missing_document_reference")
-                repair_label = repair_error.removeprefix("incomplete_").removesuffix(
-                    "_constraint"
-                )
-                _validate_constraint_repair(parsed, repaired, label=repair_label)
+                if is_constraint_repair:
+                    repair_label = repair_error.removeprefix("incomplete_").removesuffix(
+                        "_constraint"
+                    )
+                    _validate_constraint_repair(parsed, repaired, label=repair_label)
+                elif isinstance(parsed, Mapping) and "document_handles" in parsed:
+                    if (
+                        "document_ids" in repaired
+                        or repaired.get("document_handles") != parsed.get("document_handles")
+                    ):
+                        raise SemanticPlannerError("structure_repair_changed_document_handles")
                 decision = parse_semantic_decision(
                     repaired,
                     user_query=user_query,
@@ -1013,7 +1050,7 @@ async def plan_semantic_query(
         rejected("repair", repaired_content, str(exc))
         if planner_retry is not None:
             exc.planner_retry = {**planner_retry,
-                "final_error_code": "semantic_planner_constraint_repair_failed"}
+                "final_error_code": f"{planner_retry['reason']}_failed"}
         raise
     except Exception as exc:
         if original_error_code is None:

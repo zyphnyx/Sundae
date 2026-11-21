@@ -1389,3 +1389,145 @@ async def test_plan_lean_retrieval_preserves_duplicate_parent_locator_slices_thr
     assert rec_chunks[0].structural_slice_id != rec_chunks[1].structural_slice_id
     assert any("Berth Lights" in c.text for c in rec_chunks)
     assert any("Mooring Ropes" in c.text for c in rec_chunks)
+
+
+def test_select_with_required_slot_coverage_preserves_multiple_same_parent_slices() -> None:
+    """SAME_PARENT_SLICE_COLLISION_IN_SLOT_SELECTOR: Harbor & Orchard multi-slice preservation."""
+    from types import SimpleNamespace
+    from app.services.lean_retrieval import _select_with_required_slot_coverage
+
+    # Synthetic Example 1 (Harbor): len(required_slots) > 1 reservation search must not overwrite slice 1.
+    harbor_s1 = RetrievedParentChunk(
+        id="p-harbor-shared",
+        document_id="doc-harbor",
+        document_name="Harbor_Code.pdf",
+        ingestion_run_id="run-1",
+        chunk_index=2,
+        text="Section 4 Berth Voltage\nMaximum shore power is 440 volts.",
+        structural_slice_id="slice-harbor-s4",
+        structural_scope_id="scope-harbor-s4",
+        evidence_slot_ids=("slot-voltage",),
+        reranker_score=0.92,
+    )
+    harbor_s2 = RetrievedParentChunk(
+        id="p-harbor-shared",
+        document_id="doc-harbor",
+        document_name="Harbor_Code.pdf",
+        ingestion_run_id="run-1",
+        chunk_index=2,
+        text="Section 5 Berth Inspection\nInspect mooring bollards every 30 days.",
+        structural_slice_id="slice-harbor-s5",
+        structural_scope_id="scope-harbor-s5",
+        evidence_slot_ids=("slot-inspection",),
+        reranker_score=0.89,
+    )
+    slots = (SimpleNamespace(slot_id="slot-voltage"), SimpleNamespace(slot_id="slot-inspection"))
+    selected_multi = _select_with_required_slot_coverage(
+        parents=[harbor_s1, harbor_s2],
+        ranked=[harbor_s1, harbor_s2],
+        required_slots=slots,
+        limit=5,
+        per_slot_candidates={"slot-voltage": ["p-harbor-shared"], "slot-inspection": ["p-harbor-shared"]},
+        context_budget_chars=8000,
+    )
+    assert len(selected_multi) == 2
+    assert {c.structural_slice_id for c in selected_multi} == {"slice-harbor-s4", "slice-harbor-s5"}
+    assert any("440 volts" in c.text for c in selected_multi)
+    assert any("30 days" in c.text for c in selected_multi)
+
+    # Synthetic Example 2 (Orchard): len(required_slots) <= 1 branch must also keep both same-parent slices.
+    orchard_s1 = RetrievedParentChunk(
+        id="p-orchard-shared",
+        document_id="doc-orchard",
+        document_name="Orchard_Rules.pdf",
+        ingestion_run_id="run-2",
+        chunk_index=5,
+        text="Clause 8 Frost Protocol\nActivate wind machines at 2 degrees Celsius.",
+        structural_slice_id="slice-orchard-c8",
+        structural_scope_id="scope-orchard-c8",
+        evidence_slot_ids=("slot-frost",),
+        reranker_score=0.95,
+    )
+    orchard_s2 = RetrievedParentChunk(
+        id="p-orchard-shared",
+        document_id="doc-orchard",
+        document_name="Orchard_Rules.pdf",
+        ingestion_run_id="run-2",
+        chunk_index=5,
+        text="Clause 9 Drainage Check\nClear perimeter culverts before autumn rains.",
+        structural_slice_id="slice-orchard-c9",
+        structural_scope_id="scope-orchard-c9",
+        evidence_slot_ids=("slot-frost",),
+        reranker_score=0.91,
+    )
+    selected_single = _select_with_required_slot_coverage(
+        parents=[orchard_s1, orchard_s2],
+        ranked=[orchard_s1, orchard_s2],
+        required_slots=(SimpleNamespace(slot_id="slot-frost"),),
+        limit=5,
+        context_budget_chars=8000,
+    )
+    assert len(selected_single) == 2
+    assert {c.structural_slice_id for c in selected_single} == {"slice-orchard-c8", "slice-orchard-c9"}
+    assert any("wind machines" in c.text for c in selected_single)
+    assert any("culverts" in c.text for c in selected_single)
+
+
+def test_grounded_answer_structure_status_honors_slice_ownership_proof() -> None:
+    """grounded_answer._proven_structure_failure must inspect per-slice proof before bare parent.id."""
+    from types import SimpleNamespace
+    from app.services.grounded_answer import _proven_structure_failure
+    from app.services.locator_navigation import StructuralNavigationResult, StructuralNavigationStatus, StructuralReasonCode
+
+    s1 = RetrievedParentChunk(
+        id="p-beacon-shared",
+        document_id="doc-beacon",
+        document_name="Beacon_Spec.pdf",
+        ingestion_run_id="run-b1",
+        chunk_index=0,
+        text="Section 1 Beacon Lamp\nOutput is 1200 lumens.",
+        structural_slice_id="slice-beacon-s1",
+    )
+    s2 = RetrievedParentChunk(
+        id="p-beacon-shared",
+        document_id="doc-beacon",
+        document_name="Beacon_Spec.pdf",
+        ingestion_run_id="run-b1",
+        chunk_index=0,
+        text="Section 2 Beacon Battery\nRuntime is 72 hours.",
+        structural_slice_id="slice-beacon-s2",
+    )
+    proof_s1 = {
+        "accepted": True,
+        "document_owned": True,
+        "parent_id": "p-beacon-shared",
+        "structural_slice_id": "slice-beacon-s1",
+        "document_id": "doc-beacon",
+        "ingestion_run_id": "run-b1",
+        "scope": {},
+    }
+    proof_s2 = {**proof_s1, "structural_slice_id": "slice-beacon-s2"}
+    planned = SimpleNamespace(
+        structural_navigation=StructuralNavigationResult(
+            status=StructuralNavigationStatus.SUFFICIENT,
+            reason="all_locator_groups_sufficient",
+            reason_code=StructuralReasonCode.STRUCTURE_FOUND,
+        ),
+        plan=SimpleNamespace(
+            resolved_documents=(SimpleNamespace(id="doc-beacon", active_ingestion_run_id="run-b1"),),
+            answer_spec=SimpleNamespace(scope={}),
+        ),
+        rag_result=SimpleNamespace(
+            parent_chunks=[s1, s2],
+            retrieval_trace={
+                "ownership_proofs_by_parent_id": {
+                    "slice-beacon-s1": proof_s1,
+                    "slice-beacon-s2": proof_s2,
+                    "p-beacon-shared": {"accepted": False, "document_owned": False},
+                },
+            },
+        ),
+    )
+    msg = _proven_structure_failure(planned, require_document_identity=True)
+    assert msg is not None
+    assert msg[1] == StructuralReasonCode.GENERATION_VALIDATION_FAILED.value

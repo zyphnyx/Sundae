@@ -249,7 +249,10 @@ def _proven_structure_failure(
         proofs = (planned.rag_result.retrieval_trace or {}).get('ownership_proofs_by_parent_id', {})
         documents = {document.id: document for document in planned.plan.resolved_documents}
         if not parents or not all(
-            (proof := proofs.get(parent.id, {})).get('accepted') is True
+            (proof := (
+                proofs.get(getattr(parent, "structural_slice_id", None) or "")
+                or proofs.get(parent.id, {})
+            )).get('accepted') is True
             and proof.get('document_owned') is True
             and proof.get('parent_id') == parent.id
             and proof.get('document_id') == parent.document_id
