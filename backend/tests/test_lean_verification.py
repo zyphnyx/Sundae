@@ -733,3 +733,146 @@ async def test_table_header_auto_binds_to_cited_row_and_blocks_swapped_pump_valu
     assert bad_res.answer is None
     assert bad_res.rejection_reason == "lean_unsupported_number"
     assert dispatches == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "source,claim,accepted",
+    [
+        # Astra Exact Exception Scope (Workshop EN + Orchard TH): positive reorders vs unconditional reversal.
+        (
+            "Visitors need an escort except during public tours.",
+            "During public tours, visitors do not need an escort.",
+            True,
+        ),
+        (
+            "Visitors need an escort except during public tours.",
+            "Visitors never need an escort.",
+            False,
+        ),
+        (
+            "ผู้มาเยือนต้องมีเจ้าหน้าที่นำทาง เว้นแต่ช่วงเปิดให้เข้าชมสาธารณะ",
+            "ในช่วงเปิดให้เข้าชมสาธารณะ ผู้มาเยือนไม่ต้องมีเจ้าหน้าที่นำทาง",
+            True,
+        ),
+        (
+            "ผู้มาเยือนต้องมีเจ้าหน้าที่นำทาง เว้นแต่ช่วงเปิดให้เข้าชมสาธารณะ",
+            "ผู้มาเยือนไม่เคยต้องมีเจ้าหน้าที่นำทาง",
+            False,
+        ),
+    ],
+)
+async def test_reordered_exception_clauses_delegate_and_reject_universal_reversals(source, claim, accepted):
+    """DETERMINISTIC_NEGATIVE_CLAUSE_REORDER_AND_LIST_NUMBER_OVERGATING: Astra Exception Scope control."""
+    reviewer = unit_review(True)
+    result = await lean.finalize_lean_response(unit_draft(claim, []), planned(source), review_fn=reviewer)
+    assert bool(result.answer) is accepted
+    if accepted:
+        assert result.rejection_reason is None
+        reviewer.assert_awaited_once()
+    else:
+        assert result.rejection_reason == "lean_unsupported_negative_assertion"
+        reviewer.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "claim,accepted,expected_reason",
+    [
+        ("ระยะเวลาไม่เกิน 30 วันสำหรับกลุ่ม ก", True, None),
+        ("ระยะเวลาไม่เกิน 45 วันสำหรับกลุ่ม ก", False, "lean_unsupported_number"),
+        ("กลุ่ม ก ไม่ต้องส่งรายงาน", False, "lean_unsupported_negative_assertion"),
+    ],
+)
+async def test_verbatim_inequality_multi_span_table_join_and_reordered_thai_negation(claim, accepted, expected_reason):
+    """Multi-span negative/inequality join delegates when grounded and fails closed on wrong numbers or unrelated negations."""
+    p = planned("กลุ่ม ก", "ไม่เกิน 30 วัน", query="ระยะเวลาของกลุ่ม ก เป็นเท่าใด")
+    raw = json.dumps({
+        "status": "answered",
+        "evidence": [
+            {"source": 1, "span_id": "s1.b1"},
+            {"source": 2, "span_id": "s2.b1"},
+        ],
+        "claims": [{"text": claim, "evidence": [1, 2], "entities": []}],
+        "missing_fields": [],
+    }, ensure_ascii=False)
+    reviewer = unit_review(True)
+    result = await lean.finalize_lean_response(raw, p, review_fn=reviewer)
+    assert bool(result.answer) is accepted
+    if accepted:
+        assert result.rejection_reason is None
+        reviewer.assert_awaited_once()
+    else:
+        assert result.rejection_reason == expected_reason
+        reviewer.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "source,claim,accepted",
+    [
+        # Synthetic leading ordinal before "ข้อกำหนด..." vs non-strip of fabricated numbers.
+        (
+            "ตรวจสภาพเรือ\nบันทึกเวลา",
+            "1. ข้อกำหนดการตรวจสภาพเรือ",
+            True,
+        ),
+        (
+            "ตรวจวาล์ว\nบันทึกความดัน",
+            "เกณฑ์มีดังนี้: 1) ตรวจวาล์ว 2) บันทึกความดัน",
+            True,
+        ),
+        (
+            "ตรวจวาล์ว\nบันทึกความดัน",
+            "เกณฑ์มีดังนี้: 1) ตรวจวาล์ว 99 ครั้ง 2) บันทึกความดัน",
+            False,
+        ),
+        # Implicit bulleted item count (3 bullets) vs wrong count (4).
+        (
+            "- Valve check\n- Seal test\n- Log entry",
+            "There are 3 requirements: Valve check, Seal test, and Log entry.",
+            True,
+        ),
+        (
+            "- Valve check\n- Seal test\n- Log entry",
+            "There are 4 requirements: Valve check, Seal test, and Log entry.",
+            False,
+        ),
+    ],
+)
+async def test_synthetic_list_numbering_and_implicit_bullet_count_controls(source, claim, accepted):
+    """Formatting list ordinals and verified bullet counts pass without admitting ungrounded factual numbers."""
+    reviewer = unit_review(True)
+    result = await lean.finalize_lean_response(unit_draft(claim, []), planned(source), review_fn=reviewer)
+    assert bool(result.answer) is accepted
+    if accepted:
+        assert result.rejection_reason is None
+        reviewer.assert_awaited_once()
+    else:
+        assert result.rejection_reason == "lean_unsupported_number"
+        reviewer.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "claim,accepted",
+    [
+        ("Under Standard 402, the operating voltage is 220V.", True),
+        ("Under Standard 999, the operating voltage is 220V.", False),
+        ("The operating voltage is 402V.", False),
+    ],
+)
+async def test_query_document_identifier_digit_requires_doc_cue_and_blocks_measurement_leak(claim, accepted):
+    """Query doc-ID digit (402 from Harbor_Std_402.pdf) passes only in document-identifier context, never as a bare value."""
+    p = planned("The operating voltage is 220V.", query="Under Standard 402, what is the operating voltage?")
+    named_parent = replace(p.rag_result.parent_chunks[0], document_name="Harbor_Std_402.pdf")
+    p = replace(p, rag_result=replace(p.rag_result, parent_chunks=[named_parent]))
+    reviewer = unit_review(True)
+    result = await lean.finalize_lean_response(unit_draft(claim, []), p, review_fn=reviewer)
+    assert bool(result.answer) is accepted
+    if accepted:
+        assert result.rejection_reason is None
+        reviewer.assert_awaited_once()
+    else:
+        assert result.rejection_reason == "lean_unsupported_number"
+        reviewer.assert_not_awaited()

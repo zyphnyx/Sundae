@@ -1853,7 +1853,7 @@ _NEG_PARAPHRASE_STOPWORDS = frozenset({
     "do", "does", "did", "shall", "should", "must", "may", "might", "can", "could",
     "will", "would", "if", "when", "where", "that", "which", "who", "this", "these",
     "those", "it", "its", "such", "required", "applicable", "apply", "applies",
-    "ไม่", "มิได้", "ไม่ได้", "ห้าม", "ยกเว้น", "เว้นแต่", "การ", "ความ", "ที่", "ซึ่ง", "อัน",
+    "ไม่", "มิได้", "ไม่ได้", "ไม่ต้อง", "ไม่สามารถ", "ไม่ควร", "ไม่อาจ", "ห้าม", "ยกเว้น", "เว้นแต่", "การ", "ความ", "ที่", "ซึ่ง", "อัน",
     "เป็น", "คือ", "มี", "ได้", "จะ", "ต้อง", "ควร", "อาจ", "สามารถ", "ให้", "มา", "ไป",
     "อยู่", "ไว้", "ด้วย", "โดย", "ใน", "ของ", "แก่", "ต่อ", "กับ", "และ", "หรือ", "แต่",
     "หาก", "ถ้า", "เมื่อ", "กรณี", "กรณีที่", "ในกรณีที่", "เนื่องจาก", "เพราะ", "ว่า",
@@ -1908,6 +1908,13 @@ def _term_matches_support(term: str, sup_terms: set[str]) -> bool:
     return False
 
 
+_UNIVERSAL_UNCONDITIONAL_NEGATION_RE = re.compile(
+    r"\b(?:never|in\s+all\s+cases|always\s+exempt|under\s+no\s+circumstances)\b|"
+    r"ไม่เคย|ในทุกกรณี|ทุกกรณี|โดยไม่มีข้อยกเว้น",
+    re.IGNORECASE,
+)
+
+
 def _same_script_negative_paraphrase_supported(
     proposition: str,
     claim_text: str,
@@ -1918,7 +1925,8 @@ def _same_script_negative_paraphrase_supported(
     from app.utils.text_normalization import semantic_terms
 
     prop_thai = _has_thai_script(proposition)
-    support_pool = [sup for sup in negative_support if sup and _has_thai_script(sup) == prop_thai]
+    neg_only_support = [sup for sup in negative_support if sup and _has_thai_script(sup) == prop_thai]
+    support_pool = list(neg_only_support)
     for quote in quotes:
         support_pool.extend(
             frag for frag in _exception_polarity_fragments(quote_key(quote))
@@ -1967,7 +1975,150 @@ def _same_script_negative_paraphrase_supported(
         matched = sum(1 for t in target_terms if _term_matches_support(t, sup_terms))
         if matched >= 2 and (matched / len(target_terms)) >= 0.75:
             return True
+
+    claim_all_terms = {
+        t for t in semantic_terms(claim_text)
+        if len(t) >= 2 and t not in _NEG_PARAPHRASE_STOPWORDS
+    }
+    # Branch A: Reordered explicit exception clauses (`except`/`unless`/`เว้นแต่`)
+    # where the claim fronts or paraphrases the exception while preserving its
+    # restrictive condition (universal unconditional claims remain blocked).
+    if not _UNIVERSAL_UNCONDITIONAL_NEGATION_RE.search(claim_text or ""):
+        for quote in quotes:
+            qk_quote = quote_key(quote)
+            for sent in re.split(r"\n\s*\n|[;|]+|(?<=[.!?])\s+", qk_quote):
+                sent = sent.strip()
+                if not sent or _has_thai_script(sent) != prop_thai:
+                    continue
+                exc_frags = _exception_polarity_fragments(sent)
+                if not exc_frags:
+                    continue
+                exc_terms = {
+                    t for frag in exc_frags
+                    for t in semantic_terms(frag)
+                    if len(t) >= 2 and t not in _NEG_PARAPHRASE_STOPWORDS
+                }
+                if not exc_terms or not any(_term_matches_support(t, claim_all_terms) for t in exc_terms):
+                    continue
+                if not target_nums <= _all_numeric_tokens(sent):
+                    continue
+                sent_terms = {
+                    t for t in semantic_terms(sent)
+                    if len(t) >= 2 and t not in _NEG_PARAPHRASE_STOPWORDS
+                }
+                matched_sent = sum(1 for t in target_terms if _term_matches_support(t, sent_terms))
+                if matched_sent >= 2 and (matched_sent / len(target_terms)) >= 0.75:
+                    return True
+                if (
+                    len(target_terms) >= 1
+                    and matched_sent == len(target_terms)
+                    and sum(1 for t in claim_all_terms if _term_matches_support(t, sent_terms)) >= 2
+                ):
+                    return True
+
+    # Branch B: Reordered negative clauses or multi-span table/header joins where
+    # the negative predicate appears inside one cited unit/sentence and the
+    # remaining target context is in the same sentence or paired cited unit.
+    if neg_only_support:
+        sup_pairs = []
+        for sup in neg_only_support:
+            s_terms = {
+                t for t in semantic_terms(sup)
+                if len(t) >= 2 and t not in _NEG_PARAPHRASE_STOPWORDS
+            }
+            s_nums = _all_numeric_tokens(sup)
+            if any(_term_matches_support(t, s_terms) for t in target_terms) and (
+                not target_nums or bool(target_nums & s_nums)
+            ):
+                sup_pairs.append(sup)
+        if sup_pairs:
+            quote_norm = " ".join(quote_key(q) for q in quotes)
+            scope_candidates = (
+                [quote_norm]
+                if len(quotes) > 1
+                else [
+                    s.strip()
+                    for s in re.split(r"\n\s*\n|[;|]+|(?<=[.!?])\s+", quote_key(quotes[0]))
+                    if s.strip()
+                ]
+            )
+            for scope_text in scope_candidates:
+                if len(quotes) == 1 and not any(
+                    quote_key(sup) in scope_text or all(t in scope_text for t in semantic_terms(sup) if len(t) >= 2)
+                    for sup in sup_pairs
+                ):
+                    continue
+                if not target_nums <= _all_numeric_tokens(scope_text):
+                    continue
+                scope_terms = {
+                    t for t in semantic_terms(scope_text)
+                    if len(t) >= 2 and t not in _NEG_PARAPHRASE_STOPWORDS
+                }
+                matched_scope = sum(1 for t in target_terms if _term_matches_support(t, scope_terms))
+                if matched_scope >= 2 and (matched_scope / len(target_terms)) >= 0.75:
+                    return True
+
     return False
+
+
+_INLINE_LIST_ORDINAL_RE = re.compile(
+    r"(?:^|[\n:;]|(?<=\s))\s*(\d{1,2})\s*([.)])\s+(?=\S)"
+)
+_DOC_ID_PHRASE_RE = re.compile(
+    r"(?:(?:มาตรฐาน|ประกาศ|ระเบียบ|คำสั่ง|เอกสาร|คู่มือ|พระราชบัญญัติ|พ\.?\s*ร\.?\s*บ\.?|ฉบับ|เล่ม|ที่|เลขที่|"
+    r"standard|document|directive|policy|manual|regulation|order|act|file|code|doc|no\.?)\s*[:#\-]?\s*(\d{1,6}))"
+    r"|(?:([A-Za-z0-9\u0e00-\u0e7f._-]*\d{1,6}[A-Za-z0-9\u0e00-\u0e7f._-]*\.(?:pdf|docx?|txt|csv|xlsx?|md))\b)",
+    re.IGNORECASE,
+)
+_BULLET_COUNT_EN_RE = re.compile(
+    r"\b(\d+|two|three|four|five|six|seven|eight|nine|ten)\s+"
+    r"(?:items?|types?|categories|conditions?|requirements?|cases?|methods?|steps?|levels?|rules?|exceptions?|ways?|factors?|criteria|points?)\b",
+    re.IGNORECASE,
+)
+_BULLET_COUNT_TH_RE = re.compile(
+    r"(?:มี|จำนวน|ทั้งหมด|ทั้งสิ้น)?\s*(\d+|สอง|สาม|สี่|ห้า|หก|เจ็ด|แปด|เก้า|สิบ)\s*"
+    r"(?:ข้อ|ประการ|ประเภท|รายการ|กรณี|วิธี|ขั้นตอน|ระดับ|ด้าน|ส่วน|เงื่อนไข|หลักเกณฑ์|ข้อยกเว้น|ปัจจัย|เรื่อง)"
+)
+_BULLET_LINE_RE = re.compile(r"^\s*(?:[-•●▪◦*]|\(\d+\)|\d+[.)])\s+\S")
+
+
+def _strip_sequential_inline_list_ordinals(text: str) -> str:
+    """Strip formatting-only consecutive list prefixes (`1. ... 2. ...` or `1) ... 2) ...`) when derivable as 1..k."""
+    norm = (text or "").translate(_THAI_DIGITS)
+    matches = [
+        m for m in _INLINE_LIST_ORDINAL_RE.finditer(norm)
+        if not (m.start(1) > 0 and norm[m.start(1) - 1] in "0123456789.")
+    ]
+    if len(matches) < 2:
+        return text
+    by_delim: dict[str, list[tuple[re.Match[str], int]]] = {}
+    for m in matches:
+        by_delim.setdefault(m.group(2), []).append((m, int(m.group(1))))
+    spans_to_strip: list[tuple[int, int]] = []
+    for group in by_delim.values():
+        nums = [val for _, val in group]
+        if len(nums) >= 2 and nums == list(range(1, len(nums) + 1)):
+            for m, _ in group:
+                spans_to_strip.append((m.start(1), m.end()))
+    if not spans_to_strip:
+        return text
+    chars = list(norm)
+    for start, end in spans_to_strip:
+        for i in range(start, end):
+            chars[i] = " "
+    return "".join(chars)
+
+
+def _doc_identifier_digits(text: str) -> set[str]:
+    digits: set[str] = set()
+    norm = (text or "").translate(_THAI_DIGITS)
+    for m in _DOC_ID_PHRASE_RE.finditer(norm):
+        if m.group(1):
+            digits.add(str(Decimal(int(m.group(1))).normalize()))
+        elif m.group(2):
+            for d in re.findall(r"\d{1,6}", m.group(2)):
+                digits.add(str(Decimal(int(d)).normalize()))
+    return digits
 
 
 def check_claim(
@@ -1998,9 +2149,11 @@ def check_claim(
         text_without_ordinal
         if claim.derivation is None
         and len(text_without_ordinal) >= 8
-        and not re.match(r"^(?:ข้อ|มาตรา|section|article|rule|clause|item)\b", text_without_ordinal, re.IGNORECASE)
+        and not re.match(r"^(?:ข้อ|มาตรา|section|article|rule|clause|item)\s*(?:ที่\s*)?[0-9๐-๙ivxlcdm]+\b", text_without_ordinal, re.IGNORECASE)
         else text
     )
+    if claim.derivation is None:
+        num_check_text = _strip_sequential_inline_list_ordinals(num_check_text)
     claim_nums = numbers(num_check_text) | thai_word_numbers(num_check_text) | english_word_numbers(num_check_text)
     quotes = [draft.evidence[index - 1].quote for index in links]
     auto_linked = getattr(claim, "_auto_linked_evidence", set())
@@ -2162,6 +2315,57 @@ def check_claim(
             next_sub = len(sub_nums) + 1
             if not re.search(rf"(?m)^\s*{major_num}\.{next_sub}(?!\.\d)\b", norm_cited_digits):
                 allowed_numbers.add(str(Decimal(len(sub_nums)).normalize()))
+
+    # Query document-identifier digit (e.g. Standard 402 from Standard_402.pdf):
+    # permit ONLY when the same identifier appears in a document/filename phrase
+    # in the question, in the cited document's filename, and in a document/filename
+    # phrase in the claim (never as a standalone measurement or count).
+    q_doc_digits = _doc_identifier_digits(planned_question)
+    claim_doc_digits = _doc_identifier_digits(text)
+    if q_doc_digits & claim_doc_digits:
+        parent_name_digits = {
+            str(Decimal(int(d)).normalize())
+            for p in cited_parents
+            for d in re.findall(r"\d{1,6}", (getattr(p, "document_name", None) or "").translate(_THAI_DIGITS))
+        }
+        allowed_numbers |= (q_doc_digits & claim_doc_digits & parent_name_digits)
+
+    # Implicit bulleted-item enumeration count: permit the exact count k >= 2
+    # ONLY when the cited quote(s) contain k distinct bulleted/list items and the
+    # claim explicitly pairs that exact k with an enumeration category noun.
+    bullet_lines = [
+        line.strip()
+        for quote in quotes
+        for line in str(quote or "").splitlines()
+        if _BULLET_LINE_RE.match(line)
+    ]
+    item_count = (
+        len(bullet_lines)
+        if len(bullet_lines) >= 2
+        else (
+            len(quotes)
+            if len(quotes) >= 2
+            and all(not re.search(r"\[Table header\s+", q or "", re.IGNORECASE) for q in quotes)
+            else 0
+        )
+    )
+    if item_count >= 2:
+        stated_counts: set[int] = set()
+        th_map = {"สอง": 2, "สาม": 3, "สี่": 4, "ห้า": 5, "หก": 6, "เจ็ด": 7, "แปด": 8, "เก้า": 9, "สิบ": 10}
+        for m in _BULLET_COUNT_EN_RE.finditer(text):
+            raw_tok = m.group(1).casefold()
+            if raw_tok.isdigit():
+                stated_counts.add(int(raw_tok))
+            elif raw_tok in _ENGLISH_NUMBER_WORDS:
+                stated_counts.add(_ENGLISH_NUMBER_WORDS[raw_tok])
+        for m in _BULLET_COUNT_TH_RE.finditer(text.translate(_THAI_DIGITS)):
+            raw_tok = m.group(1)
+            if raw_tok.isdigit():
+                stated_counts.add(int(raw_tok))
+            elif raw_tok in th_map:
+                stated_counts.add(th_map[raw_tok])
+        if item_count in stated_counts:
+            allowed_numbers.add(str(Decimal(item_count).normalize()))
 
     if claim.derivation is not None:
         if not (
