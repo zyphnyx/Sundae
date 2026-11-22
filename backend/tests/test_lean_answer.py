@@ -833,3 +833,96 @@ async def test_missing_numeric_span_triggers_single_retry_and_blocks_absent_numb
     fab_res = await finalize_lean_response(fabricated_draft, p)
     assert fab_res.answer is None
     assert fab_res.rejection_reason == "lean_unsupported_number"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("thai_source", "en_query", "en_claim", "reviewer_mentions", "accepted"),
+    [
+        (
+            "เจ้าหน้าที่ความปลอดภัยต้องตรวจสอบพื้นที่ทุก 30 วัน",
+            "How often must the safety officer inspect the area?",
+            "The safety officer must inspect the area every 30 days.",
+            [["safety officer"]],
+            True,
+        ),
+        (
+            "ผู้ควบคุมข้อมูลต้องแจ้งสำนักงานภายใน 72 ชั่วโมง",
+            "Within how many hours must the Data Controller notify the Office?",
+            "The Data Controller must notify the Office within 72 hours.",
+            [["Data Controller", "Office"]],
+            True,
+        ),
+        (
+            "เจ้าหน้าที่ความปลอดภัยต้องตรวจสอบพื้นที่ทุก 30 วัน",
+            "Which contractor must inspect the area every 30 days?",
+            "Acme Corp must inspect the area every 30 days.",
+            [["Acme Corp"]],
+            False,
+        ),
+        (
+            "เจ้าหน้าที่ความปลอดภัยต้องตรวจสอบพื้นที่ทุก 30 วัน",
+            "Who inspects the area every 30 days?",
+            "John Miller inspects the area every 30 days.",
+            [["John Miller"]],
+            False,
+        ),
+        (
+            "เจ้าหน้าที่ความปลอดภัยต้องตรวจสอบพื้นที่ทุก 30 วัน",
+            "Which body inspects the area every 30 days?",
+            "The ISO officer inspects the area every 30 days.",
+            [["ISO"]],
+            False,
+        ),
+    ],
+)
+async def test_cross_lingual_english_generic_role_audit_vs_fabricated_entities(
+    monkeypatch,
+    thai_source: str,
+    en_query: str,
+    en_claim: str,
+    reviewer_mentions: list[list[str]],
+    accepted: bool,
+) -> None:
+    """CROSS_LINGUAL_ENGLISH_ENTITY_AUDIT_FALSE_POSITIVE: generic EN roles pass after positive review while fabricated names/acronyms fail."""
+    from app.services.answer_spec import RequestedField
+
+    p = planned(thai_source, query=en_query)
+    p = replace(
+        p,
+        plan=replace(
+            p.plan,
+            answer_spec=AnswerSpecification(
+                AnswerShape.SCALAR,
+                operation="extract",
+                cardinality="one",
+                requested_fields=(RequestedField("rule", "Applicable rule", True),),
+            ),
+        ),
+    )
+    raw = json.dumps({
+        "status": "answered",
+        "evidence": [{"source": 1, "span_id": "s1.b1"}],
+        "claims": [{"text": en_claim, "evidence": [1], "entities": []}],
+        "missing_fields": [],
+    })
+    _mock_json_review_transport(
+        monkeypatch,
+        verdicts_factory=lambda _body: {
+            "absence_claims": [],
+            "supported": [True],
+            "field_support": {"rule": [1]},
+            "entity_mentions": reviewer_mentions,
+            "auxiliary_claims": [],
+            "auxiliary_drops": [],
+        },
+    )
+    trace: dict = {}
+    res = await finalize_lean_response(raw, p, trace=trace)
+    assert bool(res.answer) is accepted
+    if accepted:
+        assert res.rejection_reason is None
+        assert res.grounded is True
+    else:
+        assert res.answer is None
+        assert res.rejection_reason == "lean_claim_unsupported"

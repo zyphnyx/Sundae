@@ -3818,6 +3818,58 @@ async def finalize_lean_response(
                     return False
                 return len(stripped) >= 8 and bool(thai_descriptive_prefix_re.match(stripped))
 
+            en_generic_terms = frozenset({
+                "data", "personal", "sensitive", "biometric", "public", "private", "general",
+                "official", "national", "central", "local", "primary", "secondary", "annual",
+                "technical", "safety", "security", "inspection", "operational", "operating",
+                "regulatory", "statutory", "legal", "administrative", "financial", "medical",
+                "emergency", "mandatory", "minimum", "maximum", "standard", "internal", "external",
+                "competent", "designated", "authorized", "authorised", "relevant", "applicable",
+                "controller", "controllers", "processor", "processors", "officer", "officers",
+                "authority", "authorities", "committee", "committees", "commission", "council",
+                "board", "office", "agency", "agencies", "department", "ministry", "government",
+                "state", "organization", "organisation", "organizations", "organisations",
+                "institution", "institutions", "entity", "entities", "body", "unit", "division",
+                "bureau", "secretariat", "center", "centre", "fund", "bank", "court", "tribunal",
+                "operator", "operators", "provider", "providers", "recipient", "recipients",
+                "applicant", "applicants", "visitor", "visitors", "escort", "escorts", "staff",
+                "personnel", "employee", "employees", "employer", "employers", "worker", "workers",
+                "member", "members", "owner", "owners", "subject", "subjects", "party", "parties",
+                "individual", "individuals", "person", "persons", "user", "users", "customer", "customers",
+                "regulation", "regulations", "rule", "rules", "law", "laws", "act", "policy",
+                "policies", "guideline", "guidelines", "manual", "procedure", "procedures",
+                "system", "systems", "service", "services", "record", "records", "report", "reports",
+                "area", "areas", "zone", "zones", "facility", "facilities", "equipment",
+                "tour", "tours", "period", "schedule", "limit", "limits", "threshold", "fee", "fees",
+                "of", "the", "a", "an", "for", "and", "or", "in", "on", "to", "by", "with", "under",
+            })
+
+            def _is_cross_lingual_descriptive_english_phrase(
+                mention: str,
+                quote_texts: list[str],
+                *,
+                reviewed_supported: bool,
+                authored_keys: set[str],
+            ) -> bool:
+                stripped = (mention or "").strip()
+                if not reviewed_supported or not stripped or _quote_match_key(stripped) in authored_keys:
+                    return False
+                if (
+                    not quote_texts
+                    or not any(_is_thai(q) for q in quote_texts)
+                    or _is_thai(stripped)
+                    or re.search(r"[^A-Za-z\s'-]", stripped)
+                ):
+                    return False
+                if re.search(r"\b[A-Z]{2,}\b", stripped) or re.search(
+                    r"\b(?:corp|corporation|inc|incorporated|ltd|limited|llc|plc|gmbh|mr|mrs|ms|dr|prof)\b\.?",
+                    stripped,
+                    re.IGNORECASE,
+                ):
+                    return False
+                tokens = [tok.casefold() for tok in re.findall(r"[A-Za-z]+", stripped)]
+                return bool(tokens) and all(tok in en_generic_terms for tok in tokens)
+
             for claim_index, (claim, mentions) in enumerate(zip(kept, entity_mentions)):
                 quote_texts, parent_texts, same_doc_parents = _claim_quote_and_parent_texts(claim)
                 authored_keys = {_quote_match_key(e) for e in claim.entities}
@@ -3856,6 +3908,12 @@ async def finalize_lean_response(
                 cross_lingual_ignored = [
                     mention for mention in non_echo_ungrounded
                     if _is_cross_lingual_descriptive_thai_phrase(
+                        mention,
+                        quote_texts,
+                        reviewed_supported=bool(review.supported[claim_index]),
+                        authored_keys=authored_keys,
+                    )
+                    or _is_cross_lingual_descriptive_english_phrase(
                         mention,
                         quote_texts,
                         reviewed_supported=bool(review.supported[claim_index]),
