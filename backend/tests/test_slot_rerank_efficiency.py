@@ -274,3 +274,81 @@ def test_reranker_inference_mode_and_length_sorted_indices_remain_exact():
     ranked = svc.rerank_sync("harbor inspection", passages)
     assert [r.original_index for r in ranked] == [1, 2, 0]
     assert model.predict.call_args.kwargs == {"batch_size": 8, "show_progress_bar": False}
+
+
+@pytest.mark.asyncio
+async def test_shortlist_retains_new_preselected_hybrid_chunks_beyond_slot_hybrid_overlap(monkeypatch):
+    """When slot_hybrid_hits overlap initial_accepted[:4], shortlist still preserves up to 4 NEW initial_accepted chunks."""
+    query = "From Harbor Operations Manual, what is the beacon signal cadence?"
+    plan, _slots = _harbor_plan_with_slots(
+        query,
+        [("signal_cadence", "Harbor Operations Manual beacon signal cadence", "beacon signal cadence")],
+    )
+    initial_accepted = [
+        RetrievedParentChunk(
+            id=f"init-{i}",
+            document_id="harbor-doc",
+            document_name="harbor-manual.pdf",
+            ingestion_run_id="active",
+            chunk_index=i,
+            text=(
+                "Beacon optical cadence flashes every 6 seconds in fog."
+                if i == 5
+                else f"Harbor general berth checklist entry {i}."
+            ),
+        )
+        for i in range(8)
+    ]
+    noise_pool = [
+        RetrievedParentChunk(
+            id=f"pool-{i}",
+            document_id="harbor-doc",
+            document_name="harbor-manual.pdf",
+            ingestion_run_id="active",
+            chunk_index=20 + i,
+            text=f"Beacon dock repainting and mooring ledger {i}.",
+        )
+        for i in range(24)
+    ]
+    slot_hybrid_only = noise_pool[:4]
+    owned_pool = [*initial_accepted, *noise_pool]
+
+    monkeypatch.setattr(retrieval, "fetch_document_overview_chunks", AsyncMock(return_value=owned_pool))
+    monkeypatch.setattr(
+        retrieval,
+        "search_parent_chunks_hybrid",
+        AsyncMock(return_value=[*initial_accepted[:4], *slot_hybrid_only]),
+    )
+    observed_batches: list[list[str]] = []
+
+    async def fake_rerank(*, query, passages, top_k, score_threshold=0.0):
+        observed_batches.append(list(passages))
+        return [
+            SimpleNamespace(
+                original_index=idx,
+                score=0.98 if "every 6 seconds" in text else 0.2,
+            )
+            for idx, text in enumerate(passages)
+        ][:top_k]
+
+    monkeypatch.setattr(retrieval, "get_reranker_service", lambda: SimpleNamespace(rerank=fake_rerank))
+    embed_svc = SimpleNamespace(embed_texts=AsyncMock(return_value=[[0.1, 0.2]]))
+
+    result, _count = await retrieval._retrieve_missing_slots(
+        plan=plan,
+        parents=initial_accepted,
+        owned_document_ids={"harbor-doc"},
+        organization_id="org",
+        bot_id="bot",
+        supabase=object(),
+        authorized_document_ids=["harbor-doc"],
+        trace={"candidate_decisions": []},
+        proof_context={},
+        embedding_service=embed_svc,
+    )
+
+    assert len(observed_batches) == 1
+    assert len(observed_batches[0]) <= 12
+    assert any("every 6 seconds" in txt for txt in observed_batches[0])
+    assert any(p.id == "init-5" for p in result)
+

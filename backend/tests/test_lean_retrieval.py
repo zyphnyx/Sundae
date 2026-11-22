@@ -1531,3 +1531,232 @@ def test_grounded_answer_structure_status_honors_slice_ownership_proof() -> None
     msg = _proven_structure_failure(planned, require_document_identity=True)
     assert msg is not None
     assert msg[1] == StructuralReasonCode.GENERATION_VALIDATION_FAILED.value
+
+
+@pytest.mark.parametrize(
+    ("doc_id", "doc_name", "slot_id", "gold_texts"),
+    [
+        (
+            "doc-harbor-single",
+            "Harbor_Safety_Manual.pdf",
+            "slot-harbor-valve",
+            ("Harbor valve inspection pressure is 18 bar.", "Emergency valve bypass requires supervisor lock."),
+        ),
+        (
+            "doc-orchard-single",
+            "Orchard_Frost_Guide.pdf",
+            "slot-orchard-drain",
+            ("Orchard terrace culvert drain width is 40 cm.", "Inspect frost drain grate prior to autumn rain."),
+        ),
+    ],
+)
+def test_single_slot_selection_preserves_top_slot_focused_candidates_over_global_noise(
+    doc_id: str, doc_name: str, slot_id: str, gold_texts: tuple[str, str],
+) -> None:
+    """Single-slot selection reserves top 2 slot-focused candidates (deprioritizing TOC & respecting budgets)."""
+    from app.services.lean_retrieval import _select_with_required_slot_coverage
+
+    noise = [
+        RetrievedParentChunk(
+            id=f"{doc_id}-n{i}",
+            document_id=doc_id,
+            document_name=doc_name,
+            ingestion_run_id="active",
+            chunk_index=i,
+            text=f"General berth overview note {i}.",
+            reranker_score=0.95 - i * 0.01,
+        )
+        for i in range(5)
+    ]
+    toc_slot = RetrievedParentChunk(
+        id=f"{doc_id}-toc",
+        document_id=doc_id,
+        document_name=doc_name,
+        ingestion_run_id="active",
+        chunk_index=5,
+        text="สารบัญ ..... 1\n1.1 ภาพรวม ..... 2\n1.2 ข้อกำหนด ..... 4\n1.3 ภาคผนวก ..... 9",
+        evidence_slot_ids=(slot_id,),
+        reranker_score=0.80,
+    )
+    gold_1 = RetrievedParentChunk(
+        id=f"{doc_id}-g1",
+        document_id=doc_id,
+        document_name=doc_name,
+        ingestion_run_id="active",
+        chunk_index=6,
+        text=gold_texts[0],
+        evidence_slot_ids=(slot_id,),
+        reranker_score=0.50,
+    )
+    gold_2 = RetrievedParentChunk(
+        id=f"{doc_id}-g2",
+        document_id=doc_id,
+        document_name=doc_name,
+        ingestion_run_id="active",
+        chunk_index=7,
+        text=gold_texts[1],
+        evidence_slot_ids=(slot_id,),
+        reranker_score=0.45,
+    )
+    ordered = [*noise, toc_slot, gold_1, gold_2]
+    selected = _select_with_required_slot_coverage(
+        parents=ordered,
+        ranked=ordered,
+        required_slots=(SimpleNamespace(slot_id=slot_id),),
+        limit=5,
+        per_slot_candidates={slot_id: [toc_slot.id, gold_1.id, gold_2.id]},
+        context_budget_chars=4000,
+        is_toc_query=False,
+    )
+    selected_ids = [chunk.id for chunk in selected]
+    assert len(selected) == 5
+    assert gold_1.id in selected_ids and gold_2.id in selected_ids
+    assert toc_slot.id not in selected_ids[:2]
+
+    # Context budget still prevents adding a 2nd huge candidate when tight.
+    huge_gold_2 = replace(gold_2, text="X" * 300)
+    budgeted = _select_with_required_slot_coverage(
+        parents=[gold_1, huge_gold_2],
+        ranked=[gold_1, huge_gold_2],
+        required_slots=(SimpleNamespace(slot_id=slot_id),),
+        limit=5,
+        per_slot_candidates={slot_id: [gold_1.id, huge_gold_2.id]},
+        context_budget_chars=len(gold_1.text) + 20,
+    )
+    assert [c.id for c in budgeted] == [gold_1.id]
+
+    # fits_fn boundary remains strictly enforced (e.g. excluding unauthorized chunk).
+    guarded = _select_with_required_slot_coverage(
+        parents=[gold_1, gold_2],
+        ranked=[gold_1, gold_2],
+        required_slots=(SimpleNamespace(slot_id=slot_id),),
+        limit=5,
+        per_slot_candidates={slot_id: [gold_1.id, gold_2.id]},
+        fits_fn=lambda cands: all(c.id != gold_2.id for c in cands),
+    )
+    assert [c.id for c in guarded] == [gold_1.id]
+
+
+@pytest.mark.asyncio
+async def test_boundary_continuations_include_same_table_split_and_block_different_table_id(monkeypatch) -> None:
+    """Physical adjacent chunk continuing the same [Table row T1.r*] is included even if prose +1 was used, while different table T2 is excluded."""
+    from app.services.lean_retrieval import _include_boundary_continuations
+
+    anchor_prose = RetrievedParentChunk(
+        id="c-prose",
+        document_id="doc-harbor",
+        document_name="Harbor_Tables.pdf",
+        ingestion_run_id="run-1",
+        chunk_index=0,
+        text="Vessel captains must",
+    )
+    prose_next = RetrievedParentChunk(
+        id="c-prose-next",
+        document_id="doc-harbor",
+        document_name="Harbor_Tables.pdf",
+        ingestion_run_id="run-1",
+        chunk_index=1,
+        text="an accurate daily harbor berth pressure log.",
+    )
+    table_head = RetrievedParentChunk(
+        id="c-t1-head",
+        document_id="doc-harbor",
+        document_name="Harbor_Tables.pdf",
+        ingestion_run_id="run-1",
+        chunk_index=5,
+        text="[Table header T1] | Pump | Max Pressure (bar) |\n[/Table header T1]\n[Table row T1.r1] | Pump A | 40 |\n[/Table row T1.r1]",
+    )
+    table_cont = RetrievedParentChunk(
+        id="c-t1-next",
+        document_id="doc-harbor",
+        document_name="Harbor_Tables.pdf",
+        ingestion_run_id="run-1",
+        chunk_index=6,
+        text="[Table row T1.r2] | Pump B | 85 |\n[/Table row T1.r2]",
+    )
+    other_table_next = RetrievedParentChunk(
+        id="c-t2-other",
+        document_id="doc-harbor",
+        document_name="Harbor_Tables.pdf",
+        ingestion_run_id="run-1",
+        chunk_index=11,
+        text="[Table row T2.r1] | Crane X | 450 |\n[/Table row T2.r1]",
+    )
+    table_anchor_diff = RetrievedParentChunk(
+        id="c-t1-only",
+        document_id="doc-harbor",
+        document_name="Harbor_Tables.pdf",
+        ingestion_run_id="run-1",
+        chunk_index=10,
+        text="[Table header T1] | Pump | Max Pressure |\n[/Table header T1]\n[Table row T1.r1] | Pump A | 40 |\n[/Table row T1.r1]",
+    )
+
+    from app.services.answer_spec import AnswerShape, AnswerSpecification
+
+    plan = replace(
+        build_query_plan("What is Pump B max pressure in Harbor_Tables.pdf?"),
+        answer_spec=AnswerSpecification(AnswerShape.SCALAR, scope={"document": "Harbor_Tables.pdf"}),
+        resolved_documents=(_ready_document("doc-harbor", "Harbor_Tables.pdf"),),
+        verified_document_ids=("doc-harbor",),
+    )
+
+    trace_match: dict = {}
+    res_match = await _include_boundary_continuations(
+        [anchor_prose, table_head],
+        available=[anchor_prose, prose_next, table_head, table_cont],
+        plan=plan,
+        organization_id="org",
+        bot_id="bot",
+        supabase=None,
+        context_budget_chars=8000,
+        trace=trace_match,
+    )
+    assert [c.id for c in res_match] == ["c-prose", "c-prose-next", "c-t1-head", "c-t1-next"]
+    assert any(d.get("reason") == "adjacent_table_continuation_included" and d.get("continuation_id") == "c-t1-next"
+               for d in trace_match["boundary_continuations"])
+
+    # Unrelated table ID T2 in chunk_index+1 must NOT be included as continuation of T1.
+    trace_diff: dict = {}
+    res_diff = await _include_boundary_continuations(
+        [table_anchor_diff],
+        available=[table_anchor_diff, other_table_next],
+        plan=plan,
+        organization_id="org",
+        bot_id="bot",
+        supabase=None,
+        context_budget_chars=8000,
+        trace=trace_diff,
+    )
+    assert [c.id for c in res_diff] == ["c-t1-only"]
+
+    # Orphan table header attaches even when prose continuation already took the prose +1 slot.
+    orphan_r2 = RetrievedParentChunk(
+        id="c-t3-orphan",
+        document_id="doc-harbor",
+        document_name="Harbor_Tables.pdf",
+        ingestion_run_id="run-1",
+        chunk_index=21,
+        text="[Table row T3.r2] | Pump C | 60 |\n[/Table row T3.r2]",
+    )
+    orphan_header = RetrievedParentChunk(
+        id="c-t3-hdr",
+        document_id="doc-harbor",
+        document_name="Harbor_Tables.pdf",
+        ingestion_run_id="run-1",
+        chunk_index=20,
+        text="[Table header T3] | Pump | Max Pressure |\n[/Table header T3]",
+    )
+    trace_hdr: dict = {}
+    res_hdr = await _include_boundary_continuations(
+        [anchor_prose, orphan_r2],
+        available=[anchor_prose, prose_next, orphan_header, orphan_r2],
+        plan=plan,
+        organization_id="org",
+        bot_id="bot",
+        supabase=None,
+        context_budget_chars=8000,
+        trace=trace_hdr,
+    )
+    assert "c-t3-hdr" in [c.id for c in res_hdr]
+    assert any(d.get("reason") == "preceding_table_header_included" for d in trace_hdr["boundary_continuations"])
+
