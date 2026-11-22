@@ -33,7 +33,7 @@ _ACRONYM_STOP_WORDS = frozenset({
 # a topic or subject matter; ฉบับ introduces an edition/document. These are grammar, not aliases.
 # The prefix itself must start at a separator so a suffix inside another word
 # cannot grant identity (for example, ตาม inside ติดตาม).
-_THAI_TITLE_PREFIX = r"(?:ตาม|จาก|ใน|เกี่ยวกับ|เรื่อง|ว่าด้วย|ฉบับ|สรุป|ขอ|ดู|อ่าน|ค้นหา?|เปิด)"
+_THAI_TITLE_PREFIX = r"(?:(?:ตาม|จาก|ใน|ของ|แห่ง|ภายใต้|สำหรับ|เกี่ยวกับ|เรื่อง|ว่าด้วย|ฉบับ|สรุป|ขอ|ดู|อ่าน|ค้นหา?|เปิด)(?:เอกสาร|ไฟล์)?|เอกสาร|ไฟล์)"
 _LAYOUT_MARKER_RE = re.compile(r"^\s*\[/?(?:table|row|column)(?:\s[^\]]*)?\]\s*$", re.IGNORECASE)
 _TABLE_UNIT_RE = re.compile(r"^\s*\[(?:table|row)(?:\s[^\]]*)?\]", re.IGNORECASE)
 _HEADING_LINE_RE = re.compile(r"^\s*#{1,6}\s+\S")
@@ -419,10 +419,13 @@ def _phrase_in_query(title: str, query: str, *, require_distinctive: bool) -> bo
         # Keep the lexical boundary before the optional functional prefix;
         # never permit an arbitrary Thai substring on either side of a title.
         left = rf"(?:{left}(?:{_THAI_TITLE_PREFIX})?|(?<=[0-9])\s*)"
+    elif _KNOWN_FILE_EXT_RE.search(str(title or "").strip()):
+        left = rf"{left}(?:{_THAI_TITLE_PREFIX}\s*)?"
     right = r"(?![a-z0-9\u0e00-\u0e7f])" if _IDENTITY_CHARACTER_RE.search(wanted[-1:]) else ""
     if right:
-        # A demonstrative edition classifier or period/edition qualifier can adjoin a full written title.
-        right = rf'(?:{right}|(?=(?:ฉบับ(?:นี้|นั้น|ดังกล่าว)?|ปี|ประจำปี|พ\.?ศ\.?|ค\.?ศ\.?|ไตรมาส|เล่ม|รุ่น|\d{{4}})))'
+        # A demonstrative edition classifier, period/edition qualifier, or
+        # structural locator can adjoin a full written title.
+        right = rf'(?:{right}|(?=(?:ฉบับ(?:นี้|นั้น|ดังกล่าว)?|ปี|ประจำปี|พ\.?ศ\.?|ค\.?ศ\.?|ไตรมาส|เล่ม|รุ่น|(?:มาตรา|ข้อ|หมวด|ส่วน|ตาราง|หน้า)(?:\s*ที่)?\s*[0-9๐-๙]|ภาคผนวก(?:\s|$|[0-9๐-๙ก-ฮA-Z])|\d{{4}})))'
     return re.search(f"{left}{escaped}{right}", available) is not None
 
 
@@ -907,7 +910,7 @@ def _explicit_filename_reference_matches_document(
     file_pattern = r"\s+".join(re.escape(part) for part in norm_file.split()) if norm_file else ""
     exact_file_match = (
         re.search(
-            rf"(?<![a-z0-9\u0e00-\u0e7f._-]){file_pattern}(?![a-z0-9\u0e00-\u0e7f])",
+            rf"(?<![a-z0-9\u0e00-\u0e7f._-])(?:{_THAI_TITLE_PREFIX}\s*)?{file_pattern}(?![a-z0-9\u0e00-\u0e7f])",
             norm_ref,
         )
         if file_pattern

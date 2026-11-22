@@ -1094,3 +1094,140 @@ async def test_narrow_locator_by_ownership_preserves_verified_document_ids_when_
     )
     assert narrowed is not None
     assert [a.document_id for a in narrowed.resolutions[0].selected] == ['d-ver']
+
+
+@pytest.mark.asyncio
+async def test_thai_preposition_locator_boundaries_and_planner_wrapped_reference_recovery():
+    """Valid Thai prepositions, locator suffixes, attached filename prefixes, and planner wrappers resolve cleanly."""
+    doc_orchard = _document("doc-orchard", "orchard-reg.pdf", "ระเบียบสวนผลไม้")
+    doc_harbor = _document("doc-harbor", "harbor-safety.pdf", "คู่มือความปลอดภัยท่าเรือ")
+    doc_beacon = _document("doc-beacon", "Beacon_Std_2025.pdf", "มาตรฐานหอสัญญาณ")
+    doc_harbor_file = _document("doc-harbor-file", "Harbor_Std_402.pdf", "Harbor Standard 402")
+    inventory = (doc_orchard, doc_harbor, doc_beacon, doc_harbor_file)
+
+    # Positive 1 (Orchard): joined Thai preposition "ภายใต้" + trailing locator "มาตรา 12".
+    assert matching_document_ids("ภายใต้ระเบียบสวนผลไม้มาตรา 12 กำหนดอย่างไร", inventory) == ("doc-orchard",)
+
+    # Positive 2 (Harbor): planner wrapped "ตาม... ข้อ 4.2" in document_reference_text.
+    q_harbor = "ตามคู่มือความปลอดภัยท่าเรือ ข้อ 4.2 ต้องตรวจอะไร"
+
+    async def harbor_planner(**kwargs):
+        return SemanticDecision(
+            intent="fact_qa",
+            operation="extract",
+            answer_shape="scalar",
+            cardinality="one",
+            evidence_domains=("document_content",),
+            retrieval_query=q_harbor,
+            standalone_query=q_harbor,
+            requested_fields=(PlannedField("inspection", "Inspection rule"),),
+            document_reference_kind="named",
+            document_reference_text="ตามคู่มือความปลอดภัยท่าเรือ ข้อ 4.2",
+            scope={"document": "ตามคู่มือความปลอดภัยท่าเรือ ข้อ 4.2"},
+            confidence=0.95,
+        )
+
+    harbor_plan = await build_semantic_query_plan(
+        q_harbor,
+        organization_id="org-a",
+        bot_id="bot-a",
+        authorized_documents=inventory,
+        semantic_plan_fn=harbor_planner,
+    )
+    assert tuple(d.id for d in harbor_plan.resolved_documents) == ("doc-harbor",)
+    assert harbor_plan.verified_document_ids == ("doc-harbor",)
+    assert harbor_plan.clarification_reason is None
+
+    # Positive 3 (Beacon): query proves "มาตรฐานหอสัญญาณ 2568" while planner copies inventory filename wrapper.
+    q_beacon = "จากมาตรฐานหอสัญญาณ 2568 ต้องรายงานภายในกี่วัน"
+
+    async def beacon_planner(**kwargs):
+        return SemanticDecision(
+            intent="fact_qa",
+            operation="extract",
+            answer_shape="scalar",
+            cardinality="one",
+            evidence_domains=("document_content",),
+            retrieval_query=q_beacon,
+            standalone_query=q_beacon,
+            requested_fields=(PlannedField("deadline", "Reporting deadline"),),
+            document_reference_kind="named",
+            document_reference_text="มาตรฐานหอสัญญาณ (Beacon_Std_2025.pdf)",
+            scope={"document": "มาตรฐานหอสัญญาณ (Beacon_Std_2025.pdf)"},
+            confidence=0.95,
+        )
+
+    beacon_plan = await build_semantic_query_plan(
+        q_beacon,
+        organization_id="org-a",
+        bot_id="bot-a",
+        authorized_documents=inventory,
+        semantic_plan_fn=beacon_planner,
+    )
+    assert tuple(d.id for d in beacon_plan.resolved_documents) == ("doc-beacon",)
+    assert beacon_plan.verified_document_ids == ("doc-beacon",)
+    assert beacon_plan.clarification_reason is None
+
+    # Positive 4: joined Thai artifact prefix before explicit filename ("ตามไฟล์Harbor_Std_402.pdf").
+    q_file = "ตามไฟล์Harbor_Std_402.pdf ต้องตรวจอะไร"
+    assert matching_document_ids(q_file, inventory, reference_text="ตามไฟล์Harbor_Std_402.pdf") == ("doc-harbor-file",)
+    assert matching_document_ids(q_file, inventory) == ("doc-harbor-file",)
+
+
+@pytest.mark.asyncio
+async def test_planner_reference_recovery_preserves_wrong_edition_missing_doc_and_ambiguity():
+    """Wrong edition/year, missing filename, conflicting literal reference, and non-boundary substrings stay fail-closed."""
+    doc_orchard = _document("doc-orchard", "orchard-reg.pdf", "ระเบียบสวนผลไม้")
+    doc_harbor = _document("doc-harbor", "harbor-safety.pdf", "คู่มือความปลอดภัยท่าเรือ")
+    doc_beacon = _document("doc-beacon", "Beacon_Std_2025.pdf", "มาตรฐานหอสัญญาณ")
+    doc_short = _document("doc-short", "short-manual.pdf", "คู่มือความปลอดภัย")
+    doc_harbor_file = _document("doc-harbor-file", "Harbor_Std_402.pdf", "Harbor Standard 402")
+    inventory = (doc_orchard, doc_beacon, doc_harbor_file)
+
+    async def run_plan(query: str, ref_text: str, docs=inventory):
+        async def planner(**kwargs):
+            return SemanticDecision(
+                intent="fact_qa",
+                operation="extract",
+                answer_shape="scalar",
+                cardinality="one",
+                evidence_domains=("document_content",),
+                retrieval_query=query,
+                standalone_query=query,
+                requested_fields=(PlannedField("rule", "Rule detail"),),
+                document_reference_kind="named",
+                document_reference_text=ref_text,
+                scope={"document": ref_text},
+                confidence=0.95,
+            )
+
+        return await build_semantic_query_plan(
+            query,
+            organization_id="org-a",
+            bot_id="bot-a",
+            authorized_documents=docs,
+            semantic_plan_fn=planner,
+        )
+
+    # Adversarial 1: wrong BE year (2572 vs corpus 2025/2568) stays document_not_found.
+    wrong_yr = await run_plan("ตามมาตรฐานหอสัญญาณ พ.ศ. 2572", "มาตรฐานหอสัญญาณ พ.ศ. 2572")
+    assert wrong_yr.clarification_reason == "document_not_found" and wrong_yr.resolved_documents == ()
+
+    # Adversarial 2: missing filename stays document_not_found even when query also mentions valid title/year.
+    missing_file = await run_plan("จากมาตรฐานหอสัญญาณ 2568 ต้องรายงานภายในกี่วัน", "Missing_File_999.pdf")
+    assert missing_file.clarification_reason == "document_not_found" and missing_file.resolved_documents == ()
+
+    # Adversarial 3: literal missing reference in query alongside valid title stays document_not_found.
+    conflict_ref = await run_plan(
+        "ตาม Missing Charter และคู่มือความปลอดภัยท่าเรือ ต้องตรวจอะไร",
+        "Missing Charter",
+        docs=(doc_harbor, doc_beacon),
+    )
+    assert conflict_ref.clarification_reason == "document_not_found" and conflict_ref.resolved_documents == ()
+
+    # Adversarial 4: embedded non-boundary prefixes and "ข้อมูล" right-boundary must NOT match.
+    assert matching_document_ids("ภายในระเบียบสวนผลไม้", (doc_orchard,)) == ()
+    assert matching_document_ids("ติดตามคู่มือความปลอดภัยท่าเรือ", (doc_harbor,)) == ()
+    assert matching_document_ids("ติดตามHarbor_Std_402.pdf", (doc_harbor_file,)) == ()
+    assert matching_document_ids("ตามคู่มือความปลอดภัยข้อมูลพนักงาน", (doc_short,)) == ()
+

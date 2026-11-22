@@ -15,7 +15,7 @@ import inspect
 import re
 from dataclasses import dataclass, field, replace
 from time import perf_counter
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Sequence
 
 from supabase import AsyncClient
 
@@ -104,6 +104,10 @@ from app.services.semantic_query_planner import (
 from app.services.title_identity import (
     _FILENAME_EXT_RE,
     _KNOWN_FILE_EXT_RE,
+    _canonical_year,
+    _explicit_filename_reference_matches_document,
+    _extract_embedded_period_values,
+    _filename_stem_period_values,
     TITLE_IDENTITY_VERSION,
     SourceTitleIdentity,
     active_title_identities,
@@ -1560,6 +1564,103 @@ def _content_evidence_unavailable_answer(
     )
 
 
+_WRAPPED_REF_LEAD_RE = re.compile(
+    r"^(?:(?:ตาม|จาก|ใน|ของ|แห่ง|ภายใต้|สำหรับ|เกี่ยวกับ|เรื่อง|ว่าด้วย|under|from|in|per|according\s+to)\s*)?"
+    r"(?:(?:เอกสาร|ไฟล์|document|file)\s*[:：]?\s*)?",
+    re.IGNORECASE,
+)
+_WRAPPED_REF_TRAIL_LOCATOR_RE = re.compile(
+    r"\s*(?:มาตรา|ข้อ|หมวด|ส่วน(?:ที่)?|ตาราง|หน้า|ภาคผนวก|"
+    r"section|article|clause|chapter|rule|table|page|appendix)\s*[0-9๐-๙ivxlcdm]+.*$",
+    re.IGNORECASE,
+)
+
+
+def _strip_wrapped_document_reference(reference_text: str) -> str:
+    """Strip boundary prepositions, artifact labels, and trailing locator clauses from a planner reference."""
+    cleaned = str(reference_text or "").strip(" '\"“”‘’")
+    cleaned = _WRAPPED_REF_LEAD_RE.sub("", cleaned).strip()
+    cleaned = _WRAPPED_REF_TRAIL_LOCATOR_RE.sub("", cleaned).strip(" \t:;-–—,.")
+    return cleaned
+
+
+def _recover_query_unique_document_identity(
+    user_query: str,
+    documents: Sequence[AuthorizedDocument],
+    effective_reference_text: str | None,
+) -> tuple[tuple[str, ...], str | None]:
+    """Recover unique query-verified document identity when the planner wrapped a valid title/filename."""
+    if not effective_reference_text:
+        return (), effective_reference_text
+    query_only_matches = matching_document_ids(user_query, documents, reference_text=None)
+    if len(query_only_matches) != 1:
+        return (), effective_reference_text
+    cand_doc = next((d for d in documents if str(d.id) == query_only_matches[0]), None)
+    if cand_doc is None:
+        return (), effective_reference_text
+
+    eff_clean = str(effective_reference_text).strip(" '\"“”‘’")
+    # Guard 1: reject conflicting or missing explicit filenames inside effective_reference_text.
+    if _KNOWN_FILE_EXT_RE.search(eff_clean):
+        if _explicit_filename_reference_matches_document(eff_clean, cand_doc, documents, eff_clean) is None:
+            return (), effective_reference_text
+
+    # Guard 2: reject conflicting year, quarter, or edition qualifiers inside effective_reference_text.
+    req_periods = tuple(dict.fromkeys((*split_title_period(eff_clean)[1], *_extract_embedded_period_values(eff_clean))))
+    if req_periods:
+        file_surfaces = filename_identity_surfaces(str(getattr(cand_doc, "name", "") or ""))
+        cand_surfaces = [*file_surfaces, *(str(getattr(i, "title", "") or "") for i in active_title_identities(cand_doc))]
+        observed: dict[str, set[str]] = {}
+        for surface in cand_surfaces:
+            for key, val in split_title_period(surface)[1]:
+                observed.setdefault(key, set()).add(val)
+        if file_surfaces:
+            for key, val in _filename_stem_period_values(file_surfaces[-1]):
+                observed.setdefault(key, set()).add(val)
+        for key, val in req_periods:
+            obs_set = observed.get(key, set())
+            if key == "year":
+                canon_obs = {_canonical_year(o) for o in obs_set}
+                canon_v = _canonical_year(val)
+                if canon_obs != {canon_v} and not (
+                    len(val) == 2 and len(canon_obs) == 1 and any(o.endswith(val) for o in (obs_set | canon_obs))
+                ):
+                    return (), effective_reference_text
+            elif obs_set != {val}:
+                return (), effective_reference_text
+
+    # Guard 3: reject if the reference base names any other corpus document.
+    stripped_ref = _strip_wrapped_document_reference(eff_clean)
+    check_keys = {
+        normalize_title_identity(split_title_period(candidate)[0])
+        for candidate in (eff_clean, stripped_ref)
+        if candidate and split_title_period(candidate)[0]
+    }
+    check_keys.discard("")
+    if check_keys:
+        for other in documents:
+            if str(getattr(other, "id", "")) == str(cand_doc.id):
+                continue
+            other_surfaces = (
+                *filename_identity_surfaces(str(getattr(other, "name", "") or "")),
+                *(str(getattr(i, "title", "") or "") for i in active_title_identities(other)),
+            )
+            if any(
+                normalize_title_identity(split_title_period(surf)[0]) in check_keys
+                for surf in other_surfaces
+                if split_title_period(surf)[0]
+            ):
+                return (), effective_reference_text
+
+    # Guard 4: accept only if wrapper-stripped ref verifies cand_doc OR wrapper was non-literal model formatting.
+    if stripped_ref and stripped_ref != eff_clean:
+        if matching_document_ids(user_query, (cand_doc,), reference_text=stripped_ref) == (str(cand_doc.id),):
+            return query_only_matches, stripped_ref
+    if not literal_reference_in_query(effective_reference_text, user_query):
+        return query_only_matches, None
+    return (), effective_reference_text
+
+
 def _filter_semantic_document_scope(
     plan: QueryPlan,
     rag_result: RerankedResult,
@@ -1801,6 +1902,13 @@ async def build_semantic_query_plan(
             if len(scope_matches) == 1:
                 identity_matches = scope_matches
                 effective_reference_text = scope_reference
+    if not identity_matches and effective_reference_text:
+        recovered_matches, recovered_ref = _recover_query_unique_document_identity(
+            user_query, documents, effective_reference_text,
+        )
+        if recovered_matches:
+            identity_matches = recovered_matches
+            effective_reference_text = recovered_ref
     if decision.document_reference_kind == "topical" and not identity_matches and not edition_req:
         # A document name proposed from inventory is not identity evidence for
         # a topical request. Retain any name the user actually wrote so an
