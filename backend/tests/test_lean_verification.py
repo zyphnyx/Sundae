@@ -876,3 +876,163 @@ async def test_query_document_identifier_digit_requires_doc_cue_and_blocks_measu
     else:
         assert result.rejection_reason == "lean_unsupported_number"
         reviewer.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "source,query,claim,accepted",
+    [
+        # Synthetic Orchard exception with newmm boundary split ("นำทาง" + "ใน" -> "นำ", "ทางใน").
+        (
+            "ข้อกำหนดสวนผลไม้ 4.2: ผู้มาเยือนต้องมีเจ้าหน้าที่นำทาง เว้นแต่ช่วงเปิดให้เข้าชมสาธารณะ",
+            "ผู้มาเยือนไม่ต้องมีเจ้าหน้าที่นำทางเมื่อใด",
+            "ผู้มาเยือนไม่ต้องมีเจ้าหน้าที่นำทางในช่วงเปิดให้เข้าชมสาธารณะ",
+            True,
+        ),
+        # Synthetic Beacon lab exception with attached Thai preposition ("ห้องควบคุม").
+        (
+            "ระเบียบห้องปฏิบัติการ 2.1: พนักงานต้องสวมแว่นตานิรภัย เว้นแต่ขณะอยู่ในห้องควบคุม",
+            "พนักงานไม่ต้องสวมแว่นตานิรภัยเมื่อใด",
+            "พนักงานไม่ต้องสวมแว่นตานิรภัยในห้องควบคุม",
+            True,
+        ),
+        # Adversarial 1: unconditional universal negation must fail closed.
+        (
+            "ข้อกำหนดสวนผลไม้ 4.2: ผู้มาเยือนต้องมีเจ้าหน้าที่นำทาง เว้นแต่ช่วงเปิดให้เข้าชมสาธารณะ",
+            "ผู้มาเยือนไม่ต้องมีเจ้าหน้าที่นำทางเมื่อใด",
+            "ผู้มาเยือนไม่เคยต้องมีเจ้าหน้าที่นำทาง",
+            False,
+        ),
+        # Adversarial 2: wrong ungrounded exception condition must fail closed.
+        (
+            "ข้อกำหนดสวนผลไม้ 4.2: ผู้มาเยือนต้องมีเจ้าหน้าที่นำทาง เว้นแต่ช่วงเปิดให้เข้าชมสาธารณะ",
+            "ผู้มาเยือนไม่ต้องมีเจ้าหน้าที่นำทางเมื่อใด",
+            "ผู้มาเยือนไม่ต้องมีเจ้าหน้าที่นำทางในวันหยุดราชการ",
+            False,
+        ),
+        # Adversarial 3: fabricated multi-term rule paired with real exception (<0.75 overlap) fails closed deterministically.
+        (
+            "ข้อกำหนดสวนผลไม้ 4.2: ผู้มาเยือนต้องมีเจ้าหน้าที่นำทาง เว้นแต่ช่วงเปิดให้เข้าชมสาธารณะ",
+            "ผู้มาเยือนไม่ต้องมีเจ้าหน้าที่นำทางเมื่อใด",
+            "ผู้มาเยือนไม่ต้องเสียค่าธรรมเนียมและลงทะเบียนล่วงหน้าในช่วงเปิดให้เข้าชมสาธารณะ",
+            False,
+        ),
+    ],
+)
+async def test_thai_newmm_boundary_split_exception_paraphrase_and_adversarial_blocks(
+    source, query, claim, accepted,
+):
+    """Thai newmm compound boundary splits match source exception terms without relaxing adversarial checks."""
+    p = planned(source, query=query)
+    reviewer = unit_review(True)
+    result = await lean.finalize_lean_response(unit_draft(claim, []), p, review_fn=reviewer)
+    assert bool(result.answer) is accepted
+    if accepted:
+        assert result.rejection_reason is None
+        reviewer.assert_awaited_once()
+        reviewed_claim = reviewer.await_args.args[1].claims[0]
+        assert reviewed_claim._requires_semantic_review is True
+    else:
+        assert result.rejection_reason == "lean_unsupported_negative_assertion"
+        reviewer.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_thai_high_overlap_wrong_predicate_exception_delegates_and_fails_semantic_review():
+    """A high-overlap (>=0.75) Thai negative paraphrase with an altered predicate sets _requires_semantic_review and is rejected when review returns False."""
+    source = "ข้อกำหนดสวนผลไม้ 4.2: ผู้มาเยือนต้องมีเจ้าหน้าที่นำทาง เว้นแต่ช่วงเปิดให้เข้าชมสาธารณะ"
+    claim = "ผู้มาเยือนไม่ต้องเสียค่าธรรมเนียมในช่วงเปิดให้เข้าชมสาธารณะ"
+    p = planned(source, query="ผู้มาเยือนไม่ต้องมีเจ้าหน้าที่นำทางเมื่อใด")
+    reviewer = unit_review(False)
+    result = await lean.finalize_lean_response(unit_draft(claim, []), p, review_fn=reviewer)
+    assert result.answer is None
+    assert result.rejection_reason == "lean_claim_unsupported"
+    reviewer.assert_awaited_once()
+    assert reviewer.await_args.args[1].claims[0]._requires_semantic_review is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "parents_spec,claim,entities,accepted,expected_reason",
+    [
+        # Positive 1 (Harbor): explicit cited filename Harbor_Std_402.pdf with entities=[].
+        (
+            [("Harbor_Std_402.pdf", "มาตรฐานความปลอดภัยฉบับที่ 402: เจ้าหน้าที่ความปลอดภัยต้องตรวจสอบพื้นที่ทุก 30 วัน")],
+            "The safety officer must inspect the area every 30 days under Harbor_Std_402.pdf.",
+            [],
+            True,
+            None,
+        ),
+        # Positive 1b (Harbor): explicit cited filename named in entities=[].
+        (
+            [("Harbor_Std_402.pdf", "มาตรฐานความปลอดภัยฉบับที่ 402: เจ้าหน้าที่ความปลอดภัยต้องตรวจสอบพื้นที่ทุก 30 วัน")],
+            "The safety officer must inspect the area every 30 days under Harbor_Std_402.pdf.",
+            ["Harbor_Std_402.pdf"],
+            True,
+            None,
+        ),
+        # Positive 2 (Beacon): Beacon_ISO_9001.pdf across TH->EN source.
+        (
+            [("Beacon_ISO_9001.pdf", "ผู้ตรวจประเมินต้องบันทึกผลทุก 90 วัน")],
+            "Under Beacon_ISO_9001.pdf, the auditor must log results every 90 days.",
+            ["Beacon_ISO_9001.pdf"],
+            True,
+            None,
+        ),
+        # Adversarial 1: fabricated identifier STD-999 alongside valid filename must fail closed.
+        (
+            [("Harbor_Std_402.pdf", "มาตรฐานความปลอดภัยฉบับที่ 402: เจ้าหน้าที่ความปลอดภัยต้องตรวจสอบพื้นที่ทุก 30 วัน")],
+            "Under Harbor_Std_402.pdf, code STD-999 requires inspection every 30 days.",
+            [],
+            False,
+            "lean_unsupported_identifier",
+        ),
+        # Adversarial 2: bare derived code STD-402 without naming the document must fail closed.
+        (
+            [("Harbor_Std_402.pdf", "มาตรฐานความปลอดภัยฉบับที่ 402: เจ้าหน้าที่ความปลอดภัยต้องตรวจสอบพื้นที่ทุก 30 วัน")],
+            "Device STD-402 must be inspected every 30 days.",
+            [],
+            False,
+            "lean_unsupported_identifier",
+        ),
+        # Adversarial 3: mentioning an un-cited second parent's filename must fail closed.
+        (
+            [
+                ("Harbor_Std_402.pdf", "มาตรฐานความปลอดภัยฉบับที่ 402: เจ้าหน้าที่ความปลอดภัยต้องตรวจสอบพื้นที่ทุก 30 วัน"),
+                ("Other_ISO_500.pdf", "ระบบสำรองต้องตรวจสอบทุก 60 วัน"),
+            ],
+            "Under Other_ISO_500.pdf, the safety officer must inspect the area every 30 days.",
+            [],
+            False,
+            "lean_unsupported_identifier",
+        ),
+        # Adversarial 4: fabricated/partial company entity must fail closed even when filename is cited.
+        (
+            [("Harbor_Std_402.pdf", "มาตรฐานความปลอดภัยฉบับที่ 402: เจ้าหน้าที่ความปลอดภัยต้องตรวจสอบพื้นที่ทุก 30 วัน")],
+            "Under Harbor_Std_402.pdf, Harbor Corp must inspect the area every 30 days.",
+            ["Harbor Corp"],
+            False,
+            "lean_unsupported_entity",
+        ),
+    ],
+)
+async def test_cited_document_name_identifier_and_entity_boundaries(
+    parents_spec, claim, entities, accepted, expected_reason,
+):
+    """Identifiers from a cited parent's filename are permitted ONLY when that cited document is named."""
+    p = planned(*(text for _name, text in parents_spec))
+    named_parents = [
+        replace(parent, document_id=f"doc-{idx}", document_name=doc_name)
+        for idx, (parent, (doc_name, _text)) in enumerate(zip(p.rag_result.parent_chunks, parents_spec), 1)
+    ]
+    p = replace(p, rag_result=replace(p.rag_result, parent_chunks=named_parents))
+    reviewer = unit_review(True)
+    result = await lean.finalize_lean_response(unit_draft(claim, entities), p, review_fn=reviewer)
+    assert bool(result.answer) is accepted
+    if accepted:
+        assert result.rejection_reason is None
+        reviewer.assert_awaited_once()
+    else:
+        assert result.rejection_reason == expected_reason
+        reviewer.assert_not_awaited()
+

@@ -1900,11 +1900,38 @@ def _conditional_negated_clauses(raw_text: str) -> tuple[str, ...]:
     return tuple(units)
 
 
+_THAI_BOUNDARY_AFFIX_STOPWORDS = (
+    "ใน", "ที่", "ของ", "จาก", "กับ", "โดย", "เมื่อ", "และ", "หรือ", "แต่",
+    "ได้", "จะ", "ว่า", "ให้", "ไว้", "อยู่", "มา", "ไป", "แก่", "ต่อ", "เพื่อ",
+)
+
+
 def _term_matches_support(term: str, sup_terms: set[str]) -> bool:
     if term in sup_terms:
         return True
     if term.isascii() and len(term) >= 5:
         return any(s.isascii() and len(s) >= 5 and s[:5] == term[:5] for s in sup_terms)
+    if _has_thai_script(term):
+        # Thai `newmm` tokenization can split a compound differently when an
+        # adjacent function word is attached (e.g. "นำทาง" + "ใน" -> "นำ", "ทางใน").
+        # Permit ONLY exact token match or prefix/suffix alignment against a Thai
+        # token already in `sup_terms`, optionally stripping one leading/trailing
+        # Thai function affix (never arbitrary middle substrings).
+        candidates = [term]
+        for affix in _THAI_BOUNDARY_AFFIX_STOPWORDS:
+            if term.endswith(affix) and len(term) - len(affix) >= 2:
+                candidates.append(term[:-len(affix)])
+            if term.startswith(affix) and len(term) - len(affix) >= 2:
+                candidates.append(term[len(affix):])
+        thai_sup = [s for s in sup_terms if _has_thai_script(s)]
+        for cand in candidates:
+            if cand in sup_terms:
+                return True
+            if len(cand) >= 2 and any(
+                len(s) > len(cand) and (s.startswith(cand) or s.endswith(cand))
+                for s in thai_sup
+            ):
+                return True
     return False
 
 
@@ -2401,9 +2428,27 @@ def check_claim(
             return None, 'unsupported_number'
         allowed_numbers.add(str(Decimal(len(items)).normalize()))
 
-    allowed_identifiers = extract_normalized_identifiers(source_text) | (
-        (set() if unit_citation else extract_normalized_identifiers(planned_question))
-        & extract_normalized_identifiers(cited_text)
+    cited_doc_name_identifiers: set[str] = set()
+    cited_doc_name_keys: set[str] = set()
+    for parent in cited_parents:
+        doc_name = (getattr(parent, "document_name", None) or "").strip()
+        if not doc_name:
+            continue
+        stem = doc_name.rsplit(".", 1)[0].strip() if "." in doc_name else ""
+        cited_doc_name_keys.add(quote_match_key(doc_name))
+        if len(stem) >= 3:
+            cited_doc_name_keys.add(quote_match_key(stem))
+        if is_quote_in_block(doc_name, text) or (
+            len(stem) >= 3 and is_quote_in_block(stem, text)
+        ):
+            cited_doc_name_identifiers |= extract_normalized_identifiers(doc_name)
+    allowed_identifiers = (
+        extract_normalized_identifiers(source_text)
+        | cited_doc_name_identifiers
+        | (
+            (set() if unit_citation else extract_normalized_identifiers(planned_question))
+            & extract_normalized_identifiers(cited_text)
+        )
     )
     if not set(extract_normalized_identifiers(text)).issubset(allowed_identifiers):
         return None, "unsupported_identifier"
@@ -2419,6 +2464,7 @@ def check_claim(
             supported = (
                 is_entity_supported_by_quotes(entity, quotes)
                 or _is_entity_in_text(entity, cited_text)
+                or (bool(cited_doc_name_keys) and quote_match_key(entity) in cited_doc_name_keys)
             )
             if not supported:
                 ent_nums = numbers(entity) | thai_word_numbers(entity) | english_word_numbers(entity)
