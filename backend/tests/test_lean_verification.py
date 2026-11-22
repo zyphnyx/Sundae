@@ -633,3 +633,103 @@ async def test_thai_light_verb_doen_noen_kan_paraphrase_vs_substantive_action_sw
     else:
         assert result.rejection_reason == 'lean_unsupported_negative_assertion'
         reviewer.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_table_header_auto_binds_to_cited_row_and_blocks_swapped_pump_value(monkeypatch):
+    """TABLE_HEADER_AND_UNIT_SPAN_BINDING: Astra Two-Pump table test via httpx.MockTransport."""
+    from app.services.lean_source_spans import catalog_source_spans
+
+    table_source = (
+        "[Table header T1] | Pump | Max Pressure (bar) |\n[/Table header T1]\n"
+        "[Table row T1.r1] | Pump A | 40 |\n[/Table row T1.r1]\n"
+        "[Table row T1.r2] | Pump B | 85 |\n[/Table row T1.r2]"
+    )
+    p = planned(table_source, query="What is the max pressure of Pump B?")
+    p = replace(
+        p,
+        plan=replace(
+            p.plan,
+            answer_spec=AnswerSpecification(
+                AnswerShape.SCALAR,
+                operation="extract",
+                cardinality="one",
+                requested_fields=(RequestedField("pressure", "Maximum pressure of Pump B", True),),
+            ),
+        ),
+    )
+    spans = catalog_source_spans(p.rag_result.parent_chunks)
+    row_b_span = next(
+        s["span_id"]
+        for s in spans
+        if "T1.r2" in table_source[s["start"]:s["end"]]
+    )
+    header_span = next(
+        s["span_id"]
+        for s in spans
+        if "[Table header T1]" in table_source[s["start"]:s["end"]]
+    )
+
+    real_async_client = httpx.AsyncClient
+    dispatches: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        dispatches.append(body)
+        return httpx.Response(
+            200,
+            json={
+                "message": {
+                    "content": json.dumps({
+                        "absence_claims": [],
+                        "supported": [True],
+                        "field_support": {"pressure": [1]},
+                        "entity_mentions": [["Pump B"]],
+                        "auxiliary_claims": [],
+                        "auxiliary_drops": [],
+                    }),
+                },
+            },
+        )
+
+    monkeypatch.setattr(
+        lean.httpx,
+        "AsyncClient",
+        lambda **kw: real_async_client(transport=httpx.MockTransport(handler), **kw),
+    )
+
+    # Positive: citing ONLY row T1.r2 auto-binds [Table header T1] so header + unit are visible to review.
+    pos_draft = json.dumps({
+        "evidence": [{"source": 1, "span_id": row_b_span}],
+        "claims": [{"text": "Pump B has a maximum pressure of 85 bar.", "evidence": [1], "entities": ["Pump B"]}],
+        "status": "answered",
+        "missing_fields": [],
+    })
+    trace: dict = {}
+    pos_res = await lean.finalize_lean_response(pos_draft, p, trace=trace)
+    assert pos_res.rejection_reason is None
+    assert pos_res.answer and "85" in pos_res.answer
+    assert len(dispatches) == 1
+    assert trace.get("lean_table_header_bindings") == [
+        {"claim_index": 1, "header_span": header_span, "row_span": row_b_span}
+    ]
+    user_payload = json.loads(dispatches[0]["messages"][-1]["content"])
+    evidence_quotes = [item["quote"] for item in user_payload["draft"]["evidence"]]
+    mapped_span_ids = [item["span_id"] for item in user_payload["reference_mapping"]["evidence"]]
+    assert mapped_span_ids == [row_b_span, header_span]
+    assert user_payload["draft"]["claims"][0]["evidence"] == [1, 2]
+    assert any("[Table header T1]" in q and "bar" in q for q in evidence_quotes)
+    assert any("T1.r2" in q and "85" in q for q in evidence_quotes)
+
+    # Adversarial: swapping Pump A's value (40) onto Pump B's row must fail deterministically before review.
+    dispatches.clear()
+    bad_draft = json.dumps({
+        "evidence": [{"source": 1, "span_id": row_b_span}],
+        "claims": [{"text": "Pump B has a maximum pressure of 40 bar.", "evidence": [1], "entities": ["Pump B"]}],
+        "status": "answered",
+        "missing_fields": [],
+    })
+    bad_res = await lean.finalize_lean_response(bad_draft, p)
+    assert bad_res.answer is None
+    assert bad_res.rejection_reason == "lean_unsupported_number"
+    assert dispatches == []

@@ -714,3 +714,122 @@ async def test_duplicate_parent_locator_slices_survive_end_to_end_and_deliver_bo
         resolved_document_ids=("doc-shared",),
         verified_document_ids=("doc-shared",),
     ).accepted
+
+
+@pytest.mark.asyncio
+async def test_missing_numeric_span_triggers_single_retry_and_blocks_absent_numbers(monkeypatch) -> None:
+    """TABLE_HEADER_AND_UNIT_SPAN_BINDING: Orchard multi-column sibling-span retry vs fabricated number."""
+    from app.services.answer_spec import RequestedField
+    from app.services.lean_answer import LeanDraft, _missing_numeric_span_retry_instruction, generate_lean_response
+    from app.services.lean_source_spans import catalog_source_spans
+
+    orchard_source = (
+        "Orchard Irrigation Indicator 1: Target flow is 15 liters per minute.\n\n"
+        "Observed peak discharge measured 12 liters per minute in Zone B."
+    )
+    p = planned(orchard_source, query="What are the target flow and observed peak discharge in Zone B?")
+    p = replace(
+        p,
+        plan=replace(
+            p.plan,
+            answer_spec=AnswerSpecification(
+                AnswerShape.RECORD,
+                operation="extract",
+                cardinality="one",
+                requested_fields=(
+                    RequestedField("target_flow", "Target flow", True),
+                    RequestedField("observed_flow", "Observed discharge", True),
+                ),
+            ),
+        ),
+    )
+    spans = catalog_source_spans(p.rag_result.parent_chunks)
+    span_target = next(s["span_id"] for s in spans if "15" in orchard_source[s["start"]:s["end"]])
+    span_observed = next(s["span_id"] for s in spans if "12" in orchard_source[s["start"]:s["end"]])
+
+    first_bad = json.dumps({
+        "status": "answered",
+        "evidence": [{"source": 1, "span_id": span_observed}],
+        "claims": [{
+            "text": "The target flow is 15 liters per minute and observed peak discharge is 12 liters per minute.",
+            "evidence": [1],
+            "entities": [],
+        }],
+        "missing_fields": [],
+    })
+    repaired_good = json.dumps({
+        "status": "answered",
+        "evidence": [{"source": 1, "span_id": span_target}, {"source": 1, "span_id": span_observed}],
+        "claims": [{
+            "text": "The target flow is 15 liters per minute and observed peak discharge is 12 liters per minute.",
+            "evidence": [1, 2],
+            "entities": [],
+        }],
+        "missing_fields": [],
+    })
+
+    responses = [
+        {"message": {"content": first_bad}, "done_reason": "stop", "prompt_eval_count": 90, "eval_count": 50},
+        {"message": {"content": repaired_good}, "done_reason": "stop", "prompt_eval_count": 110, "eval_count": 60},
+    ]
+    requests: list[dict] = []
+    real_async_client = httpx.AsyncClient
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        req_json = json.loads(request.content)
+        requests.append(req_json)
+        if "messages" in req_json and len(req_json["messages"]) > 2 or "claims" in str(req_json["messages"][-1]["content"]):
+            # Semantic review request from finalize_lean_response
+            if "Numeric/span binding check failed" in str(req_json["messages"][-1]["content"]):
+                return httpx.Response(200, json=responses.pop(0))
+            if '"evidence"' in str(req_json["messages"][-1]["content"]) and "requested_fields" in str(req_json["messages"][-1]["content"]):
+                return httpx.Response(
+                    200,
+                    json={
+                        "message": {
+                            "content": json.dumps({
+                                "absence_claims": [],
+                                "supported": [True],
+                                "field_support": {"target_flow": [1], "observed_flow": [1]},
+                                "entity_mentions": [[]],
+                                "auxiliary_claims": [],
+                                "auxiliary_drops": [],
+                            }),
+                        },
+                    },
+                )
+        return httpx.Response(200, json=responses.pop(0))
+
+    monkeypatch.setattr(
+        "app.services.lean_answer.httpx.AsyncClient",
+        lambda **kw: real_async_client(transport=httpx.MockTransport(handler), **kw),
+    )
+
+    trace: dict = {}
+    raw = await generate_lean_response(p, trace=trace)
+    assert trace.get("lean_retry", {}).get("reason") == "missing_numeric_span"
+    assert trace.get("lean_retry", {}).get("recovered") is True
+    assert len(requests) == 2
+    assert span_target in requests[1]["messages"][-1]["content"]
+
+    final_res = await finalize_lean_response(raw, p)
+    assert final_res.rejection_reason is None
+    assert final_res.answer and "15" in final_res.answer and "12" in final_res.answer
+
+    # Adversarial: a number absent from ALL spans in the source (99) does NOT trigger sibling-span hint
+    fabricated_draft = json.dumps({
+        "status": "answered",
+        "evidence": [{"source": 1, "span_id": span_observed}],
+        "claims": [{
+            "text": "The target flow is 99 liters per minute and observed peak discharge is 12 liters per minute.",
+            "evidence": [1],
+            "entities": [],
+        }],
+        "missing_fields": [],
+    })
+    assert _missing_numeric_span_retry_instruction(
+        LeanDraft.model_validate_json(fabricated_draft), p, spans
+    ) is None
+    fab_res = await finalize_lean_response(fabricated_draft, p)
+    assert fab_res.answer is None
+    assert fab_res.rejection_reason == "lean_unsupported_number"

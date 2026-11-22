@@ -1430,6 +1430,90 @@ def _mismatched_sibling_span_retry_instruction(
     )
 
 
+def _missing_numeric_span_retry_instruction(
+    draft: LeanDraft,
+    planned: Any,
+    spans: Sequence[Mapping[str, Any]],
+    target_language: str | None = None,
+) -> str | None:
+    """Retry once when a positive unit-cited claim fails unsupported_number and the missing number is in a sibling span."""
+    if draft.status not in {"answered", "partial"}:
+        return None
+    question = planned.plan.standalone_query or ""
+    if _QUOTATION_REQUEST.search(question):
+        return None
+    resolved = _resolve_generation_guard_draft(draft, planned, spans)
+    if resolved is None:
+        return None
+    resolved_draft, valid_quotes = resolved
+    parents = planned.rag_result.parent_chunks
+    question_numbers = (
+        _numbers(question) | _thai_word_numbers(question) | _english_word_numbers(question)
+    )
+    span_by_source: dict[int, list[tuple[str, str]]] = {}
+    for sp in spans:
+        source = int(sp["source"])
+        if 1 <= source <= len(parents):
+            text = parents[source - 1].text[int(sp["start"]):int(sp["end"])]
+            span_by_source.setdefault(source, []).append((str(sp["span_id"]), text))
+
+    hints: list[tuple[str, list[str], list[str]]] = []
+    for claim in resolved_draft.claims:
+        if has_negative_proposition(claim.text) or is_pure_refusal(claim.text, query_text=question):
+            continue
+        checked, reason = _check_claim(
+            claim,
+            resolved_draft,
+            valid_quotes,
+            parents,
+            question_numbers,
+            planned_question=question,
+        )
+        if checked is not None or reason != "unsupported_number":
+            continue
+        cited_quotes = [
+            resolved_draft.evidence[i - 1]
+            for i in claim.evidence
+            if 1 <= i <= len(resolved_draft.evidence)
+            and getattr(resolved_draft.evidence[i - 1], "_unit_citation", False)
+            and resolved_draft.evidence[i - 1].span_id is not None
+        ]
+        if not cited_quotes:
+            continue
+        cited_text = "\n".join(q.quote or "" for q in cited_quotes)
+        cited_nums = _numbers(cited_text) | _thai_word_numbers(cited_text) | _english_word_numbers(cited_text)
+        claim_nums = _numbers(claim.text) | _thai_word_numbers(claim.text) | _english_word_numbers(claim.text)
+        missing_nums = sorted(claim_nums - cited_nums)
+        if not missing_nums:
+            continue
+        cited_sources = list(dict.fromkeys(q.source for q in cited_quotes))
+        cited_sids = {(q.source, str(q.span_id)) for q in cited_quotes}
+        sibling_sids: list[str] = []
+        for src in cited_sources:
+            for sid, stext in span_by_source.get(src, ()):
+                if (src, sid) in cited_sids:
+                    continue
+                snums = _numbers(stext) | _thai_word_numbers(stext) | _english_word_numbers(stext)
+                if snums.intersection(missing_nums):
+                    sibling_sids.append(sid)
+        if sibling_sids:
+            hints.append((claim.text[:140], missing_nums[:4], list(dict.fromkeys(sibling_sids))[:3]))
+    if not hints:
+        return None
+    sample = "; ".join(
+        f"claim={text!r} missing_numbers={nums!r} (found in sibling span(s) {sids!r} of the same source)"
+        for text, nums, sids in hints[:2]
+    )
+    target_lang = target_language or "the requested language"
+    return (
+        f"Numeric/span binding check failed: {sample}. "
+        f"Regenerate cleanly in {target_lang}: "
+        "(1) Cite ALL exact span_id values in claims[].spans that contain the entity/row label, table header/unit, and every number in each claim. "
+        "(2) NEVER copy numbers from a different row, table, or entity — verify that every cited span belongs to the requested subject. "
+        "(3) Do NOT add synthetic list numbering or counts that are not explicitly written in the cited span(s)."
+    )
+
+
 def _uncovered_collection_retry_instruction(
     draft: LeanDraft,
     planned: Any,
@@ -1606,8 +1690,8 @@ async def generate_lean_response(
                         )
                         else None
                     )
-                    collection_instruction = (
-                        _uncovered_collection_retry_instruction(
+                    num_span_instruction = (
+                        _missing_numeric_span_retry_instruction(
                             original_protocol.draft,
                             planned,
                             spans,
@@ -1623,12 +1707,31 @@ async def generate_lean_response(
                         )
                         else None
                     )
+                    collection_instruction = (
+                        _uncovered_collection_retry_instruction(
+                            original_protocol.draft,
+                            planned,
+                            spans,
+                            language,
+                        )
+                        if (
+                            lang_instruction is None
+                            and acronym_instruction is None
+                            and neg_instruction is None
+                            and entity_instruction is None
+                            and span_instruction is None
+                            and num_span_instruction is None
+                            and original_protocol.draft is not None
+                        )
+                        else None
+                    )
                     guard_instruction = (
                         lang_instruction
                         or acronym_instruction
                         or neg_instruction
                         or entity_instruction
                         or span_instruction
+                        or num_span_instruction
                         or collection_instruction
                     )
                     if guard_instruction is None:
@@ -1656,6 +1759,8 @@ async def generate_lean_response(
                         if entity_instruction is not None
                         else "wrong_sibling_span"
                         if span_instruction is not None
+                        else "missing_numeric_span"
+                        if num_span_instruction is not None
                         else "uncovered_collection_items"
                     )
                     retry_messages = candidate_guard_messages

@@ -1497,6 +1497,50 @@ def _local_negative_header_for_item(unit: dict, spans: list[dict], parent_text: 
     return None
 
 
+_TABLE_ROW_ID_RE = re.compile(
+    r"\[Table row\s+(?P<table_id>[A-Za-z0-9_.-]+?)\.r\d+\]",
+    re.IGNORECASE,
+)
+
+
+def _table_header_span_for_row(
+    source: int,
+    quote_text: str,
+    spans: list[dict],
+    parents: Sequence[RetrievedParentChunk],
+) -> tuple[dict, str] | None:
+    """Return the exact [Table header <table_id>] span governing a cited [Table row <table_id>.rN].
+
+    Never binds another data row or a different table ID; only the matching
+    header span in the same parent or its immediately preceding active parent.
+    """
+    match = _TABLE_ROW_ID_RE.search(quote_text or "")
+    if match is None or not 1 <= source <= len(parents):
+        return None
+    table_id = match.group("table_id").strip()
+    header_tag = f"[Table header {table_id}]".casefold()
+    anchor_parent = parents[source - 1]
+    candidate_sources = [source]
+    if anchor_parent.document_id and anchor_parent.ingestion_run_id and (anchor_parent.chunk_index or 0) > 0:
+        for idx, parent in enumerate(parents, 1):
+            if (
+                idx != source
+                and parent.document_id == anchor_parent.document_id
+                and parent.ingestion_run_id == anchor_parent.ingestion_run_id
+                and parent.chunk_index == anchor_parent.chunk_index - 1
+            ):
+                candidate_sources.append(idx)
+    for src in candidate_sources:
+        parent_text = parents[src - 1].text
+        for span in spans:
+            if span["source"] != src:
+                continue
+            span_text = parent_text[span["start"]:span["end"]]
+            if header_tag in span_text.casefold():
+                return span, span_text
+    return None
+
+
 def _pair_boundary_spans(draft: LeanDraft, valid: set[int], spans: list[dict],
                          parents: Sequence[RetrievedParentChunk], *, trace: dict | None) -> tuple[LeanDraft, set[int]]:
     """Acquire a missing physical half of a cited clause, never invent a quote.
@@ -1590,6 +1634,36 @@ def _pair_boundary_spans(draft: LeanDraft, valid: set[int], spans: list[dict],
                 trace.setdefault('_lean_private_boundary_span_pairs', []).append({
                     'claim_index': ordinal, 'spans': [head['span_id'], tail['span_id']],
                     'reason': 'adjacent_active_clause_with_two_sided_overlap'})
+        for link in list(links):
+            quote = evidence[link - 1]
+            if not quote._unit_citation:
+                continue
+            header_pair = _table_header_span_for_row(quote.source, quote.quote, spans, parents)
+            if not header_pair:
+                continue
+            header_span, header_text = header_pair
+            index = next(
+                (
+                    i for i, q in enumerate(evidence, 1)
+                    if i in valid and q.span_id == header_span["span_id"] and q.source == header_span["source"]
+                ),
+                None,
+            )
+            if index is None and len(evidence) < EVIDENCE_CAPACITY:
+                q = LeanQuote(source=header_span["source"], span_id=header_span["span_id"], quote=header_text)
+                q._unit_citation = True
+                evidence.append(q)
+                index = len(evidence)
+                valid.add(index)
+            if index is not None and index not in links:
+                links.append(index)
+                added_auto_refs.add(index)
+                if trace is not None:
+                    trace.setdefault("lean_table_header_bindings", []).append({
+                        "claim_index": ordinal,
+                        "header_span": header_span["span_id"],
+                        "row_span": quote.span_id,
+                    })
         if has_negative_proposition(claim.text):
             for link in list(links):
                 quote = evidence[link - 1]
