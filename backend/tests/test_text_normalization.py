@@ -284,3 +284,24 @@ async def test_e2e_pua_source_emits_ocr_normalized_quote_and_passes_finalize(mon
     assert "\uf70a" not in ev["ocr_normalized_quote"]
     assert "ครั้งที่" in ev["ocr_normalized_quote"]
     assert "สำหรับ" in ev["ocr_normalized_quote"]
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("กำหนด", "กำหนด"),
+        ("ก\u0e4d\u0e32หนด", "กำหนด"),
+        ("น\u0e4d\u0e49\u0e32", "น้ำ"),
+        ("น\u0e49\u0e4d\u0e32", "น้ำ"),
+        ("เเบบฟอร์ม", "แบบฟอร์ม"),
+        ("ก\u0e48\u0e34ง", "กิ\u0e48ง"),
+        ("ส\u200b\u0e33หร\u00adับ", "สำหรับ"),
+        ("ส\uf711าหร\uf710บ", "สำหรับ"),
+    ],
+)
+def test_normalize_thai_nfkc_preserves_canonical_sara_am_ae_and_mark_order(raw: str, expected: str):
+    """THAI_UNICODE_NFKC: NFKC normalization must preserve canonical sara-am, sara-ae, combining order, and strip zero-width chars."""
+    from app.utils.text_normalization import normalize_thai_nfkc
+
+    assert normalize_thai_nfkc(raw) == expected
+

@@ -7,12 +7,11 @@ across generation, routers, and answer finalization without circular imports.
 from __future__ import annotations
 
 import re
-import unicodedata
 from typing import Sequence
 
 from app.utils.text_normalization import (
     extract_normalized_identifiers,
-    normalize_thai_pua_and_sara_am,
+    normalize_thai_nfkc,
 )
 
 NO_EVIDENCE_MESSAGE = "ไม่พบข้อมูลในเอกสาร"
@@ -186,15 +185,14 @@ def has_evidence_absence_cue(text: str) -> bool:
         return False
     if is_pure_refusal(text):
         return True
-    normalized = normalize_thai_pua_and_sara_am(normalize_refusal_presentation(text))
+    normalized = normalize_refusal_presentation(text)
     return bool(_EVIDENCE_ABSENCE_CUE_RE.search(normalized))
 
 
 def normalize_refusal_presentation(response: str) -> str:
     """Normalize only bounded presentation wrappers around one response."""
-    normalized = unicodedata.normalize("NFKC", response or "")
+    normalized = normalize_thai_nfkc(response or "")
     normalized = normalized.replace("\r\n", "\n").replace("\r", "\n")
-    normalized = unicodedata.normalize("NFC", normalized)
     normalized = " ".join(normalized.split())
     if normalized.startswith(("-", "•")):
         normalized = normalized[1:].lstrip()

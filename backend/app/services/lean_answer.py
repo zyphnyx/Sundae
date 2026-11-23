@@ -116,6 +116,8 @@ _GENERATION_PROMPT = (
     "Align paired parallel/interleaved signature columns (role/name/date/condition) by position, never crossing adjacent rows; cite each name's role, title, date and note. "
     "Physical/textual proximity alone does not establish authority or note ownership; if ambiguous, leave unconfirmed. "
     "Include conditions, exceptions, negation, units and entity ownership without citation markers. "
+    "In Thai rules, preserve trailing conditions/exceptions introduced by เว้นแต่, ทั้งนี้, กรณีที่, or ภายใต้เงื่อนไข; "
+    "treat numeric bounds (ไม่เกิน, ไม่น้อยกว่า, ไม่ต่ำกว่า) as substantive thresholds, and never treat ฯลฯ or เป็นต้น as exhaustive. "
     'A question\'s premise is not evidence. If unsupported, use status not_found with empty evidence/claims; '
     'absence notices are not factual answers. When the supplied sources omit or do not state any rule, decision, or recommendation about the asked topic, premise, article, or condition (including yes/no questions asking whether a document requires, recommends, or decides something absent from all sources), you MUST return {"claims":[],"status":"not_found","missing_fields":[]}. '
     "NEVER return status='answered' with omission or inferred-denial prose in claims[] (such as '<Document/Article> does not state/mention/require/recommend...', '<เอกสาร/ระเบียบ> ไม่ได้ระบุ/ไม่ได้กำหนด/ไม่แนะนำ...', or 'ไม่พบ...'), and do NOT substitute loosely related advice from the sources for an absent premise. "
@@ -2358,6 +2360,7 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
                'non-existence, or "not/ไม่" rule as a domain fact), and a requested literal quotation are substantive '
                'and MUST NOT go in absence_claims. '
                'Positive factual claims stating values, rules, dates, URLs, table entries, or provisions from the sources MUST NEVER be listed in absence_claims. '
+               'Thai numeric thresholds/bounds (such as ไม่เกิน, ไม่น้อยกว่า, ไม่ต่ำกว่า, ไม่ถึง) are substantive rules, NOT negations of existence or absence_claims. '
                'Also list an absence claim in auxiliary_claims only if wholly unrequested by the user '
                '(original_question when supplied); requested_fields may omit a request. '
                'Absence supplies no field or citation. Use [] for no absences.')

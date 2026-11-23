@@ -1231,3 +1231,20 @@ async def test_planner_reference_recovery_preserves_wrong_edition_missing_doc_an
     assert matching_document_ids("ติดตามHarbor_Std_402.pdf", (doc_harbor_file,)) == ()
     assert matching_document_ids("ตามคู่มือความปลอดภัยข้อมูลพนักงาน", (doc_short,)) == ()
 
+
+def test_thai_unicode_nfkc_preserves_prefix_and_annual_period_title_matching():
+    """THAI_UNICODE_NFKC: สำหรับ prefix, ประจำปี period token, decomposed sara-am, and เเ->แ match identically."""
+    from app.services.title_identity import split_title_period, title_phrase_in_query
+
+    title_harbor = "คู่มือปฏิบัติงานท่าเรือ"
+    assert title_phrase_in_query(title_harbor, "สำหรับคู่มือปฏิบัติงานท่าเรือ ประจำปี 2568") is True
+    assert title_phrase_in_query(title_harbor, "ส\u0e4d\u0e32หรับคู่มือปฏิบัติงานท่าเรือประจ\u0e4d\u0e32ปี 2568") is True
+    assert title_phrase_in_query("แบบฟอร์มตรวจรับท่าเรือ", "เเบบฟอร์มตรวจรับท่าเรือประจ\u0e4d\u0e32ปี 2568") is True
+    assert title_phrase_in_query(title_harbor, "ติดตามคู่มือปฏิบัติงานท่าเรือ") is False
+
+    base_clean, quals_clean = split_title_period("คู่มือปฏิบัติงานท่าเรือ ประจำปี 2568")
+    base_decomp, quals_decomp = split_title_period("คู่มือปฏิบัติงานท่าเรือ ประจ\u0e4d\u0e32ปี 2568")
+    assert base_clean == title_harbor and quals_clean == (("year", "2568"),)
+    assert base_decomp == title_harbor and quals_decomp == (("year", "2568"),)
+
+

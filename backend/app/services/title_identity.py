@@ -9,14 +9,13 @@ fuzzy similarity, aliases or score margins.
 from __future__ import annotations
 
 import re
-import unicodedata
 import calendar
 from dataclasses import dataclass
 from pathlib import PurePath
 from typing import Any, Iterable, Sequence
 
 from app.utils.overview_evidence import _DOCUMENT_ARTIFACT_RE
-from app.utils.text_normalization import normalize_known_ocr_artifacts
+from app.utils.text_normalization import normalize_known_ocr_artifacts, normalize_thai_nfkc
 
 
 TITLE_IDENTITY_VERSION = "source-title-v2"
@@ -140,10 +139,10 @@ _THAI_STATUTORY_ABBREV_RULES = (
 
 
 def _expand_thai_statutory_prefixes(value: str) -> str:
-    text = unicodedata.normalize("NFKC", normalize_known_ocr_artifacts(str(value or "")))
+    text = normalize_thai_nfkc(normalize_known_ocr_artifacts(str(value or "")))
     for pattern, replacement in _THAI_STATUTORY_ABBREV_RULES:
         text = pattern.sub(replacement, text)
-    return unicodedata.normalize("NFKC", text)
+    return normalize_thai_nfkc(text)
 
 
 def _presentation_phrase(value: str) -> str:
@@ -430,7 +429,7 @@ def _phrase_in_query(title: str, query: str, *, require_distinctive: bool) -> bo
 
 
 _PERIOD_TOKEN = re.compile(
-    unicodedata.normalize("NFKC",
+    normalize_thai_nfkc(
         r'(?<![a-z0-9])(?:(?:q|quarter|ไตรมาส(?:\s*ที่)?)\s*(?P<quarter>[1-4])(?:\s*(?P<q_year>[12]\d{3}|\d{2}))?(?!\d)|'
         r'(?:(?:year|fy|(?:ประจำ)?(?:ปี)?งบประมาณ\s*(?:พ\.?\s*ศ\.?)?|(?:ประจำ)?ปี\s*(?:พ\.?\s*ศ\.?)?|พ\.?\s*ศ\.?)\s*)(?P<year_labeled>[12]\d{3}|\d{2})(?!\d)|'
         r'(?P<year_standalone>[12]\d{3})(?!\d|\.)|'
@@ -441,7 +440,7 @@ _PERIOD_TOKEN = re.compile(
 
 
 def _period_surface(value: str) -> str:
-    value = unicodedata.normalize('NFKC', value).translate(str.maketrans('๐๑๒๓๔๕๖๗๘๙', '0123456789'))
+    value = normalize_thai_nfkc(value).translate(str.maketrans('๐๑๒๓๔๕๖๗๘๙', '0123456789'))
     return ' '.join(re.sub(r'[-_/(),]+', ' ', value).split()).strip()
 
 
@@ -858,7 +857,7 @@ def _parenthesized_reference_matches_document(
 
 
 def _normalize_apposition_text(value: str) -> str:
-    text = unicodedata.normalize("NFKC", normalize_known_ocr_artifacts(str(value or "")))
+    text = normalize_thai_nfkc(normalize_known_ocr_artifacts(str(value or "")))
     text = text.translate(str.maketrans("๐๑๒๓๔๕๖๗๘๙", "0123456789")).casefold()
     return " ".join(text.split())
 
@@ -1091,7 +1090,7 @@ _THAI_DIGITS_MAP = str.maketrans("๐๑๒๓๔๕๖๗๘๙", "0123456789")
 
 
 def _anchor_norm(value: str) -> str:
-    text = unicodedata.normalize("NFKC", normalize_known_ocr_artifacts(value or ""))
+    text = normalize_thai_nfkc(normalize_known_ocr_artifacts(value or ""))
     text = text.translate(_THAI_DIGITS_MAP)
     text = re.sub(r"\u0e4d\s*\u0e32", "\u0e33", text)
     return " ".join(text.split())

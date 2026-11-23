@@ -654,4 +654,47 @@ async def test_malformed_absence_indices_still_fail_closed_after_guard(monkeypat
     assert result.rejection_reason == "lean_support_review_failed"
 
 
+def test_thai_unicode_nfkc_fixes_refusal_connector_and_substantive_sara_am():
+    """THAI_UNICODE_NFKC: normalize_refusal_presentation keeps canonical U+0E33 so สำหรับ and จำนวน patterns match."""
+    from app.services.refusal_utils import normalize_refusal_presentation
+
+    norm = normalize_refusal_presentation("ไม่พบข้อมูลส\u0e4d\u0e32หรับจ\u0e4d\u0e32นวนพนักงาน")
+    assert norm == "ไม่พบข้อมูลสำหรับจำนวนพนักงาน"
+    assert "\u0e4d" not in norm
+    assert is_pure_refusal("ไม่พบข้อมูลสำหรับเวลาเปิดทำการในเอกสาร", query_text="เวลาเปิดทำการ") is True
+    assert is_pure_refusal("ไม่พบข้อมูลในเอกสาร จำนวน 5 รายการ", query_text="มีกี่รายการ") is False
+
+
+@pytest.mark.asyncio
+async def test_thai_threshold_and_conditional_connector_prompts_reach_generation_and_review(monkeypatch):
+    """THAI_THRESHOLD_LINGUISTICS: both generation and review wire prompts carry Thai bound and เว้นแต่/ทั้งนี้ guidance."""
+    source = "ห้ามบรรทุกเกินน้ำหนักสูงสุด เว้นแต่ได้รับอนุญาตเป็นลายลักษณ์อักษร\nอุณหภูมิต้องไม่เกิน 60 องศาเซลเซียส"
+    plan = _absence_plan(source, "เกณฑ์อุณหภูมิและข้อยกเว้นการบรรทุกมีอะไรบ้าง")
+    clean_draft = json.dumps({
+        "status": "answered",
+        "claims": [{"text": "อุณหภูมิต้องไม่เกิน 60 องศาเซลเซียส", "spans": ["s1.b1"], "entities": []}],
+        "missing_fields": [],
+    }, ensure_ascii=False)
+    review_ok = json.dumps({
+        "supported": [True],
+        "absence_claims": [],
+        "field_support": {"admission": [1]},
+        "entity_mentions": [[]],
+    })
+    calls = _mock_generation_transport(monkeypatch, [
+        {"message": {"content": clean_draft}, "done_reason": "stop"},
+        {"message": {"content": review_ok}, "done_reason": "stop"},
+    ])
+    raw = await lean.generate_lean_response(plan, trace={})
+    result = await finalize_response_for_path(raw, plan, generation_trace={})
+    assert len(calls) == 2
+    gen_sys = calls[0]["messages"][0]["content"]
+    rev_sys = calls[1]["messages"][0]["content"]
+    assert "เว้นแต่" in gen_sys and "ทั้งนี้" in gen_sys and "ไม่เกิน" in gen_sys
+    assert "ไม่เกิน" in rev_sys and "NOT negations of existence or absence_claims" in rev_sys
+    assert result.outcome is AnswerOutcome.ANSWERED
+    assert "60 องศาเซลเซียส" in result.answer
+
+
+
 

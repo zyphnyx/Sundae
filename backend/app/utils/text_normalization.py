@@ -173,6 +173,22 @@ def normalize_thai_pua_and_sara_am(text: str) -> str:
     return normalize_thai_sara_am(normalize_thai_pdf_pua(text)) if text else text
 
 
+_INVISIBLE_THAI_LAYOUT_RE = re.compile(r"[\u200b-\u200d\u2060\ufeff\u00ad]")
+_THAI_SWAPPED_MARK_ORDER_RE = re.compile(r"([\u0e48-\u0e4c])([\u0e31\u0e34-\u0e3a])")
+
+
+def normalize_thai_nfkc(text: str) -> str:
+    """NFKC-normalize text while keeping canonical Thai sara-am, sara-ae, and mark order."""
+    if not text:
+        return ""
+    normalized = normalize_thai_pdf_pua(text)
+    normalized = unicodedata.normalize("NFKC", normalized)
+    normalized = _INVISIBLE_THAI_LAYOUT_RE.sub("", normalized)
+    normalized = normalized.replace("เเ", "แ")
+    normalized = _THAI_SWAPPED_MARK_ORDER_RE.sub(r"\2\1", normalized)
+    return normalize_thai_sara_am(normalized)
+
+
 def normalize_known_ocr_artifacts(text: str) -> str:
     """Repair bounded OCR artifacts with unambiguous local evidence.
 
