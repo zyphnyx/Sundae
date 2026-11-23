@@ -504,3 +504,154 @@ async def test_unsupported_negative_claim_triggers_bounded_generation_retry_to_r
         assert result.parent_chunks
 
 
+@pytest.mark.parametrize("claim,expected", [
+    ("Pump B operates at 45 Nm.", False),
+    ("ค่าธรรมเนียมการจดทะเบียนอยู่ที่ 500 บาท", False),
+    ("ข้อ 5.2 กำหนดให้ส่งรายงานภายใน 30 วัน", False),
+    ("https://example.org/register", False),
+    ("Visitors must not enter the seed vault.", False),
+    ("ห้ามผู้เข้าชมเข้าไปในห้องเก็บเมล็ด", False),
+    ("ไม่มีลิฟต์ในอาคาร", False),
+    ("อุณหภูมิต้องไม่เกิน 60 องศาเซลเซียส", False),
+    ("Weekend tariffs are not mentioned in the provided text.", True),
+    ("เอกสารไม่ได้กำหนดค่าธรรมเนียมเพิ่มเติมไว้", True),
+    ("Visitor admission details remain unspecified in the supplied material.", True),
+    ("ไม่พบข้อมูลในเอกสารที่ระบุเวลาเปิดทำการ", True),
+])
+def test_has_evidence_absence_cue_distinguishes_facts_and_world_negations_from_absence_notices(claim, expected):
+    from app.services.refusal_utils import has_evidence_absence_cue
+
+    assert has_evidence_absence_cue(claim) is expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source,query,claim", [
+    (
+        "Pump B maximum shaft torque is 45 Nm.",
+        "What is the admission rule for Pump B shaft torque?",
+        "Pump B maximum shaft torque is 45 Nm.",
+    ),
+    (
+        "ค่าธรรมเนียมการจดทะเบียนท่าเรืออยู่ที่ 500 บาท",
+        "กฎค่าธรรมเนียมการจดทะเบียนท่าเรือคือเท่าไร",
+        "ค่าธรรมเนียมการจดทะเบียนท่าเรืออยู่ที่ 500 บาท",
+    ),
+    (
+        "Visitors must not enter the seed vault.",
+        "Can visitors enter the seed vault?",
+        "Visitors must not enter the seed vault.",
+    ),
+    (
+        "ห้ามผู้เข้าชมเข้าไปในห้องเก็บเมล็ด",
+        "ผู้เข้าชมเข้าห้องเก็บเมล็ดได้หรือไม่",
+        "ห้ามผู้เข้าชมเข้าไปในห้องเก็บเมล็ด",
+    ),
+])
+async def test_spurious_absence_flag_on_supported_factual_or_negative_claim_delivers_answer(
+    monkeypatch, source, query, claim
+):
+    value = {
+        "supported": [True],
+        "absence_claims": [1],
+        "field_support": {"admission": [1]},
+        "entity_mentions": [[]],
+    }
+    calls = _mock_generation_transport(monkeypatch, [{"message": {"content": json.dumps(value)}}])
+    trace = {}
+    result = await finalize_response_for_path(
+        response(claim), _absence_plan(source, query), generation_trace=trace
+    )
+    assert len(calls) == 1
+    sys_prompt = calls[0]["messages"][0]["content"]
+    assert "Positive factual claims stating values, rules, dates, URLs, table entries" in sys_prompt
+    assert "do NOT reject merely for faithful formatting or translation." in sys_prompt
+    assert result.outcome is AnswerOutcome.ANSWERED
+    assert claim in result.answer and result.rejection_reason is None
+    assert trace["lean_ignored_spurious_absence_claims"] == [1]
+    assert trace["lean_requested_absence_claims"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source,query,claim", [
+    (
+        "Harbor Seed Guild approves visitor permits for Sector North.",
+        "Who approves visitor permits?",
+        "Mountain Seed Guild approves visitor permits for Sector North.",
+    ),
+    (
+        "ศูนย์เพาะชำท่าเรือเป็นผู้พิจารณาอนุญาตเข้าพื้นที่โซนเหนือ",
+        "ใครเป็นผู้พิจารณาอนุญาตเข้าพื้นที่โซนเหนือ",
+        "ศูนย์เพาะชำภูเขาเป็นผู้พิจารณาอนุญาตเข้าพื้นที่โซนเหนือ",
+    ),
+])
+async def test_spurious_absence_flag_on_unsupported_factual_claim_fails_closed(
+    monkeypatch, source, query, claim
+):
+    value = {
+        "supported": [False],
+        "absence_claims": [1],
+        "field_support": {"admission": []},
+        "entity_mentions": [[]],
+    }
+    calls = _mock_generation_transport(monkeypatch, [{"message": {"content": json.dumps(value)}}])
+    trace = {}
+    result = await finalize_response_for_path(
+        response(claim), _absence_plan(source, query), generation_trace=trace
+    )
+    assert len(calls) == 1
+    assert trace["lean_ignored_spurious_absence_claims"] == [1]
+    assert result.outcome is AnswerOutcome.INSUFFICIENT_EVIDENCE
+    assert result.rejection_reason == "lean_claim_unsupported"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source,query,claim", [
+    (
+        "Harbor gate hours are Monday to Friday 08:00-17:00.",
+        "What are the weekend tariffs?",
+        "Weekend tariffs remain unstated in the supplied text.",
+    ),
+    (
+        "เวลาเปิดท่าเรือคือวันจันทร์ถึงศุกร์ 08:00-17:00 น.",
+        "ค่าธรรมเนียมเพิ่มเติมมีเท่าไร",
+        "ไม่พบข้อมูลในเอกสารที่ระบุว่ากำหนดค่าธรรมเนียมเพิ่มเติมไว้เท่าไร",
+    ),
+])
+async def test_genuine_absence_notices_still_route_to_refused(monkeypatch, source, query, claim):
+    value = {
+        "supported": [True],
+        "absence_claims": [1],
+        "field_support": {"admission": []},
+        "entity_mentions": [[]],
+    }
+    calls = _mock_generation_transport(monkeypatch, [{"message": {"content": json.dumps(value)}}])
+    trace = {}
+    result = await finalize_response_for_path(
+        response(claim), _absence_plan(source, query), generation_trace=trace
+    )
+    assert len(calls) == 1
+    assert result.outcome is AnswerOutcome.REFUSED
+    assert trace["lean_status"] == "not_found"
+    assert "lean_ignored_spurious_absence_claims" not in trace
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_indices", [[99], ["1"]])
+async def test_malformed_absence_indices_still_fail_closed_after_guard(monkeypatch, bad_indices):
+    source = "Visitors must present an entry badge at Gate 1."
+    value = {
+        "supported": [True],
+        "absence_claims": bad_indices,
+        "field_support": {"admission": [1]},
+        "entity_mentions": [[]],
+    }
+    calls = _mock_generation_transport(monkeypatch, [{"message": {"content": json.dumps(value)}}])
+    result = await finalize_response_for_path(
+        response(source), _absence_plan(source, "What is required at Gate 1?"), generation_trace={}
+    )
+    assert len(calls) == 1
+    assert result.outcome is AnswerOutcome.SYSTEM_ERROR
+    assert result.rejection_reason == "lean_support_review_failed"
+
+
+

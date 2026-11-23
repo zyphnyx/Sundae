@@ -57,7 +57,11 @@ from app.services.lean_verification import (
     review_reference_mapping,
 )
 from app.services.vector_search import RetrievedParentChunk
-from app.services.refusal_utils import has_negative_proposition, is_pure_refusal
+from app.services.refusal_utils import (
+    has_evidence_absence_cue,
+    has_negative_proposition,
+    is_pure_refusal,
+)
 from app.utils.document_structure import build_locator_plan
 from app.utils.query_intent import AnswerContract, QueryIntent
 
@@ -2094,6 +2098,7 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
                'a grounded negative fact (where cited text explicitly asserts a prohibition, denial, '
                'non-existence, or "not/ไม่" rule as a domain fact), and a requested literal quotation are substantive '
                'and MUST NOT go in absence_claims. '
+               'Positive factual claims stating values, rules, dates, URLs, table entries, or provisions from the sources MUST NEVER be listed in absence_claims. '
                'Also list an absence claim in auxiliary_claims only if wholly unrequested by the user '
                '(original_question when supplied); requested_fields may omit a request. '
                'Absence supplies no field or citation. Use [] for no absences.')
@@ -2196,7 +2201,12 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
                    'boundary. Never use an ID that is not listed for this claim, even if another claim lists it. '
                    'A shared ID is valid only when it is listed for this claim. Never borrow an uncited unit, adjacent text, '
                    'or general document context. If the bound evidence does not itself prove every asserted '
-                   'fact and relationship, mark supported=false and do not map the claim to a required field.')
+                   'fact and relationship, mark supported=false and do not map the claim to a required field. '
+                   "When a claim's bound units contain a matching table header and row/cell (including threshold or aggregate rows), "
+                   'a numbered section/clause heading and body, or a verbatim URL/identifier, and the claim faithfully states '
+                   'that exact fact (including faithful prose rewriting, clause reordering, or translation of ordinary prose/'
+                   'column labels into the requested response language without changing entity, row, value, unit, polarity, or '
+                   'conditions), mark supported=true — do NOT reject merely for faithful formatting or translation.')
         prompt += ('\nReturn entity_mentions: one array per claim listing EVERY literal named person, organization, '
                    'product, place, proper named method/standard and acronym actually written in that claim, including names omitted '
                    'from claims[].entities. Copy exact mentions from claim text; use [] when none occur. '
@@ -3645,6 +3655,24 @@ async def finalize_lean_response(
                 trace["lean_error_code"] = "lean_review_malformed_response"
             _record_final_error(trace, stage="review", code="lean_review_malformed_response")
             return LeanAnswerResult(None, rejection_reason="lean_review_malformed_response")
+        spurious_absences = {
+            index for index in absence_claims
+            if index not in auxiliary_claims and not has_evidence_absence_cue(kept[index - 1].text)
+        }
+        spurious_absence_drops = {
+            index for index in absence_drops
+            if index not in auxiliary_drops and not has_evidence_absence_cue(dropped[index - 1][0])
+        }
+        if spurious_absences:
+            absence_claims = absence_claims - spurious_absences
+            requested_absences = absence_claims - auxiliary_claims
+            if trace is not None:
+                trace["lean_ignored_spurious_absence_claims"] = sorted(spurious_absences)
+        if spurious_absence_drops:
+            absence_drops = absence_drops - spurious_absence_drops
+            requested_absence_drops = absence_drops - auxiliary_drops
+            if trace is not None:
+                trace["lean_ignored_spurious_absence_drops"] = sorted(spurious_absence_drops)
         # ABSENCE_CLAIM_FIELD_SUPPORT_PROMOTION: a disposition veto precedes
         # factual coverage. Preserve review indices and the raw verdict trace.
         if field_support is not None:
