@@ -1104,7 +1104,8 @@ async def test_hyphenated_identifiers_cross_lingual_causal_and_sub_item_precisio
     assert res_causal_nocue.rejection_reason == "lean_unsupported_causal_clause"
     causal_no_cue_rev.assert_not_awaited()
 
-    # 3. Same-script fabricated sub-items and zero-overlap claims are rejected deterministically.
+    # 3. Same-script multi-item fabricated sub-items are rejected deterministically (Thai & English),
+    # while single-sentence unbacked claims still flow to semantic review.
     sub_src = "ข้อยกเว้นนี้รวมถึง: (1) การบำรุงรักษาระบบทำความเย็นตามรอบ (2) การทดสอบวาล์วฉุกเฉินประจำเดือน"
     sub_fab = (
         "ข้อยกเว้นนี้รวมถึง: (1) การบำรุงรักษาระบบทำความเย็นตามรอบ "
@@ -1116,14 +1117,25 @@ async def test_hyphenated_identifiers_cross_lingual_causal_and_sub_item_precisio
     assert res_fab.rejection_reason == "lean_unsupported_ungrounded_item"
     fab_rev.assert_not_awaited()
 
-    zero_rev = unit_review(True)
-    res_zero = await lean.finalize_lean_response(
-        unit_draft("คณะกรรมการการเงินอนุญาตการลงทุนในตราสารอนุพันธ์ต่างประเทศสำหรับกองทุนสำรองระยะยาว", []),
-        planned(sub_src),
-        review_fn=zero_rev,
+    sub_en_src = "Exemptions include: (1) routine cooling system maintenance (2) monthly emergency valve testing"
+    sub_en_fab = (
+        "Exemptions include: (1) routine cooling system maintenance "
+        "(2) monthly emergency valve testing "
+        "(3) offshore customs bonded warehouse audits and treasury licensing"
     )
-    assert res_zero.rejection_reason == "lean_unsupported_ungrounded_item"
-    zero_rev.assert_not_awaited()
+    fab_en_rev = unit_review(True)
+    res_fab_en = await lean.finalize_lean_response(unit_draft(sub_en_fab, []), planned(sub_en_src), review_fn=fab_en_rev)
+    assert res_fab_en.rejection_reason == "lean_unsupported_ungrounded_item"
+    fab_en_rev.assert_not_awaited()
+
+    single_unbacked_rev = unit_review(False)
+    res_single_unbacked = await lean.finalize_lean_response(
+        unit_draft("Aviation runway tariff surcharge schedule governs regional cargo flights.", []),
+        planned("Annual fiscal allocation covers park maintenance budgets."),
+        review_fn=single_unbacked_rev,
+    )
+    assert res_single_unbacked.answer is None
+    single_unbacked_rev.assert_awaited_once()
 
     # Cross-lingual list translation remains exempt from same-script token overlap checks.
     x_list_rev = unit_review(True)

@@ -2238,13 +2238,16 @@ def _has_ungrounded_same_script_items(
     *,
     planned_question: str = "",
 ) -> bool:
-    """Reject unit-cited same-script claims with ungrounded sub-items or zero quote overlap."""
+    """Reject unit-cited same-script multi-item claims with ungrounded fabricated sub-items."""
     if (
         not text
         or not quotes
         or is_pure_refusal(text, query_text=planned_question)
         or has_evidence_absence_cue(text)
     ):
+        return False
+    markers = list(_SUB_ITEM_MARKER_RE.finditer(text))
+    if len(markers) < 2:
         return False
     source_text = "\n".join(q for q in quotes if q)
     if not source_text or any(quote_key(text) in quote_key(q) for q in quotes if q):
@@ -2268,23 +2271,17 @@ def _has_ungrounded_same_script_items(
     if not quote_terms:
         return False
 
-    markers = list(_SUB_ITEM_MARKER_RE.finditer(text))
-    if len(markers) >= 2:
-        for idx, marker in enumerate(markers):
-            stop = markers[idx + 1].start() if idx + 1 < len(markers) else len(text)
-            body = text[marker.end():stop].strip()
-            sub_terms = set(_substantive_terms(body))
-            if not sub_terms:
-                continue
-            matched = sum(1 for t in sub_terms if _term_matches_support(t, quote_terms))
-            if (len(sub_terms) >= 4 and (matched / len(sub_terms)) < 0.25) or (
-                len(sub_terms) >= 3 and matched == 0
-            ):
-                return True
-
-    claim_terms = set(_substantive_terms(text))
-    if len(claim_terms) >= 8 and not any(_term_matches_support(t, quote_terms) for t in claim_terms):
-        return True
+    for idx, marker in enumerate(markers):
+        stop = markers[idx + 1].start() if idx + 1 < len(markers) else len(text)
+        body = text[marker.end():stop].strip()
+        sub_terms = set(_substantive_terms(body))
+        if not sub_terms:
+            continue
+        matched = sum(1 for t in sub_terms if _term_matches_support(t, quote_terms))
+        if (len(sub_terms) >= 4 and (matched / len(sub_terms)) < 0.25) or (
+            len(sub_terms) >= 3 and matched == 0
+        ):
+            return True
     return False
 
 
