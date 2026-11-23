@@ -2516,7 +2516,7 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
                    'Common nouns, ordinary physical properties (e.g. temperature, pressure, capacity, limits / อุณหภูมิ, แรงดัน, ข้อจำกัด), percentages, measurements, numbers, conditions, durations, dates, ordinary property labels, units (e.g. degrees Celsius, hours, kW / องศาเซลเซียส, ชั่วโมง, กิโลวัตต์), '
                    'and symbolic mathematical expressions are facts, not named entities, and never attach a number or percentage onto an acronym (extract only the bare acronym itself). Verify equations semantically in supported, '
                    'and retain actual named methods separately. '
-                   'In cross-lingual answers, do NOT list translated generic roles, committees, ministries, generic document types, or ordinary common phrases in entity_mentions (list only untranslated proper names, acronyms, and identifiers). '
+                   'In cross-lingual answers, do NOT list translated generic roles, committees, ministries, generic document types, technical components/devices/sensors, or ordinary common phrases in entity_mentions (list only untranslated proper names, acronyms, and identifiers). '
                    'Never copy the whole claim sentence, an action/purpose clause, or a date clause into '
                    'entity_mentions. If a claim contains no specific proper name or acronym, return []. '
                    'The server verifies these concrete mentions against the evidence. Mark unsupported or '
@@ -4111,14 +4111,16 @@ async def finalize_lean_response(
                 return False
 
             thai_proper_classifier_re = re.compile(
-                r"(?:บริษัท|ห้างหุ้นส่วน|สมาคม|มูลนิธิ|กระทรวง|กรม|สำนักงาน|ธนาคาร|มหาวิทยาลัย|"
-                r"คณะกรรมการ|กองทุน|องค์การ|สถาบัน|โรงเรียน|โรงพยาบาล|จังหวัด|อำเภอ|ตำบล|เทศบาล|"
+                r"(?:บริษัท|ห้างหุ้นส่วน|บมจ\.|บจก\.|หจก\.|สมาคม|มูลนิธิ|กระทรวง|กรม|สำนักงาน|ธนาคาร|มหาวิทยาลัย|"
+                r"คณะกรรมการ|สภา|ศาล|สหภาพ|กองทุน|องค์การ|สถาบัน|โรงเรียน|โรงพยาบาล|จังหวัด|อำเภอ|ตำบล|เทศบาล|"
                 r"ประเทศ|ราชอาณาจักร|พระราชบัญญัติ|พระราชกำหนด|พระราชกฤษฎีกา|"
                 r"พ\.ร\.บ\.|พ\.ร\.ก\.|พ\.ร\.ฎ\.|นาย|นาง|นางสาว|ดร\.|ศ\.|รศ\.|ผศ\.|พล\.|คุณ)"
             )
             thai_descriptive_prefix_re = re.compile(
                 r"^(?:การ|ความ|กิจกรรม|มาตรการ|ขั้นตอน|เงื่อนไข|หลักเกณฑ์|สิทธิ|หน้าที่|"
-                r"บริการ|ผลิตภัณฑ์|กระบวนการ|ระบบ|อุปกรณ์|ข้อมูล|กรณี|ผู้ดูแล|ผู้ใช้|ผู้ให้บริการ|ผู้|"
+                r"บริการ|ผลิตภัณฑ์|กระบวนการ|ระบบ|อุปกรณ์|เครื่อง|เซนเซอร์|เซ็นเซอร์|ตัวตรวจจับ|ชิ้นส่วน|ส่วนประกอบ|ชุด|วงจร|สัญญาณ|วาล์ว|ปั๊ม|มอเตอร์|แบตเตอรี่|เซลล์|"
+                r"ค่า|อัตรา|ระดับ|ช่วง|ข้อกำหนด|แนวทาง|มาตรฐาน|รายงาน|เอกสาร|ตาราง|พื้นที่|ระยะเวลา|เวลา|หน่วย|ส่วน|ฝ่าย|แผนก|พนักงาน|เจ้าหน้าที่|บุคลากร|สมาชิก|ลูกค้า|คู่สัญญา|สัญญา|"
+                r"ข้อมูล|กรณี|ผู้ดูแล|ผู้ใช้|ผู้ให้บริการ|ผู้|"
                 r"กลไก|โครงสร้าง|โครงข่าย|แบบจำลอง|สถาปัตยกรรม|วิธีการ|ข้อบังคับ|ระเบียบ|ประกาศ|กฎหมาย|คณะทำงาน)"
             )
 

@@ -1383,3 +1383,122 @@ async def test_precision_shield_e2e_mock_transport_reviewer_contract_and_negativ
     assert res_neg.answer and "Operators must log pressure daily" in res_neg.answer
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("en_source", "th_query", "th_claim", "reviewer_mentions", "accepted"),
+    [
+        (
+            "Thermal shutoff activates when line pressure sensors exceed 14 bar.",
+            "ระบบตัดความร้อนทำงานเมื่อใด",
+            "ระบบตัดความร้อนทำงานเมื่อเซนเซอร์วัดแรงดันท่อตรวจพบค่าเกิน 14 บาร์",
+            [["เซนเซอร์วัดแรงดันท่อ"]],
+            True,
+        ),
+        (
+            "Main temperature controller resets after cooling cycles complete.",
+            "ตัวควบคุมอุณหภูมิทำงานอย่างไร",
+            "เครื่องควบคุมอุณหภูมิหลักจะรีเซ็ตหลังจบรอบการหล่อเย็น",
+            [["เครื่องควบคุมอุณหภูมิหลัก"]],
+            True,
+        ),
+        (
+            "Main temperature controller resets after cooling cycles complete.",
+            "บริษัทใดผลิตตัวควบคุมอุณหภูมิ",
+            "บริษัท ออร์ชาร์ด เป็นผู้ควบคุมเครื่องควบคุมอุณหภูมิหลัก",
+            [["บริษัท ออร์ชาร์ด"]],
+            False,
+        ),
+        (
+            "Main temperature controller resets after cooling cycles complete.",
+            "บริษัทใดผลิตตัวควบคุมอุณหภูมิ",
+            "บมจ. ท่าเรือเหนือ ใช้เครื่องควบคุมอุณหภูมิหลัก",
+            [["บมจ. ท่าเรือเหนือ"]],
+            False,
+        ),
+        (
+            "Main temperature controller resets after cooling cycles complete.",
+            "ใครเป็นผู้ตรวจเครื่องควบคุมอุณหภูมิ",
+            "นายสมชาย ใจดี ตรวจเครื่องควบคุมอุณหภูมิหลัก",
+            [["นายสมชาย ใจดี"]],
+            False,
+        ),
+        (
+            "Main temperature controller resets after cooling cycles complete.",
+            "ใช้มาตรฐานใด",
+            "เครื่องควบคุมอุณหภูมิหลักใช้มาตรฐาน ASTM",
+            [["ASTM"]],
+            False,
+        ),
+    ],
+)
+async def test_cross_lingual_thai_technical_phrases_pass_while_fabricated_orgs_and_acronyms_fail(
+    monkeypatch,
+    en_source: str,
+    th_query: str,
+    th_claim: str,
+    reviewer_mentions: list[list[str]],
+    accepted: bool,
+) -> None:
+    """CROSS_LINGUAL_THAI_TECHNICAL_ENTITY_AUDIT_FALSE_DROP: technical Thai phrases pass after review while fabricated proper orgs/persons/acronyms fail."""
+    from app.services.answer_spec import RequestedField
+
+    p = planned(en_source, query=th_query)
+    p = replace(
+        p,
+        plan=replace(
+            p.plan,
+            answer_spec=AnswerSpecification(
+                AnswerShape.SCALAR,
+                operation="extract",
+                cardinality="one",
+                requested_fields=(RequestedField("rule", "Applicable technical rule", True),),
+            ),
+        ),
+    )
+    raw = json.dumps({
+        "status": "answered",
+        "evidence": [{"source": 1, "span_id": "s1.b1"}],
+        "claims": [{"text": th_claim, "evidence": [1], "entities": []}],
+        "missing_fields": [],
+    }, ensure_ascii=False)
+    captured_prompts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        captured_prompts.append(body["messages"][0]["content"])
+        return httpx.Response(
+            200,
+            json={
+                "message": {
+                    "content": json.dumps({
+                        "absence_claims": [],
+                        "supported": [True],
+                        "field_support": {"rule": [1]},
+                        "entity_mentions": reviewer_mentions,
+                        "auxiliary_claims": [],
+                        "auxiliary_drops": [],
+                    }, ensure_ascii=False),
+                },
+                "done_reason": "stop",
+            },
+        )
+
+    real_async_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        "app.services.lean_answer.httpx.AsyncClient",
+        lambda **kw: real_async_client(transport=httpx.MockTransport(handler), **kw),
+    )
+    trace: dict = {}
+    res = await finalize_lean_response(raw, p, trace=trace)
+    assert len(captured_prompts) == 1
+    assert "technical components/devices/sensors" in captured_prompts[0]
+    assert bool(res.answer) is accepted
+    if accepted:
+        assert res.rejection_reason is None
+        assert res.grounded is True
+    else:
+        assert res.answer is None
+        assert res.rejection_reason == "lean_claim_unsupported"
+
+
+
