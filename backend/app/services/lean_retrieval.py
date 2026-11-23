@@ -1003,11 +1003,21 @@ def _slot_acquisition_query(plan: Any, slot: Any, required_slots: Sequence[Any])
     return ' '.join(dict.fromkeys(part.strip() for part in [*context, description] if part.strip()))
 
 
+def _is_valid_rerank_score(score: Any) -> bool:
+    return (
+        isinstance(score, (int, float))
+        and not isinstance(score, bool)
+        and math.isfinite(score)
+        and 0 <= score <= 1
+    )
+
+
 def _lexical_shortlist_parents(
     query: str,
     candidates: Sequence[RetrievedParentChunk],
     *,
     limit: int,
+    min_hits: int = 0,
 ) -> list[RetrievedParentChunk]:
     """Rank candidates by lightweight lexical/identifier overlap before CPU CrossEncoder reranking."""
     from app.utils.text_normalization import extract_normalized_identifiers, semantic_terms
@@ -1029,7 +1039,11 @@ def _lexical_shortlist_parents(
         chunk_idx = int(getattr(parent, "chunk_index", 0) or 0)
         return (hits, hybrid, -chunk_idx)
 
-    return sorted(candidates, key=_score, reverse=True)[:limit]
+    scored = [(_score(parent), parent) for parent in candidates]
+    if min_hits > 0:
+        scored = [item for item in scored if item[0][0] >= min_hits]
+    scored.sort(key=lambda item: item[0], reverse=True)
+    return [parent for _, parent in scored[:limit]]
 
 
 async def _retrieve_missing_slots(
@@ -1215,13 +1229,16 @@ async def _retrieve_missing_slots(
         else:
             if use_shortlist:
                 shortlist_by_key: dict[tuple[str, str], RetrievedParentChunk] = {}
+                accepted_slot_hybrid: list[RetrievedParentChunk] = []
                 for h in slot_hybrid_hits.get(q_norm, ()):
-                    if len(shortlist_by_key) >= 6:
-                        break
                     h_slice = getattr(h, "structural_slice_id", None)
                     h_proof = (pool_proofs.get(h_slice) if h_slice else None) or pool_proofs.get(h.id, {})
                     if h_proof.get("accepted"):
-                        shortlist_by_key.setdefault(_parent_unit_key(h), h)
+                        accepted_slot_hybrid.append(h)
+                for h in accepted_slot_hybrid:
+                    if len(shortlist_by_key) >= 6:
+                        break
+                    shortlist_by_key.setdefault(_parent_unit_key(h), h)
                 added_initial = 0
                 for p in initial_accepted:
                     if len(shortlist_by_key) >= _MAX_SLOT_RERANK_POOL or added_initial >= 4:
@@ -1230,7 +1247,19 @@ async def _retrieve_missing_slots(
                     if p_key not in shortlist_by_key:
                         shortlist_by_key[p_key] = p
                         added_initial += 1
-                for p in _lexical_shortlist_parents(query, eligible, limit=_MAX_SLOT_RERANK_POOL):
+                for p in _lexical_shortlist_parents(query, eligible, limit=_MAX_SLOT_RERANK_POOL, min_hits=1):
+                    if len(shortlist_by_key) >= _MAX_SLOT_RERANK_POOL:
+                        break
+                    shortlist_by_key.setdefault(_parent_unit_key(p), p)
+                for h in accepted_slot_hybrid:
+                    if len(shortlist_by_key) >= _MAX_SLOT_RERANK_POOL:
+                        break
+                    shortlist_by_key.setdefault(_parent_unit_key(h), h)
+                for p in initial_accepted:
+                    if len(shortlist_by_key) >= _MAX_SLOT_RERANK_POOL:
+                        break
+                    shortlist_by_key.setdefault(_parent_unit_key(p), p)
+                for p in eligible:
                     if len(shortlist_by_key) >= _MAX_SLOT_RERANK_POOL:
                         break
                     shortlist_by_key.setdefault(_parent_unit_key(p), p)
@@ -1263,16 +1292,32 @@ async def _retrieve_missing_slots(
                         isinstance(idx, int)
                         and not isinstance(idx, bool)
                         and 0 <= idx < len(slot_passages)
-                        and isinstance(sc, (int, float))
-                        and not isinstance(sc, bool)
-                        and math.isfinite(sc)
-                        and 0 <= sc <= 1
+                        and _is_valid_rerank_score(sc)
                     ):
                         standalone_score_cache[_parent_unit_key(slot_passages[idx])] = float(sc)
 
             candidates: list[RetrievedParentChunk] = []
             seen_indexes: set[int] = set()
-            for ranking in rankings[:max(1, min(_MAX_SLOT_CANDIDATES, len(slot_passages)))]:
+            top_rankings = rankings[:max(1, min(_MAX_SLOT_CANDIDATES, len(slot_passages)))]
+            ordered_rankings = [
+                ranking
+                for _, _, ranking in sorted(
+                    (
+                        (
+                            -(
+                                float(getattr(ranking, "score", None))
+                                if _is_valid_rerank_score(getattr(ranking, "score", None))
+                                else -1.0
+                            ),
+                            pos,
+                            ranking,
+                        )
+                        for pos, ranking in enumerate(top_rankings)
+                    ),
+                    key=lambda item: (item[0], item[1]),
+                )
+            ]
+            for ranking in ordered_rankings:
                 index = getattr(ranking, "original_index", None)
                 if (
                     isinstance(index, int)
@@ -1344,6 +1389,8 @@ def _select_with_required_slot_coverage(
     fits_fn: Callable[[Sequence[RetrievedParentChunk]], bool] | None = None,
     is_toc_query: bool = False,
     require_scored: bool = False,
+    preselection_anchors: Sequence[RetrievedParentChunk] = (),
+    trace: dict[str, Any] | None = None,
 ) -> list[RetrievedParentChunk]:
     """Reserve each property, balance secondary candidates, then fill by rank."""
 
@@ -1355,8 +1402,59 @@ def _select_with_required_slot_coverage(
         toc_ord = [p for p in ordered if _is_navigational_toc_chunk(p.text)]
         if body_ord:
             ordered = body_ord + toc_ord
+    by_key = {_parent_unit_key(parent): parent for parent in ordered}
+    eligible_anchor_keys: list[tuple[str, str]] = []
+    for anchor in preselection_anchors:
+        a_key = _parent_unit_key(anchor)
+        cand = by_key.get(a_key)
+        if cand is None or a_key in eligible_anchor_keys:
+            continue
+        if not is_toc_query and _is_navigational_toc_chunk(cand.text):
+            continue
+        eligible_anchor_keys.append(a_key)
+    hybrid_reserve = (2 if limit >= 7 else 1) if (limit >= 5 and eligible_anchor_keys) else 0
+    primary_limit = max(0, limit - hybrid_reserve)
+
+    def _finish_with_anchors(
+        selected_items: list[RetrievedParentChunk],
+        selected_keys_set: set[tuple[str, str]],
+        can_add_item: Callable[[RetrievedParentChunk], bool],
+    ) -> list[RetrievedParentChunk]:
+        # Fill up to primary_limit first so missed initial hybrid anchors keep tail headroom.
+        for parent in ordered:
+            if len(selected_items) >= primary_limit:
+                break
+            unit_key = _parent_unit_key(parent)
+            if unit_key in selected_keys_set:
+                continue
+            if can_add_item(parent):
+                selected_items.append(parent)
+                selected_keys_set.add(unit_key)
+        preserved_ids: list[str] = []
+        for a_key in eligible_anchor_keys:
+            if len(selected_items) >= limit:
+                break
+            if a_key in selected_keys_set:
+                continue
+            cand = by_key[a_key]
+            if can_add_item(cand):
+                selected_items.append(cand)
+                selected_keys_set.add(a_key)
+                preserved_ids.append(cand.id)
+        if trace is not None and preserved_ids:
+            trace["hybrid_anchor_preserved_ids"] = preserved_ids
+        for parent in ordered:
+            if len(selected_items) >= limit:
+                break
+            unit_key = _parent_unit_key(parent)
+            if unit_key in selected_keys_set:
+                continue
+            if can_add_item(parent):
+                selected_items.append(parent)
+                selected_keys_set.add(unit_key)
+        return selected_items
+
     if len(required_slots) > 1:
-        by_key = {_parent_unit_key(parent): parent for parent in ordered}
         keys_by_parent_id: dict[str, list[tuple[str, str]]] = {}
         for parent in ordered:
             keys_by_parent_id.setdefault(parent.id, []).append(_parent_unit_key(parent))
@@ -1423,20 +1521,20 @@ def _select_with_required_slot_coverage(
                 key = preferences[rank_index]
                 if key not in selected_keys_tuple and fits((*selected_keys_tuple, key)):
                     selected_keys_tuple = (*selected_keys_tuple, key)
-        fill_order = ordered
-        for parent in fill_order:
-            unit_key = _parent_unit_key(parent)
-            if unit_key not in selected_keys_tuple and fits((*selected_keys_tuple, unit_key)):
-                selected_keys_tuple = (*selected_keys_tuple, unit_key)
-        return [by_key[key] for key in selected_keys_tuple]
+        selected_items = [by_key[key] for key in selected_keys_tuple]
+        selected_keys_set = set(selected_keys_tuple)
+        return _finish_with_anchors(
+            selected_items,
+            selected_keys_set,
+            lambda candidate: fits((*tuple(_parent_unit_key(p) for p in selected_items), _parent_unit_key(candidate))),
+        )
     if len(required_slots) == 1:
-        by_key = {_parent_unit_key(parent): parent for parent in ordered}
-        keys_by_parent_id: dict[str, list[tuple[str, str]]] = {}
+        keys_by_parent_id = {}
         for parent in ordered:
             keys_by_parent_id.setdefault(parent.id, []).append(_parent_unit_key(parent))
         slot = required_slots[0]
         raw_pref_ids = (per_slot_candidates or {}).get(slot.slot_id, ())
-        preferences = list(dict.fromkeys(
+        explicit_prefs = list(dict.fromkeys(
             unit_key
             for raw_id in raw_pref_ids
             for unit_key in (
@@ -1444,14 +1542,20 @@ def _select_with_required_slot_coverage(
                 else keys_by_parent_id.get(str(raw_id), ())
             )
         ))
-        if not preferences:
-            preferences = [
-                _parent_unit_key(parent)
-                for parent in ordered
-                if slot.slot_id in _parent_slot_ids(parent)
-            ]
-        order_rank = {_parent_unit_key(parent): idx for idx, parent in enumerate(ordered)}
-        if preferences:
+        preferences = explicit_prefs or [
+            _parent_unit_key(parent)
+            for parent in ordered
+            if slot.slot_id in _parent_slot_ids(parent)
+        ]
+        if explicit_prefs:
+            if not is_toc_query:
+                explicit_index = {key: idx for idx, key in enumerate(explicit_prefs)}
+                preferences.sort(key=lambda key: (
+                    1 if _is_navigational_toc_chunk(by_key[key].text) else 0,
+                    explicit_index[key],
+                ))
+        elif preferences:
+            order_rank = {_parent_unit_key(parent): idx for idx, parent in enumerate(ordered)}
             preferences.sort(key=lambda key: (
                 1 if (not is_toc_query and _is_navigational_toc_chunk(by_key[key].text)) else 0,
                 order_rank.get(key, len(ordered)),
@@ -1479,41 +1583,21 @@ def _select_with_required_slot_coverage(
             if can_add(candidate):
                 selected.append(candidate)
                 selected_keys.add(key)
-        for parent in ordered:
-            unit_key = _parent_unit_key(parent)
-            if unit_key in selected_keys:
-                continue
-            if can_add(parent):
-                selected.append(parent)
-                selected_keys.add(unit_key)
-            if len(selected) >= limit:
-                break
-        return selected
+        return _finish_with_anchors(selected, selected_keys, can_add)
     selected = []
     selected_keys = set()
-    for slot in required_slots:
-        candidate = next(
-            (parent for parent in ordered if slot.slot_id in _parent_slot_ids(parent)),
-            None,
-        )
-        if candidate is None:
-            continue
-        cand_key = _parent_unit_key(candidate)
-        if cand_key not in selected_keys:
-            selected.append(candidate)
-            selected_keys.add(cand_key)
+
+    def can_add_default(candidate: RetrievedParentChunk) -> bool:
         if len(selected) >= limit:
-            return selected
-    fill_order = ordered
-    for parent in fill_order:
-        unit_key = _parent_unit_key(parent)
-        if unit_key in selected_keys:
-            continue
-        selected.append(parent)
-        selected_keys.add(unit_key)
-        if len(selected) >= limit:
-            break
-    return selected
+            return False
+        if selected and context_budget_chars > 0:
+            if sum(len(p.text) for p in selected) + len(candidate.text) > context_budget_chars:
+                return False
+        if fits_fn is not None and not fits_fn([*selected, candidate]):
+            return False
+        return True
+
+    return _finish_with_anchors(selected, selected_keys, can_add_default)
 
 
 async def _include_boundary_continuations(
@@ -1740,12 +1824,119 @@ async def _include_boundary_continuations(
             "included": True,
             "reason": "adjacent_table_continuation_included",
         })
+    enum_max_chunks = len(result) + 1
+    _enum_marker_re = re.compile(
+        r"(?:^|[\n\r]\s*|\s)(?:\(\s*(?P<pnum>\d{1,2})\s*\)|(?P<dnum>\d{1,2})[.)](?=\s|$)|\(\s*(?P<palpha>[a-y])\s*\))"
+        r"|(?:^|[\n\r]\s*)(?P<dalpha>[a-y])[.)](?=\s|$)"
+    )
+    for anchor in selected[:3]:
+        if len(result) >= enum_max_chunks or not anchor.ingestion_run_id:
+            continue
+        tail_norm = (anchor.text or "").translate(_THAI_DIGIT_TABLE)[-600:]
+        enum_matches = list(_enum_marker_re.finditer(tail_norm))
+        if not enum_matches:
+            continue
+        last_enum = enum_matches[-1]
+        if last_enum.group("pnum"):
+            num = int(last_enum.group("pnum"))
+            if num <= 0 or num >= 99:
+                continue
+            next_val = str(num + 1)
+            next_head_re = re.compile(rf"(?:^|\n)\s*\(\s*{next_val}\s*\)")
+        elif last_enum.group("dnum"):
+            num = int(last_enum.group("dnum"))
+            if num <= 0 or num >= 99:
+                continue
+            next_val = str(num + 1)
+            next_head_re = re.compile(rf"(?:^|\n)\s*{next_val}[.)](?:\s|$)")
+        elif last_enum.group("palpha"):
+            next_ch = chr(ord(last_enum.group("palpha")) + 1)
+            next_head_re = re.compile(rf"(?:^|\n)\s*\(\s*{next_ch}\s*\)")
+        else:
+            next_ch = chr(ord(last_enum.group("dalpha")) + 1)
+            next_head_re = re.compile(rf"(?:^|\n)\s*{next_ch}[.)](?:\s|$)")
+        anchor_key = _parent_unit_key(anchor)
+        anchor_slice_id = getattr(anchor, "structural_slice_id", None)
+        anchor_scope_id = getattr(anchor, "structural_scope_id", None)
+        def next_enum_adjacent(parent):
+            return (
+                parent.document_id == anchor.document_id
+                and parent.ingestion_run_id == anchor.ingestion_run_id
+                and parent.chunk_index == anchor.chunk_index + 1
+            )
+        next_sibling = next((parent for parent in available if next_enum_adjacent(parent)), None)
+        if next_sibling is None and supabase is not None:
+            try:
+                page = await fetch_active_parent_page(
+                    document_id=anchor.document_id,
+                    ingestion_run_id=anchor.ingestion_run_id,
+                    organization_id=organization_id,
+                    bot_id=bot_id,
+                    start_chunk_index=anchor.chunk_index + 1,
+                    limit=1,
+                    supabase=supabase,
+                )
+                if page.status == "ok":
+                    next_sibling = next((parent for parent in page.parents if next_enum_adjacent(parent)), None)
+            except Exception as exc:
+                decisions.append({
+                    "anchor_id": anchor.id,
+                    **({"anchor_slice_id": anchor_slice_id} if anchor_slice_id else {}),
+                    "included": False,
+                    "reason": "continuation_fetch_failed",
+                    "error_type": type(exc).__name__,
+                })
+                continue
+        if next_sibling is None:
+            continue
+        if authorized and next_sibling.document_id not in authorized:
+            decisions.append({
+                "anchor_id": anchor.id,
+                **({"anchor_slice_id": anchor_slice_id} if anchor_slice_id else {}),
+                "continuation_id": next_sibling.id,
+                "included": False,
+                "reason": "continuation_ownership_unproven",
+            })
+            continue
+        next_head = (next_sibling.text or "").translate(_THAI_DIGIT_TABLE).lstrip()[:200]
+        if not next_head_re.search(next_head):
+            continue
+        next_key = _parent_unit_key(next_sibling)
+        if next_key in seen:
+            continue
+        next_slice_id = getattr(next_sibling, "structural_slice_id", None)
+        if next_slice_id is None and any(
+            parent.id == next_sibling.id and getattr(parent, "structural_slice_id", None)
+            and (not anchor_scope_id or getattr(parent, "structural_scope_id", None) == anchor_scope_id)
+            for parent in result
+        ):
+            continue
+        if context_budget_chars > 0 and sum(len(p.text) for p in result) + len(next_sibling.text) > context_budget_chars:
+            decisions.append({
+                "anchor_id": anchor.id,
+                **({"anchor_slice_id": anchor_slice_id} if anchor_slice_id else {}),
+                "continuation_id": next_sibling.id,
+                "included": False,
+                "reason": "context_budget_exceeded",
+            })
+            continue
+        result.insert(next(i for i, parent in enumerate(result) if _parent_unit_key(parent) == anchor_key) + 1, next_sibling)
+        seen.add(next_key)
+        decisions.append({
+            "anchor_id": anchor.id,
+            **({"anchor_slice_id": anchor_slice_id} if anchor_slice_id else {}),
+            "continuation_id": next_sibling.id,
+            **({"continuation_slice_id": next_slice_id} if next_slice_id else {}),
+            "included": True,
+            "reason": "consecutive_enumeration_continuation_included",
+        })
     _leading_continuation_re = re.compile(
         r"^(?:"
         r"(?:และ|หรือ|รวมทั้ง|ตลอดจน|พร้อมทั้ง|อีกทั้ง|เว้นแต่|รวมถึง|ซึ่ง|อันได้แก่|อันเป็น|อันเนื่อง|โดยที่|โดยเฉพาะ)"
         r"|(?:(?!(?:e\.g\.|i\.e\.))[a-z]{2,}\b)"
         r"|[\u0e30-\u0e3a\u0e45\u0e47-\u0e4e]"
         r"|[,;)]"
+        r"|(?:\(\s*(?:[2-9]|[1-9]\d|[b-z]|[ข-ฮ])\s*\)|(?:[2-9]|[1-9]\d)[.)]\s+)"
         r")"
     )
     backward_max_chunks = len(result) + 1
@@ -1753,7 +1944,7 @@ async def _include_boundary_continuations(
         anchor_key = _parent_unit_key(anchor)
         anchor_slice_id = getattr(anchor, "structural_slice_id", None)
         anchor_scope_id = getattr(anchor, "structural_scope_id", None)
-        leading_text = (anchor.text or "").lstrip()
+        leading_text = (anchor.text or "").lstrip().translate(_THAI_DIGIT_TABLE)
         if (
             not anchor.ingestion_run_id
             or (anchor.chunk_index or 0) <= 0
@@ -2138,6 +2329,14 @@ async def plan_lean_retrieval(
             if locator.mentions and transformed.lexical_query != transformed.canonical_query
             else transformed.lexical_query
         )
+        from app.utils.text_normalization import extract_normalized_identifiers
+
+        query_identifiers = extract_normalized_identifiers(plan.standalone_query)
+        if query_identifiers:
+            existing_ids = set(extract_normalized_identifiers(effective_lexical_query))
+            missing_ids = [ident for ident in query_identifiers if ident not in existing_ids]
+            if missing_ids:
+                effective_lexical_query = f"{effective_lexical_query} {' '.join(missing_ids)}".strip()
         scoped_doc_ids = (
             tuple(inventory_owned_ids)
             if len(inventory_owned_ids) == 1
@@ -2494,6 +2693,10 @@ async def plan_lean_retrieval(
             context_budget_chars=context_budget_chars, trace=trace)
         return result(selected, "lean_ranked_candidates", retrieved=retrieved, embedding=embedding)
 
+    preselection_anchors = [
+        parent for parent in parents[:3]
+        if is_toc_query or not _is_navigational_toc_chunk(parent.text)
+    ]
     standalone_score_cache: dict[tuple[str, str], float] = {}
     parents, slot_observations = await _retrieve_missing_slots(
         plan=plan,
@@ -2528,13 +2731,6 @@ async def plan_lean_retrieval(
         if (required_slots or has_mixed_body_and_toc or retrieve_fn is not retrieve_and_rerank)
         else max(1, rerank_top_k)
     )
-    def _is_valid_rerank_score(score: Any) -> bool:
-        return (
-            isinstance(score, (int, float))
-            and not isinstance(score, bool)
-            and math.isfinite(score)
-            and 0 <= score <= 1
-        )
 
     ranked: list[RetrievedParentChunk] = []
     seen: set[int] = set()
@@ -2612,6 +2808,8 @@ async def plan_lean_retrieval(
         context_budget_chars=context_budget_chars,
         is_toc_query=is_toc_query,
         require_scored=(relevance_floor > 0),
+        preselection_anchors=preselection_anchors,
+        trace=trace,
     )
     trace["per_slot_selected_parent_ids"] = {
         slot.slot_id: [

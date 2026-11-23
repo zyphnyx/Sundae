@@ -464,7 +464,7 @@ class Settings(BaseSettings):
     )
 
     # ── Vector Search ────────────────────────────────────────────
-    vector_search_top_k: int = 20
+    vector_search_top_k: int = 24
     retrieval_mode: str = Field(
         default="hybrid",
         description="Retrieval mode for RAG: 'hybrid' or 'dense'",

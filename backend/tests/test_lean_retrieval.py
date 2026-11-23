@@ -1760,3 +1760,419 @@ async def test_boundary_continuations_include_same_table_split_and_block_differe
     assert "c-t3-hdr" in [c.id for c in res_hdr]
     assert any(d.get("reason") == "preceding_table_header_included" for d in trace_hdr["boundary_continuations"])
 
+
+@pytest.mark.asyncio
+async def test_commit22_hybrid_anchor_preservation_and_single_slot_rank_order() -> None:
+    """Missed top hybrid anchors stay in tail headroom while honoring score, budget, TOC, and single-slot rank order."""
+    from app.services.lean_retrieval import _select_with_required_slot_coverage
+
+    slot_a = EvidenceSlot(
+        slot_id="slot-a",
+        subject=None,
+        property="limit",
+        request_text="Maximum thermal shutdown limit",
+        retrieval_query="Maximum thermal shutdown limit",
+        requirement=SlotRequirement.REQUIRED,
+        ordinal=1,
+    )
+    ranked = [
+        RetrievedParentChunk(
+            id=f"c-{i}",
+            document_id="doc-harbor",
+            document_name="Harbor_Tables.pdf",
+            ingestion_run_id="run-1",
+            chunk_index=i,
+            text=f"Harbor technical paragraph {i}.",
+            reranker_score=0.9 - i * 0.05,
+        )
+        for i in range(10)
+    ]
+    toc_chunk = RetrievedParentChunk(
+        id="c-toc",
+        document_id="doc-harbor",
+        document_name="Harbor_Tables.pdf",
+        ingestion_run_id="run-1",
+        chunk_index=90,
+        text="สารบัญ\nบทที่ 1 .... 1\nบทที่ 2 .... 8\nบทที่ 3 .... 15",
+        reranker_score=0.2,
+    )
+    unscored_anchor = RetrievedParentChunk(
+        id="c-unscored",
+        document_id="doc-harbor",
+        document_name="Harbor_Tables.pdf",
+        ingestion_run_id="run-1",
+        chunk_index=91,
+        text="Unscored hybrid hit omitted by global reranker.",
+        reranker_score=None,
+    )
+
+    # Rescues missed rank #8 and #9 into slots 6-7 when limit=7 (reserve=2) without displacing #0..#4.
+    trace_rescue: dict = {}
+    selected = _select_with_required_slot_coverage(
+        parents=[*ranked, toc_chunk, unscored_anchor],
+        ranked=ranked,
+        required_slots=(),
+        limit=7,
+        preselection_anchors=[ranked[8], ranked[9], toc_chunk],
+        trace=trace_rescue,
+    )
+    assert [c.id for c in selected] == ["c-0", "c-1", "c-2", "c-3", "c-4", "c-8", "c-9"]
+    assert trace_rescue["hybrid_anchor_preserved_ids"] == ["c-8", "c-9"]
+
+    # Already-covered anchors do not waste tail slots or emit rescue telemetry.
+    trace_redundant: dict = {}
+    selected_redundant = _select_with_required_slot_coverage(
+        parents=ranked,
+        ranked=ranked,
+        required_slots=(),
+        limit=7,
+        preselection_anchors=[ranked[0], ranked[1]],
+        trace=trace_redundant,
+    )
+    assert [c.id for c in selected_redundant] == [f"c-{i}" for i in range(7)]
+    assert "hybrid_anchor_preserved_ids" not in trace_redundant
+
+    # require_scored=True refuses unscored anchor outside `ranked`; TOC anchor skipped; oversized anchor skipped.
+    giant_anchor = RetrievedParentChunk(
+        id="c-giant",
+        document_id="doc-harbor",
+        document_name="Harbor_Tables.pdf",
+        ingestion_run_id="run-1",
+        chunk_index=9,
+        text="Giant anchor " + ("x" * 600),
+        reranker_score=0.1,
+    )
+    trace_guarded: dict = {}
+    guarded = _select_with_required_slot_coverage(
+        parents=[*ranked[:9], unscored_anchor, toc_chunk, giant_anchor],
+        ranked=[*ranked[:9], toc_chunk, giant_anchor],
+        required_slots=(),
+        limit=7,
+        context_budget_chars=300,
+        require_scored=True,
+        preselection_anchors=[toc_chunk, unscored_anchor, giant_anchor],
+        trace=trace_guarded,
+    )
+    assert "c-unscored" not in [c.id for c in guarded]
+    assert "c-toc" not in [c.id for c in guarded]
+    assert "c-giant" not in [c.id for c in guarded]
+    assert "hybrid_anchor_preserved_ids" not in trace_guarded
+
+    # Single required slot keeps explicit per_slot_candidates ranking over noisy global rank order.
+    selected_single = _select_with_required_slot_coverage(
+        parents=ranked,
+        ranked=ranked,
+        required_slots=(slot_a,),
+        limit=5,
+        per_slot_candidates={"slot-a": ["c-7", "c-6"]},
+    )
+    assert [c.id for c in selected_single[:2]] == ["c-7", "c-6"]
+
+
+@pytest.mark.asyncio
+async def test_commit22_shortlist_cross_lingual_fallback_and_lexical_identifier_preservation(monkeypatch) -> None:
+    """Cross-lingual shortlist keeps hybrid/initial chunks ahead of 0-hit lexical noise and preserves standalone IDs."""
+    from app.services import lean_retrieval as retrieval
+    from app.utils.text_normalization import extract_normalized_identifiers
+
+    query = "Under IEC 62133-2 what cell overcharge test voltage is required?"
+    slot = EvidenceSlot(
+        slot_id="slot-overcharge",
+        subject=None,
+        property="test_voltage",
+        request_text="ข้อกำหนดแรงดันทดสอบการชาร์จเกิน IEC 62133-2",
+        retrieval_query="ข้อกำหนดแรงดันทดสอบการชาร์จเกิน",
+        requirement=SlotRequirement.REQUIRED,
+        ordinal=1,
+    )
+    plan = replace(
+        build_query_plan(query),
+        standalone_query=query,
+        answer_spec=AnswerSpecification(
+            AnswerShape.RECORD,
+            requested_fields=(RequestedField("test_voltage", "Required overcharge test voltage", True),),
+            scope={"document": "Harbor_Tables.pdf"},
+        ),
+        evidence_slot_plan=EvidenceSlotPlan(slots=(slot,)),
+        resolved_documents=(_ready_document("doc-harbor", "Harbor_Tables.pdf"),),
+        verified_document_ids=("doc-harbor",),
+    )
+
+    initial_parents = [
+        RetrievedParentChunk(
+            id=f"init-{i}",
+            document_id="doc-harbor",
+            document_name="Harbor_Tables.pdf",
+            ingestion_run_id="active",
+            chunk_index=i,
+            text=f"ข้อมูลทั่วไปของเอกสารชุดที่ {i} ไม่มีคำตรงข้ามภาษา",
+        )
+        for i in range(6)
+    ]
+    slot_hybrid_chunks = [
+        RetrievedParentChunk(
+            id=f"slot-hyb-{i}",
+            document_id="doc-harbor",
+            document_name="Harbor_Tables.pdf",
+            ingestion_run_id="active",
+            chunk_index=20 + i,
+            text=(
+                "ตามข้อกำหนด 4.25 V สำหรับเซลล์ลิเธียมไอออน"
+                if i == 7
+                else f"เนื้อหาทางเทคนิคภาษาไทยส่วนย่อยที่ {i}"
+            ),
+        )
+        for i in range(10)
+    ]
+    noise_pool = [
+        RetrievedParentChunk(
+            id=f"noise-{i}",
+            document_id="doc-harbor",
+            document_name="Harbor_Tables.pdf",
+            ingestion_run_id="active",
+            chunk_index=50 + i,
+            text=f"ภาคผนวกตารางตรวจเช็กงานทาสี {i}",
+        )
+        for i in range(12)
+    ]
+
+    hybrid_queries: list[str] = []
+
+    async def fake_hybrid(*, query_text, **kwargs):
+        hybrid_queries.append(query_text)
+        if len(hybrid_queries) == 1:
+            return initial_parents
+        return slot_hybrid_chunks
+
+    monkeypatch.setattr(retrieval, "search_parent_chunks_hybrid", AsyncMock(side_effect=fake_hybrid))
+    monkeypatch.setattr(
+        retrieval,
+        "fetch_document_overview_chunks",
+        AsyncMock(return_value=[*initial_parents, *noise_pool, *slot_hybrid_chunks]),
+    )
+
+    reranked_batches: list[list[str]] = []
+
+    async def fake_rerank(*, query, passages, top_k, score_threshold=0.0):
+        reranked_batches.append(list(passages))
+        scored = [
+            SimpleNamespace(
+                original_index=i,
+                score=0.96 if "4.25 V" in text else 0.25,
+            )
+            for i, text in enumerate(passages)
+        ]
+        scored.sort(key=lambda item: -item.score)
+        return scored[:top_k]
+
+    monkeypatch.setattr(retrieval, "get_reranker_service", lambda: SimpleNamespace(rerank=fake_rerank))
+    monkeypatch.setattr(
+        retrieval,
+        "get_settings",
+        lambda: SimpleNamespace(vector_search_top_k=24, rag_lean_top_k=6, rag_lean_min_rerank_score=0.0),
+    )
+
+    rewritten_no_id = TransformedQuery(
+        original_query=query,
+        canonical_query="cell overcharge test voltage requirement",
+        lexical_query="cell overcharge test voltage",
+        keywords=["overcharge", "voltage"],
+        used_llm=True,
+        transform_reason="synthetic",
+    )
+
+    res = await plan_and_retrieve(
+        user_query=query,
+        query_plan=plan,
+        organization_id="org",
+        bot_id="bot",
+        supabase=object(),
+        answer_path="lean",
+        transform_fn=AsyncMock(return_value=rewritten_no_id),
+        embedding_service_factory=lambda: SimpleNamespace(
+            embed_query=AsyncMock(return_value=[0.1, 0.2]),
+            embed_texts=AsyncMock(return_value=[[0.1, 0.2]]),
+        ),
+    )
+
+    expected_ids = extract_normalized_identifiers(query)
+    assert expected_ids
+    for ident in expected_ids:
+        assert ident in hybrid_queries[0]
+    assert len(reranked_batches) >= 1
+    assert len(reranked_batches[0]) == 12
+    # Slot hybrid rank #7 ("4.25 V") must survive shortlist ahead of 0-hit noise pool!
+    assert any("4.25 V" in p for p in reranked_batches[0])
+    assert any("4.25 V" in c.text for c in res.rag_result.parent_chunks)
+
+
+@pytest.mark.asyncio
+async def test_commit22_consecutive_enumeration_forward_and_mid_list_backward_continuations() -> None:
+    """Consecutive-enumeration forward pass (+1) runs separately from prose backward pass, and mid-list starts pull stem."""
+    from app.services.lean_retrieval import _include_boundary_continuations
+
+    plan = replace(
+        build_query_plan("Summarize statutory duties in Harbor_Tables.pdf"),
+        resolved_documents=(_ready_document("doc-harbor", "Harbor_Tables.pdf"),),
+        verified_document_ids=("doc-harbor",),
+    )
+
+    c_stem = RetrievedParentChunk(
+        id="c-stem",
+        document_id="doc-harbor",
+        document_name="Harbor_Tables.pdf",
+        ingestion_run_id="run-1",
+        chunk_index=9,
+        text="ผู้ดำเนินการต้องปฏิบัติตามเงื่อนไขดังต่อไปนี้:\n(๑) บันทึกเวลาเข้า\n(๒) ตรวจสอบอุปกรณ์",
+    )
+    c_enum_a = RetrievedParentChunk(
+        id="c-enum-3",
+        document_id="doc-harbor",
+        document_name="Harbor_Tables.pdf",
+        ingestion_run_id="run-1",
+        chunk_index=10,
+        text="(๑) แจ้งเจ้าหน้าที่ล่วงหน้า\n(๒) ตรวจวัดแรงดัน\n(๓) บันทึกค่าตรวจสอบประจำวัน",
+    )
+    c_enum_b = RetrievedParentChunk(
+        id="c-enum-4",
+        document_id="doc-harbor",
+        document_name="Harbor_Tables.pdf",
+        ingestion_run_id="run-1",
+        chunk_index=11,
+        text="(๔) จัดเก็บรายงานไว้อย่างน้อยห้าปี",
+    )
+    c_prose_prev = RetrievedParentChunk(
+        id="c-prose-prev",
+        document_id="doc-harbor",
+        document_name="Harbor_Tables.pdf",
+        ingestion_run_id="run-1",
+        chunk_index=20,
+        text="Operators must retain emergency logs",
+    )
+    c_prose_next = RetrievedParentChunk(
+        id="c-prose-next",
+        document_id="doc-harbor",
+        document_name="Harbor_Tables.pdf",
+        ingestion_run_id="run-1",
+        chunk_index=21,
+        text="and submit incident notices within 24 hours.",
+    )
+    c_mid_list = RetrievedParentChunk(
+        id="c-mid-5",
+        document_id="doc-harbor",
+        document_name="Harbor_Tables.pdf",
+        ingestion_run_id="run-1",
+        chunk_index=10,
+        text="(๕) ข้อกำหนดเพิ่มเติมสำหรับการขนถ่าย",
+    )
+    c_first_item = RetrievedParentChunk(
+        id="c-first-1",
+        document_id="doc-harbor",
+        document_name="Harbor_Tables.pdf",
+        ingestion_run_id="run-1",
+        chunk_index=30,
+        text="(๑) ข้อกำหนดเริ่มต้นของรายการใหม่",
+    )
+    c_prev_of_first = RetrievedParentChunk(
+        id="c-prev-first",
+        document_id="doc-harbor",
+        document_name="Harbor_Tables.pdf",
+        ingestion_run_id="run-1",
+        chunk_index=29,
+        text="Unrelated prior paragraph before new list.",
+    )
+    c_gap_5 = RetrievedParentChunk(
+        id="c-gap-5",
+        document_id="doc-harbor",
+        document_name="Harbor_Tables.pdf",
+        ingestion_run_id="run-1",
+        chunk_index=11,
+        text="(๕) Non-consecutive item jumping from (3) to (5).",
+    )
+    c_alpha_a = RetrievedParentChunk(
+        id="c-alpha-b",
+        document_id="doc-harbor",
+        document_name="Harbor_Tables.pdf",
+        ingestion_run_id="run-1",
+        chunk_index=40,
+        text="(a) Hold valve shut.\n(b) Verify pressure gauge.",
+    )
+    c_alpha_next = RetrievedParentChunk(
+        id="c-alpha-c",
+        document_id="doc-harbor",
+        document_name="Harbor_Tables.pdf",
+        ingestion_run_id="run-1",
+        chunk_index=41,
+        text="(c) Log completion time.",
+    )
+
+    # Forward Thai consecutive enumeration (3)->(4) runs independently alongside prose backward pass.
+    trace_both: dict = {}
+    res_both = await _include_boundary_continuations(
+        [c_enum_a, c_prose_next],
+        available=[c_enum_a, c_enum_b, c_prose_prev, c_prose_next],
+        plan=plan,
+        organization_id="org",
+        bot_id="bot",
+        supabase=None,
+        context_budget_chars=8000,
+        trace=trace_both,
+    )
+    assert [c.id for c in res_both] == ["c-enum-3", "c-enum-4", "c-prose-prev", "c-prose-next"]
+    reasons = [d.get("reason") for d in trace_both["boundary_continuations"]]
+    assert "consecutive_enumeration_continuation_included" in reasons
+    assert "preceding_continuation_included" in reasons
+
+    # Latin (b)->(c) succeeds, while non-consecutive (3)->(5) is blocked.
+    trace_alpha: dict = {}
+    res_alpha = await _include_boundary_continuations(
+        [c_alpha_a],
+        available=[c_alpha_a, c_alpha_next],
+        plan=plan,
+        organization_id="org",
+        bot_id="bot",
+        supabase=None,
+        context_budget_chars=8000,
+        trace=trace_alpha,
+    )
+    assert [c.id for c in res_alpha] == ["c-alpha-b", "c-alpha-c"]
+
+    trace_gap: dict = {}
+    res_gap = await _include_boundary_continuations(
+        [c_enum_a],
+        available=[c_enum_a, c_gap_5],
+        plan=plan,
+        organization_id="org",
+        bot_id="bot",
+        supabase=None,
+        context_budget_chars=8000,
+        trace=trace_gap,
+    )
+    assert [c.id for c in res_gap] == ["c-enum-3"]
+
+    # Mid-enumeration start (5) triggers backward fetch; (1) does not.
+    res_mid = await _include_boundary_continuations(
+        [c_mid_list],
+        available=[c_stem, c_mid_list],
+        plan=plan,
+        organization_id="org",
+        bot_id="bot",
+        supabase=None,
+        context_budget_chars=8000,
+        trace={},
+    )
+    assert [c.id for c in res_mid] == ["c-stem", "c-mid-5"]
+
+    res_first = await _include_boundary_continuations(
+        [c_first_item],
+        available=[c_prev_of_first, c_first_item],
+        plan=plan,
+        organization_id="org",
+        bot_id="bot",
+        supabase=None,
+        context_budget_chars=8000,
+        trace={},
+    )
+    assert [c.id for c in res_first] == ["c-first-1"]
+
+
