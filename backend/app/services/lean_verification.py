@@ -16,7 +16,7 @@ from typing import Annotated, Any, Literal, Mapping, Sequence
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
 from app.services.lean_source_spans import CAUSAL_CONNECTOR, catalog_source_spans, incomplete_fragment_reason, starts_new_plain_block, has_incomplete_enumeration_tail
-from app.services.refusal_utils import has_negative_proposition, is_bare_denial, is_pure_refusal, negative_proposition_fragments, scope_tail_is_query_owned
+from app.services.refusal_utils import has_evidence_absence_cue, has_negative_proposition, is_bare_denial, is_pure_refusal, negative_proposition_fragments, scope_tail_is_query_owned
 from app.services.vector_search import RetrievedParentChunk
 from app.utils.text_normalization import (
     _LATIN_IDENTIFIER_ALIAS_RE,
@@ -2239,7 +2239,12 @@ def _has_ungrounded_same_script_items(
     planned_question: str = "",
 ) -> bool:
     """Reject unit-cited same-script claims with ungrounded sub-items or zero quote overlap."""
-    if not text or not quotes or is_pure_refusal(text, query_text=planned_question):
+    if (
+        not text
+        or not quotes
+        or is_pure_refusal(text, query_text=planned_question)
+        or has_evidence_absence_cue(text)
+    ):
         return False
     source_text = "\n".join(q for q in quotes if q)
     if not source_text or any(quote_key(text) in quote_key(q) for q in quotes if q):

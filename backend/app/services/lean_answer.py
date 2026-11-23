@@ -1408,7 +1408,21 @@ def _unsupported_negative_retry_instruction(
         if checked is not None and not has_evidence_absence_cue(claim.text) and not is_pure_refusal(claim.text, query_text=question):
             passing_claims_exist = True
         if has_negative_proposition(claim.text) and not is_pure_refusal(claim.text, query_text=question):
-            if checked is None and reason == "unsupported_negative_assertion":
+            if checked is None and (
+                reason == "unsupported_negative_assertion"
+                or (
+                    reason == "unsupported_number"
+                    and bool(
+                        (_numbers(claim.text) | _thai_word_numbers(claim.text) | _english_word_numbers(claim.text))
+                        & question_numbers
+                    )
+                    and not any(
+                        has_negative_proposition(resolved_draft.evidence[i - 1].quote)
+                        for i in claim.evidence
+                        if 1 <= i <= len(resolved_draft.evidence)
+                    )
+                )
+            ):
                 failed_negatives.append((claim.text[:160], reason))
     if not failed_negatives:
         return None
