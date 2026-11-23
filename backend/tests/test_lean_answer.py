@@ -1225,3 +1225,161 @@ async def test_anti_panic_fallback_recovers_only_when_original_draft_has_passing
     res_adv = await finalize_lean_response(raw_adv, p, trace=trace_adv)
     assert res_adv.refused is True and res_adv.answer is None
 
+
+@pytest.mark.asyncio
+async def test_precision_shield_e2e_mock_transport_reviewer_contract_and_negative_retry(monkeypatch) -> None:
+    """E2E production-path MockTransport test for reviewer anti-fabrication prompt, entity audit, adversarial rejections, and negative retry recovery."""
+    from app.services.answer_spec import RequestedField
+    from app.services.lean_answer import _unsupported_negative_retry_instruction, generate_lean_response
+    from app.services.lean_source_spans import catalog_source_spans
+
+    # 1. Threshold claim failing unsupported_number does NOT trigger negative-retry refusal path.
+    th_src = "อัตราค่าธรรมเนียมต่อปีต้องไม่เกิน 500 บาท"
+    p_thresh = planned(th_src, query="ค่าธรรมเนียมไม่เกินกี่บาท")
+    spans_th = catalog_source_spans(p_thresh.rag_result.parent_chunks)
+    bad_num_draft = json.dumps({
+        "status": "answered",
+        "claims": [{"text": "อัตราค่าธรรมเนียมต่อปีต้องไม่เกิน 900 บาท", "spans": [spans_th[0]["span_id"]], "entities": []}],
+        "missing_fields": [],
+    }, ensure_ascii=False)
+    from app.services.lean_verification import LeanDraft, normalize_span_payload
+    normalized_th = LeanDraft.model_validate(normalize_span_payload(json.loads(bad_num_draft), spans_th))
+    assert _unsupported_negative_retry_instruction(normalized_th, p_thresh, spans_th, "Thai") is None
+
+    # 2. E2E httpx.MockTransport verification capturing outbound request, schema, prompt contract, and cross-lingual generic entity audit.
+    src_en = "Subsidiary board approved the standby cooling valve mechanism on 10 March."
+    p_req = planned(src_en, query="บอร์ดอนุมัติกลไกใด")
+    p_req = replace(
+        p_req,
+        plan=replace(
+            p_req.plan,
+            answer_spec=AnswerSpecification(
+                AnswerShape.RECORD,
+                operation="extract",
+                cardinality="one",
+                requested_fields=(RequestedField("policy", "Approved cooling valve mechanism", True),),
+            ),
+        ),
+    )
+    spans_req = catalog_source_spans(p_req.rag_result.parent_chunks)
+    sid_req = spans_req[0]["span_id"]
+    raw_ok_draft = json.dumps({
+        "status": "answered",
+        "claims": [{"text": "บริษัทย่อยอนุมัติกลไกควบคุมวาล์วหล่อเย็นสำรอง", "spans": [sid_req], "entities": []}],
+        "missing_fields": [],
+    }, ensure_ascii=False)
+
+    captured_requests: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        captured_requests.append({"method": request.method, "url": str(request.url), "body": body})
+        return httpx.Response(
+            200,
+            json={
+                "message": {
+                    "content": json.dumps({
+                        "supported": [True],
+                        "absence_claims": [],
+                        "entity_mentions": [["กลไกควบคุมวาล์วหล่อเย็นสำรอง"]],
+                        "field_support": {"policy": [1]},
+                        "auxiliary_claims": [],
+                    }, ensure_ascii=False),
+                },
+                "done_reason": "stop",
+            },
+        )
+
+    real_async_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        "app.services.lean_answer.httpx.AsyncClient",
+        lambda **kw: real_async_client(transport=httpx.MockTransport(handler), **kw),
+    )
+    res_ok = await finalize_lean_response(raw_ok_draft, p_req)
+    assert res_ok.answer and "กลไกควบคุมวาล์วหล่อเย็นสำรอง" in res_ok.answer
+    assert len(captured_requests) == 1
+    req = captured_requests[0]
+    assert req["method"] == "POST" and req["url"].endswith("/api/chat")
+    assert req["body"]["options"]["temperature"] == 0.0
+    assert req["body"]["options"]["num_ctx"] > 0
+    assert "format" in req["body"] and "properties" in req["body"]["format"]
+    sys_prompt = req["body"]["messages"][0]["content"]
+    assert "(a) appends ANY unretrieved sub-item" in sys_prompt
+    assert "(b) conflates distinct entities" in sys_prompt
+    assert "(c) inverts causality" in sys_prompt
+    assert "shall not apply to" in sys_prompt
+    user_payload = json.loads(req["body"]["messages"][1]["content"])
+    assert user_payload["request"]["answer_specification"]["requested_fields"][0]["description"] == "Approved cooling valve mechanism"
+    assert len(user_payload["draft"]["evidence"]) == 1
+
+    # 3. Adversarial MockTransport checks: HTTP 500, malformed JSON, wrong nested types, out-of-bounds auxiliary, conflicting field/aux.
+    for bad_response in [
+        httpx.Response(500, text="upstream error"),
+        httpx.Response(200, json={"message": {"content": "{bad json"}, "done_reason": "stop"}),
+        httpx.Response(200, json={"message": {"content": json.dumps({
+            "supported": [True], "absence_claims": [], "entity_mentions": 123,
+            "field_support": {"policy": [1]}, "auxiliary_claims": [],
+        })}, "done_reason": "stop"}),
+        httpx.Response(200, json={"message": {"content": json.dumps({
+            "supported": [True], "absence_claims": [], "entity_mentions": [[]],
+            "field_support": {"policy": [1]}, "auxiliary_claims": [99],
+        })}, "done_reason": "stop"}),
+        httpx.Response(200, json={"message": {"content": json.dumps({
+            "supported": [True], "absence_claims": [], "entity_mentions": [[]],
+            "field_support": {"policy": [1]}, "auxiliary_claims": [1],
+        })}, "done_reason": "stop"}),
+    ]:
+        monkeypatch.setattr(
+            "app.services.lean_answer.httpx.AsyncClient",
+            lambda resp=bad_response, **kw: real_async_client(transport=httpx.MockTransport(lambda _r, r=resp: r), **kw),
+        )
+        bad_res = await finalize_lean_response(raw_ok_draft, p_req)
+        assert bad_res.answer is None
+        assert bad_res.rejection_reason in {"lean_support_review_failed", "lean_review_malformed_response"}
+
+    # 4. Negative retry anti-panic fallback: mixed positive + unsupported negative claim falls back from panic not_found to valid claim.
+    neg_src = "- Operators must log pressure daily\n\n- Emergency vents stay closed during testing"
+    p_neg = planned(neg_src, query="What are the operator logging rules?")
+    p_neg = replace(
+        p_neg,
+        plan=replace(
+            p_neg.plan,
+            answer_spec=AnswerSpecification(
+                AnswerShape.RECORD,
+                operation="extract",
+                cardinality="one",
+                requested_fields=(RequestedField("rules", "Operator rules", True),),
+            ),
+        ),
+    )
+    sp_neg = catalog_source_spans(p_neg.rag_result.parent_chunks)
+    mixed_neg_draft = json.dumps({
+        "status": "answered",
+        "claims": [
+            {"text": "Operators must log pressure daily", "spans": [sp_neg[0]["span_id"]], "entities": []},
+            {"text": "Operators need not obtain special clearance on weekends", "spans": [sp_neg[1]["span_id"]], "entities": []},
+        ],
+        "missing_fields": [],
+    })
+    panic_nf = json.dumps({"status": "not_found", "claims": [], "missing_fields": []})
+    rev_neg_ok = json.dumps({
+        "absence_claims": [], "absence_drops": [], "supported": [True],
+        "field_support": {"rules": [1]}, "entity_mentions": [[]], "auxiliary_claims": [], "auxiliary_drops": [],
+    })
+    seq_replies = [
+        {"message": {"content": mixed_neg_draft}, "done_reason": "stop"},
+        {"message": {"content": panic_nf}, "done_reason": "stop"},
+        {"message": {"content": rev_neg_ok}, "done_reason": "stop"},
+    ]
+    monkeypatch.setattr(
+        "app.services.lean_answer.httpx.AsyncClient",
+        lambda **kw: real_async_client(transport=httpx.MockTransport(lambda _r: httpx.Response(200, json=seq_replies.pop(0))), **kw),
+    )
+    trace_neg: dict = {}
+    raw_neg = await generate_lean_response(p_neg, trace=trace_neg)
+    assert trace_neg["lean_retry"]["reason"] == "unsupported_negative_claim"
+    assert trace_neg["lean_retry"]["fallback_from_not_found"] is True
+    res_neg = await finalize_lean_response(raw_neg, p_neg, trace=trace_neg)
+    assert res_neg.answer and "Operators must log pressure daily" in res_neg.answer
+
+

@@ -1036,3 +1036,124 @@ async def test_cited_document_name_identifier_and_entity_boundaries(
         assert result.rejection_reason == expected_reason
         reviewer.assert_not_awaited()
 
+
+@pytest.mark.asyncio
+async def test_hyphenated_identifiers_cross_lingual_causal_and_sub_item_precision_shield():
+    """Verify hyphenated ID symmetry, cross-lingual causal delegation, fabricated sub-item blocking, and multi-span exceptions."""
+    from app.services.lean_verification import numbers
+
+    # 1. Hyphenated identifier numeric extraction preserves unsigned suffix while keeping genuine negatives signed.
+    assert numbers("IEC 62133-2") == {"2"}
+    assert numbers("ISO 9001–2015") == {"2015"}
+    assert numbers("Temperature is -5 °C and Alpha-2 is active.") == {"-5", "2"}
+
+    # Positive hyphenated / separated identifiers across domains (Battery lab + Warehouse manual).
+    pos_cases = [
+        ("Compliance follows IEC 62133-2.", "Compliance follows IEC 62133 Part 2."),
+        ("Compliance follows IEC 62133 Part 2.", "Compliance follows IEC 62133-2."),
+        ("Inspection follows Phase-12 protocol.", "การตรวจสอบปฏิบัติตามระยะที่ 12"),
+        ("Submit Form 56-1 within 30 days.", "ยื่นแบบฟอร์ม 56-1 ภายในสามสิบวัน"),
+    ]
+    for src, clm in pos_cases:
+        rev = unit_review(True)
+        res = await lean.finalize_lean_response(unit_draft(clm, []), planned(src), review_fn=rev)
+        assert res.answer and not res.dropped
+        rev.assert_awaited_once()
+
+    # Adversarial compact code / wrong code number must still fail closed.
+    adv_num_rev = unit_review(True)
+    res_ge = await lean.finalize_lean_response(
+        unit_draft("Course requires 14 credits.", []),
+        planned("GE014 covers ethics."),
+        review_fn=adv_num_rev,
+    )
+    assert res_ge.rejection_reason == "lean_unsupported_number"
+    adv_num_rev.assert_not_awaited()
+
+    res_zx = await lean.finalize_lean_response(
+        unit_draft("Pump capacity is 42litres.", []),
+        planned("Pump ZX-42 capacity is 2litres."),
+        review_fn=adv_num_rev,
+    )
+    assert res_zx.rejection_reason == "lean_unsupported_number"
+    adv_num_rev.assert_not_awaited()
+
+    # 2. Cross-lingual causal clause reaches review only when opposite-script source has a causal/reason cue.
+    causal_en_rev = unit_review(True)
+    res_causal_en = await lean.finalize_lean_response(
+        unit_draft("The harbor gate closed because the power relay failed.", []),
+        planned("ประตูท่าเรือปิดเนื่องจากรีเลย์ไฟฟ้าขัดข้อง"),
+        review_fn=causal_en_rev,
+    )
+    assert res_causal_en.answer and causal_en_rev.await_args.args[1].claims[0]._requires_semantic_review is True
+
+    causal_th_rev = unit_review(True)
+    res_causal_th = await lean.finalize_lean_response(
+        unit_draft("เครื่องกำเนิดไฟฟ้าหยุดทำงานเพราะแรงดันน้ำมันตก", []),
+        planned("The generator shut down because oil pressure dropped."),
+        review_fn=causal_th_rev,
+    )
+    assert res_causal_th.answer and causal_th_rev.await_args.args[1].claims[0]._requires_semantic_review is True
+
+    causal_no_cue_rev = unit_review(True)
+    res_causal_nocue = await lean.finalize_lean_response(
+        unit_draft("The harbor gate closed because the power relay failed.", []),
+        planned("ประตูท่าเรือปิดเวลา 18.00 น."),
+        review_fn=causal_no_cue_rev,
+    )
+    assert res_causal_nocue.rejection_reason == "lean_unsupported_causal_clause"
+    causal_no_cue_rev.assert_not_awaited()
+
+    # 3. Same-script fabricated sub-items and zero-overlap claims are rejected deterministically.
+    sub_src = "ข้อยกเว้นนี้รวมถึง: (1) การบำรุงรักษาระบบทำความเย็นตามรอบ (2) การทดสอบวาล์วฉุกเฉินประจำเดือน"
+    sub_fab = (
+        "ข้อยกเว้นนี้รวมถึง: (1) การบำรุงรักษาระบบทำความเย็นตามรอบ "
+        "(2) การทดสอบวาล์วฉุกเฉินประจำเดือน "
+        "(3) การเปิดเผยข้อมูลทางภาษีของนิติบุคคลข้ามชาติและการสอบบัญชีอิสระ"
+    )
+    fab_rev = unit_review(True)
+    res_fab = await lean.finalize_lean_response(unit_draft(sub_fab, []), planned(sub_src), review_fn=fab_rev)
+    assert res_fab.rejection_reason == "lean_unsupported_ungrounded_item"
+    fab_rev.assert_not_awaited()
+
+    zero_rev = unit_review(True)
+    res_zero = await lean.finalize_lean_response(
+        unit_draft("คณะกรรมการการเงินอนุญาตการลงทุนในตราสารอนุพันธ์ต่างประเทศสำหรับกองทุนสำรองระยะยาว", []),
+        planned(sub_src),
+        review_fn=zero_rev,
+    )
+    assert res_zero.rejection_reason == "lean_unsupported_ungrounded_item"
+    zero_rev.assert_not_awaited()
+
+    # Cross-lingual list translation remains exempt from same-script token overlap checks.
+    x_list_rev = unit_review(True)
+    res_x_list = await lean.finalize_lean_response(
+        unit_draft("Exemptions cover: (1) routine cooling system maintenance (2) monthly emergency valve testing", []),
+        planned(sub_src),
+        review_fn=x_list_rev,
+    )
+    assert res_x_list.answer
+    x_list_rev.assert_awaited_once()
+
+    # 4. Multi-span negative exception + Thai word-number equivalence reaches review while universal reversal fails closed.
+    exc_src = "ห้ามนำยานพาหนะเข้าพื้นที่เก็บสารเคมี\n\nเว้นแต่รถขนส่งที่ได้รับอนุญาตไม่เกินสามสิบวัน"
+    exc_claim = "รถขนส่งที่ได้รับอนุญาตไม่ถูกห้ามเข้าพื้นที่เก็บสารเคมีหากจอดไม่เกิน 30 วัน"
+    exc_draft = json.dumps({
+        "status": "answered",
+        "claims": [{"text": exc_claim, "spans": ["s1.b1", "s1.b2"], "entities": []}],
+        "missing_fields": [],
+    }, ensure_ascii=False)
+    exc_rev = unit_review(True)
+    res_exc = await lean.finalize_lean_response(exc_draft, planned(exc_src, query="รถขนส่งจอดได้กี่วัน"), review_fn=exc_rev)
+    assert res_exc.answer and exc_rev.await_args.args[1].claims[0]._requires_semantic_review is True
+
+    univ_rev = unit_review(True)
+    res_univ = await lean.finalize_lean_response(
+        unit_draft("รถขนส่งไม่เคยต้องขออนุญาตในทุกกรณี", []),
+        planned(exc_src, query="รถขนส่งจอดได้กี่วัน"),
+        review_fn=univ_rev,
+    )
+    assert res_univ.rejection_reason == "lean_unsupported_negative_assertion"
+    univ_rev.assert_not_awaited()
+
+

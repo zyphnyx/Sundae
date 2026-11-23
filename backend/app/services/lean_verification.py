@@ -19,6 +19,9 @@ from app.services.lean_source_spans import CAUSAL_CONNECTOR, catalog_source_span
 from app.services.refusal_utils import has_negative_proposition, is_bare_denial, is_pure_refusal, negative_proposition_fragments, scope_tail_is_query_owned
 from app.services.vector_search import RetrievedParentChunk
 from app.utils.text_normalization import (
+    _LATIN_IDENTIFIER_ALIAS_RE,
+    _LOWERCASE_IDENTIFIER_STOPWORDS,
+    _compact_digits,
     extract_normalized_identifiers,
     normalize_known_ocr_artifacts,
     normalize_thai_pdf_pua,
@@ -370,6 +373,7 @@ def english_word_numbers(text: str) -> set[str]:
 
 def numbers(text: str) -> set[str]:
     text = normalize_thai_pdf_pua(text or "").translate(_THAI_DIGITS)
+    text = re.sub(r"[\u2010\u2011\u2013\u2014]", "-", text)
     for identifier in extract_normalized_identifiers(text):
         parts = re.fullmatch(r"([A-Z]{2,10}|[\u0e00-\u0e7f]{1,10}\.)(\d{2,8})", identifier)
         if not parts:
@@ -380,10 +384,15 @@ def numbers(text: str) -> set[str]:
             + r"[\s.\-_/–—]*" + r"\s*".join(re.escape(digit) for digit in digits)
             + r"(?![A-Za-z0-9])"
         )
-        text = re.sub(pattern, " ", text, flags=re.IGNORECASE)
+        text = re.sub(pattern, "#ID#", text, flags=re.IGNORECASE)
     found = set()
     for match in _NUMBER.finditer(text):
         token = match.group().replace(",", "")
+        if token.startswith("-"):
+            prev_char = text[match.start() - 1 : match.start()] if match.start() > 0 else ""
+            preceding_id = match.start() >= 4 and text[match.start() - 4 : match.start()] == "#ID#"
+            if preceding_id or (prev_char and prev_char.isalpha()):
+                token = token[1:]
         # Keep extreme exponents as literal tokens rather than expanding them or
         # allowing Decimal's context limits to turn a malformed value into an error.
         exponent = re.search(r"[eE]([+-]?\d+)$", token)
@@ -1740,17 +1749,21 @@ _COLLABORATION_EVIDENCE = re.compile(
 )
 
 
-def _causal_clauses_supported(text: str, quotes: Sequence[str]) -> bool:
-    """Necessary lexical support for each cause, not a semantic verdict.
+_CROSS_LINGUAL_CAUSAL_EVIDENCE_RE = re.compile(
+    r"อันเนื่องจาก|เนื่องจาก|เพราะว่า|เพราะ|เหตุจาก|สาเหตุ|ส่งผลให้|ทำให้|จึง|ดังนั้น|เพื่อ|ผลจาก|"
+    r"\b(?:because(?:\s+of)?|since|due\s+to|therefore|thus|hence|consequently|"
+    r"as\s+a\s+result|results?\s+in|resulting\s+in|leads?\s+to|causes?|caused\s+by|"
+    r"so\s+that|in\s+order\s+to|reason)\b",
+    re.IGNORECASE,
+)
 
-    Match the explanation itself within one cited clause. Shared effect terms
-    or an unrelated causal marker elsewhere in a unit cannot supply it. The
-    reviewer must still verify causality, participants and scope after this gate.
-    """
+
+def _causal_clauses_support_status(text: str, quotes: Sequence[str]) -> tuple[bool, bool]:
+    """Necessary lexical support for each cause plus cross-lingual delegation status."""
     if not CAUSAL_CONNECTOR.search(text):
-        return True
+        return True, False
     if any(quote_key(text) in quote_key(quote) for quote in quotes):
-        return True
+        return True, False
     from app.utils.text_normalization import semantic_terms
 
     function_words = {
@@ -1778,20 +1791,41 @@ def _causal_clauses_supported(text: str, quotes: Sequence[str]) -> bool:
                     support.append((terms(sentence[:marker.start()]), terms(sentence[marker.end():stop]), True))
             else:
                 support.append((set(), terms(sentence), False))
+    requires_semantic_review = False
     for sentence in sentences(text):
         connectors = list(CAUSAL_CONNECTOR.finditer(sentence))
         for i, marker in enumerate(connectors):
             stop = connectors[i + 1].start() if i + 1 < len(connectors) else len(sentence)
-            cause = terms(sentence[marker.end():stop])
+            cause_raw = sentence[marker.end():stop]
+            cause = terms(cause_raw)
             effect = terms(sentence[:marker.start()])
             explicit_for_effect = any(explicit and effect <= premise
                                       for premise, _, explicit in support)
-            if not cause or not any(cause <= explanation and (
+            if cause and any(cause <= explanation and (
                     bool((effect - cause) & premise) if explicit else
                     not explicit_for_effect and bool(cause - effect))
                     for premise, explanation, explicit in support):
-                return False
-    return True
+                continue
+            cause_thai = _has_thai_script(cause_raw)
+            opposite = [q for q in quotes if q and _has_thai_script(q) != cause_thai]
+            if cause and opposite and any(_CROSS_LINGUAL_CAUSAL_EVIDENCE_RE.search(q) for q in opposite):
+                cause_nums = _all_numeric_tokens(cause_raw)
+                opp_nums = {tok for q in opposite for tok in _all_numeric_tokens(q)}
+                if cause_nums <= opp_nums:
+                    requires_semantic_review = True
+                    continue
+            return False, False
+    return True, requires_semantic_review
+
+
+def _causal_clauses_supported(text: str, quotes: Sequence[str]) -> bool:
+    """Necessary lexical support for each cause, not a semantic verdict.
+
+    Match the explanation itself within one cited clause. Shared effect terms
+    or an unrelated causal marker elsewhere in a unit cannot supply it. The
+    reviewer must still verify causality, participants and scope after this gate.
+    """
+    return _causal_clauses_support_status(text, quotes)[0]
 
 
 def _governed_negative_fragment_supported(fragment: str, header: str, body: str) -> bool:
@@ -1992,14 +2026,24 @@ def _same_script_negative_paraphrase_supported(
             return False
         target_nums = _all_numeric_tokens(enclosing)
 
+    def _match_term(term: str, s_terms: set[str], s_nums: set[str]) -> bool:
+        if _term_matches_support(term, s_terms):
+            return True
+        if s_nums:
+            t_nums = _all_numeric_tokens(term)
+            if t_nums and t_nums <= s_nums:
+                return True
+        return False
+
     for sup in support_pool:
-        if not target_nums <= _all_numeric_tokens(sup):
+        sup_nums = _all_numeric_tokens(sup)
+        if not target_nums <= sup_nums:
             continue
         sup_terms = {
             t for t in semantic_terms(sup)
             if len(t) >= 2 and t not in _NEG_PARAPHRASE_STOPWORDS
         }
-        matched = sum(1 for t in target_terms if _term_matches_support(t, sup_terms))
+        matched = sum(1 for t in target_terms if _match_term(t, sup_terms, sup_nums))
         if matched >= 2 and (matched / len(target_terms)) >= 0.75:
             return True
 
@@ -2007,6 +2051,7 @@ def _same_script_negative_paraphrase_supported(
         t for t in semantic_terms(claim_text)
         if len(t) >= 2 and t not in _NEG_PARAPHRASE_STOPWORDS
     }
+    claim_all_nums = _all_numeric_tokens(claim_text)
     # Branch A: Reordered explicit exception clauses (`except`/`unless`/`เว้นแต่`)
     # where the claim fronts or paraphrases the exception while preserving its
     # restrictive condition (universal unconditional claims remain blocked).
@@ -2025,23 +2070,55 @@ def _same_script_negative_paraphrase_supported(
                     for t in semantic_terms(frag)
                     if len(t) >= 2 and t not in _NEG_PARAPHRASE_STOPWORDS
                 }
-                if not exc_terms or not any(_term_matches_support(t, claim_all_terms) for t in exc_terms):
+                if not exc_terms or not any(_match_term(t, claim_all_terms, claim_all_nums) for t in exc_terms):
                     continue
-                if not target_nums <= _all_numeric_tokens(sent):
+                sent_nums = _all_numeric_tokens(sent)
+                if not target_nums <= sent_nums:
                     continue
                 sent_terms = {
                     t for t in semantic_terms(sent)
                     if len(t) >= 2 and t not in _NEG_PARAPHRASE_STOPWORDS
                 }
-                matched_sent = sum(1 for t in target_terms if _term_matches_support(t, sent_terms))
+                matched_sent = sum(1 for t in target_terms if _match_term(t, sent_terms, sent_nums))
                 if matched_sent >= 2 and (matched_sent / len(target_terms)) >= 0.75:
                     return True
                 if (
                     len(target_terms) >= 1
                     and matched_sent == len(target_terms)
-                    and sum(1 for t in claim_all_terms if _term_matches_support(t, sent_terms)) >= 2
+                    and sum(1 for t in claim_all_terms if _match_term(t, sent_terms, sent_nums)) >= 2
                 ):
                     return True
+
+        if len(quotes) > 1:
+            joined_quotes = " ".join(quote_key(q) for q in quotes if q)
+            if (
+                joined_quotes
+                and _has_thai_script(joined_quotes) == prop_thai
+                and (
+                    _EXCEPTION_POLARITY_RE.search(joined_quotes)
+                    or re.search(r"ไม่ใช้บังคับ|\b(?:does|do|shall)\s+not\s+apply\b|\bexempt\b", joined_quotes, re.IGNORECASE)
+                )
+            ):
+                joined_nums = _all_numeric_tokens(joined_quotes)
+                if target_nums <= joined_nums:
+                    joined_terms = {
+                        t for t in semantic_terms(joined_quotes)
+                        if len(t) >= 2 and t not in _NEG_PARAPHRASE_STOPWORDS
+                    }
+                    exc_pool = _exception_polarity_fragments(joined_quotes)
+                    exc_terms_j = {
+                        t for frag in exc_pool
+                        for t in semantic_terms(frag)
+                        if len(t) >= 2 and t not in _NEG_PARAPHRASE_STOPWORDS
+                    }
+                    has_exc_overlap = (
+                        any(_match_term(t, claim_all_terms, claim_all_nums) for t in exc_terms_j)
+                        if exc_terms_j else True
+                    )
+                    if has_exc_overlap:
+                        matched_j = sum(1 for t in target_terms if _match_term(t, joined_terms, joined_nums))
+                        if matched_j >= 2 and (matched_j / len(target_terms)) >= 0.75:
+                            return True
 
     # Branch B: Reordered negative clauses or multi-span table/header joins where
     # the negative predicate appears inside one cited unit/sentence and the
@@ -2054,7 +2131,7 @@ def _same_script_negative_paraphrase_supported(
                 if len(t) >= 2 and t not in _NEG_PARAPHRASE_STOPWORDS
             }
             s_nums = _all_numeric_tokens(sup)
-            if any(_term_matches_support(t, s_terms) for t in target_terms) and (
+            if any(_match_term(t, s_terms, s_nums) for t in target_terms) and (
                 not target_nums or bool(target_nums & s_nums)
             ):
                 sup_pairs.append(sup)
@@ -2075,13 +2152,14 @@ def _same_script_negative_paraphrase_supported(
                     for sup in sup_pairs
                 ):
                     continue
-                if not target_nums <= _all_numeric_tokens(scope_text):
+                scope_nums = _all_numeric_tokens(scope_text)
+                if not target_nums <= scope_nums:
                     continue
                 scope_terms = {
                     t for t in semantic_terms(scope_text)
                     if len(t) >= 2 and t not in _NEG_PARAPHRASE_STOPWORDS
                 }
-                matched_scope = sum(1 for t in target_terms if _term_matches_support(t, scope_terms))
+                matched_scope = sum(1 for t in target_terms if _match_term(t, scope_terms, scope_nums))
                 if matched_scope >= 2 and (matched_scope / len(target_terms)) >= 0.75:
                     return True
 
@@ -2148,6 +2226,63 @@ def _doc_identifier_digits(text: str) -> set[str]:
     return digits
 
 
+_SUB_ITEM_MARKER_RE = re.compile(
+    r"(?:\(\s*(?:[1-9]\d?|[a-zก-ฮ])\s*\)|(?:^|[\r\n;])\s*(?:[1-9]\d?[.)]|[-•▪●◦*])\s+)",
+    re.IGNORECASE,
+)
+
+
+def _has_ungrounded_same_script_items(
+    text: str,
+    quotes: Sequence[str],
+    *,
+    planned_question: str = "",
+) -> bool:
+    """Reject unit-cited same-script claims with ungrounded sub-items or zero quote overlap."""
+    if not text or not quotes or is_pure_refusal(text, query_text=planned_question):
+        return False
+    source_text = "\n".join(q for q in quotes if q)
+    if not source_text or any(quote_key(text) in quote_key(q) for q in quotes if q):
+        return False
+    text_thai = _has_thai_script(text)
+    if any(_has_thai_script(q) != text_thai for q in quotes if q):
+        return False
+    from app.utils.text_normalization import semantic_terms
+
+    def _substantive_terms(value: str) -> list[str]:
+        result: list[str] = []
+        for t in semantic_terms(value):
+            if len(t) < 2 or t in _NEG_PARAPHRASE_STOPWORDS or t in _ENGLISH_NUMBER_WORDS:
+                continue
+            if re.fullmatch(r"[\d.,+\-/]+", t.translate(_THAI_DIGITS)):
+                continue
+            result.append(t)
+        return result
+
+    quote_terms = set(_substantive_terms(source_text))
+    if not quote_terms:
+        return False
+
+    markers = list(_SUB_ITEM_MARKER_RE.finditer(text))
+    if len(markers) >= 2:
+        for idx, marker in enumerate(markers):
+            stop = markers[idx + 1].start() if idx + 1 < len(markers) else len(text)
+            body = text[marker.end():stop].strip()
+            sub_terms = set(_substantive_terms(body))
+            if not sub_terms:
+                continue
+            matched = sum(1 for t in sub_terms if _term_matches_support(t, quote_terms))
+            if (len(sub_terms) >= 4 and (matched / len(sub_terms)) < 0.25) or (
+                len(sub_terms) >= 3 and matched == 0
+            ):
+                return True
+
+    claim_terms = set(_substantive_terms(text))
+    if len(claim_terms) >= 8 and not any(_term_matches_support(t, quote_terms) for t in claim_terms):
+        return True
+    return False
+
+
 def check_claim(
     claim: LeanClaim,
     draft: LeanDraft,
@@ -2171,6 +2306,7 @@ def check_claim(
     if not links:
         return None, "quote_not_in_source"
 
+    requires_semantic_review = False
     text_without_ordinal = _LEADING_LIST_ORDINAL.sub("", text).strip()
     num_check_text = (
         text_without_ordinal
@@ -2190,8 +2326,15 @@ def check_claim(
         if incomplete_fragment_reason(left.quote) and not _adjacent_fragment_spans(left, right, parents):
             return None, 'incomplete_fragment'
     source_text = "\n".join(quotes)
-    if unit_citation and not _causal_clauses_supported(text, quotes):
-        return None, 'unsupported_causal_clause'
+    if unit_citation:
+        causal_ok, causal_needs_review = _causal_clauses_support_status(text, quotes)
+        if not causal_ok:
+            return None, 'unsupported_causal_clause'
+        requires_semantic_review = requires_semantic_review or causal_needs_review
+    if unit_citation and claim.derivation is None and _has_ungrounded_same_script_items(
+        text, quotes, planned_question=planned_question,
+    ):
+        return None, "unsupported_ungrounded_item"
     # Necessary relation evidence must be in the cited units, never borrowed
     # from names co-occurring in headers or elsewhere in the parent. A cue is
     # not sufficient: the reviewer still checks participants/action/scope.
@@ -2450,7 +2593,46 @@ def check_claim(
             & extract_normalized_identifiers(cited_text)
         )
     )
-    if not set(extract_normalized_identifiers(text)).issubset(allowed_identifiers):
+    claim_identifiers = set(extract_normalized_identifiers(text))
+    missing_identifiers = claim_identifiers - allowed_identifiers
+    if missing_identifiers:
+        raw_norm_text = normalize_known_ocr_artifacts(text).translate(_THAI_DIGITS).translate(_QUOTE_AND_DASH)
+        raw_norm_src = normalize_known_ocr_artifacts(source_text).translate(_THAI_DIGITS).translate(_QUOTE_AND_DASH)
+        for ident in missing_identifiers:
+            id_parts = re.fullmatch(r"([A-Z]{2,10})(\d{2,8})", ident)
+            if not id_parts:
+                continue
+            id_prefix, id_digits = id_parts.groups()
+            spaced_digits = r"\s*".join(re.escape(ch) for ch in id_digits)
+            punct_in_claim = re.search(
+                rf"(?<![A-Za-z0-9]){re.escape(id_prefix)}[.\-_/\u2013\u2014]+{spaced_digits}(?![A-Za-z0-9])",
+                raw_norm_text,
+                re.IGNORECASE,
+            )
+            space_in_source = re.search(
+                rf"(?<![A-Za-z0-9]){re.escape(id_prefix)}\s+{spaced_digits}(?![A-Za-z0-9])",
+                raw_norm_src,
+                re.IGNORECASE,
+            )
+            if punct_in_claim and space_in_source:
+                allowed_identifiers.add(ident)
+    raw_src_for_sep = normalize_known_ocr_artifacts(source_text).translate(_THAI_DIGITS).translate(_QUOTE_AND_DASH)
+    raw_text_for_sep = normalize_known_ocr_artifacts(text).translate(_THAI_DIGITS).translate(_QUOTE_AND_DASH)
+    cross_lingual_claim = bool(source_text and text) and (_has_thai_script(text) != _has_thai_script(source_text))
+    for sep_match in _LATIN_IDENTIFIER_ALIAS_RE.finditer(raw_src_for_sep):
+        sep = sep_match.group("separator")
+        if not re.search(r"[-–—/_]", sep):
+            continue
+        sep_prefix = sep_match.group("prefix")
+        if sep_prefix.upper() in _LOWERCASE_IDENTIFIER_STOPWORDS:
+            continue
+        if cross_lingual_claim or re.search(
+            rf"(?<![A-Za-z0-9]){re.escape(sep_prefix)}(?![A-Za-z0-9])",
+            raw_text_for_sep,
+            re.IGNORECASE,
+        ):
+            allowed_numbers.add(str(Decimal(_compact_digits(sep_match.group("digits"))).normalize()))
+    if not claim_identifiers.issubset(allowed_identifiers):
         return None, "unsupported_identifier"
     if not claim_nums.issubset(allowed_numbers):
         return None, "unsupported_number"
@@ -2547,7 +2729,6 @@ def check_claim(
         for m in re.finditer(r"(?:หาก|ในกรณีที่|กรณีที่)\s*([^,;\n?]+)", normalized_claim)
         for frag in negative_proposition_fragments(m.group(1))
     } if negative_support else set()
-    requires_semantic_review = False
     if (has_negative_proposition(text)
             and not is_pure_refusal(text, query_text=planned_question)
             and not any(is_quote_in_block(text, quote) for quote in quotes)):
@@ -2565,6 +2746,9 @@ def check_claim(
                         or _is_entity_in_text(re.sub(r"คำขอ", "", proposition), q_frag)
                         for q_frag in question_cond_negatives
                     ))):
+                continue
+            if any(is_quote_in_block(proposition, quote) for quote in quotes):
+                requires_semantic_review = True
                 continue
             if (_cross_lingual_negative_supported(proposition, negative_support)
                     or _same_script_negative_paraphrase_supported(

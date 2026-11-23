@@ -124,6 +124,8 @@ _GENERATION_PROMPT = (
     "Do not invent boolean denial claims (e.g. 'key: ไม่' or 'key: ไม่มี') when missing; "
     "use status='answered' for a negative fact ONLY when a cited span explicitly states a prohibition, denial, or exclusion rule (e.g. 'must not', 'prohibited', 'ห้าม', 'ไม่อนุญาต') for that exact subject and condition, copying that source negation wording verbatim rather than paraphrasing it or inferring it from omission. "
     "Before status='answered': check every Source 1..N sentence so EVERY requested_fields fact, condition, exception, and alternative/derated limit (even when a primary limit is exceeded) appears in claims[]; write claims[].text in the requested response language (not differing source language); use partial/missing_fields if incomplete, never claiming exhaustion from a sample. "
+    "NEVER invent or extrapolate unretrieved sub-items, clauses, categories, or details beyond the explicitly shown spans (if a list or rule is partially missing, use status='partial' and missing_fields). "
+    "Never conflate distinct corporate or governance entities (such as parent company vs. subsidiary vs. joint venture vs. affiliate, or separate boards/committees), and never attach a limitation or property of prior or contrasting work onto the target mechanism. "
     'Return only JSON matching either '
     '{"claims":[{"text":"supported factual answer","spans":["s1.b1"],"entities":[]}],"status":"answered","missing_fields":[]} '
     'or (when the asked premise/topic is absent from all sources) '
@@ -1393,9 +1395,8 @@ def _unsupported_negative_retry_instruction(
         _numbers(question) | _thai_word_numbers(question) | _english_word_numbers(question)
     )
     failed_negatives: list[tuple[str, str]] = []
+    passing_claims_exist = False
     for claim in resolved_draft.claims:
-        if not has_negative_proposition(claim.text) or is_pure_refusal(claim.text, query_text=question):
-            continue
         checked, reason = _check_claim(
             claim,
             resolved_draft,
@@ -1404,12 +1405,20 @@ def _unsupported_negative_retry_instruction(
             question_numbers,
             planned_question=question,
         )
-        if checked is None and reason in {"unsupported_negative_assertion", "unsupported_number"}:
-            failed_negatives.append((claim.text[:160], reason))
+        if checked is not None and not has_evidence_absence_cue(claim.text) and not is_pure_refusal(claim.text, query_text=question):
+            passing_claims_exist = True
+        if has_negative_proposition(claim.text) and not is_pure_refusal(claim.text, query_text=question):
+            if checked is None and reason == "unsupported_negative_assertion":
+                failed_negatives.append((claim.text[:160], reason))
     if not failed_negatives:
         return None
     sample = "; ".join(f"{text!r} ({reason})" for text, reason in failed_negatives[:2])
     target_lang = target_language or "the requested language"
+    preserve_note = (
+        " (4) Keep all already-supported claims in your draft intact along with ALL prerequisite and lead-in span_id values they cited; do NOT return status='not_found'."
+        if passing_claims_exist
+        else ""
+    )
     return (
         f"Verification failed on negative/omission claim(s): {sample}. "
         "Re-check the supplied sources strictly: "
@@ -1418,7 +1427,7 @@ def _unsupported_negative_retry_instruction(
         "(such as 'ไม่ได้ระบุ', 'ไม่ได้กำหนด', 'ไม่แนะนำ', 'does not state/require/recommend'). "
         "(2) ONLY if a cited span explicitly states a prohibition, denial, or exclusion rule (e.g. 'ห้าม', 'must not', 'prohibited', 'ไม่อนุญาต'), "
         f"return status='answered' in {target_lang} using the exact source negation wording verbatim without paraphrasing it or introducing unsupported numbers. "
-        "(3) If other positive claims in the sources answer the question, keep only explicitly supported claims and remove any extrapolated negative claim."
+        f"(3) If other positive claims in the sources answer the question, keep only explicitly supported claims and remove any extrapolated negative claim.{preserve_note}"
     )
 
 
@@ -2133,6 +2142,7 @@ async def generate_lean_response(
                     "missing_numeric_span",
                     "synthetic_list_numbering",
                     "uncovered_collection_items",
+                    "unsupported_negative_claim",
                 }
                 and repaired.draft is not None
                 and repaired.draft.status == "not_found"
@@ -2155,6 +2165,11 @@ async def generate_lean_response(
                         | _english_word_numbers(orig_question)
                     )
                     for orig_claim in orig_resolved_draft.claims:
+                        if retry_reason == "unsupported_negative_claim" and (
+                            has_evidence_absence_cue(orig_claim.text)
+                            or is_pure_refusal(orig_claim.text, query_text=orig_question)
+                        ):
+                            continue
                         checked, _ = _check_claim(
                             orig_claim,
                             orig_resolved_draft,
@@ -2360,6 +2375,7 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
                'non-existence, or "not/ไม่" rule as a domain fact), and a requested literal quotation are substantive '
                'and MUST NOT go in absence_claims. '
                'Positive factual claims stating values, rules, dates, URLs, table entries, or provisions from the sources MUST NEVER be listed in absence_claims. '
+               'Enumerated statutory/regulatory exemptions, exclusions, or non-applicability provisions explicitly stated in cited text (e.g. "shall not apply to (1)...", "ไม่ใช้บังคับแก่ (1)...") are grounded domain rules: mark supported=true (when the cited items are faithfully reproduced) and NEVER list them in absence_claims. '
                'Thai numeric thresholds/bounds (such as ไม่เกิน, ไม่น้อยกว่า, ไม่ต่ำกว่า, ไม่ถึง) are substantive rules, NOT negations of existence or absence_claims. '
                'Also list an absence claim in auxiliary_claims only if wholly unrequested by the user '
                '(original_question when supplied); requested_fields may omit a request. '
@@ -2468,7 +2484,13 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
                    'a numbered section/clause heading and body, or a verbatim URL/identifier, and the claim faithfully states '
                    'that exact fact (including faithful prose rewriting, clause reordering, or translation of ordinary prose/'
                    'column labels into the requested response language without changing entity, row, value, unit, polarity, or '
-                   'conditions), mark supported=true — do NOT reject merely for faithful formatting or translation.')
+                   'conditions), mark supported=true — do NOT reject merely for faithful formatting or translation. '
+                   'HOWEVER, you MUST mark supported=false (and map to []) whenever a claim: '
+                   '(a) appends ANY unretrieved sub-item, clause, condition, or detail absent from its bound claim_evidence units '
+                   '(even when the opening sentence matches), '
+                   '(b) conflates distinct entities, organizational levels, or governance bodies '
+                   '(e.g. parent company vs. subsidiary vs. joint venture vs. affiliate, or separate boards/committees), or '
+                   '(c) inverts causality or attaches a limitation or property of a prior or contrasting system onto the target mechanism.')
         prompt += ('\nReturn entity_mentions: one array per claim listing EVERY literal named person, organization, '
                    'product, place, proper named method/standard and acronym actually written in that claim, including names omitted '
                    'from claims[].entities. Copy exact mentions from claim text; use [] when none occur. '
@@ -2480,6 +2502,7 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
                    'Common nouns, ordinary physical properties (e.g. temperature, pressure, capacity, limits / อุณหภูมิ, แรงดัน, ข้อจำกัด), percentages, measurements, numbers, conditions, durations, dates, ordinary property labels, units (e.g. degrees Celsius, hours, kW / องศาเซลเซียส, ชั่วโมง, กิโลวัตต์), '
                    'and symbolic mathematical expressions are facts, not named entities, and never attach a number or percentage onto an acronym (extract only the bare acronym itself). Verify equations semantically in supported, '
                    'and retain actual named methods separately. '
+                   'In cross-lingual answers, do NOT list translated generic roles, committees, ministries, generic document types, or ordinary common phrases in entity_mentions (list only untranslated proper names, acronyms, and identifiers). '
                    'Never copy the whole claim sentence, an action/purpose clause, or a date clause into '
                    'entity_mentions. If a claim contains no specific proper name or acronym, return []. '
                    'The server verifies these concrete mentions against the evidence. Mark unsupported or '
@@ -4081,7 +4104,8 @@ async def finalize_lean_response(
             )
             thai_descriptive_prefix_re = re.compile(
                 r"^(?:การ|ความ|กิจกรรม|มาตรการ|ขั้นตอน|เงื่อนไข|หลักเกณฑ์|สิทธิ|หน้าที่|"
-                r"บริการ|ผลิตภัณฑ์|กระบวนการ|ระบบ|อุปกรณ์|ข้อมูล|กรณี|ผู้)"
+                r"บริการ|ผลิตภัณฑ์|กระบวนการ|ระบบ|อุปกรณ์|ข้อมูล|กรณี|ผู้ดูแล|ผู้ใช้|ผู้ให้บริการ|ผู้|"
+                r"กลไก|โครงสร้าง|โครงข่าย|แบบจำลอง|สถาปัตยกรรม|วิธีการ|ข้อบังคับ|ระเบียบ|ประกาศ|กฎหมาย|คณะทำงาน)"
             )
 
             def _is_cross_lingual_descriptive_thai_phrase(
@@ -4131,6 +4155,22 @@ async def finalize_lean_response(
                 "system", "systems", "service", "services", "record", "records", "report", "reports",
                 "area", "areas", "zone", "zones", "facility", "facilities", "equipment",
                 "tour", "tours", "period", "schedule", "limit", "limits", "threshold", "fee", "fees",
+                "protection", "director", "directors", "executive", "audit", "risk", "governance",
+                "compliance", "disclosure", "management", "administration", "supervision",
+                "enforcement", "appeal", "expert", "advisory", "subcommittee", "secretary",
+                "chairman", "president", "commissioner", "auditor", "counsel", "representative",
+                "association", "foundation", "institute", "university", "hospital", "school",
+                "commercial", "industrial", "environmental", "finance", "financial", "justice",
+                "health", "education", "foreign", "affairs", "trade", "investment", "framework",
+                "structure", "mechanism", "method", "model", "code", "order", "decree",
+                "notification", "announcement", "directive", "circular", "charter", "statute",
+                "amendment", "schedule", "annex", "chapter", "section", "article", "clause",
+                "paragraph", "item", "part", "title", "company", "enterprise", "parent",
+                "subsidiary", "affiliate", "joint", "venture", "shareholder", "shareholders",
+                "right", "rights", "duty", "duties", "obligation", "obligations", "consent",
+                "exemption", "exemptions", "exception", "exceptions", "prohibition", "penalty",
+                "penalties", "liability", "notice", "application", "registration", "license",
+                "licence", "permit", "approval", "review", "verification", "certification",
                 "of", "the", "a", "an", "for", "and", "or", "in", "on", "to", "by", "with", "under",
             })
 
