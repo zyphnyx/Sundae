@@ -926,3 +926,302 @@ async def test_cross_lingual_english_generic_role_audit_vs_fabricated_entities(
     else:
         assert res.answer is None
         assert res.rejection_reason == "lean_claim_unsupported"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("source", "query", "bad_claim", "clean_claim", "field_desc"),
+    [
+        (
+            "Visitors must wear badges and register at the gate.",
+            "What are the visitor entry rules?",
+            "Item 1: Visitors must wear badges.",
+            "Visitors must wear badges.",
+            "Visitor entry rules",
+        ),
+        (
+            "ผู้เข้าชมต้องสวมบัตรประจำตัวและลงทะเบียนที่ทางเข้า",
+            "กฎการเข้าชมสำหรับผู้เข้าชมมีอะไรบ้าง?",
+            "รายการที่ 1 ผู้เข้าชมต้องสวมบัตรประจำตัว",
+            "ผู้เข้าชมต้องสวมบัตรประจำตัว",
+            "กฎการเข้าชม",
+        ),
+        (
+            "Visitors must wear badges and register at the gate.",
+            "What are the visitor entry rules?",
+            "There are 2 requirements: visitors must wear badges and register at the gate.",
+            "Visitors must wear badges and register at the gate.",
+            "Visitor entry rules",
+        ),
+        (
+            "ผู้เข้าชมต้องสวมบัตรประจำตัวและลงทะเบียนที่ทางเข้า",
+            "กฎการเข้าชมสำหรับผู้เข้าชมมีอะไรบ้าง?",
+            "มีทั้งหมด 2 เงื่อนไขคือผู้เข้าชมต้องสวมบัตรประจำตัวและลงทะเบียนที่ทางเข้า",
+            "ผู้เข้าชมต้องสวมบัตรประจำตัวและลงทะเบียนที่ทางเข้า",
+            "กฎการเข้าชม",
+        ),
+    ],
+)
+async def test_synthetic_list_numbering_and_unstated_count_trigger_retry_and_recover(
+    monkeypatch,
+    source: str,
+    query: str,
+    bad_claim: str,
+    clean_claim: str,
+    field_desc: str,
+) -> None:
+    """GENERATOR_SYNTHETIC_NUMBERING_RETRY: synthetic ordinals/unstated counts trigger one retry and deliver when cleared."""
+    from app.services.answer_spec import RequestedField
+    from app.services.lean_answer import generate_lean_response
+    from app.services.lean_source_spans import catalog_source_spans
+
+    p = planned(source, query=query)
+    p = replace(
+        p,
+        plan=replace(
+            p.plan,
+            answer_spec=AnswerSpecification(
+                AnswerShape.RECORD,
+                operation="extract",
+                cardinality="one",
+                requested_fields=(RequestedField("rules", field_desc, True),),
+            ),
+        ),
+    )
+    spans = catalog_source_spans(p.rag_result.parent_chunks)
+    first_span = spans[0]["span_id"]
+
+    draft_bad = json.dumps({
+        "status": "answered",
+        "claims": [{"text": bad_claim, "spans": [first_span], "entities": []}],
+        "missing_fields": [],
+    }, ensure_ascii=False)
+    draft_clean = json.dumps({
+        "status": "answered",
+        "claims": [{"text": clean_claim, "spans": [first_span], "entities": []}],
+        "missing_fields": [],
+    }, ensure_ascii=False)
+
+    replies = [
+        {"message": {"content": draft_bad}, "done_reason": "stop", "prompt_eval_count": 80, "eval_count": 40},
+        {"message": {"content": draft_clean}, "done_reason": "stop", "prompt_eval_count": 100, "eval_count": 45},
+        {
+            "message": {
+                "content": json.dumps({
+                    "absence_claims": [],
+                    "supported": [True],
+                    "field_support": {"rules": [1]},
+                    "entity_mentions": [[]],
+                    "auxiliary_claims": [],
+                    "auxiliary_drops": [],
+                }),
+            },
+            "done_reason": "stop",
+        },
+    ]
+    requests: list[dict] = []
+    real_async_client = httpx.AsyncClient
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        req_json = json.loads(request.content)
+        requests.append(req_json)
+        return httpx.Response(200, json=replies.pop(0))
+
+    monkeypatch.setattr(
+        "app.services.lean_answer.httpx.AsyncClient",
+        lambda **kw: real_async_client(transport=httpx.MockTransport(handler), **kw),
+    )
+
+    gen_trace: dict = {}
+    raw = await generate_lean_response(p, trace=gen_trace)
+    assert len(requests) == 2
+    assert "Use a list marker ONLY when that exact marker appears in the cited span" in requests[0]["messages"][0]["content"]
+    assert "Do NOT return status='not_found'" in requests[1]["messages"][-1]["content"]
+    assert gen_trace["lean_retry"]["reason"] == "synthetic_list_numbering"
+    assert gen_trace["lean_retry"]["recovered"] is True
+    assert gen_trace["lean_ollama"][1]["stage"] == "generation_synthetic_numbering_retry"
+
+    final_res = await finalize_lean_response(raw, p, trace=gen_trace)
+    assert len(requests) == 3
+    assert final_res.rejection_reason is None
+    assert final_res.answer and clean_claim in final_res.answer
+
+
+@pytest.mark.asyncio
+async def test_fabricated_content_number_does_not_trigger_synthetic_numbering_retry() -> None:
+    """Adversarial: invented content numbers (99) must not match synthetic numbering and still fail closed."""
+    from app.services.lean_answer import (
+        _check_generation_protocol,
+        _missing_numeric_span_retry_instruction,
+        _synthetic_numbering_retry_instruction,
+        _user_payload,
+    )
+    from app.services.lean_source_spans import catalog_source_spans
+
+    source = "The target flow is 15 liters per minute in Zone B."
+    p = planned(source, query="What is the target flow in Zone B?")
+    spans = catalog_source_spans(p.rag_result.parent_chunks)
+    fab_raw = json.dumps({
+        "status": "answered",
+        "claims": [{"text": "The target flow is 99 liters per minute in Zone B.", "spans": [spans[0]["span_id"]], "entities": []}],
+        "missing_fields": [],
+    })
+    fab_proto = _check_generation_protocol(
+        fab_raw,
+        source_count=len(p.rag_result.parent_chunks),
+        request_payload=json.loads(_user_payload(p, p.rag_result.parent_chunks)),
+    )
+    assert fab_proto.draft is not None
+    assert _missing_numeric_span_retry_instruction(fab_proto.draft, p, spans) is None
+    assert _synthetic_numbering_retry_instruction(fab_proto.draft, p, spans) is None
+    res = await finalize_lean_response(fab_raw, p)
+    assert res.answer is None
+    assert res.rejection_reason == "lean_unsupported_number"
+
+
+def test_missing_numeric_span_searches_same_document_sibling_and_isolates_other_documents() -> None:
+    """Split same-document sources suggest sibling spans; different documents remain isolated."""
+    from app.services.lean_answer import (
+        _check_generation_protocol,
+        _missing_numeric_span_retry_instruction,
+        _user_payload,
+    )
+    from app.services.lean_source_spans import catalog_source_spans
+
+    same_doc = planned(
+        "Section 2: Orchard valve nominal diameter is listed below.",
+        "Measured pressure rating for Orchard valve is 48 bar.",
+        query="What is the Orchard valve pressure rating?",
+    )
+    same_doc_parents = [
+        replace(parent, document_id="doc-shared")
+        for parent in same_doc.rag_result.parent_chunks
+    ]
+    same_doc = replace(same_doc, rag_result=replace(same_doc.rag_result, parent_chunks=same_doc_parents))
+    same_spans = catalog_source_spans(same_doc_parents)
+    s1_span = next(s["span_id"] for s in same_spans if s["source"] == 1)
+    s2_span = next(s["span_id"] for s in same_spans if s["source"] == 2)
+    same_raw = json.dumps({
+        "status": "answered",
+        "claims": [{"text": "Measured pressure rating for Orchard valve is 48 bar.", "spans": [s1_span], "entities": []}],
+        "missing_fields": [],
+    })
+    same_proto = _check_generation_protocol(
+        same_raw,
+        source_count=len(same_doc_parents),
+        request_payload=json.loads(_user_payload(same_doc, same_doc_parents)),
+    )
+    assert same_proto.draft is not None
+    hint = _missing_numeric_span_retry_instruction(same_proto.draft, same_doc, same_spans)
+    assert hint is not None and s2_span in hint and "of the same document" in hint
+    assert "Do NOT return status='not_found'" in hint
+
+    diff_doc = planned(
+        "Section 2: Orchard valve nominal diameter is listed below.",
+        "Measured pressure rating for Harbor valve is 48 bar.",
+        query="What is the Orchard valve pressure rating?",
+    )
+    diff_spans = catalog_source_spans(diff_doc.rag_result.parent_chunks)
+    d1_span = next(s["span_id"] for s in diff_spans if s["source"] == 1)
+    diff_raw = json.dumps({
+        "status": "answered",
+        "claims": [{"text": "Measured pressure rating for Orchard valve is 48 bar.", "spans": [d1_span], "entities": []}],
+        "missing_fields": [],
+    })
+    diff_proto = _check_generation_protocol(
+        diff_raw,
+        source_count=len(diff_doc.rag_result.parent_chunks),
+        request_payload=json.loads(_user_payload(diff_doc, diff_doc.rag_result.parent_chunks)),
+    )
+    assert diff_proto.draft is not None
+    assert _missing_numeric_span_retry_instruction(diff_proto.draft, diff_doc, diff_spans) is None
+
+
+@pytest.mark.asyncio
+async def test_anti_panic_fallback_recovers_only_when_original_draft_has_passing_claim(monkeypatch) -> None:
+    """Retry returning status='not_found' keeps valid partial claims from original draft, never wholly invalid drafts."""
+    from app.services.answer_spec import RequestedField
+    from app.services.lean_answer import generate_lean_response
+    from app.services.lean_source_spans import catalog_source_spans
+
+    source = "- Visitors must wear badges\n\n- Visitors must register at the gate"
+    p = planned(source, query="What are the visitor rules?")
+    p = replace(
+        p,
+        plan=replace(
+            p.plan,
+            answer_spec=AnswerSpecification(
+                AnswerShape.RECORD,
+                operation="extract",
+                cardinality="one",
+                requested_fields=(RequestedField("rules", "Visitor rules", True),),
+            ),
+        ),
+    )
+    spans = catalog_source_spans(p.rag_result.parent_chunks)
+    s_badge = spans[0]["span_id"]
+    s_gate = spans[1]["span_id"]
+
+    mixed_draft = json.dumps({
+        "status": "answered",
+        "claims": [
+            {"text": "Visitors must wear badges", "spans": [s_badge], "entities": []},
+            {"text": "Item 1: Visitors must register at the gate", "spans": [s_gate], "entities": []},
+        ],
+        "missing_fields": [],
+    })
+    all_bad_draft = json.dumps({
+        "status": "answered",
+        "claims": [
+            {"text": "Item 1: Visitors must wear badges", "spans": [s_badge], "entities": []},
+        ],
+        "missing_fields": [],
+    })
+    panic_not_found = json.dumps({"status": "not_found", "claims": [], "missing_fields": []})
+    review_ok = json.dumps({
+        "absence_claims": [],
+        "absence_drops": [],
+        "supported": [True],
+        "field_support": {"rules": [1]},
+        "entity_mentions": [[]],
+        "auxiliary_claims": [],
+        "auxiliary_drops": [],
+    })
+
+    # Positive anti-panic: mixed draft (1 valid + 1 synthetic) falls back safely and finalizes valid claim
+    replies_pos = [
+        {"message": {"content": mixed_draft}, "done_reason": "stop"},
+        {"message": {"content": panic_not_found}, "done_reason": "stop"},
+        {"message": {"content": review_ok}, "done_reason": "stop"},
+    ]
+    real_async_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        "app.services.lean_answer.httpx.AsyncClient",
+        lambda **kw: real_async_client(transport=httpx.MockTransport(lambda _r: httpx.Response(200, json=replies_pos.pop(0))), **kw),
+    )
+    trace_pos: dict = {}
+    raw_pos = await generate_lean_response(p, trace=trace_pos)
+    assert trace_pos["lean_retry"]["reason"] == "synthetic_list_numbering"
+    assert trace_pos["lean_retry"]["recovered"] is False
+    assert trace_pos["lean_retry"]["fallback_from_not_found"] is True
+    res_pos = await finalize_lean_response(raw_pos, p, trace=trace_pos)
+    assert res_pos.answer and "Visitors must wear badges" in res_pos.answer
+    assert "register at the gate" not in res_pos.answer
+    assert res_pos.dropped == (("Item 1: Visitors must register at the gate", "unsupported_number"),)
+
+    # Adversarial anti-panic: 0 passing claims in original draft -> keeps not_found
+    replies_adv = [
+        {"message": {"content": all_bad_draft}, "done_reason": "stop"},
+        {"message": {"content": panic_not_found}, "done_reason": "stop"},
+    ]
+    monkeypatch.setattr(
+        "app.services.lean_answer.httpx.AsyncClient",
+        lambda **kw: real_async_client(transport=httpx.MockTransport(lambda _r: httpx.Response(200, json=replies_adv.pop(0))), **kw),
+    )
+    trace_adv: dict = {}
+    raw_adv = await generate_lean_response(p, trace=trace_adv)
+    assert trace_adv["lean_retry"]["recovered"] is True
+    assert "fallback_from_not_found" not in trace_adv["lean_retry"]
+    res_adv = await finalize_lean_response(raw_adv, p, trace=trace_adv)
+    assert res_adv.refused is True and res_adv.answer is None
+
