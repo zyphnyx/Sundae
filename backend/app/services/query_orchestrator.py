@@ -102,15 +102,23 @@ from app.services.semantic_query_planner import (
     plan_semantic_query,
 )
 from app.services.title_identity import (
+    _ANCHOR_STOPWORDS,
     _FILENAME_EXT_RE,
+    _GENERIC_DOC_TYPE_TOKENS,
     _KNOWN_FILE_EXT_RE,
+    _LATIN_UPPER_ACRONYM_RE,
+    _THAI_ORG_ABBREV_RE,
     _canonical_year,
+    _computed_title_acronyms,
     _explicit_filename_reference_matches_document,
     _extract_embedded_period_values,
     _filename_stem_period_values,
+    _period_for_title_mention,
+    _period_surface,
     TITLE_IDENTITY_VERSION,
     SourceTitleIdentity,
     active_title_identities,
+    anchored_named_document_ids,
     document_edition_reference_in_query,
     filename_identity_surfaces,
     is_page_furniture_title,
@@ -120,6 +128,7 @@ from app.services.title_identity import (
     split_title_period,
     title_phrase_in_query,
 )
+from app.utils.text_normalization import normalize_thai_nfkc
 from app.utils.overview_evidence import extract_overview_topics, overview_topic_key
 
 logger = logging.getLogger(__name__)
@@ -1661,6 +1670,220 @@ def _recover_query_unique_document_identity(
     return (), effective_reference_text
 
 
+_CROSS_SCRIPT_DOC_CLASSES: tuple[tuple[str, str, str], ...] = (
+    ("act", r"\b(?:acts?|statutes?|legislation|laws?)\b", r"พระราชบัญญัติ|พ\.?\s*ร\.?\s*บ\.?|พระราชกำหนด|พ\.?\s*ร\.?\s*ก\.?|กฎหมาย"),
+    ("standard", r"\bstandards?\b", r"มาตรฐาน"),
+    ("report", r"\breports?\b", r"รายงาน"),
+    ("manual", r"\b(?:manuals?|guides?|guidelines?|handbooks?)\b", r"คู่มือ|แนวทาง"),
+    ("regulation", r"\b(?:regulations?|rules?|charters?|bylaws?)\b", r"ระเบียบ|ข้อบังคับ"),
+    ("notification", r"\b(?:notifications?|announcements?|orders?|directives?)\b", r"ประกาศ|คำสั่ง"),
+    ("policy", r"\bpolic(?:y|ies)\b", r"นโยบาย"),
+)
+_FICTIONAL_DOC_MARKER_RE = re.compile(
+    r"\b(?:fictional|nonexistent|missing|unknown|imaginary|fake|bogus)\b",
+    re.IGNORECASE,
+)
+
+
+def _canonical_doc_title(document: AuthorizedDocument) -> str | None:
+    for ident in active_title_identities(document):
+        title = str(getattr(ident, "title", "") or "").strip()
+        if title:
+            base, _ = split_title_period(title)
+            return base or title
+    stems = filename_identity_surfaces(str(getattr(document, "name", "") or ""))
+    if stems:
+        base, _ = split_title_period(stems[-1])
+        return base or stems[-1]
+    return None
+
+
+def _doc_observed_periods(document: AuthorizedDocument) -> dict[str, set[str]]:
+    file_surfaces = filename_identity_surfaces(str(getattr(document, "name", "") or ""))
+    cand_surfaces = [*file_surfaces, *(str(getattr(i, "title", "") or "") for i in active_title_identities(document))]
+    observed: dict[str, set[str]] = {}
+    for surface in cand_surfaces:
+        for key, val in split_title_period(surface)[1]:
+            observed.setdefault(key, set()).add(val)
+    if file_surfaces:
+        for key, val in _filename_stem_period_values(file_surfaces[-1]):
+            observed.setdefault(key, set()).add(val)
+    return observed
+
+
+def _periods_match_observed(req_periods: Sequence[tuple[str, str]], observed: Mapping[str, set[str]]) -> bool:
+    for key, val in req_periods:
+        obs_set = observed.get(key, set())
+        if key == "year":
+            canon_obs = {_canonical_year(o) for o in obs_set}
+            canon_v = _canonical_year(val)
+            if canon_obs != {canon_v} and not (
+                len(val) == 2 and len(canon_obs) == 1 and any(o.endswith(val) for o in (obs_set | canon_obs))
+            ):
+                return False
+        elif obs_set != {val}:
+            return False
+    return True
+
+
+def _recover_cross_lingual_natural_title_identity(
+    user_query: str,
+    documents: Sequence[AuthorizedDocument],
+    effective_reference_text: str | None,
+    decision: SemanticDecision,
+) -> tuple[tuple[str, ...], str | None]:
+    """Resolve one planner-selected document when the natural title is translated across Thai/English scripts."""
+    if not effective_reference_text or len(decision.document_ids) != 1 or decision.intent == "clarify":
+        return (), None
+    if float(getattr(decision, "confidence", 0.0) or 0.0) < 0.7:
+        return (), None
+    eff_clean = normalize_thai_nfkc(str(effective_reference_text or "")).strip(" '\"“”‘’")
+    if not eff_clean or _KNOWN_FILE_EXT_RE.search(eff_clean) or _FICTIONAL_DOC_MARKER_RE.search(eff_clean):
+        return (), None
+    cand_doc = next((d for d in documents if str(d.id) == decision.document_ids[0]), None)
+    if cand_doc is None:
+        return (), None
+    cand_titles = [
+        str(getattr(i, "title", "") or "").strip()
+        for i in active_title_identities(cand_doc)
+        if str(getattr(i, "title", "") or "").strip()
+    ]
+    if not cand_titles:
+        return (), None
+    eff_thai = bool(re.search(r"[\u0e00-\u0e7f]", eff_clean))
+    if any(bool(re.search(r"[\u0e00-\u0e7f]", t)) == eff_thai for t in cand_titles):
+        return (), None
+
+    ref_base, base_periods = split_title_period(eff_clean)
+    req_periods = tuple(dict.fromkeys((
+        *base_periods,
+        *_extract_embedded_period_values(eff_clean),
+        *( _period_for_title_mention(user_query, ref_base) if ref_base else () ),
+    )))
+    cand_observed = _doc_observed_periods(cand_doc)
+    if req_periods and not _periods_match_observed(req_periods, cand_observed):
+        return (), None
+
+    file_surfaces = filename_identity_surfaces(str(getattr(cand_doc, "name", "") or ""))
+    cand_surfaces = [*file_surfaces, *cand_titles]
+    cand_surface_digits = " ".join(cand_surfaces).translate(str.maketrans("๐๑๒๓๔๕๖๗๘๙", "0123456789"))
+    cand_acrs = {
+        acr.casefold()
+        for s in cand_surfaces
+        for acr in (
+            *re.findall(r"(?<![A-Za-z0-9])([A-Z]{2,10})(?![A-Za-z0-9])", s),
+            *_computed_title_acronyms(s),
+        )
+    } | {
+        re.sub(r"\.", "", m.group(1)).casefold()
+        for s in cand_surfaces
+        for m in _THAI_ORG_ABBREV_RE.finditer(s)
+    }
+
+    from app.services.title_identity import _expand_thai_statutory_prefixes
+
+    eff_expanded = _expand_thai_statutory_prefixes(eff_clean)
+    eff_acrs = [
+        m.group(1)
+        for m in _LATIN_UPPER_ACRONYM_RE.finditer(eff_expanded)
+        if m.group(1) not in {"TH", "EN", "BE", "CE", "FY"}
+        and m.group(1).casefold() not in _ANCHOR_STOPWORDS
+    ]
+    if any(acr.casefold() not in cand_acrs for acr in eff_acrs):
+        return (), None
+    eff_thai_abbrs = [
+        m.group(1)
+        for m in _THAI_ORG_ABBREV_RE.finditer(eff_expanded)
+        if m.group(1).casefold() not in _ANCHOR_STOPWORDS
+    ]
+    if any(re.sub(r"\.", "", abbr).casefold() not in cand_acrs for abbr in eff_thai_abbrs):
+        return (), None
+
+    period_nums = {
+        _canonical_year(v) if k == "year" else v
+        for k, v in req_periods
+    } | {v for _k, v in req_periods}
+    eff_nums = {
+        n
+        for n in re.findall(r"(?<![A-Za-z0-9])\d+(?![A-Za-z0-9])", _period_surface(eff_clean))
+        if n not in period_nums and _canonical_year(n) not in period_nums
+    }
+    if any(not re.search(rf"(?<!\d){re.escape(n)}(?!\d)", cand_surface_digits) for n in eff_nums):
+        return (), None
+
+    anchor_ok = False
+    # Path A: matching canonical year + doc-type class uniquely selecting cand_doc
+    req_canon_years = {_canonical_year(v) for k, v in req_periods if k == "year"}
+    cand_canon_years = {_canonical_year(y) for y in cand_observed.get("year", set())}
+    matched_years = req_canon_years & cand_canon_years
+    eff_classes = {
+        cname
+        for cname, en_pat, th_pat in _CROSS_SCRIPT_DOC_CLASSES
+        if re.search(th_pat if eff_thai else en_pat, eff_clean, re.IGNORECASE)
+    }
+    if matched_years and eff_classes:
+        for yr in matched_years:
+            for cname, en_pat, th_pat in _CROSS_SCRIPT_DOC_CLASSES:
+                if cname not in eff_classes:
+                    continue
+                target_pat = en_pat if eff_thai else th_pat
+                if not any(re.search(target_pat, s, re.IGNORECASE) for s in cand_surfaces):
+                    continue
+                other_match = any(
+                    str(other.id) != str(cand_doc.id)
+                    and yr in {_canonical_year(y) for y in _doc_observed_periods(other).get("year", set())}
+                    and any(
+                        re.search(target_pat, s, re.IGNORECASE)
+                        for s in (*filename_identity_surfaces(str(getattr(other, "name", "") or "")),
+                                  *(str(getattr(i, "title", "") or "") for i in active_title_identities(other)))
+                    )
+                    for other in documents
+                )
+                if not other_match:
+                    anchor_ok = True
+                    break
+            if anchor_ok:
+                break
+
+    # Path B: unique shared ASCII token, filename stem token, acronym, or numeric code
+    if not anchor_ok:
+        cand_ascii_tokens = {
+            tok.casefold()
+            for s in cand_surfaces
+            for tok in re.findall(r"[A-Za-z0-9]{3,}", s.casefold())
+            if tok not in _ANCHOR_STOPWORDS and tok not in _GENERIC_DOC_TYPE_TOKENS and not tok.isdigit()
+        }
+        shared_anchors: set[str] = {
+            tok.casefold()
+            for tok in re.findall(r"[A-Za-z0-9]{3,}", eff_clean.casefold())
+            if tok in cand_ascii_tokens
+        } | set(eff_nums) | {a.casefold() for a in eff_acrs}
+        if shared_anchors:
+            other_has_all = any(
+                str(other.id) != str(cand_doc.id)
+                and all(
+                    tok in {
+                        t.casefold()
+                        for s in (*filename_identity_surfaces(str(getattr(other, "name", "") or "")),
+                                  *(str(getattr(i, "title", "") or "") for i in active_title_identities(other)))
+                        for t in (
+                            *re.findall(r"[A-Za-z0-9]{3,}", s.casefold()),
+                            *re.findall(r"(?<![A-Za-z0-9])\d+(?![A-Za-z0-9])", _period_surface(s)),
+                            *_computed_title_acronyms(s),
+                        )
+                    }
+                    for tok in shared_anchors
+                )
+                for other in documents
+            )
+            if not other_has_all:
+                anchor_ok = True
+
+    if not anchor_ok:
+        return (), None
+    return (str(cand_doc.id),), _canonical_doc_title(cand_doc)
+
+
 def _filter_semantic_document_scope(
     plan: QueryPlan,
     rag_result: RerankedResult,
@@ -1902,6 +2125,7 @@ async def build_semantic_query_plan(
             if len(scope_matches) == 1:
                 identity_matches = scope_matches
                 effective_reference_text = scope_reference
+    resolved_canonical_title: str | None = None
     if not identity_matches and effective_reference_text:
         recovered_matches, recovered_ref = _recover_query_unique_document_identity(
             user_query, documents, effective_reference_text,
@@ -1909,6 +2133,28 @@ async def build_semantic_query_plan(
         if recovered_matches:
             identity_matches = recovered_matches
             effective_reference_text = recovered_ref
+    if not identity_matches and effective_reference_text:
+        anchored_matches = anchored_named_document_ids(
+            user_query, documents, reference_text=effective_reference_text,
+        )
+        if not anchored_matches:
+            stripped_ref = _strip_wrapped_document_reference(effective_reference_text)
+            if stripped_ref and stripped_ref != effective_reference_text:
+                anchored_matches = anchored_named_document_ids(
+                    user_query, documents, reference_text=stripped_ref,
+                )
+        if len(anchored_matches) == 1:
+            cand_doc = next((d for d in documents if str(d.id) == anchored_matches[0]), None)
+            if cand_doc is not None:
+                identity_matches = anchored_matches
+                resolved_canonical_title = _canonical_doc_title(cand_doc)
+    if not identity_matches and effective_reference_text:
+        x_matches, x_title = _recover_cross_lingual_natural_title_identity(
+            user_query, documents, effective_reference_text, decision,
+        )
+        if len(x_matches) == 1:
+            identity_matches = x_matches
+            resolved_canonical_title = x_title
     if decision.document_reference_kind == "topical" and not identity_matches and not edition_req:
         # A document name proposed from inventory is not identity evidence for
         # a topical request. Retain any name the user actually wrote so an
@@ -1956,11 +2202,12 @@ async def build_semantic_query_plan(
                                                       else decision.subject),
                     scope={key: value for key, value in decision.scope.items()
                            if not (key == 'subject' and value == base_ref)})
-            if periods or composite_base:
+            if periods or composite_base or resolved_canonical_title:
+                final_doc_title = resolved_canonical_title or base_title
                 decision = replace(decision, scope={
                     **{key: value for key, value in decision.scope.items()
                        if str(key).casefold() not in {'document', 'document_name', 'file', 'file_name'}},
-                    'document': base_title, 'document_edition_reference': edition_str})
+                    'document': final_doc_title, 'document_edition_reference': edition_str})
     elif len(identity_matches) > 1:
         decision = replace(
             decision,

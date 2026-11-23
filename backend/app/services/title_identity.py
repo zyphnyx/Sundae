@@ -422,9 +422,19 @@ def _phrase_in_query(title: str, query: str, *, require_distinctive: bool) -> bo
         left = rf"{left}(?:{_THAI_TITLE_PREFIX}\s*)?"
     right = r"(?![a-z0-9\u0e00-\u0e7f])" if _IDENTITY_CHARACTER_RE.search(wanted[-1:]) else ""
     if right:
-        # A demonstrative edition classifier, period/edition qualifier, or
-        # structural locator can adjoin a full written title.
-        right = rf'(?:{right}|(?=(?:ฉบับ(?:นี้|นั้น|ดังกล่าว)?|ปี|ประจำปี|พ\.?ศ\.?|ค\.?ศ\.?|ไตรมาส|เล่ม|รุ่น|(?:มาตรา|ข้อ|หมวด|ส่วน|ตาราง|หน้า)(?:\s*ที่)?\s*[0-9๐-๙]|ภาคผนวก(?:\s|$|[0-9๐-๙ก-ฮA-Z])|\d{{4}})))'
+        # A demonstrative edition classifier, period/edition qualifier,
+        # structural locator, or Thai clause-predicate verb can follow a full title.
+        thai_right = (
+            r"|กำหนด|ระบุ|บัญญัติ|อธิบาย|กล่าวถึง|แสดง|บังคับใช้|ใช้บังคับ|"
+            r"ได้กำหนด|ได้ระบุ|ได้บัญญัติ|ต้อง|ห้าม|"
+            r"มี(?:ข้อกำหนด|หลักเกณฑ์|เงื่อนไข|ข้อยกเว้น|รายการ|กี่|อะไร)"
+            if "\u0e00" <= wanted[-1] <= "\u0e7f"
+            else ""
+        )
+        right = (
+            rf'(?:{right}|(?=(?:ฉบับ(?:นี้|นั้น|ดังกล่าว)?|ปี|ประจำปี|พ\.?ศ\.?|ค\.?ศ\.?|ไตรมาส|เล่ม|รุ่น|'
+            rf'(?:มาตรา|ข้อ|หมวด|ส่วน|ตาราง|หน้า)(?:\s*ที่)?\s*[0-9๐-๙]|ภาคผนวก(?:\s|$|[0-9๐-๙ก-ฮA-Z])|\d{{4}}{thai_right})))'
+        )
     return re.search(f"{left}{escaped}{right}", available) is not None
 
 
@@ -1267,3 +1277,208 @@ def anchored_deictic_document_ids(query: str, documents: Sequence[Any]) -> tuple
         )
     ]
     return tuple(candidates) if len(candidates) == 1 else ()
+
+
+_GENERIC_DOC_TYPE_TOKENS = frozenset({
+    "เอกสาร", "รายงาน", "รายงานประจำปี", "คู่มือ", "ไฟล์", "สรุป", "ภาพรวม", "ประจำปี", "ประจำ", "ปี", "ฉบับ", "เรื่อง",
+    "ว่าด้วย", "เกี่ยวกับ", "สำหรับ", "เพื่อ", "ของ", "โดย", "จาก", "ใน", "ที่", "และ",
+    "หรือ", "กับ", "แห่ง", "นี้", "นั้น", "ร่าง", "แบบ", "พ.ศ.", "พ", "ศ", "การ", "ความ",
+    "พระราชบัญญัติ", "พระราชกำหนด", "พระราชกฤษฎีกา", "ระเบียบ", "ข้อบังคับ",
+    "ประกาศ", "คำสั่ง", "กฎกระทรวง", "มาตรฐาน", "แนวทาง", "นโยบาย", "หลักเกณฑ์",
+    "document", "documents", "file", "files", "report", "reports", "manual", "guide",
+    "guideline", "guidelines", "standard", "standards", "policy", "act", "regulation",
+    "regulations", "directive", "order", "draft", "annual", "summary", "overview",
+    "edition", "version", "form", "thai", "thailand",
+})
+_THAI_GENERIC_PARTS = tuple(sorted(
+    {w for w in (_ANCHOR_STOPWORDS | _GENERIC_DOC_TYPE_TOKENS) if len(w) >= 2 and re.search(r"[\u0e00-\u0e7f]", w)},
+    key=len,
+    reverse=True,
+))
+
+
+def _is_generic_doc_term(cf: str) -> bool:
+    if cf in _ANCHOR_STOPWORDS or cf in _GENERIC_DOC_TYPE_TOKENS:
+        return True
+    if not re.search(r"[\u0e00-\u0e7f]", cf):
+        return False
+    rem = cf
+    while rem:
+        matched_part = next((p for p in _THAI_GENERIC_PARTS if rem.startswith(p)), None)
+        if matched_part is None:
+            return False
+        rem = rem[len(matched_part):]
+    return True
+
+
+def anchored_named_document_ids(
+    query: str,
+    documents: Sequence[Any],
+    *,
+    reference_text: str | None = None,
+) -> tuple[str, ...]:
+    """Resolve a shortened or preposition-variant named title strictly against one corpus document."""
+    if not reference_text or not documents:
+        return ()
+    ref_clean = normalize_thai_nfkc(str(reference_text or "")).strip(" '\"“”‘’")
+    if not ref_clean or _KNOWN_FILE_EXT_RE.search(ref_clean):
+        return ()
+
+    from app.utils.text_normalization import semantic_terms
+
+    ref_base, base_periods = split_title_period(ref_clean)
+    if not ref_base:
+        return ()
+    embedded_periods = _extract_embedded_period_values(ref_clean)
+    explicit_periods = tuple(dict.fromkeys((*base_periods, *embedded_periods)))
+    adjacent_sets = _all_period_sets_for_title(query, ref_base)
+    if ref_clean != ref_base:
+        for ps in _all_period_sets_for_title(query, ref_clean):
+            if ps not in adjacent_sets:
+                adjacent_sets.append(ps)
+    req_sets: list[tuple[tuple[str, str], ...]] = []
+    if adjacent_sets:
+        for p_set in adjacent_sets:
+            req_sets.append(tuple(dict.fromkeys((*p_set, *explicit_periods))))
+    elif explicit_periods:
+        req_sets.append(explicit_periods)
+
+    ref_expanded = _expand_thai_statutory_prefixes(ref_base)
+    ref_norm = _anchor_norm(ref_expanded)
+    ref_thai_abbrs = {
+        m.group(1)
+        for m in _THAI_ORG_ABBREV_RE.finditer(ref_norm)
+        if m.group(1).casefold() not in _ANCHOR_STOPWORDS
+    }
+    ref_latin_acrs = {
+        m.group(1)
+        for m in _LATIN_UPPER_ACRONYM_RE.finditer(ref_norm)
+        if m.group(1).casefold() not in _ANCHOR_STOPWORDS
+        and m.group(1) not in {"TH", "EN", "BE", "CE", "FY"}
+    }
+    acr_surface_keys = {
+        re.sub(r"\.", "", a).casefold()
+        for a in (*ref_thai_abbrs, *ref_latin_acrs)
+    }
+
+    period_year_nums = {
+        _canonical_year(val) if key == "year" else val
+        for p_set in (req_sets or [()])
+        for key, val in p_set
+    }
+    period_raw_nums = {val for p_set in (req_sets or [()]) for _k, val in p_set}
+    ref_base_digits = _period_surface(ref_base)
+    ref_nums = {
+        n
+        for n in re.findall(r"(?<![A-Za-z0-9])\d+(?![A-Za-z0-9])", ref_base_digits)
+        if n not in period_raw_nums and _canonical_year(n) not in period_year_nums
+    }
+
+    raw_ref_terms = semantic_terms(ref_expanded)
+    ref_content_terms: set[str] = set()
+    for term in raw_ref_terms:
+        cf = term.casefold()
+        if (
+            _is_generic_doc_term(cf)
+            or re.sub(r"\.", "", cf) in acr_surface_keys
+        ):
+            continue
+        if re.fullmatch(r"\d+(?:\.\d+)?", cf):
+            continue
+        if cf.isascii():
+            if len(cf) >= 3:
+                ref_content_terms.add(cf)
+        elif len(cf) >= 2:
+            ref_content_terms.add(cf)
+
+    distinctive = (
+        len(ref_content_terms) >= 2
+        or ((bool(ref_thai_abbrs) or bool(ref_latin_acrs)) and bool(ref_content_terms | ref_nums))
+        or (len(ref_content_terms) == 1 and len(next(iter(ref_content_terms))) >= 8)
+    )
+    if not distinctive:
+        return ()
+
+    matched_doc_ids: list[str] = []
+    for document in documents:
+        file_surfaces = filename_identity_surfaces(str(getattr(document, "name", "") or ""))
+        active_titles = [
+            str(getattr(ident, "title", "") or "")
+            for ident in active_title_identities(document)
+            if str(getattr(ident, "title", "") or "").strip()
+        ]
+        surfaces = [*file_surfaces, *active_titles]
+        if not surfaces:
+            continue
+
+        observed: dict[str, set[str]] = {}
+        for surface in surfaces:
+            for key, value in split_title_period(surface)[1]:
+                observed.setdefault(key, set()).add(value)
+        if file_surfaces:
+            for key, value in _filename_stem_period_values(file_surfaces[-1]):
+                observed.setdefault(key, set()).add(value)
+
+        def _period_ok(k: str, v: str) -> bool:
+            obs_set = observed.get(k, set())
+            if k == "year":
+                canon_obs = {_canonical_year(obs) for obs in obs_set}
+                canon_v = _canonical_year(v)
+                if canon_obs == {canon_v}:
+                    return True
+                return len(v) == 2 and len(canon_obs) == 1 and any(obs.endswith(v) for obs in (obs_set | canon_obs))
+            return obs_set == {v}
+
+        if req_sets and not any(all(_period_ok(k, v) for k, v in p_set) for p_set in req_sets):
+            continue
+
+        expanded_surfaces = [_expand_thai_statutory_prefixes(s) for s in surfaces]
+        doc_norm = _anchor_norm(" ".join(expanded_surfaces))
+        doc_cf = doc_norm.casefold()
+        doc_fold = _fold_sara_am(doc_cf)
+        doc_spaceless = re.sub(r"\s+", "", doc_fold)
+        doc_terms = {
+            t.casefold()
+            for surf in expanded_surfaces
+            for t in semantic_terms(surf)
+        }
+        doc_acronyms_computed = {
+            acr.casefold()
+            for s in surfaces
+            for acr in _computed_title_acronyms(s)
+        }
+        doc_nums = {
+            n
+            for s in surfaces
+            for n in re.findall(
+                r"(?<![A-Za-z0-9])\d+(?![A-Za-z0-9])",
+                _period_surface(s),
+            )
+        }
+
+        if any(not _cue_matches_query("thai_abbr", abbr, doc_norm, doc_cf, doc_fold) for abbr in ref_thai_abbrs):
+            continue
+        if any(
+            not _cue_matches_query("latin_acr", acr, doc_norm, doc_cf, doc_fold)
+            and acr.casefold() not in doc_acronyms_computed
+            for acr in ref_latin_acrs
+        ):
+            continue
+        if any(n not in doc_nums for n in ref_nums):
+            continue
+
+        terms_ok = True
+        for term in ref_content_terms:
+            if term in doc_terms:
+                continue
+            if re.search(r"[\u0e00-\u0e7f]", term) and len(term) >= 3 and _fold_sara_am(term) in doc_spaceless:
+                continue
+            terms_ok = False
+            break
+        if not terms_ok:
+            continue
+
+        matched_doc_ids.append(str(document.id))
+
+    unique = tuple(dict.fromkeys(matched_doc_ids))
+    return unique if len(unique) == 1 else ()

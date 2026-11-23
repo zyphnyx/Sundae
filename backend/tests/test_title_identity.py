@@ -1248,3 +1248,118 @@ def test_thai_unicode_nfkc_preserves_prefix_and_annual_period_title_matching():
     assert base_decomp == title_harbor and quals_decomp == (("year", "2568"),)
 
 
+@pytest.mark.asyncio
+async def test_anchored_named_titles_thai_predicate_boundaries_and_cross_lingual_bridge():
+    """Verify unspaced Thai predicate right-boundaries, shortened monolingual titles, cross-lingual natural titles, and strict fail-closed controls."""
+    from app.services.evidence_ownership import assess_evidence_ownership
+    from app.services.title_identity import anchored_named_document_ids
+
+    doc_orchard = _document("doc-orchard", "orchard-reg.pdf", "ระเบียบสวนผลไม้")
+    doc_harbor = _document("doc-harbor", "harbor-safety.pdf", "คู่มือความปลอดภัยท่าเรือ")
+    doc_short = _document("doc-short", "short-manual.pdf", "คู่มือความปลอดภัย")
+    doc_env = _document("doc-env", "env-act-2565.pdf", "พระราชบัญญัติคุ้มครองสิ่งแวดล้อมแห่งชาติ พ.ศ. 2565")
+    doc_infosec = _document("doc-infosec", "infosec-sts.pdf", "คู่มือการปฏิบัติงานระบบสารสนเทศสำหรับเจ้าหน้าที่ สทส.")
+    doc_annual = _document("doc-annual", "annual-report-2567.pdf", "รายงานประจำปี กฟท. 2567")
+    inventory = (doc_orchard, doc_harbor, doc_env, doc_infosec, doc_annual)
+
+    # 1. Unspaced Thai clause-predicate right boundaries resolve cleanly; noun suffixes still fail closed.
+    assert matching_document_ids("ตามคู่มือความปลอดภัยท่าเรือกำหนดว่าต้องตรวจประจำวัน", (doc_harbor,)) == ("doc-harbor",)
+    assert matching_document_ids("ระเบียบสวนผลไม้ระบุข้อยกเว้นอะไรบ้าง", (doc_orchard,)) == ("doc-orchard",)
+    assert matching_document_ids("ตามคู่มือความปลอดภัยข้อมูลพนักงาน", (doc_short,)) == ()
+
+    async def run_plan(query: str, ref_text: str, *, doc_ids: tuple[str, ...] = (), docs=inventory, confidence: float = 0.95):
+        async def planner(**kwargs):
+            return SemanticDecision(
+                intent="fact_qa",
+                operation="extract",
+                answer_shape="scalar",
+                cardinality="one",
+                evidence_domains=("document_content",),
+                retrieval_query=query,
+                standalone_query=query,
+                requested_fields=(PlannedField("rule", "Requested rule"),),
+                document_reference_kind="named",
+                document_reference_text=ref_text,
+                scope={"document": ref_text},
+                document_ids=doc_ids,
+                confidence=confidence,
+            )
+
+        return await build_semantic_query_plan(
+            query,
+            organization_id="org-a",
+            bot_id="bot-a",
+            authorized_documents=docs,
+            semantic_plan_fn=planner,
+        )
+
+    # 2. Shortened / preposition-variant monolingual Thai natural titles resolve to the unique target doc.
+    env_plan = await run_plan("ตาม พ.ร.บ. คุ้มครองสิ่งแวดล้อม กำหนดเกณฑ์อะไร", "พ.ร.บ. คุ้มครองสิ่งแวดล้อม")
+    assert tuple(d.id for d in env_plan.resolved_documents) == ("doc-env",)
+    assert env_plan.verified_document_ids == ("doc-env",)
+    assert env_plan.clarification_reason is None
+
+    sts_plan = await run_plan("ในคู่มือระบบสารสนเทศของ สทส. มีขั้นตอนใดบ้าง", "คู่มือระบบสารสนเทศของ สทส.")
+    assert tuple(d.id for d in sts_plan.resolved_documents) == ("doc-infosec",)
+    assert sts_plan.verified_document_ids == ("doc-infosec",)
+    assert sts_plan.clarification_reason is None
+
+    # 3. Cross-lingual natural-title anchor resolution succeeds and passes downstream ownership checks.
+    x_plan = await run_plan(
+        "Under the Environmental Protection Act 2022, what are the emission limits?",
+        "Environmental Protection Act 2022",
+        doc_ids=("doc-env",),
+    )
+    assert tuple(d.id for d in x_plan.resolved_documents) == ("doc-env",)
+    assert x_plan.verified_document_ids == ("doc-env",)
+    assert x_plan.clarification_reason is None
+    own = assess_evidence_ownership(
+        scope=x_plan.answer_spec.scope,
+        document_id="doc-env",
+        document_name=doc_env.name,
+        verified_document_titles=[i.title for i in doc_env.active_title_identities],
+        query_text=x_plan.standalone_query,
+        resolved_document_ids=[d.id for d in x_plan.resolved_documents],
+        verified_document_ids=x_plan.verified_document_ids,
+    )
+    assert own.accepted is True and own.document_owned is True
+
+    # 4. Adversarial wrong edition/year, missing filename, nonexistent foreign title, generic-only, and 2-doc ambiguity stay fail-closed.
+    wrong_yr_x = await run_plan(
+        "Under the Environmental Protection Act 2020, what are the emission limits?",
+        "Environmental Protection Act 2020",
+        doc_ids=("doc-env",),
+    )
+    assert wrong_yr_x.clarification_reason == "document_not_found" and wrong_yr_x.resolved_documents == ()
+
+    wrong_yr_th = await run_plan("ตาม พ.ร.บ. คุ้มครองสิ่งแวดล้อม พ.ศ. 2560", "พ.ร.บ. คุ้มครองสิ่งแวดล้อม พ.ศ. 2560")
+    assert wrong_yr_th.clarification_reason == "document_not_found" and wrong_yr_th.resolved_documents == ()
+
+    missing_ext = await run_plan("From Missing_999.pdf, summarize limits", "Missing_999.pdf", doc_ids=("doc-env",))
+    assert missing_ext.clarification_reason == "document_not_found" and missing_ext.resolved_documents == ()
+
+    nonexistent_th = await run_plan("ตาม พ.ร.บ. ลิขสิทธิ์ กำหนดไว้อย่างไร", "พ.ร.บ. ลิขสิทธิ์")
+    assert nonexistent_th.clarification_reason == "document_not_found" and nonexistent_th.resolved_documents == ()
+
+    fictional_x = await run_plan(
+        "Under the Fictional EU AI Act 2022, what applies?",
+        "Fictional EU AI Act 2022",
+        doc_ids=("doc-env",),
+    )
+    assert fictional_x.clarification_reason == "document_not_found" and fictional_x.resolved_documents == ()
+
+    generic_only = await run_plan("ในรายงานประจำปีระบุอะไรไว้บ้าง", "รายงานประจำปี")
+    assert generic_only.clarification_reason == "document_not_found" and generic_only.resolved_documents == ()
+    assert anchored_named_document_ids("ในรายงานประจำปีระบุอะไรไว้บ้าง", inventory, reference_text="รายงานประจำปี") == ()
+
+    # Ambiguous 2-doc partial match returns () instead of guessing one document.
+    doc_harbor_a = _document("doc-ha", "harbor-a.pdf", "คู่มือความปลอดภัยท่าเรือสินค้า")
+    doc_harbor_b = _document("doc-hb", "harbor-b.pdf", "คู่มือความปลอดภัยท่าเรือโดยสาร")
+    assert anchored_named_document_ids(
+        "ตามคู่มือความปลอดภัยท่าเรือ",
+        (doc_harbor_a, doc_harbor_b),
+        reference_text="คู่มือความปลอดภัยท่าเรือ",
+    ) == ()
+
+
+
