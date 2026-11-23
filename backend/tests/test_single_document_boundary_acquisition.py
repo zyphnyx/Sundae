@@ -351,3 +351,166 @@ async def test_thai_andap_standalone_starter_does_not_trigger_backward_fetch(mon
         fetch_prev.assert_awaited_once()
     else:
         fetch_prev.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("domain_title", "p1_text", "p2_text", "p2c_text", "p3_text", "p3c_text", "p4_text", "p5_text"),
+    [
+        (
+            "Workshop Operations Guide",
+            "Workshop safety officer approves crane lifts.",
+            "Daily lathe sweeping schedule begins at morning bell.",
+            "Additional broom cabinet notes and mop storage checklist.",
+            "Compressor drain valve inspection log format.",
+            "Secondary condensate tray cleaning reminder.",
+            "General locker key return window closes at dusk.",
+            "Emergency coolant shutoff valve maximum torque is 45 Nm.",
+        ),
+        (
+            "คู่มือปฏิบัติงานท่าเรือ",
+            "เจ้าหน้าที่ความปลอดภัยท่าเรือเป็นผู้ตรวจสอบเครนยกตู้สินค้า",
+            "ตารางทำความสะอาดลานจอดรถบรรทุกประจำวัน",
+            "รายละเอียดตู้เก็บไม้กวาดและอุปกรณ์ทำความสะอาดสำรอง",
+            "แบบฟอร์มบันทึกการระบายความดันท่ออัดอากาศ",
+            "หมายเหตุเพิ่มเติมเรื่องถาดรองน้ำทิ้งประจำสัปดาห์",
+            "กำหนดเวลาคืนกุญแจตู้เก็บของประจำกะเย็น",
+            "ค่าแรงบิดวาล์วตัดระบบฉุกเฉินสูงสุดคือ 45 Nm",
+        ),
+    ],
+)
+def test_prepare_lean_context_single_slot_packs_primary_anchors_before_secondary_continuations(
+    monkeypatch,
+    domain_title: str,
+    p1_text: str,
+    p2_text: str,
+    p2c_text: str,
+    p3_text: str,
+    p3c_text: str,
+    p4_text: str,
+    p5_text: str,
+):
+    """ANCHOR_FIRST_CONTEXT_BUDGET_PACKING: single-slot query preserves P5 primary gold over filler continuations."""
+    import json as _json
+    from tests.test_lean_answer import planned
+
+    plan, slots = property_plan(domain_title, p1_text, p5_text)
+    single_slot_plan = replace(
+        plan,
+        answer_spec=replace(plan.answer_spec, requested_fields=(plan.answer_spec.requested_fields[0],)),
+        evidence_slot_plan=replace(plan.evidence_slot_plan, slots=(slots[0],)),
+    )
+    base_chunk = lambda cid, idx, text, slot_ids=(): RetrievedParentChunk(
+        id=cid, document_id="doc-guide", ingestion_run_id="active", chunk_index=idx, text=text, evidence_slot_ids=slot_ids,
+    )
+    p1 = base_chunk("p1", 0, p1_text, (slots[0].slot_id,))
+    p2 = base_chunk("p2", 10, p2_text)
+    p2_cont = base_chunk("p2-cont", 11, p2c_text)
+    p3 = base_chunk("p3", 20, p3_text)
+    p3_cont = base_chunk("p3-cont", 21, p3c_text)
+    p4 = base_chunk("p4", 30, p4_text)
+    p5 = base_chunk("p5", 40, p5_text)
+
+    ordered = [p1, p2, p2_cont, p3, p3_cont, p4, p5]
+    trace = {
+        "per_slot_candidate_ids": {slots[0].slot_id: ["p1"]},
+        "boundary_continuations": [
+            {"anchor_id": "p2", "continuation_id": "p2-cont", "included": True, "reason": "adjacent_source_included"},
+            {"anchor_id": "p3", "continuation_id": "p3-cont", "included": True, "reason": "adjacent_source_included"},
+        ],
+    }
+    p = planned(p1_text, query=single_slot_plan.standalone_query)
+    p = replace(
+        p,
+        plan=single_slot_plan,
+        rag_result=replace(p.rag_result, parent_chunks=ordered, retrieval_trace=trace),
+    )
+    monkeypatch.setattr(
+        lean,
+        "_prompt_fits",
+        lambda messages, _reserve: len(_json.loads(messages[-1]["content"])["sources"]) <= 5,
+    )
+    bounded = lean.prepare_lean_context(p)
+    kept_ids = [c.id for c in bounded.rag_result.parent_chunks]
+    assert kept_ids == ["p1", "p2", "p3", "p4", "p5"]
+    assert set(bounded.rag_result.context_omitted_parent_ids) == {"p2-cont", "p3-cont"}
+    decisions = bounded.rag_result.retrieval_trace["context_budget"]["candidate_decisions"]
+    assert len(decisions) == len(ordered)
+    omitted_reasons = {d["parent_id"]: d["reason"] for d in decisions if not d["selected"]}
+    assert omitted_reasons == {"p2-cont": "context_budget_exceeded", "p3-cont": "context_budget_exceeded"}
+
+
+@pytest.mark.parametrize(
+    ("header_text", "row_text", "p2_text", "p2c_text", "p3_text", "p4_text"),
+    [
+        (
+            "[Table header w1.t1]\nWorkshop Pump | Max Torque\n[/Table header w1.t1]",
+            "[Table row w1.t1.r1]\nPump B | 45 Nm\n[/Table row w1.t1.r1]",
+            "Second section general maintenance overview.",
+            "Extended warehouse continuation paragraph " * 4,
+            "Third section calibration procedure summary.",
+            "Fourth section emergency shutoff rule.",
+        ),
+        (
+            "[Table header h1.t2]\nรหัสท่าเทียบเรือ | ค่าธรรมเนียม\n[/Table header h1.t2]",
+            "[Table row h1.t2.r1]\nHarbor-B4 | 500 บาท\n[/Table row h1.t2.r1]",
+            "หัวข้อที่ 2 ภาพรวมการซ่อมบำรุงทั่วไป",
+            "ส่วนขยายเพิ่มเติมของหัวข้อที่ 2 ที่ใช้ความยาวมาก " * 4,
+            "หัวข้อที่ 3 สรุปขั้นตอนการสอบเทียบเครื่องวัด",
+            "หัวข้อที่ 4 ระเบียบการตัดระบบฉุกเฉิน",
+        ),
+    ],
+)
+def test_prepare_lean_context_zero_slot_keeps_primaries_and_protected_table_header(
+    monkeypatch,
+    header_text: str,
+    row_text: str,
+    p2_text: str,
+    p2c_text: str,
+    p3_text: str,
+    p4_text: str,
+):
+    """ANCHOR_FIRST_CONTEXT_BUDGET_PACKING: zero-slot keeps all primaries before secondary continuations, while rank-1 table header stays adjacent."""
+    import json as _json
+    from tests.test_lean_answer import planned
+
+    # Scenario 1: 4 primary anchors + P2 huge continuation, budget fits 4 chunks -> P1..P4 all survive.
+    base = lambda cid, idx, text: RetrievedParentChunk(
+        id=cid, document_id="doc-harbor", ingestion_run_id="active", chunk_index=idx, text=text,
+    )
+    q_plan = planned(row_text, query="What is the rule?")
+    q_plan = replace(q_plan, plan=replace(q_plan.plan, evidence_slot_plan=None))
+    c1, c2, c2_cont, c3, c4 = base("p1", 0, "Primary rule 1."), base("p2", 10, p2_text), base("p2-cont", 11, p2c_text), base("p3", 20, p3_text), base("p4", 30, p4_text)
+    tr1 = {
+        "boundary_continuations": [
+            {"anchor_id": "p2", "continuation_id": "p2-cont", "included": True, "reason": "adjacent_source_included"},
+        ],
+    }
+    p_zero = replace(q_plan, rag_result=replace(q_plan.rag_result, parent_chunks=[c1, c2, c2_cont, c3, c4], retrieval_trace=tr1))
+    monkeypatch.setattr(
+        lean,
+        "_prompt_fits",
+        lambda messages, _reserve: len(_json.loads(messages[-1]["content"])["sources"]) <= 4,
+    )
+    bounded_zero = lean.prepare_lean_context(p_zero)
+    assert [c.id for c in bounded_zero.rag_result.parent_chunks] == ["p1", "p2", "p3", "p4"]
+    assert bounded_zero.rag_result.context_omitted_parent_ids == ("p2-cont",)
+
+    # Scenario 2: P1 orphan row has preceding table header (chunk 4 before chunk 5) + P2 + P2_cont + P3; budget fits 3 chunks -> [P1_hdr, P1, P2].
+    p1_hdr = base("p1-hdr", 4, header_text)
+    p1_row = base("p1", 5, row_text)
+    tr2 = {
+        "boundary_continuations": [
+            {"anchor_id": "p1", "continuation_id": "p1-hdr", "included": True, "reason": "preceding_table_header_included"},
+            {"anchor_id": "p2", "continuation_id": "p2-cont", "included": True, "reason": "adjacent_source_included"},
+        ],
+    }
+    p_hdr = replace(q_plan, rag_result=replace(q_plan.rag_result, parent_chunks=[p1_hdr, p1_row, c2, c2_cont, c3], retrieval_trace=tr2))
+    monkeypatch.setattr(
+        lean,
+        "_prompt_fits",
+        lambda messages, _reserve: len(_json.loads(messages[-1]["content"])["sources"]) <= 3,
+    )
+    bounded_hdr = lean.prepare_lean_context(p_hdr)
+    assert [c.id for c in bounded_hdr.rag_result.parent_chunks] == ["p1-hdr", "p1", "p2"]
+    assert set(bounded_hdr.rag_result.context_omitted_parent_ids) == {"p2-cont", "p3"}
+

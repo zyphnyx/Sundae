@@ -508,16 +508,22 @@ def prepare_lean_context(planned: Any, system_prompt: str | None = None) -> Any:
         return matches[0] if len(matches) == 1 else None
 
     boundary_siblings: dict[tuple[str, str], RetrievedParentChunk] = {}
+    included_continuation_anchor: dict[tuple[str, str], tuple[tuple[str, str], str]] = {}
     for decision in (planned.rag_result.retrieval_trace or {}).get('boundary_continuations', []):
         anchor = _resolve_continuation_unit(decision.get('anchor_id'), decision.get('anchor_slice_id'))
         sibling = _resolve_continuation_unit(decision.get('continuation_id'), decision.get('continuation_slice_id'))
         if (decision.get('included') and anchor and sibling and anchor.ingestion_run_id
                 and sibling.document_id == anchor.document_id
                 and sibling.ingestion_run_id == anchor.ingestion_run_id):
+            anchor_key = _context_unit_key(anchor)
+            sibling_key = _context_unit_key(sibling)
+            reason = str(decision.get('reason') or '')
+            if reason and reason != 'already_selected':
+                included_continuation_anchor[sibling_key] = (anchor_key, reason)
             if sibling.chunk_index == anchor.chunk_index + 1:
-                boundary_siblings[_context_unit_key(anchor)] = sibling
+                boundary_siblings[anchor_key] = sibling
             elif sibling.chunk_index == anchor.chunk_index - 1:
-                boundary_siblings[_context_unit_key(sibling)] = anchor
+                boundary_siblings[sibling_key] = anchor
     if not boundary_siblings and not required_slots:
         chunks_by_pos = {
             (p.document_id, p.ingestion_run_id, getattr(p, "structural_scope_id", None) or "", p.chunk_index): p
@@ -553,20 +559,86 @@ def prepare_lean_context(planned: Any, system_prompt: str | None = None) -> Any:
                 item = boundary_siblings.get(_context_unit_key(item))
         return result
 
-    if len(required_slots) > 1 and not planned.locator_plan.mentions:
-        # The final model-token budget must not undo property reservations made
-        # during retrieval using a character budget. Reuse the same selector.
+    per_slot_candidates = (planned.rag_result.retrieval_trace or {}).get('per_slot_candidate_ids', {})
+    required_slot_id_set = {slot.slot_id for slot in required_slots}
+    slot_candidate_id_set = {
+        str(raw_id)
+        for slot_id in required_slot_id_set
+        for raw_id in per_slot_candidates.get(slot_id, ())
+        if not isinstance(raw_id, tuple)
+    }
+    slot_candidate_tuple_keys = {
+        raw_id
+        for slot_id in required_slot_id_set
+        for raw_id in per_slot_candidates.get(slot_id, ())
+        if isinstance(raw_id, tuple)
+    }
+    slot_candidate_keys = {
+        _context_unit_key(parent)
+        for parent in selection_order
+        if (
+            _context_unit_key(parent) in slot_candidate_tuple_keys
+            or parent.id in slot_candidate_id_set
+            or bool(set(getattr(parent, 'evidence_slot_ids', ()) or ()) & required_slot_id_set)
+        )
+    }
+    continuation_only_keys = {
+        key for key in included_continuation_anchor if key not in slot_candidate_keys
+    }
+    primary_order = [
+        parent for parent in selection_order if _context_unit_key(parent) not in continuation_only_keys
+    ]
+    continuation_only_order = [
+        parent for parent in selection_order if _context_unit_key(parent) in continuation_only_keys
+    ]
+
+    def fits_sources(parents):
+        return _prompt_fits([{'role': 'system', 'content': prefix}, {'role': 'user',
+            'content': _user_payload(planned, with_continuations(parents), unit_ids=True)}], reserve)
+
+    if required_slots and not planned.locator_plan.mentions and primary_order:
         from app.services.lean_retrieval import _select_with_required_slot_coverage
-        def fits_sources(parents):
-            return _prompt_fits([{'role': 'system', 'content': prefix}, {'role': 'user',
-                'content': _user_payload(planned, with_continuations(parents), unit_ids=True)}], reserve)
-        reserved = _select_with_required_slot_coverage(parents=selection_order, ranked=selection_order,
-            required_slots=required_slots, limit=len(selection_order), fits_fn=fits_sources,
-            per_slot_candidates=(planned.rag_result.retrieval_trace or {}).get('per_slot_candidate_ids', {}))
-        reserved_keys = {_context_unit_key(parent) for parent in reserved}
-        selection_order = [*reserved, *(parent for parent in selection_order if _context_unit_key(parent) not in reserved_keys)]
-    selection_order = with_continuations(selection_order)
-    for parent in selection_order:
+        reserve_limit = len(required_slots) if len(required_slots) > 1 else min(2, len(primary_order))
+        protected_primaries = _select_with_required_slot_coverage(
+            parents=primary_order,
+            ranked=primary_order,
+            required_slots=required_slots,
+            limit=reserve_limit,
+            fits_fn=fits_sources,
+            per_slot_candidates=per_slot_candidates,
+        )
+        if not protected_primaries and primary_order:
+            protected_primaries = [primary_order[0]]
+    else:
+        protected_primaries = [primary_order[0]] if primary_order else []
+
+    protected_primary_keys = {_context_unit_key(parent) for parent in protected_primaries}
+    if required_slots and not planned.locator_plan.mentions:
+        continuation_owner_keys = {
+            key for key in protected_primary_keys if key in slot_candidate_keys
+        }
+        if not continuation_owner_keys and protected_primaries:
+            continuation_owner_keys = {_context_unit_key(protected_primaries[0])}
+    else:
+        continuation_owner_keys = set(protected_primary_keys)
+    protected_continuations = [
+        parent for parent in continuation_only_order
+        if included_continuation_anchor.get(_context_unit_key(parent), (None, ''))[0] in continuation_owner_keys
+    ]
+    tier1_keys = protected_primary_keys | {_context_unit_key(parent) for parent in protected_continuations}
+    tier1 = with_continuations([*protected_primaries, *protected_continuations])
+    tier2 = [parent for parent in primary_order if _context_unit_key(parent) not in tier1_keys]
+    tier3 = [parent for parent in continuation_only_order if _context_unit_key(parent) not in tier1_keys]
+
+    packing_order: list[RetrievedParentChunk] = []
+    seen_pack_keys: set[tuple[str, str]] = set()
+    for parent in [*tier1, *tier2, *tier3]:
+        pkey = _context_unit_key(parent)
+        if pkey not in seen_pack_keys:
+            packing_order.append(parent)
+            seen_pack_keys.add(pkey)
+
+    for parent in packing_order:
         candidate = [*selected, parent]
         content = _user_payload(planned, candidate, unit_ids=True)
         messages = [{"role": "system", "content": prefix}, {"role": "user", "content": content}]
@@ -577,6 +649,7 @@ def prepare_lean_context(planned: Any, system_prompt: str | None = None) -> Any:
             "reason": "within_budget" if fits else "context_budget_exceeded"})
         if fits:
             selected.append(parent)
+    selected = with_continuations(selected)
     omitted = len(selected) != len(planned.rag_result.parent_chunks)
     selected_keys = {_context_unit_key(parent) for parent in selected}
     rag = replace(
