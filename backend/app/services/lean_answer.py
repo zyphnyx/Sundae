@@ -13,6 +13,7 @@ from copy import deepcopy
 import math
 import re
 import time
+import unicodedata
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from types import SimpleNamespace
@@ -332,7 +333,7 @@ def _user_payload(planned: Any, parents: list | tuple, *, unit_ids: bool = False
                          for span in spans if span['source'] == index]}
                if unit_ids else {'text': parent.text, **_ocr_reading(parent.text)}),
         } for index, parent in enumerate(parents, 1)],
-    }, ensure_ascii=False)
+    }, ensure_ascii=False, separators=(",", ":"))
 
 
 def _context_unit_key(parent: RetrievedParentChunk) -> tuple[str, str]:
@@ -418,6 +419,8 @@ def estimate_tokens(text: str) -> int:
             # punctuation weighting on numeric/table separators such as ',', '.', '|'.
             json_punctuation += 1
         elif char.isascii():
+            punctuation += 1
+        elif unicodedata.category(char)[0] in {"P", "S"}:
             punctuation += 1
         else:
             other_bytes += len(char.encode("utf-8"))

@@ -2027,6 +2027,9 @@ async def _include_boundary_continuations(
 def _parent_matches_document_context(parent: RetrievedParentChunk, context: str, plan: Any) -> bool:
     if not context:
         return False
+    verified_ids = tuple(str(d) for d in getattr(plan, "verified_document_ids", ()) if d)
+    if len(verified_ids) == 1 and str(parent.document_id) == verified_ids[0]:
+        return True
     documents = {str(d.id): d for d in getattr(plan, "resolved_documents", ())}
     doc = documents.get(parent.document_id)
     if doc is not None:
@@ -2252,6 +2255,12 @@ async def plan_lean_retrieval(
             return result([], "lean_no_ready_documents")
         authorized_document_ids = ready_doc_ids
         authorized_document_id_set = set(authorized_document_ids)
+    plan_verified_set = {str(d) for d in getattr(plan, "verified_document_ids", ()) if d}
+    proven_locator_doc_ids = (
+        set(inventory_owned_ids)
+        if inventory_owned_ids
+        else ({selected_document_ids[0]} if len(selected_document_ids) == 1 and selected_document_ids[0] in plan_verified_set else set())
+    )
     if locator.mentions:
         await _status(status_callback, "navigating_structure")
         try:
@@ -2296,7 +2305,7 @@ async def plan_lean_retrieval(
                     owned_parents = _locator_owned_parents(locator, structural_parents)
                     trace["owned_document_ids"] = sorted({parent.document_id for parent in owned_parents})
                     return result(owned_parents, "lean_structural_candidates", retrieved=len(structural_parents))
-                if not inventory_owned_ids and plan.effective_intent is QueryIntent.SECTION_LOOKUP:
+                if not proven_locator_doc_ids and plan.effective_intent is QueryIntent.SECTION_LOOKUP:
                     return result([], "lean_locator_ownership_unproven", retrieved=len(structural_parents))
         elif navigation.status not in {
             StructuralNavigationStatus.AMBIGUOUS,
@@ -2403,10 +2412,10 @@ async def plan_lean_retrieval(
         )
         if narrowed is None:
             context = _locator_document_context(plan.standalone_query)
-            if inventory_owned_ids:
+            if proven_locator_doc_ids:
                 owned_candidates = [
                     parent for parent in parents
-                    if parent.document_id in inventory_owned_ids
+                    if parent.document_id in proven_locator_doc_ids
                 ]
                 if not owned_candidates:
                     return result([], "lean_locator_ownership_unproven", retrieved=retrieved, embedding=embedding)
@@ -2799,11 +2808,16 @@ async def plan_lean_retrieval(
         toc_ranked = [p for p in ranked if _is_navigational_toc_chunk(p.text)]
         if body_ranked:
             ranked = body_ranked + toc_ranked
+    selection_limit = (
+        min(12, max(rerank_top_k, len(required_slots) + 4))
+        if (len(required_slots) >= 3 and rerank_top_k >= settings.rag_lean_top_k and settings.rag_lean_top_k >= 7)
+        else max(1, rerank_top_k)
+    )
     selected = _select_with_required_slot_coverage(
         parents=parents,
         ranked=ranked,
         required_slots=required_slots,
-        limit=max(1, rerank_top_k),
+        limit=selection_limit,
         per_slot_candidates=trace['per_slot_candidate_ids'],
         context_budget_chars=context_budget_chars,
         is_toc_query=is_toc_query,
