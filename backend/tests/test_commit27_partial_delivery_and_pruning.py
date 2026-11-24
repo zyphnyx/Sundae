@@ -358,3 +358,53 @@ def test_planner_accepts_up_to_12_requested_fields_and_config_default_18_claims(
         selected_document_ids=(),
     )
     assert len(decision.requested_fields) == 10
+
+
+@pytest.mark.asyncio
+async def test_partial_multi_field_prompts_include_independence_and_no_absence_prose_rules(monkeypatch):
+    from app.services import lean_answer as lean
+
+    p = planned(
+        "Solar Pump X1 has a flow rate of 40 L/min.",
+        query="What are the flow rate and warranty period of Solar Pump X1?",
+    )
+    p = replace(
+        p,
+        plan=replace(
+            p.plan,
+            answer_spec=AnswerSpecification(
+                answer_shape=AnswerShape.RECORD,
+                operation="extract",
+                cardinality="many",
+                allow_partial=True,
+                requested_fields=(
+                    RequestedField("flow_rate", "Flow rate", True),
+                    RequestedField("warranty", "Warranty period", True),
+                ),
+            ),
+        ),
+    )
+    gen_prompt = lean._generation_prompt(p)
+    assert "put ONLY the proven factual claims in claims[]" in gen_prompt
+    assert "NEVER add a 'not found'" in gen_prompt
+
+    review_payload = {
+        "absence_claims": [],
+        "supported": [True],
+        "entity_mentions": [["Solar Pump X1"]],
+        "field_support": {"flow_rate": [1], "warranty": []},
+        "auxiliary_claims": [],
+    }
+    calls = _mock_generation_transport(monkeypatch, [
+        {"message": {"content": json.dumps(review_payload)}, "done_reason": "stop"},
+    ])
+    draft_json = json.dumps({
+        "status": "partial",
+        "missing_fields": ["warranty"],
+        "claims": [{"text": "Solar Pump X1 has a flow rate of 40 L/min.", "spans": ["s1.b1"], "entities": ["Solar Pump X1"]}],
+    })
+    result = await finalize_response_for_path(draft_json, p, generation_trace={})
+    assert len(calls) == 1
+    assert "CRITICAL RULE FOR PARTIAL / MULTI-FIELD REQUESTS" in calls[0]["messages"][0]["content"]
+    assert result.outcome is AnswerOutcome.PARTIAL
+
