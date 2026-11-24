@@ -213,7 +213,7 @@ class Settings(BaseSettings):
         le=100,
         description="Stable organization/bot percentage admitted to the lean answer path.",
     )
-    rag_lean_max_claims: int = Field(default=12, ge=1, le=20)
+    rag_lean_max_claims: int = Field(default=18, ge=1, le=24)
     rag_lean_output_tokens: int = Field(default=2048, ge=256, le=4096)
     rag_lean_timeout_seconds: float = Field(default=120.0, ge=10.0, le=900.0)
     rag_lean_semantic_review: bool = True

@@ -3417,8 +3417,7 @@ def _link_sibling_heading_units(
         claim_has_neg = has_negative_proposition(claim_text)
         if claim_has_neg and not has_negative_proposition(stext) and not has_negative_proposition(cited_text):
             return False
-        if (not allow_first and has_negative_proposition(stext)
-                and not claim_has_neg and not has_negative_proposition(cited_text)):
+        if has_negative_proposition(stext) and not has_negative_proposition(cited_text):
             return False
         return True
 
@@ -4678,7 +4677,8 @@ async def finalize_lean_response(
         selected = list(verdicts)
         pruned_auxiliary = []
         if (required_fields and retained_fields_complete and field_support is not None
-                and spec.answer_shape.value != 'summary'):
+                and spec.answer_shape.value not in {'summary', 'records'}
+                and spec.cardinality.casefold() not in {'many', 'all'}):
             field_mapped_indices = set().union(*(field_support[key] for key in required_fields))
             for index, (claim, ok) in enumerate(zip(kept, verdicts), 1):
                 if ok and index not in field_mapped_indices and claim.derivation is None:
@@ -4726,7 +4726,24 @@ async def finalize_lean_response(
             return LeanAnswerResult(None, refused=True)
         # Field references and the aggregate verdict share one model authority.
         # They cannot independently justify overriding an unsatisfied verdict.
-        query_satisfied = bool(review.query_satisfied) if legacy_review else retained_fields_complete
+        any_required_field_supported = (
+            any(retained_indices.intersection(field_support[key]) for key in required_fields)
+            if (field_support is not None and required_fields)
+            else bool(retained_indices)
+        )
+        partial_field_delivery = (
+            not legacy_review
+            and not strict_scope
+            and field_support is not None
+            and bool(required_fields)
+            and not retained_fields_complete
+            and any_required_field_supported
+        )
+        query_satisfied = (
+            bool(review.query_satisfied)
+            if legacy_review
+            else (retained_fields_complete or partial_field_delivery)
+        )
         if not legacy_review and strict_scope and not retained_fields_complete:
             return LeanAnswerResult(None, rejection_reason='lean_required_scope_incomplete', dropped=tuple(dropped))
         if field_support is not None and required_fields and not any(
@@ -4846,7 +4863,13 @@ async def finalize_lean_response(
     if partial:
         target = _RESPONSE_LANGUAGE_NAMES.get(getattr(spec, "response_language", None))
         thai = target == "Thai" if target else _is_thai(planned.plan.standalone_query)
-        labels = [field_labels[key] for key in dict.fromkeys(draft.missing_fields)]
+        unconfirmed_required = (
+            [key for key in required_fields if not retained_indices.intersection(field_support[key])]
+            if (semantic_reviewed and field_support is not None and required_fields)
+            else []
+        )
+        missing_keys = list(dict.fromkeys([*draft.missing_fields, *unconfirmed_required]))
+        labels = [field_labels[key] for key in missing_keys if key in field_labels]
         if labels:
             limitation_notice = (
                 "ข้อจำกัดของข้อมูล: ยังยืนยันข้อมูลเกี่ยวกับ " + ", ".join(labels) + " ไม่ได้"

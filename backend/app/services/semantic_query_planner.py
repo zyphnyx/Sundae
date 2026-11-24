@@ -28,7 +28,7 @@ from app.services.title_identity import (
 
 SEMANTIC_PLAN_VERSION = "semantic-v1"
 MAX_PLANNER_TEXT = 1200
-MAX_REQUESTED_FIELDS = 8
+MAX_REQUESTED_FIELDS = 12
 MAX_CONSTRAINTS = 12
 PLANNER_NUM_PREDICT = 1536
 _DEICTIC_REFERENCE_RE = re.compile(
@@ -290,7 +290,7 @@ Rules:
 - If the selected document is not ready and content is requested, include
   document_metadata so the application can report its real status.
 - retrieval_query is a concise content-search query, not an answer.
-- allow_partial is false unless the user explicitly asks for a partial answer.
+- allow_partial is true for open-ended, multi-field, or multi-item factual extraction and summary requests (operation in {extract, summarize, explain, analyze}) where delivering verified available fields with an explicit limitation notice is preferable to refusing the entire answer; set allow_partial to false for strict exhaustive (cardinality="all"), exact-count (cardinality="exact:N"), compare, count, calculate, locate, or verbatim quotation requests.
 """
 
 

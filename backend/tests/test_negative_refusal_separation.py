@@ -69,10 +69,17 @@ async def test_mixed_absence_cannot_complete_required_scope(monkeypatch, source,
         generation_trace=trace)
     assert len(calls) == 1
     assert trace["lean_effective_field_support"] == {"admission": [], "shelf": [2]}
-    assert result.outcome is AnswerOutcome.INSUFFICIENT_EVIDENCE
-    assert result.rejection_reason == (
-        "lean_query_unsatisfied" if allow_partial else "lean_required_scope_incomplete")
-    assert result.parent_chunks == ()
+    if allow_partial:
+        assert result.outcome is AnswerOutcome.PARTIAL
+        assert source in result.answer
+        assert absence not in result.answer
+        assert len(result.parent_chunks) == 1
+        assert any(n.code == "partial_answer_limitation" and "admission" in n.message.lower()
+                   for n in result.system_notices)
+    else:
+        assert result.outcome is AnswerOutcome.INSUFFICIENT_EVIDENCE
+        assert result.rejection_reason == "lean_required_scope_incomplete"
+        assert result.parent_chunks == ()
 
 
 @pytest.mark.asyncio

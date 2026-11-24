@@ -1437,9 +1437,24 @@ def _semantic_answer_spec(decision: SemanticDecision) -> AnswerSpecification:
         for item in (*decision.qualifiers, *decision.relations)
         if item.excluded
     )
+    from app.services.lean_verification import _COUNT_REQUEST, _QUOTATION_REQUEST
+
     scope = dict(decision.scope)
     if decision.subject and "subject" not in scope:
         scope["subject"] = decision.subject
+    _non_strict_partial_default = (
+        decision.operation.casefold() in {"extract", "summarize", "explain", "analyze"}
+        and shape is not AnswerShape.COMPARISON
+        and decision.cardinality.casefold() != "all"
+        and not decision.cardinality.casefold().startswith("exact:")
+        and not _QUOTATION_REQUEST.search(decision.standalone_query)
+        and not _COUNT_REQUEST.search(decision.standalone_query)
+        and (
+            shape in {AnswerShape.RECORDS, AnswerShape.SUMMARY}
+            or sum(1 for item in decision.requested_fields if item.required) >= 2
+        )
+    )
+    effective_allow_partial = bool(decision.allow_partial or _non_strict_partial_default)
     return AnswerSpecification(
         answer_shape=shape,
         operation=decision.operation,
@@ -1461,7 +1476,7 @@ def _semantic_answer_spec(decision: SemanticDecision) -> AnswerSpecification:
         qualifiers=qualifiers,
         relations=relations,
         filters=tuple(filters),
-        allow_partial=decision.allow_partial,
+        allow_partial=effective_allow_partial,
         unsupported_qualifier_policy="refusal",
         confidence=decision.confidence,
         planner_reason=f"{SEMANTIC_PLAN_VERSION}:{decision.intent}",

@@ -34,8 +34,15 @@ async def test_missing_required_field_never_accepts(fields, allow_partial):
     p = request(source)
     p = replace(p, plan=replace(p.plan, answer_spec=replace(p.plan.answer_spec, allow_partial=allow_partial)))
     result = await lean.finalize_lean_response(response(source, [owner]), p, review_fn=review(fields))
-    assert result.answer is None
-    assert result.rejection_reason == ('lean_query_unsatisfied' if allow_partial else 'lean_required_scope_incomplete')
+    if allow_partial and fields == {'owner': [1], 'date': []}:
+        assert result.answer is not None
+        assert result.partial is True
+        assert result.scope_complete is False
+        assert result.query_satisfied is True
+        assert result.limitation_notice is not None and 'Inspection day' in result.limitation_notice
+    else:
+        assert result.answer is None
+        assert result.rejection_reason == ('lean_query_unsatisfied' if allow_partial else 'lean_required_scope_incomplete')
 
 
 @pytest.mark.asyncio
