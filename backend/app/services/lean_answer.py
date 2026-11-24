@@ -141,6 +141,7 @@ _GENERATION_PROMPT = (
     "When some requested_fields are proven in the sources and others are absent, put ONLY the proven factual claims in claims[], list the unfound field key(s) in missing_fields, set status='partial', and NEVER add a 'not found' or 'ไม่พบ' prose sentence into claims[]. "
     "NEVER invent or extrapolate unretrieved sub-items, clauses, categories, or details beyond the explicitly shown spans (if a list or rule is partially missing, use status='partial' and missing_fields). "
     "Never conflate distinct corporate or governance entities (such as parent company vs. subsidiary vs. joint venture vs. affiliate, or separate boards/committees), and never attach a limitation or property of prior or contrasting work onto the target mechanism. "
+    "Never attribute a standard code, section identifier, or specification from one subsection/row to another, and never fabricate or expand an organization/ministry name from garbled OCR tokens. "
     'Return only JSON matching either '
     '{"claims":[{"text":"supported factual answer","spans":["s1.b1"],"entities":[]}],"status":"answered","missing_fields":[]} '
     'or (when the asked premise/topic is absent from all sources) '
@@ -243,6 +244,7 @@ _REVIEW_PROMPT = (
     "Bare denials omit the proposition and cannot be verified; use a self-contained negative claim "
     "only when linked text explicitly proves that exact subject and condition. A negation about "
     "another subject or condition is not support. "
+    "Mark supported=false if a claim attaches a standard/code identifier to a different subsection or subject than in its bound evidence, or introduces a named ministry/agency/organization not supported by the bound evidence (including garbled OCR text). "
     'Return JSON with supported and the requested entity, item and field checks only.'
 )
 _THAI_DIGITS = str.maketrans("๐๑๒๓๔๕๖๗๘๙", "0123456789")
@@ -5168,8 +5170,38 @@ async def finalize_lean_response(
                 "exemption", "exemptions", "exception", "exceptions", "prohibition", "penalty",
                 "penalties", "liability", "notice", "application", "registration", "license",
                 "licence", "permit", "approval", "review", "verification", "certification",
+                "january", "february", "march", "april", "may", "june", "july", "august",
+                "september", "october", "november", "december",
+                "quarter", "fiscal", "calendar", "buddhist", "era", "phase", "stage", "tier",
+                "level", "category", "class", "criteria", "criterion", "requirement", "condition",
+                "provision", "measure", "plan", "strategy", "program", "programme", "project",
+                "operation", "process", "specification", "parameter", "formula", "equation",
+                "value", "unit", "range", "capacity", "total", "average", "rate", "ratio",
+                "percent", "percentage", "index", "day", "days", "week", "weeks", "month",
+                "months", "year", "years", "hour", "hours",
                 "of", "the", "a", "an", "for", "and", "or", "in", "on", "to", "by", "with", "under",
             })
+
+            _EN_INSTITUTIONAL_TO_THAI_CUES: dict[str, str] = {
+                "ministry": r"กระทรวง",
+                "department": r"กรม",
+                "bureau": r"สำนัก",
+                "office": r"สำนักงาน",
+                "commission": r"คณะกรรมการ",
+                "committee": r"คณะกรรมการ",
+                "board": r"คณะกรรมการ",
+                "council": r"สภา",
+                "court": r"ศาล",
+                "tribunal": r"ศาล",
+                "bank": r"ธนาคาร",
+                "university": r"มหาวิทยาลัย",
+                "hospital": r"โรงพยาบาล",
+                "institute": r"สถาบัน",
+                "association": r"สมาคม",
+                "foundation": r"มูลนิธิ",
+                "authority": r"(?:หน่วยงาน|องค์กร|สำนักงาน|การไฟฟ้า|การประปา|กรม|คณะกรรมการ)",
+                "agency": r"(?:หน่วยงาน|องค์กร|สำนักงาน|การไฟฟ้า|การประปา|กรม|คณะกรรมการ)",
+            }
 
             def _is_cross_lingual_descriptive_english_phrase(
                 mention: str,
@@ -5195,7 +5227,13 @@ async def finalize_lean_response(
                 ):
                     return False
                 tokens = [tok.casefold() for tok in re.findall(r"[A-Za-z]+", stripped)]
-                return bool(tokens) and all(tok in en_generic_terms for tok in tokens)
+                if not tokens or not all(tok in en_generic_terms for tok in tokens):
+                    return False
+                for tok in tokens:
+                    cue_pat = _EN_INSTITUTIONAL_TO_THAI_CUES.get(tok)
+                    if cue_pat and not any(re.search(cue_pat, q) for q in quote_texts):
+                        return False
+                return True
 
             for claim_index, (claim, mentions) in enumerate(zip(kept, entity_mentions)):
                 quote_texts, parent_texts, same_doc_parents = _claim_quote_and_parent_texts(claim)

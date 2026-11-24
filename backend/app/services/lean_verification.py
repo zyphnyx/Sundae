@@ -415,6 +415,66 @@ def numbers(text: str) -> set[str]:
     return found
 
 
+_SUPERSCRIPT_POWER_EXPLICIT_RE = re.compile(
+    r"(?<![A-Za-z0-9])([A-Za-z]{1,3})\s*(?:(?:\^|\*\*)\s*([-+]?\d)\b|([⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹])(?![⁰¹²³⁴⁵⁶⁷⁸⁹]))"
+)
+_SUPERSCRIPT_POWER_FLAT_RE = re.compile(
+    r"(?<![A-Za-z0-9])([A-Za-z]{1,3})\s{0,2}([1-9]|-[1-9])(?![0-9.])"
+)
+_CROSS_LINGUAL_EXCLUSION_EVIDENCE_RE = re.compile(
+    r"เว้นแต่|ปราศจาก|\b(?:exempt(?:ed|ion)?|except(?:\s+(?:where|when|if|for))?|unless|unable|prohibit(?:ed|ion)?|forbid(?:den)?)\b",
+    re.IGNORECASE,
+)
+
+
+def _flattened_superscript_identifiers_and_numbers(
+    claim_text: str,
+    source_text: str,
+) -> tuple[set[str], set[str], bool]:
+    """Admit exact (base, exponent) pairs when PDF extraction flattens variable/unit superscripts.
+
+    Also flag explicit Unicode/caret superscript mismatches (e.g., claiming m³ against m2).
+    """
+    def _scan(raw: str) -> tuple[set[tuple[str, str]], set[tuple[str, str]]]:
+        norm = normalize_thai_pdf_pua(raw or "").translate(_THAI_DIGITS).translate(_QUOTE_AND_DASH)
+        explicit: set[tuple[str, str]] = set()
+        for m in _SUPERSCRIPT_POWER_EXPLICIT_RE.finditer(norm):
+            base = m.group(1)
+            exp_raw = m.group(2) if m.group(2) is not None else (m.group(3) or "").translate(_SUPERSCRIPT_DIGITS)
+            if base and exp_raw:
+                try:
+                    explicit.add((base.casefold(), str(int(exp_raw))))
+                except ValueError:
+                    continue
+        all_forms: set[tuple[str, str]] = set(explicit)
+        for m in _SUPERSCRIPT_POWER_FLAT_RE.finditer(norm):
+            base, exp_raw = m.group(1), m.group(2)
+            if base and exp_raw:
+                try:
+                    all_forms.add((base.casefold(), str(int(exp_raw))))
+                except ValueError:
+                    continue
+        return explicit, all_forms
+
+    c_explicit, c_all = _scan(claim_text)
+    s_explicit, s_all = _scan(source_text)
+    has_unmatched_explicit = bool(c_explicit - s_all)
+    if not (c_explicit or s_explicit):
+        return set(), set(), False
+    # Require explicit superscript syntax on at least one side and exact (base, exp) agreement.
+    matched_pairs = (c_explicit & s_all) | (s_explicit & c_all)
+    if not matched_pairs:
+        return set(), set(), has_unmatched_explicit
+    admitted_ids: set[str] = set()
+    admitted_nums: set[str] = set()
+    for base_cf, exp_str in matched_pairs:
+        exp_val = int(exp_str)
+        if exp_val >= 1:
+            admitted_ids.add(f"{base_cf.upper()}{exp_str}")
+        admitted_nums.add(str(Decimal(exp_val).normalize()))
+    return admitted_ids, admitted_nums, has_unmatched_explicit
+
+
 def _flattened_scientific_notation_numbers(claim_text: str, evidence_text: str) -> set[str]:
     """Ground 10^E or 10**E tokens when PDF text extraction flattened the superscript (e.g. 10E)."""
     claim_norm = normalize_thai_pdf_pua(claim_text or "").translate(_THAI_DIGITS).translate(_QUOTE_AND_DASH)
@@ -2175,7 +2235,7 @@ def _same_script_negative_paraphrase_supported(
 
 
 _INLINE_LIST_ORDINAL_RE = re.compile(
-    r"(?:^|[\n:;]|(?<=\s))\s*(\d{1,2})\s*([.)])\s+(?=\S)"
+    r"(?:^|[\n:;]|(?<=\s))\s*(?:(\()(\d{1,2})\)|(\d{1,2})\s*([.)]))\s*(?=\S)"
 )
 _DOC_ID_PHRASE_RE = re.compile(
     r"(?:(?:มาตรฐาน|ประกาศ|ระเบียบ|คำสั่ง|เอกสาร|คู่มือ|พระราชบัญญัติ|พ\.?\s*ร\.?\s*บ\.?|ฉบับ|เล่ม|ที่|เลขที่|"
@@ -2192,27 +2252,35 @@ _BULLET_COUNT_TH_RE = re.compile(
     r"(?:มี|จำนวน|ทั้งหมด|ทั้งสิ้น)?\s*(\d+|สอง|สาม|สี่|ห้า|หก|เจ็ด|แปด|เก้า|สิบ)\s*"
     r"(?:ข้อ|ประการ|ประเภท|รายการ|กรณี|วิธี|ขั้นตอน|ระดับ|ด้าน|ส่วน|เงื่อนไข|หลักเกณฑ์|ข้อยกเว้น|ปัจจัย|เรื่อง)"
 )
-_BULLET_LINE_RE = re.compile(r"^\s*(?:[-•●▪◦*]|\(\d+\)|\d+[.)])\s+\S")
+_BULLET_LINE_RE = re.compile(
+    r"^\s*(?:[-•●▪◦*]|\((?:[0-9๐-๙]{1,2}|[a-zA-Zก-ฮ])\)|[0-9๐-๙]{1,2}[.)]|(?:ข้อ|clause|item)\s*[0-9๐-๙]{1,2})\s*\S",
+    re.IGNORECASE,
+)
 
 
 def _strip_sequential_inline_list_ordinals(text: str) -> str:
-    """Strip formatting-only consecutive list prefixes (`1. ... 2. ...` or `1) ... 2) ...`) when derivable as 1..k."""
+    """Strip formatting-only consecutive list prefixes (`1. ... 2. ...` or `(1) ... (2) ...`) when 1..k."""
     norm = (text or "").translate(_THAI_DIGITS)
-    matches = [
-        m for m in _INLINE_LIST_ORDINAL_RE.finditer(norm)
-        if not (m.start(1) > 0 and norm[m.start(1) - 1] in "0123456789.")
-    ]
+    matches = []
+    for m in _INLINE_LIST_ORDINAL_RE.finditer(norm):
+        start_pos = m.start(2) if m.group(2) is not None else m.start(3)
+        if start_pos > 0 and norm[start_pos - 1] in "0123456789.":
+            continue
+        matches.append(m)
     if len(matches) < 2:
         return text
-    by_delim: dict[str, list[tuple[re.Match[str], int]]] = {}
+    by_delim: dict[str, list[tuple[int, int, int]]] = {}
     for m in matches:
-        by_delim.setdefault(m.group(2), []).append((m, int(m.group(1))))
+        if m.group(2) is not None:
+            by_delim.setdefault("()", []).append((m.start(1), m.end(), int(m.group(2))))
+        else:
+            by_delim.setdefault(m.group(4), []).append((m.start(3), m.end(), int(m.group(3))))
     spans_to_strip: list[tuple[int, int]] = []
     for group in by_delim.values():
-        nums = [val for _, val in group]
+        nums = [val for _, _, val in group]
         if len(nums) >= 2 and nums == list(range(1, len(nums) + 1)):
-            for m, _ in group:
-                spans_to_strip.append((m.start(1), m.end()))
+            for s_pos, e_pos, _ in group:
+                spans_to_strip.append((s_pos, e_pos))
     if not spans_to_strip:
         return text
     chars = list(norm)
@@ -2373,6 +2441,10 @@ def check_claim(
     )
     sci_evidence = source_text if unit_citation else f"{source_text}\n{cited_text}"
     allowed_numbers |= _flattened_scientific_notation_numbers(num_check_text, sci_evidence)
+    sup_identifiers, sup_numbers, sup_mismatch = _flattened_superscript_identifiers_and_numbers(text, source_text)
+    if sup_mismatch:
+        return None, "unsupported_number"
+    allowed_numbers |= sup_numbers
     if not unit_citation:
         allowed_numbers |= question_numbers & cited_numbers
     # A requested calendar year is a context qualifier, not permission to
@@ -2605,6 +2677,7 @@ def check_claim(
                     cited_doc_name_identifiers |= extract_normalized_identifiers(vtitle)
     allowed_identifiers = (
         extract_normalized_identifiers(source_text)
+        | sup_identifiers
         | cited_doc_name_identifiers
         | (
             (set() if unit_citation else extract_normalized_identifiers(planned_question))
@@ -2771,6 +2844,14 @@ def check_claim(
             if (_cross_lingual_negative_supported(proposition, negative_support)
                     or _same_script_negative_paraphrase_supported(
                         proposition, text, negative_support, quotes,
+                    )
+                    or (
+                        any(
+                            q and _has_thai_script(q) != _has_thai_script(text)
+                            and _CROSS_LINGUAL_EXCLUSION_EVIDENCE_RE.search(q)
+                            for q in quotes
+                        )
+                        and _all_numeric_tokens(proposition) <= allowed_numbers
                     )):
                 requires_semantic_review = True
                 continue
