@@ -324,9 +324,9 @@ def test_answer_spec_from_decision_allow_partial_policy(
     assert spec.allow_partial is expected_allow_partial
 
 
-def test_planner_accepts_up_to_12_requested_fields_and_config_default_18_claims():
+def test_planner_accepts_up_to_12_requested_fields_and_config_default_24_claims():
     assert MAX_REQUESTED_FIELDS == 12
-    assert Settings().rag_lean_max_claims == 18
+    assert Settings().rag_lean_max_claims == 24
     raw_fields = [
         {"key": f"field_{i}", "description": f"Attribute {i}", "required": True}
         for i in range(1, 11)

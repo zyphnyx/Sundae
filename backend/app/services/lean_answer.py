@@ -26,6 +26,7 @@ from app.core.config import get_settings
 from app.services.evidence_ownership import OwnershipDecision, assess_evidence_ownership
 from app.services.lean_source_spans import catalog_source_spans, quote_owned_by_role
 from app.services.lean_verification import (
+    CLAIM_CAPACITY,
     EVIDENCE_CAPACITY,
     _is_entity_in_text,
     _QUOTATION_REQUEST,
@@ -1120,7 +1121,7 @@ def _generation_schema(field_keys: tuple[str, ...] = (), *, source_count: int | 
         missing["items"] = {"type": "string", "enum": list(dict.fromkeys(field_keys))}
     else:
         missing["maxItems"] = 0
-    schema["properties"]["claims"]["maxItems"] = min(20, get_settings().rag_lean_max_claims)
+    schema["properties"]["claims"]["maxItems"] = min(CLAIM_CAPACITY, get_settings().rag_lean_max_claims)
     return schema
 
 
@@ -1732,7 +1733,8 @@ def _missing_numeric_span_retry_instruction(
         "(1) Cite ALL exact span_id values in claims[].spans that contain the entity/row label, table header/unit, and every number in each claim. "
         "(2) NEVER copy numbers from a different row, table, or entity — verify that every cited span belongs to the requested subject. "
         "(3) Do NOT add synthetic list numbering or counts that are not explicitly written in the cited span(s). "
-        "(4) Do NOT return status='not_found' when the cited or sibling spans establish the requested facts; repair the citations and keep all supported claims."
+        "(4) Do NOT return status='not_found' when the cited or sibling spans establish the requested facts; repair the citations and keep all supported claims. "
+        "Keep each claim concise (under 400 characters); never merge multiple paragraphs into one claim."
     )
 
 
@@ -1854,14 +1856,59 @@ def _uncovered_collection_retry_instruction(
     if not missing_spans:
         return None
     span_preview = ", ".join(missing_spans[:12])
-    max_claims = min(20, get_settings().rag_lean_max_claims)
+    max_claims = min(CLAIM_CAPACITY, get_settings().rag_lean_max_claims)
     target_lang = target_language or "the requested language"
     return (
         f"Incomplete enumerated collection: your previous draft cited part of an enumerated list but omitted sibling item span(s): {span_preview}. "
         f"Regenerate the complete list in {target_lang} across Source 1..N so EVERY eligible item from that evidenced sequence is included and its exact span_id is cited in claims[].spans "
-        f"(keep total claims <= {max_claims}; group adjacent sub-items into a single claim citing all of their span_id values only if needed to fit within {max_claims}). "
+        f"(keep total claims <= {max_claims}; group adjacent sub-items into a single claim citing all of their span_id values only if needed to fit within {max_claims}; keep each claim concise under 400 characters and never merge multiple paragraphs into one claim). "
         "Do NOT return status='not_found' when the cited or sibling spans establish the requested facts."
     )
+
+
+_QUALITY_RETRY_REASONS = frozenset({
+    "wrong_sibling_span",
+    "missing_numeric_span",
+    "synthetic_list_numbering",
+    "uncovered_collection_items",
+    "unsupported_negative_claim",
+    "unsupported_entity_claim",
+})
+
+
+def _fallback_original_payload_on_quality_retry_failure(
+    *,
+    retry_reason: str,
+    original_protocol: _ProtocolCheck | None,
+    planned: Any,
+    spans: Sequence[Mapping[str, Any]],
+    error_code: str,
+    trace: dict[str, Any] | None,
+) -> str | None:
+    """Return original draft JSON if an optional quality retry broke truncation/schema."""
+    if (
+        retry_reason not in _QUALITY_RETRY_REASONS
+        or original_protocol is None
+        or original_protocol.draft is None
+        or original_protocol.draft.status not in {"answered", "partial"}
+        or original_protocol.payload is None
+    ):
+        return None
+    orig_passing = _count_passing_guard_claims(
+        original_protocol.draft,
+        planned,
+        spans,
+        skip_absence=(retry_reason == "unsupported_negative_claim"),
+        verified_doc_titles_by_id=_verified_doc_titles_by_id(planned),
+    )
+    if orig_passing < 1:
+        return None
+    if trace is not None:
+        trace["lean_retry"]["recovered"] = False
+        trace["lean_retry"]["fallback_from_degraded_retry"] = True
+        trace["lean_retry"]["fallback_error_code"] = error_code
+    _clear_final_error(trace)
+    return json.dumps(original_protocol.payload, ensure_ascii=False)
 
 
 async def generate_lean_response(
@@ -2176,6 +2223,16 @@ async def generate_lean_response(
                 ),
             )
             if second.truncated:
+                fallback_json = _fallback_original_payload_on_quality_retry_failure(
+                    retry_reason=retry_reason,
+                    original_protocol=original_protocol,
+                    planned=planned,
+                    spans=spans,
+                    error_code="lean_output_truncated",
+                    trace=trace,
+                )
+                if fallback_json is not None:
+                    return fallback_json
                 raise ValueError("lean_output_truncated")
             repaired = _check_generation_protocol(
                 second.content,
@@ -2185,6 +2242,16 @@ async def generate_lean_response(
                 stage="generation_retry",
             )
             if repaired.error_code is not None or repaired.payload is None:
+                fallback_json = _fallback_original_payload_on_quality_retry_failure(
+                    retry_reason=retry_reason,
+                    original_protocol=original_protocol,
+                    planned=planned,
+                    spans=spans,
+                    error_code=repaired.error_code or "lean_invalid_schema",
+                    trace=trace,
+                )
+                if fallback_json is not None:
+                    return fallback_json
                 # Shared retry is exhausted. A truncation retry that returns a bad
                 # protocol never receives a third call, and vice versa.
                 raise ValueError(repaired.error_code or "lean_invalid_schema")

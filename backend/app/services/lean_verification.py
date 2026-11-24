@@ -30,6 +30,7 @@ from app.utils.text_normalization import (
 
 
 EVIDENCE_CAPACITY = 64
+CLAIM_CAPACITY = 24
 
 
 class LeanQuote(BaseModel):
@@ -73,19 +74,19 @@ def copy_claim_preserving_private(
 class LeanDraft(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     evidence: list[LeanQuote] = Field(default_factory=list, max_length=EVIDENCE_CAPACITY)
-    claims: list[LeanClaim] = Field(max_length=20)
+    claims: list[LeanClaim] = Field(max_length=CLAIM_CAPACITY)
     status: Literal["answered", "partial", "not_found"]
-    missing_fields: list[str] = Field(max_length=20)
+    missing_fields: list[str] = Field(max_length=CLAIM_CAPACITY)
 
 
 class SupportReview(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
-    supported: list[bool] = Field(max_length=20)
+    supported: list[bool] = Field(max_length=CLAIM_CAPACITY)
     # An absence never supplies a factual field. Only absence indices also
     # listed in auxiliary_claims describe wholly unrequested information.
     # The default supports historical in-process reviewers; live wire responses
     # must provide this list, including [] when every claim is substantive.
-    absence_claims: list[Annotated[int, Field(ge=1, le=20)]] = Field(default_factory=list, max_length=20)
+    absence_claims: list[Annotated[int, Field(ge=1, le=CLAIM_CAPACITY)]] = Field(default_factory=list, max_length=CLAIM_CAPACITY)
     # Historical in-process reviewers may still provide these conservative
     # vetoes. The model-facing schema excludes them; new reviews leave them None.
     query_satisfied: bool | None = None
@@ -93,22 +94,22 @@ class SupportReview(BaseModel):
     # Disposition describes the requested information, not the polarity of a
     # supported fact. The default keeps existing in-process reviewers compatible.
     status: Literal["answered", "partial", "not_found"] | None = None
-    entities_complete: list[bool] | None = Field(default=None, max_length=20)
+    entities_complete: list[bool] | None = Field(default=None, max_length=CLAIM_CAPACITY)
     # Model-facing audit: enumerate concrete names, including names omitted by
     # the generator. The server checks each against the claim and evidence.
-    entity_mentions: list[Annotated[list[Annotated[str, Field(min_length=1, max_length=160)]], Field(max_length=32)]] | None = Field(default=None, max_length=20)
+    entity_mentions: list[Annotated[list[Annotated[str, Field(min_length=1, max_length=160)]], Field(max_length=32)]] | None = Field(default=None, max_length=CLAIM_CAPACITY)
     # Orthogonal collection coverage, not claim support or field presence.
     # None denotes an older review that never assessed list completeness.
     collection_complete: bool | None = None
-    items_supported: list[list[bool]] | None = Field(default=None, max_length=20)
+    items_supported: list[list[bool]] | None = Field(default=None, max_length=CLAIM_CAPACITY)
     # One-based claim references let the server recompute required-field
     # coverage after pruning without asking the reviewer a second time.
-    field_support: dict[str, list[Annotated[int, Field(ge=1, le=20)]]] | None = None
+    field_support: dict[str, list[Annotated[int, Field(ge=1, le=CLAIM_CAPACITY)]]] | None = None
     # Explicit scope findings; these never rehabilitate a rejected fact.
-    auxiliary_claims: list[Annotated[int, Field(ge=1, le=20)]] = Field(default_factory=list, max_length=20)
-    auxiliary_drops: list[Annotated[int, Field(ge=1, le=20)]] = Field(default_factory=list, max_length=20)
+    auxiliary_claims: list[Annotated[int, Field(ge=1, le=CLAIM_CAPACITY)]] = Field(default_factory=list, max_length=CLAIM_CAPACITY)
+    auxiliary_drops: list[Annotated[int, Field(ge=1, le=CLAIM_CAPACITY)]] = Field(default_factory=list, max_length=CLAIM_CAPACITY)
     # Indices into excluded_claims, a separate address space from absence_claims.
-    absence_drops: list[Annotated[int, Field(ge=1, le=20)]] = Field(default_factory=list, max_length=20)
+    absence_drops: list[Annotated[int, Field(ge=1, le=CLAIM_CAPACITY)]] = Field(default_factory=list, max_length=CLAIM_CAPACITY)
 
 
 def verify_field_support(
