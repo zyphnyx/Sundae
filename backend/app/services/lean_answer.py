@@ -1873,7 +1873,271 @@ _QUALITY_RETRY_REASONS = frozenset({
     "uncovered_collection_items",
     "unsupported_negative_claim",
     "unsupported_entity_claim",
+    "surgical_claim_patch",
 })
+
+
+def _merge_unit_draft_payloads(
+    base_payload: Mapping[str, Any],
+    extra_payload: Mapping[str, Any] | None,
+    *,
+    keep_base_indices: Sequence[int] | None = None,
+    keep_extra_indices: Sequence[int] | None = None,
+    status: str,
+    missing_fields: Sequence[str],
+    max_claims: int,
+) -> dict[str, Any] | None:
+    """Merge selected claims from two normalized draft payloads, deduplicating quotes and claims."""
+    base_evidence = list(base_payload.get("evidence") or ())
+    base_claims = list(base_payload.get("claims") or ())
+    extra_evidence = list(extra_payload.get("evidence") or ()) if extra_payload else []
+    extra_claims = list(extra_payload.get("claims") or ()) if extra_payload else []
+
+    base_idx_list = list(range(len(base_claims))) if keep_base_indices is None else list(keep_base_indices)
+    extra_idx_list = (
+        list(range(len(extra_claims)))
+        if keep_extra_indices is None
+        else list(keep_extra_indices)
+    ) if extra_payload else []
+
+    merged_evidence: list[dict[str, Any]] = []
+    evidence_map: dict[tuple[int, str | None, str | None], int] = {}
+    merged_claims: list[dict[str, Any]] = []
+    seen_claim_keys: set[str] = set()
+
+    def _intern_quote(quote_dict: Mapping[str, Any]) -> int | None:
+        key = (
+            int(quote_dict.get("source", 0)),
+            quote_dict.get("span_id"),
+            quote_dict.get("quote"),
+        )
+        existing = evidence_map.get(key)
+        if existing is not None:
+            return existing
+        if len(merged_evidence) >= EVIDENCE_CAPACITY:
+            return None
+        merged_evidence.append(dict(quote_dict))
+        idx = len(merged_evidence)
+        evidence_map[key] = idx
+        return idx
+
+    def _append_claims(claims_src: Sequence[Mapping[str, Any]], ev_src: Sequence[Mapping[str, Any]], indices: Sequence[int]) -> bool:
+        for idx in indices:
+            if not 0 <= idx < len(claims_src):
+                continue
+            claim_dict = dict(claims_src[idx])
+            key = _quote_match_key(str(claim_dict.get("text") or ""))
+            if not key or key in seen_claim_keys:
+                continue
+            new_links: list[int] = []
+            for raw_ref in claim_dict.get("evidence") or ():
+                if not isinstance(raw_ref, int) or not 1 <= raw_ref <= len(ev_src):
+                    return False
+                mapped = _intern_quote(ev_src[raw_ref - 1])
+                if mapped is None:
+                    return False
+                if mapped not in new_links:
+                    new_links.append(mapped)
+            if not new_links:
+                return False
+            if len(merged_claims) >= max_claims:
+                break
+            claim_dict["evidence"] = new_links
+            seen_claim_keys.add(key)
+            merged_claims.append(claim_dict)
+        return True
+
+    if not _append_claims(base_claims, base_evidence, base_idx_list):
+        return None
+    if not _append_claims(extra_claims, extra_evidence, extra_idx_list):
+        return None
+    if not merged_claims:
+        return None
+
+    candidate = {
+        "evidence": merged_evidence,
+        "claims": merged_claims,
+        "status": status,
+        "missing_fields": list(dict.fromkeys(missing_fields)),
+    }
+    try:
+        LeanDraft.model_validate(candidate)
+    except ValidationError:
+        return None
+    return candidate
+
+
+def _analyze_guard_claims(
+    draft: LeanDraft,
+    planned: Any,
+    spans: Sequence[Mapping[str, Any]],
+    request_payload: Mapping[str, Any],
+    language: str | None,
+) -> tuple[list[int], list[tuple[int, str, str]], str | None, str | None]:
+    """Partition Draft 1 claims into guard-passing indices vs failing entries with targeted hints."""
+    if draft.status not in {"answered", "partial"} or not draft.claims:
+        return [], [], None, None
+    resolved = _resolve_generation_guard_draft(draft, planned, spans)
+    if resolved is None:
+        return [], [], None, None
+    resolved_draft, valid_quotes = resolved
+    parents = planned.rag_result.parent_chunks
+    question = planned.plan.standalone_query or ""
+    span_list = list(spans)
+    resolved_draft = _link_locator_heading_units(resolved_draft, planned, span_list, valid_quotes)
+    resolved_draft = _link_sibling_heading_units(resolved_draft, parents, span_list, valid_quotes, question=question)
+    question_numbers = (
+        _numbers(question) | _thai_word_numbers(question) | _english_word_numbers(question)
+    )
+    verified_titles = _verified_doc_titles_by_id(planned)
+    sibling_hints = _mismatched_sibling_span_hints(resolved_draft, parents, spans)
+    sibling_by_prefix = {text: (cited, best) for text, cited, best in sibling_hints}
+    span_by_source: dict[int, list[tuple[str, str]]] = {}
+    for sp in spans:
+        src = int(sp["source"])
+        if 1 <= src <= len(parents):
+            span_by_source.setdefault(src, []).append((str(sp["span_id"]), parents[src - 1].text[int(sp["start"]):int(sp["end"])]))
+
+    passing_indices: list[int] = []
+    failing_entries: list[tuple[int, str, str]] = []
+    for idx, claim in enumerate(resolved_draft.claims):
+        checked, reason = _check_claim(
+            claim,
+            resolved_draft,
+            valid_quotes,
+            parents,
+            question_numbers,
+            planned_question=question,
+            verified_doc_titles_by_id=verified_titles,
+        )
+        prefix = claim.text[:140]
+        if prefix in sibling_by_prefix:
+            cited, best = sibling_by_prefix[prefix]
+            failing_entries.append((
+                idx,
+                "wrong_sibling_span",
+                f"claim={prefix!r} cited {cited!r} — replace with matching span {best!r}",
+            ))
+            continue
+        if checked is not None:
+            passing_indices.append(idx)
+            continue
+        if reason == "unsupported_number":
+            normalized_claim = (claim.text or "").translate(_THAI_DIGITS)
+            if _SYNTHETIC_LEADING_ORDINAL_RE.match(normalized_claim) or (
+                claim.derivation is None and _SYNTHETIC_PROSE_COUNT_RE.search(normalized_claim)
+            ):
+                failing_entries.append((
+                    idx,
+                    "synthetic_list_numbering",
+                    f"claim={prefix!r} added synthetic ordinal or unstated count — remove unstated numbers",
+                ))
+                continue
+            cited_quotes = [
+                resolved_draft.evidence[i - 1]
+                for i in claim.evidence
+                if 1 <= i <= len(resolved_draft.evidence) and resolved_draft.evidence[i - 1].span_id is not None
+            ]
+            cited_text = "\n".join(q.quote or "" for q in cited_quotes)
+            claim_nums = _numbers(claim.text) | _thai_word_numbers(claim.text) | _english_word_numbers(claim.text)
+            cited_nums = _numbers(cited_text) | _thai_word_numbers(cited_text) | _english_word_numbers(cited_text)
+            missing_nums = sorted(claim_nums - cited_nums)
+            matched_sids: list[str] = []
+            for src in dict.fromkeys(q.source for q in cited_quotes):
+                for sid, stext in span_by_source.get(src, ()):
+                    snums = _numbers(stext) | _thai_word_numbers(stext) | _english_word_numbers(stext)
+                    if snums.intersection(missing_nums):
+                        matched_sids.append(sid)
+            if matched_sids:
+                failing_entries.append((
+                    idx,
+                    "missing_numeric_span",
+                    f"claim={prefix!r} missing numbers {missing_nums[:4]!r} — cite sibling span(s) {list(dict.fromkeys(matched_sids))[:3]!r}",
+                ))
+                continue
+        elif reason == "unsupported_entity":
+            sids = [
+                resolved_draft.evidence[i - 1].span_id
+                for i in claim.evidence if 1 <= i <= len(resolved_draft.evidence)
+            ]
+            failing_entries.append((
+                idx,
+                "unsupported_entity_claim",
+                f"claim={prefix!r} entities={list(claim.entities[:4])!r} spans={sids!r} — use verbatim proper names/acronyms or []",
+            ))
+            continue
+        elif reason == "unsupported_negative_assertion":
+            failing_entries.append((
+                idx,
+                "unsupported_negative_claim",
+                f"claim={prefix!r} ungrounded negative/omission — remove inferred denial or cite explicit prohibition verbatim",
+            ))
+            continue
+        elif reason is not None:
+            failing_entries.append((
+                idx,
+                "wrong_sibling_span",
+                f"claim={prefix!r} failed {reason} — re-bind exact supporting span(s) in Source 1..N",
+            ))
+
+    if not failing_entries:
+        return passing_indices, [], None, None
+
+    target_lang = language or "the requested language"
+    passing_summaries = [
+        f"- {resolved_draft.claims[i].text[:120]}" for i in passing_indices[:12]
+    ]
+    failing_lines = [f"- ({r}) {hint}" for _, r, hint in failing_entries[:5]]
+    patch_instruction = (
+        f"Repair ONLY the failing claim(s) below in {target_lang} using exact span_id values from Source 1..N. "
+        "Do NOT repeat the already-verified claims. Keep each claim concise (under 400 characters; never merge multiple paragraphs into one claim), "
+        "list ONLY specific proper names or acronyms copied verbatim in claims[].entities (or []), and return status='answered' (or 'partial' with missing_fields). "
+        + ("Already-verified claims (DO NOT repeat these):\n" + "\n".join(passing_summaries) + "\n" if passing_summaries else "")
+        + "Failing claim(s) to repair:\n"
+        + "\n".join(failing_lines)
+    )
+    primary_reason = failing_entries[0][1]
+    return passing_indices, failing_entries, patch_instruction, primary_reason
+
+
+def _select_passing_claim_indices(
+    draft: LeanDraft,
+    planned: Any,
+    spans: Sequence[Mapping[str, Any]],
+) -> list[int]:
+    """Return 0-based indices of claims passing deterministic guards and sibling alignment."""
+    resolved = _resolve_generation_guard_draft(draft, planned, spans)
+    if resolved is None:
+        return []
+    resolved_draft, valid_quotes = resolved
+    parents = planned.rag_result.parent_chunks
+    question = planned.plan.standalone_query or ""
+    span_list = list(spans)
+    resolved_draft = _link_locator_heading_units(resolved_draft, planned, span_list, valid_quotes)
+    resolved_draft = _link_sibling_heading_units(resolved_draft, parents, span_list, valid_quotes, question=question)
+    question_numbers = (
+        _numbers(question) | _thai_word_numbers(question) | _english_word_numbers(question)
+    )
+    verified_titles = _verified_doc_titles_by_id(planned)
+    flagged_prefixes = {text for text, _, _ in _mismatched_sibling_span_hints(resolved_draft, parents, spans)}
+    passing: list[int] = []
+    for idx, claim in enumerate(resolved_draft.claims):
+        if claim.text[:140] in flagged_prefixes:
+            continue
+        if has_evidence_absence_cue(claim.text) or is_pure_refusal(claim.text, query_text=question):
+            continue
+        checked, _ = _check_claim(
+            claim,
+            resolved_draft,
+            valid_quotes,
+            parents,
+            question_numbers,
+            planned_question=question,
+            verified_doc_titles_by_id=verified_titles,
+        )
+        if checked is not None:
+            passing.append(idx)
+    return passing
 
 
 def _fallback_original_payload_on_quality_retry_failure(
@@ -1966,9 +2230,10 @@ async def generate_lean_response(
     )
 
     try:
-        # One wall-clock deadline owns both attempts. Per-request client timeouts
-        # cannot accidentally turn this into two independent 120-second waits.
-        async with asyncio.timeout(_lean_timeout_seconds(settings)):
+        # One wall-clock deadline owns all generation calls.
+        timeout_sec = _lean_timeout_seconds(settings)
+        deadline = time.monotonic() + timeout_sec
+        async with asyncio.timeout(timeout_sec):
             first = await _chat_completion(
                 base_messages,
                 schema,
@@ -1978,7 +2243,11 @@ async def generate_lean_response(
             )
 
             retry_schema = schema
+            retry_reason: str | None = None
             original_protocol: _ProtocolCheck | None = None
+            active_payload: dict[str, Any] | None = None
+            active_draft: LeanDraft | None = None
+
             if first.truncated:
                 retry_reason = "truncation"
                 retry_messages = [
@@ -2012,143 +2281,247 @@ async def generate_lean_response(
                         if lang_instruction is None and original_protocol.draft is not None
                         else None
                     )
-                    neg_instruction = (
-                        _unsupported_negative_retry_instruction(
-                            original_protocol.draft,
-                            planned,
-                            spans,
-                            language,
-                        )
-                        if lang_instruction is None and acronym_instruction is None and original_protocol.draft is not None
-                        else None
-                    )
-                    entity_instruction = (
-                        _unsupported_entity_retry_instruction(
-                            original_protocol.draft,
-                            planned,
-                            spans,
-                            language,
-                        )
-                        if (
-                            lang_instruction is None
-                            and acronym_instruction is None
-                            and neg_instruction is None
-                            and original_protocol.draft is not None
-                        )
-                        else None
-                    )
-                    span_instruction = (
-                        _mismatched_sibling_span_retry_instruction(
-                            original_protocol.draft,
-                            planned,
-                            spans,
-                            language,
-                        )
-                        if (
-                            lang_instruction is None
-                            and acronym_instruction is None
-                            and neg_instruction is None
-                            and entity_instruction is None
-                            and original_protocol.draft is not None
-                        )
-                        else None
-                    )
-                    num_span_instruction = (
-                        _missing_numeric_span_retry_instruction(
-                            original_protocol.draft,
-                            planned,
-                            spans,
-                            language,
-                        )
-                        if (
-                            lang_instruction is None
-                            and acronym_instruction is None
-                            and neg_instruction is None
-                            and entity_instruction is None
-                            and span_instruction is None
-                            and original_protocol.draft is not None
-                        )
-                        else None
-                    )
-                    synthetic_num_instruction = (
-                        _synthetic_numbering_retry_instruction(
-                            original_protocol.draft,
-                            planned,
-                            spans,
-                            language,
-                        )
-                        if (
-                            lang_instruction is None
-                            and acronym_instruction is None
-                            and neg_instruction is None
-                            and entity_instruction is None
-                            and span_instruction is None
-                            and num_span_instruction is None
-                            and original_protocol.draft is not None
-                        )
-                        else None
-                    )
-                    collection_instruction = (
-                        _uncovered_collection_retry_instruction(
-                            original_protocol.draft,
-                            planned,
-                            spans,
-                            language,
-                        )
-                        if (
-                            lang_instruction is None
-                            and acronym_instruction is None
-                            and neg_instruction is None
-                            and entity_instruction is None
-                            and span_instruction is None
-                            and num_span_instruction is None
-                            and synthetic_num_instruction is None
-                            and original_protocol.draft is not None
-                        )
-                        else None
-                    )
-                    guard_instruction = (
-                        lang_instruction
-                        or acronym_instruction
-                        or neg_instruction
-                        or entity_instruction
-                        or span_instruction
-                        or num_span_instruction
-                        or synthetic_num_instruction
-                        or collection_instruction
-                    )
-                    if guard_instruction is None:
-                        _clear_final_error(trace)
-                        return json.dumps(original_protocol.payload, ensure_ascii=False)
-                    candidate_guard_messages = [
-                        *base_messages,
-                        {"role": "user", "content": guard_instruction},
-                    ]
+                    passing_indices: list[int] = []
+                    failing_entries: list[tuple[int, str, str]] = []
+                    surgical_instruction: str | None = None
+                    surgical_primary_reason: str | None = None
                     if (
-                        _estimated_prompt_tokens(candidate_guard_messages)
-                        + min(settings.rag_lean_output_tokens, 512)
-                        > settings.ollama_num_ctx
+                        lang_instruction is None
+                        and acronym_instruction is None
+                        and original_protocol.draft is not None
                     ):
-                        _clear_final_error(trace)
-                        return json.dumps(original_protocol.payload, ensure_ascii=False)
-                    retry_reason = (
-                        "language_mismatch"
-                        if lang_instruction is not None
-                        else "inline_acronym_expansion"
-                        if acronym_instruction is not None
-                        else "unsupported_negative_claim"
-                        if neg_instruction is not None
-                        else "unsupported_entity_claim"
-                        if entity_instruction is not None
-                        else "wrong_sibling_span"
-                        if span_instruction is not None
-                        else "missing_numeric_span"
-                        if num_span_instruction is not None
-                        else "synthetic_list_numbering"
-                        if synthetic_num_instruction is not None
-                        else "uncovered_collection_items"
+                        passing_indices, failing_entries, surgical_instruction, surgical_primary_reason = _analyze_guard_claims(
+                            original_protocol.draft, planned, spans, request_payload, language,
+                        )
+
+                    use_surgical_patch = bool(
+                        passing_indices
+                        and failing_entries
+                        and original_protocol.draft is not None
+                        and original_protocol.draft.status in {"answered", "partial"}
+                        and original_protocol.payload is not None
+                        and not any(original_protocol.draft.claims[idx].derivation is not None for idx, _, _ in failing_entries)
                     )
-                    retry_messages = candidate_guard_messages
+
+                    if lang_instruction is not None:
+                        guard_instruction = lang_instruction
+                        retry_reason = "language_mismatch"
+                    elif acronym_instruction is not None:
+                        guard_instruction = acronym_instruction
+                        retry_reason = "inline_acronym_expansion"
+                    elif use_surgical_patch:
+                        assert original_protocol.draft is not None and original_protocol.payload is not None
+                        retry_reason = "surgical_claim_patch"
+                        max_claims_cfg = min(CLAIM_CAPACITY, settings.rag_lean_max_claims)
+                        patch_max_items = min(max(1, max_claims_cfg - len(passing_indices)), max(1, len(failing_entries) + 2))
+                        patch_schema = _generation_schema(
+                            tuple(original_protocol.draft.missing_fields),
+                            source_count=source_count,
+                            unit_ids=tuple(span["span_id"] for span in spans),
+                            direct_spans=True,
+                            allow_count_derivation=False,
+                        )
+                        patch_schema["properties"]["claims"]["maxItems"] = patch_max_items
+                        patch_messages = [
+                            *base_messages,
+                            {"role": "user", "content": surgical_instruction},
+                        ]
+                        if _estimated_prompt_tokens(patch_messages) + min(settings.rag_lean_output_tokens, 512) <= settings.ollama_num_ctx:
+                            if trace is not None:
+                                trace["lean_generation_retry"] = {"attempted": True, "reason": retry_reason}
+                                trace["lean_retry"] = {
+                                    "attempts": 1,
+                                    "reason": retry_reason,
+                                    "mode": "surgical_patch",
+                                    "recovered": False,
+                                    "locked_passing_count": len(passing_indices),
+                                    "failing_count": len(failing_entries),
+                                }
+                            patch_resp = await _chat_completion(
+                                patch_messages,
+                                patch_schema,
+                                output_tokens=settings.rag_lean_output_tokens,
+                                trace=trace,
+                                stage="generation_surgical_patch",
+                            )
+                            if patch_resp.truncated:
+                                if trace is not None:
+                                    trace["lean_retry"]["fallback_from_degraded_retry"] = True
+                                    trace["lean_retry"]["fallback_error_code"] = "lean_output_truncated"
+                                _clear_final_error(trace)
+                                active_payload = original_protocol.payload
+                                active_draft = original_protocol.draft
+                            else:
+                                patch_checked = _check_generation_protocol(
+                                    patch_resp.content,
+                                    source_count=source_count,
+                                    request_payload=request_payload,
+                                    trace=trace,
+                                    stage="generation_retry",
+                                )
+                                if patch_checked.error_code is not None or patch_checked.payload is None or patch_checked.draft is None:
+                                    if trace is not None:
+                                        trace["lean_retry"]["fallback_from_degraded_retry"] = True
+                                        trace["lean_retry"]["fallback_error_code"] = patch_checked.error_code or "lean_invalid_schema"
+                                    _clear_final_error(trace)
+                                    active_payload = original_protocol.payload
+                                    active_draft = original_protocol.draft
+                                else:
+                                    passing_patch_indices = _select_passing_claim_indices(patch_checked.draft, planned, spans)
+                                    merged = (
+                                        _merge_unit_draft_payloads(
+                                            original_protocol.payload,
+                                            patch_checked.payload,
+                                            keep_base_indices=passing_indices,
+                                            keep_extra_indices=passing_patch_indices,
+                                            status=original_protocol.draft.status,
+                                            missing_fields=list(original_protocol.draft.missing_fields),
+                                            max_claims=max_claims_cfg,
+                                        )
+                                        if passing_patch_indices
+                                        else None
+                                    )
+                                    if merged is not None:
+                                        if trace is not None:
+                                            trace["lean_retry"]["recovered"] = True
+                                            trace["lean_retry"]["repaired_added_count"] = len(passing_patch_indices)
+                                        _clear_final_error(trace)
+                                        active_payload = merged
+                                        active_draft = LeanDraft.model_validate(merged)
+                                    else:
+                                        if trace is not None:
+                                            trace["lean_retry"]["fallback_from_degraded_retry"] = True
+                                            if patch_checked.draft.status == "not_found":
+                                                trace["lean_retry"]["fallback_from_not_found"] = True
+                                        _clear_final_error(trace)
+                                        active_payload = original_protocol.payload
+                                        active_draft = original_protocol.draft
+                        else:
+                            active_payload = original_protocol.payload
+                            active_draft = original_protocol.draft
+                        guard_instruction = None
+                    else:
+                        neg_instruction = (
+                            _unsupported_negative_retry_instruction(
+                                original_protocol.draft,
+                                planned,
+                                spans,
+                                language,
+                            )
+                            if original_protocol.draft is not None
+                            else None
+                        )
+                        entity_instruction = (
+                            _unsupported_entity_retry_instruction(
+                                original_protocol.draft,
+                                planned,
+                                spans,
+                                language,
+                            )
+                            if neg_instruction is None and original_protocol.draft is not None
+                            else None
+                        )
+                        span_instruction = (
+                            _mismatched_sibling_span_retry_instruction(
+                                original_protocol.draft,
+                                planned,
+                                spans,
+                                language,
+                            )
+                            if neg_instruction is None and entity_instruction is None and original_protocol.draft is not None
+                            else None
+                        )
+                        num_span_instruction = (
+                            _missing_numeric_span_retry_instruction(
+                                original_protocol.draft,
+                                planned,
+                                spans,
+                                language,
+                            )
+                            if (
+                                neg_instruction is None
+                                and entity_instruction is None
+                                and span_instruction is None
+                                and original_protocol.draft is not None
+                            )
+                            else None
+                        )
+                        synthetic_num_instruction = (
+                            _synthetic_numbering_retry_instruction(
+                                original_protocol.draft,
+                                planned,
+                                spans,
+                                language,
+                            )
+                            if (
+                                neg_instruction is None
+                                and entity_instruction is None
+                                and span_instruction is None
+                                and num_span_instruction is None
+                                and original_protocol.draft is not None
+                            )
+                            else None
+                        )
+                        collection_instruction = (
+                            _uncovered_collection_retry_instruction(
+                                original_protocol.draft,
+                                planned,
+                                spans,
+                                language,
+                            )
+                            if (
+                                neg_instruction is None
+                                and entity_instruction is None
+                                and span_instruction is None
+                                and num_span_instruction is None
+                                and synthetic_num_instruction is None
+                                and original_protocol.draft is not None
+                            )
+                            else None
+                        )
+                        guard_instruction = (
+                            neg_instruction
+                            or entity_instruction
+                            or span_instruction
+                            or num_span_instruction
+                            or synthetic_num_instruction
+                            or collection_instruction
+                        )
+                        if guard_instruction is not None:
+                            retry_reason = (
+                                "unsupported_negative_claim"
+                                if neg_instruction is not None
+                                else "unsupported_entity_claim"
+                                if entity_instruction is not None
+                                else "wrong_sibling_span"
+                                if span_instruction is not None
+                                else "missing_numeric_span"
+                                if num_span_instruction is not None
+                                else "synthetic_list_numbering"
+                                if synthetic_num_instruction is not None
+                                else "uncovered_collection_items"
+                            )
+
+                    if active_payload is None:
+                        if guard_instruction is None:
+                            _clear_final_error(trace)
+                            active_payload = original_protocol.payload
+                            active_draft = original_protocol.draft
+                        else:
+                            candidate_guard_messages = [
+                                *base_messages,
+                                {"role": "user", "content": guard_instruction},
+                            ]
+                            if (
+                                _estimated_prompt_tokens(candidate_guard_messages)
+                                + min(settings.rag_lean_output_tokens, 512)
+                                > settings.ollama_num_ctx
+                            ):
+                                _clear_final_error(trace)
+                                active_payload = original_protocol.payload
+                                active_draft = original_protocol.draft
+                            else:
+                                retry_messages = candidate_guard_messages
                 elif not original_protocol.repairable or original_protocol.payload is None:
                     raise ValueError(original_protocol.error_code)
                 elif original_protocol.retry_reason == "length_violation":
@@ -2187,173 +2560,309 @@ async def generate_lean_response(
                         {"role": "user", "content": _PROTOCOL_REPAIR_INSTRUCTION},
                     ]
 
-            if trace is not None:
-                trace["lean_generation_retry"] = {
-                    "attempted": True,
-                    "reason": retry_reason,
-                }
-                trace["lean_retry"] = {
-                    "attempts": 1,
-                    "reason": retry_reason,
-                    "recovered": False,
-                }
-            second = await _chat_completion(
-                retry_messages,
-                retry_schema,
-                output_tokens=settings.rag_lean_output_tokens,
-                trace=trace,
-                stage=(
-                    "generation_language_retry"
-                    if retry_reason == "language_mismatch"
-                    else "generation_inline_acronym_retry"
-                    if retry_reason == "inline_acronym_expansion"
-                    else "generation_negative_retry"
-                    if retry_reason == "unsupported_negative_claim"
-                    else "generation_entity_retry"
-                    if retry_reason == "unsupported_entity_claim"
-                    else "generation_span_retry"
-                    if retry_reason == "wrong_sibling_span"
-                    else "generation_synthetic_numbering_retry"
-                    if retry_reason == "synthetic_list_numbering"
-                    else "generation_collection_retry"
-                    if retry_reason == "uncovered_collection_items"
-                    else "generation_concise_retry"
-                    if retry_reason in {"truncation", "length_violation"}
-                    else "generation_protocol_repair"
-                ),
-            )
-            if second.truncated:
-                fallback_json = _fallback_original_payload_on_quality_retry_failure(
-                    retry_reason=retry_reason,
-                    original_protocol=original_protocol,
-                    planned=planned,
-                    spans=spans,
-                    error_code="lean_output_truncated",
+            if active_payload is None:
+                assert retry_reason is not None
+                if trace is not None:
+                    trace["lean_generation_retry"] = {
+                        "attempted": True,
+                        "reason": retry_reason,
+                    }
+                    trace["lean_retry"] = {
+                        "attempts": 1,
+                        "reason": retry_reason,
+                        "recovered": False,
+                    }
+                second = await _chat_completion(
+                    retry_messages,
+                    retry_schema,
+                    output_tokens=settings.rag_lean_output_tokens,
                     trace=trace,
+                    stage=(
+                        "generation_language_retry"
+                        if retry_reason == "language_mismatch"
+                        else "generation_inline_acronym_retry"
+                        if retry_reason == "inline_acronym_expansion"
+                        else "generation_negative_retry"
+                        if retry_reason == "unsupported_negative_claim"
+                        else "generation_entity_retry"
+                        if retry_reason == "unsupported_entity_claim"
+                        else "generation_span_retry"
+                        if retry_reason == "wrong_sibling_span"
+                        else "generation_synthetic_numbering_retry"
+                        if retry_reason == "synthetic_list_numbering"
+                        else "generation_collection_retry"
+                        if retry_reason == "uncovered_collection_items"
+                        else "generation_concise_retry"
+                        if retry_reason in {"truncation", "length_violation"}
+                        else "generation_protocol_repair"
+                    ),
                 )
-                if fallback_json is not None:
-                    return fallback_json
-                raise ValueError("lean_output_truncated")
-            repaired = _check_generation_protocol(
-                second.content,
-                source_count=source_count,
-                request_payload=request_payload,
-                trace=trace,
-                stage="generation_retry",
-            )
-            if repaired.error_code is not None or repaired.payload is None:
-                fallback_json = _fallback_original_payload_on_quality_retry_failure(
-                    retry_reason=retry_reason,
-                    original_protocol=original_protocol,
-                    planned=planned,
-                    spans=spans,
-                    error_code=repaired.error_code or "lean_invalid_schema",
-                    trace=trace,
-                )
-                if fallback_json is not None:
-                    return fallback_json
-                # Shared retry is exhausted. A truncation retry that returns a bad
-                # protocol never receives a third call, and vice versa.
-                raise ValueError(repaired.error_code or "lean_invalid_schema")
-            if retry_reason == "protocol":
-                assert original_protocol is not None and original_protocol.payload is not None
-                if _reference_invariant(original_protocol.payload) != _reference_invariant(
-                    repaired.payload
-                ):
-                    raise ValueError("lean_protocol_repair_changed_facts")
-            if retry_reason == "language_mismatch" and repaired.draft is not None:
-                if _language_mismatch_instruction(user_question, repaired.draft, planned, language):
-                    raise ValueError("lean_generation_language_mismatch")
-                followup_acronym = _inline_acronym_retry_instruction(
-                    repaired.draft,
-                    request_payload,
-                    language,
-                )
-                followup_messages = (
-                    [*base_messages, {"role": "user", "content": followup_acronym}]
-                    if followup_acronym is not None
-                    else None
-                )
-                if (
-                    followup_messages is not None
-                    and _estimated_prompt_tokens(followup_messages)
-                    + min(settings.rag_lean_output_tokens, 512)
-                    <= settings.ollama_num_ctx
-                ):
-                    third = await _chat_completion(
-                        followup_messages,
-                        schema,
-                        output_tokens=settings.rag_lean_output_tokens,
+                if second.truncated:
+                    fallback_json = _fallback_original_payload_on_quality_retry_failure(
+                        retry_reason=retry_reason,
+                        original_protocol=original_protocol,
+                        planned=planned,
+                        spans=spans,
+                        error_code="lean_output_truncated",
                         trace=trace,
-                        stage="generation_inline_acronym_retry",
                     )
-                    if not third.truncated:
-                        third_checked = _check_generation_protocol(
-                            third.content,
-                            source_count=source_count,
-                            request_payload=request_payload,
+                    if fallback_json is not None:
+                        return fallback_json
+                    raise ValueError("lean_output_truncated")
+                repaired = _check_generation_protocol(
+                    second.content,
+                    source_count=source_count,
+                    request_payload=request_payload,
+                    trace=trace,
+                    stage="generation_retry",
+                )
+                if repaired.error_code is not None or repaired.payload is None:
+                    fallback_json = _fallback_original_payload_on_quality_retry_failure(
+                        retry_reason=retry_reason,
+                        original_protocol=original_protocol,
+                        planned=planned,
+                        spans=spans,
+                        error_code=repaired.error_code or "lean_invalid_schema",
+                        trace=trace,
+                    )
+                    if fallback_json is not None:
+                        return fallback_json
+                    # Shared retry is exhausted. A truncation retry that returns a bad
+                    # protocol never receives a third call, and vice versa.
+                    raise ValueError(repaired.error_code or "lean_invalid_schema")
+                if retry_reason == "protocol":
+                    assert original_protocol is not None and original_protocol.payload is not None
+                    if _reference_invariant(original_protocol.payload) != _reference_invariant(
+                        repaired.payload
+                    ):
+                        raise ValueError("lean_protocol_repair_changed_facts")
+                if retry_reason == "language_mismatch" and repaired.draft is not None:
+                    if _language_mismatch_instruction(user_question, repaired.draft, planned, language):
+                        raise ValueError("lean_generation_language_mismatch")
+                    followup_acronym = _inline_acronym_retry_instruction(
+                        repaired.draft,
+                        request_payload,
+                        language,
+                    )
+                    followup_messages = (
+                        [*base_messages, {"role": "user", "content": followup_acronym}]
+                        if followup_acronym is not None
+                        else None
+                    )
+                    if (
+                        followup_messages is not None
+                        and _estimated_prompt_tokens(followup_messages)
+                        + min(settings.rag_lean_output_tokens, 512)
+                        <= settings.ollama_num_ctx
+                    ):
+                        third = await _chat_completion(
+                            followup_messages,
+                            schema,
+                            output_tokens=settings.rag_lean_output_tokens,
                             trace=trace,
-                            stage="generation_retry",
+                            stage="generation_inline_acronym_retry",
                         )
-                        if (
-                            third_checked.error_code is None
-                            and third_checked.payload is not None
-                            and (
-                                third_checked.draft is None
-                                or _language_mismatch_instruction(
-                                    user_question,
-                                    third_checked.draft,
-                                    planned,
-                                    language,
-                                )
-                                is None
+                        if not third.truncated:
+                            third_checked = _check_generation_protocol(
+                                third.content,
+                                source_count=source_count,
+                                request_payload=request_payload,
+                                trace=trace,
+                                stage="generation_retry",
                             )
-                        ):
-                            repaired = third_checked
-                            if trace is not None:
-                                trace["lean_retry"]["attempts"] = 2
-                                trace["lean_retry"]["reason"] = "inline_acronym_expansion"
-            if (
-                retry_reason in {
-                    "wrong_sibling_span",
-                    "missing_numeric_span",
-                    "synthetic_list_numbering",
-                    "uncovered_collection_items",
-                    "unsupported_negative_claim",
-                }
-                and repaired.draft is not None
-                and original_protocol is not None
-                and original_protocol.draft is not None
-                and original_protocol.draft.status in {"answered", "partial"}
-                and original_protocol.payload is not None
-            ):
-                verified_titles = _verified_doc_titles_by_id(planned)
-                orig_passing = _count_passing_guard_claims(
-                    original_protocol.draft,
-                    planned,
-                    spans,
-                    skip_absence=(retry_reason == "unsupported_negative_claim"),
-                    verified_doc_titles_by_id=verified_titles,
-                )
-                repaired_passing = _count_passing_guard_claims(
-                    repaired.draft,
-                    planned,
-                    spans,
-                    skip_absence=(retry_reason == "unsupported_negative_claim"),
-                    verified_doc_titles_by_id=verified_titles,
-                )
-                if orig_passing >= 1 and repaired_passing < orig_passing:
+                            if (
+                                third_checked.error_code is None
+                                and third_checked.payload is not None
+                                and (
+                                    third_checked.draft is None
+                                    or _language_mismatch_instruction(
+                                        user_question,
+                                        third_checked.draft,
+                                        planned,
+                                        language,
+                                    )
+                                    is None
+                                )
+                            ):
+                                repaired = third_checked
+                                if trace is not None:
+                                    trace["lean_retry"]["attempts"] = 2
+                                    trace["lean_retry"]["reason"] = "inline_acronym_expansion"
+                if (
+                    retry_reason in {
+                        "wrong_sibling_span",
+                        "missing_numeric_span",
+                        "synthetic_list_numbering",
+                        "uncovered_collection_items",
+                        "unsupported_negative_claim",
+                    }
+                    and repaired.draft is not None
+                    and original_protocol is not None
+                    and original_protocol.draft is not None
+                    and original_protocol.draft.status in {"answered", "partial"}
+                    and original_protocol.payload is not None
+                ):
+                    verified_titles = _verified_doc_titles_by_id(planned)
+                    orig_passing = _count_passing_guard_claims(
+                        original_protocol.draft,
+                        planned,
+                        spans,
+                        skip_absence=(retry_reason == "unsupported_negative_claim"),
+                        verified_doc_titles_by_id=verified_titles,
+                    )
+                    repaired_passing = _count_passing_guard_claims(
+                        repaired.draft,
+                        planned,
+                        spans,
+                        skip_absence=(retry_reason == "unsupported_negative_claim"),
+                        verified_doc_titles_by_id=verified_titles,
+                    )
+                    if orig_passing >= 1 and repaired_passing < orig_passing:
+                        if trace is not None:
+                            trace["lean_retry"]["recovered"] = False
+                            trace["lean_retry"]["fallback_from_degraded_retry"] = True
+                            if repaired.draft.status == "not_found":
+                                trace["lean_retry"]["fallback_from_not_found"] = True
+                        _clear_final_error(trace)
+                        active_payload = original_protocol.payload
+                        active_draft = original_protocol.draft
+                if active_payload is None:
                     if trace is not None:
-                        trace["lean_retry"]["recovered"] = False
-                        trace["lean_retry"]["fallback_from_degraded_retry"] = True
-                        if repaired.draft.status == "not_found":
-                            trace["lean_retry"]["fallback_from_not_found"] = True
+                        trace["lean_retry"]["recovered"] = True
                     _clear_final_error(trace)
-                    return json.dumps(original_protocol.payload, ensure_ascii=False)
-            if trace is not None:
-                trace["lean_retry"]["recovered"] = True
+                    active_payload = repaired.payload
+                    active_draft = repaired.draft
+
+            # Part C: Focused Missing-Field / Missing-Item Completion Pass
+            max_claims_cfg = min(CLAIM_CAPACITY, settings.rag_lean_max_claims)
+            fallback_triggered = bool(trace and trace.get("lean_retry", {}).get("fallback_from_degraded_retry"))
+            if (
+                active_payload is not None
+                and active_draft is not None
+                and active_draft.status in {"answered", "partial"}
+                and len(active_draft.claims) < max_claims_cfg
+                and not fallback_triggered
+                and (deadline - time.monotonic()) >= 15.0
+            ):
+                missing_fields_to_fill = list(active_draft.missing_fields)
+                spec_obj = getattr(planned.plan, "answer_spec", None)
+                uncovered_enum_spans: list[str] = []
+                if retry_reason != "uncovered_collection_items" and _is_collection_spec(spec_obj):
+                    resolved_curr = _resolve_generation_guard_draft(active_draft, planned, spans)
+                    if resolved_curr is not None:
+                        uncovered_enum_spans = _uncovered_enumerated_span_ids(
+                            resolved_curr[0].claims,
+                            planned.rag_result.parent_chunks,
+                            spans,
+                            resolved_curr[0].evidence,
+                        )
+                if missing_fields_to_fill or uncovered_enum_spans:
+                    field_desc_map = {
+                        field.key: (field.description or field.key)
+                        for field in (spec_obj.requested_fields if spec_obj else ())
+                    }
+                    remaining_targets: list[str] = []
+                    if missing_fields_to_fill:
+                        remaining_targets.append(
+                            "Missing requested_fields: "
+                            + "; ".join(f"{k} ({field_desc_map.get(k, k)})" for k in missing_fields_to_fill)
+                        )
+                    if uncovered_enum_spans:
+                        remaining_targets.append(
+                            "Uncovered enumerated list/sequence span_ids: " + ", ".join(uncovered_enum_spans[:12])
+                        )
+                    extracted_summaries = "\n".join(
+                        f"- {c.text[:140]}" for c in active_draft.claims[:18]
+                    )
+                    target_lang = language or "the requested language"
+                    completion_instruction = (
+                        f"Already-extracted claims (DO NOT repeat these):\n{extracted_summaries}\n\n"
+                        + "\n".join(remaining_targets)
+                        + f"\nExtract ONLY additional claims in {target_lang} from Source 1..N that directly answer the remaining target(s) above, citing exact span_id values and verbatim entities. "
+                        "Keep each claim concise (<400 chars). "
+                        "If a missing field genuinely does NOT appear anywhere in Source 1..N, keep it in missing_fields and return status='not_found' with claims=[] — NEVER invent or extrapolate."
+                    )
+                    completion_messages = [
+                        *base_messages,
+                        {"role": "user", "content": completion_instruction},
+                    ]
+                    if (
+                        _estimated_prompt_tokens(completion_messages)
+                        + min(settings.rag_lean_output_tokens, 512)
+                        <= settings.ollama_num_ctx
+                    ):
+                        comp_schema = _generation_schema(
+                            tuple(missing_fields_to_fill),
+                            source_count=source_count,
+                            unit_ids=tuple(span["span_id"] for span in spans),
+                            direct_spans=True,
+                            allow_count_derivation=False,
+                        )
+                        comp_schema["properties"]["claims"]["maxItems"] = max(1, max_claims_cfg - len(active_draft.claims))
+                        comp_trace_entry: dict[str, Any] = {
+                            "attempted": True,
+                            "targets_missing_fields": missing_fields_to_fill,
+                            "targets_uncovered_spans": uncovered_enum_spans[:12],
+                            "added_claims": 0,
+                            "remaining_missing_fields": missing_fields_to_fill,
+                        }
+                        try:
+                            comp_resp = await _chat_completion(
+                                completion_messages,
+                                comp_schema,
+                                output_tokens=settings.rag_lean_output_tokens,
+                                trace=trace,
+                                stage="generation_completion_fill",
+                            )
+                            if not comp_resp.truncated:
+                                comp_checked = _check_generation_protocol(
+                                    comp_resp.content,
+                                    source_count=source_count,
+                                    request_payload=request_payload,
+                                    trace=trace,
+                                    stage="generation_completion_fill",
+                                )
+                                if (
+                                    comp_checked.error_code is None
+                                    and comp_checked.payload is not None
+                                    and comp_checked.draft is not None
+                                ):
+                                    if comp_checked.draft.claims and comp_checked.draft.status in {"answered", "partial"}:
+                                        valid_new_indices = _select_passing_claim_indices(
+                                            comp_checked.draft, planned, spans,
+                                        )
+                                        if valid_new_indices:
+                                            still_missing = (
+                                                [k for k in missing_fields_to_fill if k in set(comp_checked.draft.missing_fields)]
+                                                if missing_fields_to_fill
+                                                else []
+                                            )
+                                            merged_status = (
+                                                "answered"
+                                                if (not still_missing and (not uncovered_enum_spans or comp_checked.draft.status == "answered"))
+                                                else active_draft.status
+                                            )
+                                            merged_comp = _merge_unit_draft_payloads(
+                                                active_payload,
+                                                comp_checked.payload,
+                                                keep_extra_indices=valid_new_indices,
+                                                status=merged_status,
+                                                missing_fields=still_missing,
+                                                max_claims=max_claims_cfg,
+                                            )
+                                            if merged_comp is not None:
+                                                added = len(merged_comp["claims"]) - len(active_payload.get("claims") or ())
+                                                active_payload = merged_comp
+                                                active_draft = LeanDraft.model_validate(merged_comp)
+                                                comp_trace_entry["added_claims"] = max(0, added)
+                                                comp_trace_entry["remaining_missing_fields"] = list(merged_comp["missing_fields"])
+                        except (httpx.HTTPError, ValueError, TimeoutError, RuntimeError, LookupError, StopIteration):
+                            _clear_final_error(trace)
+                        if trace is not None:
+                            trace["lean_completion_pass"] = comp_trace_entry
+
             _clear_final_error(trace)
-            return json.dumps(repaired.payload, ensure_ascii=False)
+            return json.dumps(active_payload, ensure_ascii=False)
     except TimeoutError as exc:
         if trace is not None:
             trace["lean_error"] = "generation_failed"
@@ -3466,6 +3975,14 @@ def _link_sibling_heading_units(
     _list_item_start_re = re.compile(
         r"^\s*(?:\([0-9๐-๙a-zA-Zก-ฮ]+\)|[0-9๐-๙]+[.)]|[-•▪])\s+"
     )
+    _clause_cont_start_re = re.compile(
+        r"^(?:ซึ่ง|อัน|โดย|เพื่อ|รวมทั้ง|รวมถึง|ตลอดจน|เว้นแต่|กล่าวคือ|that\b|which\b|where\b|including\b|except\b|unless\b)",
+        re.IGNORECASE,
+    )
+    _table_total_cue_re = re.compile(
+        r"(?:รวม|ทั้งหมด|รวมทั้งสิ้น|ยอดรวม|\btotal\b|\bsum\b|\bgrand\s+total\b|\boverall\b)",
+        re.IGNORECASE,
+    )
 
     def _ensure_span_ref(src: int, span_id: str, stext: str, links: list[int]) -> int | None:
         ref = next(
@@ -3748,7 +4265,7 @@ def _link_sibling_heading_units(
                                     trace.setdefault("lean_sibling_heading_links", []).append({
                                         "claim": len(claims) + 1, "source": src, "span_id": prev_s["span_id"],
                                     })
-                    # (B2) Lead-in continuation (pos + 1): only when cited span ends with an explicit lead-in cue
+                    # (B2) Lead-in continuation & (D) Unterminated-clause continuation (pos + 1)
                     if pos + 1 < len(src_spans):
                         next_s = src_spans[pos + 1]
                         next_text = p.text[next_s["start"]:next_s["end"]]
@@ -3756,11 +4273,23 @@ def _link_sibling_heading_units(
                             evidence[i - 1].source == src and evidence[i - 1].span_id == next_s["span_id"]
                             for i in links if 1 <= i <= len(evidence)
                         )
+                        is_lead_in_cont = _lead_in_end_re.search(cited_text.rstrip())
+                        cited_frag_reason = incomplete_fragment_reason(cited_text)
+                        is_clause_cont = (
+                            not _list_item_start_re.match(next_text)
+                            and (
+                                (cited_frag_reason is not None and cited_frag_reason != "unbalanced_delimiter")
+                                or (
+                                    not re.search(r"[.!?。:：]$", cited_text.rstrip())
+                                    and bool(_clause_cont_start_re.match(next_text.lstrip()))
+                                )
+                            )
+                        )
                         if (
                             not next_linked
                             and not _is_table_span(next_text)
                             and not _section_boundary_re.match(next_text)
-                            and _lead_in_end_re.search(cited_text.rstrip())
+                            and (is_lead_in_cont or is_clause_cont)
                             and _supplies_missing(next_text)
                             and _safe_to_auto_link(next_text, claim.text, current_quotes_now, allow_first=False)
                         ):
@@ -3772,6 +4301,49 @@ def _link_sibling_heading_units(
                                 if trace is not None:
                                     trace.setdefault("lean_sibling_heading_links", []).append({
                                         "claim": len(claims) + 1, "source": src, "span_id": next_s["span_id"],
+                                    })
+
+                # (E) Same-table summary/total row binding when a claim cites table row(s) and totals sit in one unique total row
+                cites_table_in_src = any(
+                    _is_table_span(evidence[i - 1].quote or "")
+                    for i in links if 1 <= i <= len(evidence) and i in valid_quotes and evidence[i - 1].source == src
+                )
+                if cites_table_in_src and _table_total_cue_re.search(claim.text):
+                    question_nums_local = _numbers(question) | _thai_word_numbers(question) | _english_word_numbers(question)
+                    missing_table_nums = claim_nums - _numbers(current_quotes_now) - question_nums_local
+                    if missing_table_nums:
+                        summary_matches: list[tuple[dict[str, Any], str]] = []
+                        for ts in src_spans:
+                            tstext = p.text[ts["start"]:ts["end"]]
+                            if not _is_table_span(tstext):
+                                continue
+                            t_linked = any(
+                                evidence[i - 1].source == src and evidence[i - 1].span_id == ts["span_id"]
+                                for i in links if 1 <= i <= len(evidence)
+                            )
+                            if t_linked or not _table_total_cue_re.search(tstext):
+                                continue
+                            if not missing_table_nums.issubset(_numbers(tstext)):
+                                continue
+                            if has_negative_proposition(tstext) and not has_negative_proposition(claim.text):
+                                continue
+                            if (
+                                _COLLABORATION_ASSERTION.search(claim.text)
+                                and _COLLABORATION_EVIDENCE.search(tstext)
+                                and not _COLLABORATION_EVIDENCE.search(current_quotes_now)
+                            ):
+                                continue
+                            summary_matches.append((ts, tstext))
+                        if len(summary_matches) == 1:
+                            ts, tstext = summary_matches[0]
+                            ref = _ensure_span_ref(src, ts["span_id"], tstext, links)
+                            if ref is not None and ref not in links and len(links) < EVIDENCE_CAPACITY:
+                                links.append(ref)
+                                added_auto_refs.add(ref)
+                                current_quotes_now = f"{current_quotes_now}\n{tstext}"
+                                if trace is not None:
+                                    trace.setdefault("lean_sibling_heading_links", []).append({
+                                        "claim": len(claims) + 1, "source": src, "span_id": ts["span_id"],
                                     })
 
                 # (C) Off-by-one prose span shift recovery (pos ± 1): genuine zero-overlap shifts only, without entity borrowing

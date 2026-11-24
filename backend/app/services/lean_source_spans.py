@@ -376,8 +376,20 @@ def _plain_blocks(text: str, start: int, end: int) -> list[_SourceBlock]:
                 and not re.search(r'[.!?。]\s+\S', next_stripped)
                 and bool(_WRAPPED_PREPOSITIONAL_TAIL.match(next_stripped))
             )
+            wrapped_thai_clause_continuation = (
+                no_terminal_punct
+                and len(current) >= 45
+                and bool(re.search(r'[\u0e00-\u0e7f]', current))
+                and not re.match(r'^\s*(?:#{1,6}\s+|บทที่|หมวด|ส่วนที่|ภาคผนวก|ตารางที่|รูปที่)', current)
+                and bool(re.match(
+                    r'^(?:ซึ่ง|อัน(?:เป็น|เกิด|เนื่อง)|โดย(?:ที่|ไม่|การ|มี|ให้)|เพื่อ(?:ให้|การ|ประโยชน์)|'
+                    r'รวมทั้ง|รวมถึง|ตลอดจน|เว้นแต่|อันเป็น|ที่เป็น|ที่จะ|ที่ได้|ที่อาจ|จนกว่า|กล่าวคือ|ได้แก่)',
+                    next_stripped,
+                ))
+            )
             if not (block_role is None and not starts_new_plain_block(line)
                     and (single_item_line or single_statutory_lead or wrapped_statutory_tail
+                         or wrapped_thai_clause_continuation
                          or incomplete_fragment_reason(current))):
                 flush()
         blank_pending = False
