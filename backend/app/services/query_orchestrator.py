@@ -12,6 +12,7 @@ import hashlib
 import json
 import logging
 import inspect
+import math
 import re
 from dataclasses import dataclass, field, replace
 from time import perf_counter
@@ -108,11 +109,15 @@ from app.services.title_identity import (
     _KNOWN_FILE_EXT_RE,
     _LATIN_UPPER_ACRONYM_RE,
     _THAI_ORG_ABBREV_RE,
+    _anchor_norm,
     _canonical_year,
     _computed_title_acronyms,
+    _expand_thai_statutory_prefixes,
     _explicit_filename_reference_matches_document,
     _extract_embedded_period_values,
     _filename_stem_period_values,
+    _fold_sara_am,
+    _is_generic_doc_term,
     _period_for_title_mention,
     _period_surface,
     TITLE_IDENTITY_VERSION,
@@ -128,7 +133,7 @@ from app.services.title_identity import (
     split_title_period,
     title_phrase_in_query,
 )
-from app.utils.text_normalization import normalize_thai_nfkc
+from app.utils.text_normalization import normalize_thai_nfkc, semantic_terms
 from app.utils.overview_evidence import extract_overview_topics, overview_topic_key
 
 logger = logging.getLogger(__name__)
@@ -1732,8 +1737,12 @@ def _periods_match_observed(req_periods: Sequence[tuple[str, str]], observed: Ma
         if key == "year":
             canon_obs = {_canonical_year(o) for o in obs_set}
             canon_v = _canonical_year(val)
-            if canon_obs != {canon_v} and not (
-                len(val) == 2 and len(canon_obs) == 1 and any(o.endswith(val) for o in (obs_set | canon_obs))
+            if (
+                canon_obs != {canon_v}
+                and not (len(canon_obs) > 1 and canon_v in canon_obs)
+                and not (
+                    len(val) == 2 and len(canon_obs) == 1 and any(o.endswith(val) for o in (obs_set | canon_obs))
+                )
             ):
                 return False
         elif obs_set != {val}:
@@ -1741,43 +1750,48 @@ def _periods_match_observed(req_periods: Sequence[tuple[str, str]], observed: Ma
     return True
 
 
-def _recover_cross_lingual_natural_title_identity(
+def _validate_planner_natural_title_candidate(
     user_query: str,
     documents: Sequence[AuthorizedDocument],
     effective_reference_text: str | None,
     decision: SemanticDecision,
-) -> tuple[tuple[str, ...], str | None]:
-    """Resolve one planner-selected document when the natural title is translated across Thai/English scripts."""
+    *,
+    cross_script: bool,
+) -> dict[str, Any] | None:
+    """Run shared fail-closed validation on a planner-proposed natural-title candidate."""
     if not effective_reference_text or len(decision.document_ids) != 1 or decision.intent == "clarify":
-        return (), None
+        return None
     if float(getattr(decision, "confidence", 0.0) or 0.0) < 0.7:
-        return (), None
+        return None
     eff_clean = normalize_thai_nfkc(str(effective_reference_text or "")).strip(" '\"“”‘’")
     if not eff_clean or _KNOWN_FILE_EXT_RE.search(eff_clean) or _FICTIONAL_DOC_MARKER_RE.search(eff_clean):
-        return (), None
+        return None
     cand_doc = next((d for d in documents if str(d.id) == decision.document_ids[0]), None)
     if cand_doc is None:
-        return (), None
+        return None
     cand_titles = [
         str(getattr(i, "title", "") or "").strip()
         for i in active_title_identities(cand_doc)
         if str(getattr(i, "title", "") or "").strip()
     ]
     if not cand_titles:
-        return (), None
+        return None
     eff_thai = bool(re.search(r"[\u0e00-\u0e7f]", eff_clean))
-    if any(bool(re.search(r"[\u0e00-\u0e7f]", t)) == eff_thai for t in cand_titles):
-        return (), None
+    has_same_script_title = any(bool(re.search(r"[\u0e00-\u0e7f]", t)) == eff_thai for t in cand_titles)
+    if cross_script and has_same_script_title:
+        return None
+    if not cross_script and not has_same_script_title:
+        return None
 
     ref_base, base_periods = split_title_period(eff_clean)
     req_periods = tuple(dict.fromkeys((
         *base_periods,
         *_extract_embedded_period_values(eff_clean),
-        *( _period_for_title_mention(user_query, ref_base) if ref_base else () ),
+        *(_period_for_title_mention(user_query, ref_base) if ref_base else ()),
     )))
     cand_observed = _doc_observed_periods(cand_doc)
     if req_periods and not _periods_match_observed(req_periods, cand_observed):
-        return (), None
+        return None
 
     file_surfaces = filename_identity_surfaces(str(getattr(cand_doc, "name", "") or ""))
     cand_surfaces = [*file_surfaces, *cand_titles]
@@ -1795,8 +1809,6 @@ def _recover_cross_lingual_natural_title_identity(
         for m in _THAI_ORG_ABBREV_RE.finditer(s)
     }
 
-    from app.services.title_identity import _expand_thai_statutory_prefixes
-
     eff_expanded = _expand_thai_statutory_prefixes(eff_clean)
     eff_acrs = [
         m.group(1)
@@ -1805,14 +1817,14 @@ def _recover_cross_lingual_natural_title_identity(
         and m.group(1).casefold() not in _ANCHOR_STOPWORDS
     ]
     if any(acr.casefold() not in cand_acrs for acr in eff_acrs):
-        return (), None
+        return None
     eff_thai_abbrs = [
         m.group(1)
         for m in _THAI_ORG_ABBREV_RE.finditer(eff_expanded)
         if m.group(1).casefold() not in _ANCHOR_STOPWORDS
     ]
     if any(re.sub(r"\.", "", abbr).casefold() not in cand_acrs for abbr in eff_thai_abbrs):
-        return (), None
+        return None
 
     period_nums = {
         _canonical_year(v) if k == "year" else v
@@ -1824,7 +1836,42 @@ def _recover_cross_lingual_natural_title_identity(
         if n not in period_nums and _canonical_year(n) not in period_nums
     }
     if any(not re.search(rf"(?<!\d){re.escape(n)}(?!\d)", cand_surface_digits) for n in eff_nums):
+        return None
+
+    return {
+        "eff_clean": eff_clean,
+        "ref_base": ref_base,
+        "eff_thai": eff_thai,
+        "cand_doc": cand_doc,
+        "cand_surfaces": cand_surfaces,
+        "req_periods": req_periods,
+        "cand_observed": cand_observed,
+        "eff_acrs": eff_acrs,
+        "eff_thai_abbrs": eff_thai_abbrs,
+        "eff_nums": eff_nums,
+    }
+
+
+def _recover_cross_lingual_natural_title_identity(
+    user_query: str,
+    documents: Sequence[AuthorizedDocument],
+    effective_reference_text: str | None,
+    decision: SemanticDecision,
+) -> tuple[tuple[str, ...], str | None]:
+    """Resolve one planner-selected document when the natural title is translated across Thai/English scripts."""
+    ctx = _validate_planner_natural_title_candidate(
+        user_query, documents, effective_reference_text, decision, cross_script=True,
+    )
+    if ctx is None:
         return (), None
+    eff_clean = ctx["eff_clean"]
+    eff_thai = ctx["eff_thai"]
+    cand_doc = ctx["cand_doc"]
+    cand_surfaces = ctx["cand_surfaces"]
+    req_periods = ctx["req_periods"]
+    cand_observed = ctx["cand_observed"]
+    eff_acrs = ctx["eff_acrs"]
+    eff_nums = ctx["eff_nums"]
 
     anchor_ok = False
     # Path A: matching canonical year + doc-type class uniquely selecting cand_doc
@@ -1896,6 +1943,132 @@ def _recover_cross_lingual_natural_title_identity(
 
     if not anchor_ok:
         return (), None
+    return (str(cand_doc.id),), _canonical_doc_title(cand_doc)
+
+
+def _recover_same_script_natural_title_identity(
+    user_query: str,
+    documents: Sequence[AuthorizedDocument],
+    effective_reference_text: str | None,
+    decision: SemanticDecision,
+) -> tuple[tuple[str, ...], str | None]:
+    """Resolve one planner-selected document from a same-script natural-title paraphrase."""
+    ctx = _validate_planner_natural_title_candidate(
+        user_query, documents, effective_reference_text, decision, cross_script=False,
+    )
+    if ctx is None:
+        return (), None
+    eff_clean = ctx["eff_clean"]
+    ref_base = ctx["ref_base"] or eff_clean
+    eff_thai = ctx["eff_thai"]
+    cand_doc = ctx["cand_doc"]
+    cand_surfaces = ctx["cand_surfaces"]
+    req_periods = ctx["req_periods"]
+    cand_observed = ctx["cand_observed"]
+    eff_acrs = ctx["eff_acrs"]
+    eff_thai_abbrs = ctx["eff_thai_abbrs"]
+    eff_nums = ctx["eff_nums"]
+
+    acr_surface_keys = {
+        re.sub(r"\.", "", a).casefold()
+        for a in (*eff_thai_abbrs, *eff_acrs)
+    }
+    ref_base_expanded = _expand_thai_statutory_prefixes(ref_base)
+    ref_content_terms: set[str] = set()
+    for term in semantic_terms(ref_base_expanded):
+        cf = term.casefold()
+        if _is_generic_doc_term(cf) or re.sub(r"\.", "", cf) in acr_surface_keys:
+            continue
+        if re.fullmatch(r"\d+(?:\.\d+)?", cf):
+            continue
+        if cf.isascii():
+            if len(cf) >= 3:
+                ref_content_terms.add(cf)
+        elif len(cf) >= 2:
+            ref_content_terms.add(cf)
+
+    def _matched_terms_for_doc(doc: AuthorizedDocument) -> set[str]:
+        surfaces = [
+            *filename_identity_surfaces(str(getattr(doc, "name", "") or "")),
+            *(str(getattr(i, "title", "") or "") for i in active_title_identities(doc)),
+        ]
+        if not surfaces:
+            return set()
+        expanded_surfaces = [_expand_thai_statutory_prefixes(s) for s in surfaces]
+        doc_fold = _fold_sara_am(_anchor_norm(" ".join(expanded_surfaces)).casefold())
+        doc_spaceless = re.sub(r"\s+", "", doc_fold)
+        doc_terms = {
+            t.casefold()
+            for surf in expanded_surfaces
+            for t in semantic_terms(surf)
+        }
+        hits: set[str] = set()
+        for term in ref_content_terms:
+            if term in doc_terms:
+                hits.add(term)
+            elif re.search(r"[\u0e00-\u0e7f]", term) and len(term) >= 3 and _fold_sara_am(term) in doc_spaceless:
+                hits.add(term)
+        return hits
+
+    cand_matched = _matched_terms_for_doc(cand_doc)
+    unmatched = ref_content_terms - cand_matched
+    other_matched_counts: list[int] = []
+    for other in documents:
+        if str(other.id) == str(cand_doc.id):
+            continue
+        other_hits = _matched_terms_for_doc(other)
+        if unmatched and (other_hits & unmatched):
+            # Another document literally owns a qualifier absent from cand_doc.
+            return (), None
+        other_matched_counts.append(len(other_hits))
+    best_other_count = max(other_matched_counts, default=0)
+
+    req_canon_years = {_canonical_year(v) for k, v in req_periods if k == "year"}
+    cand_canon_years = {_canonical_year(y) for y in cand_observed.get("year", set())}
+    matched_years = req_canon_years & cand_canon_years
+    has_strong_abbr = bool(eff_acrs or eff_thai_abbrs or eff_nums)
+
+    # Path A: unique same-script doc-type + canonical year with distinctive support (zero contradictions)
+    eff_classes = {
+        cname
+        for cname, en_pat, th_pat in _CROSS_SCRIPT_DOC_CLASSES
+        if re.search(th_pat if eff_thai else en_pat, eff_clean, re.IGNORECASE)
+    }
+    if matched_years and eff_classes and (
+        bool(has_strong_abbr)
+        or (len(ref_content_terms) == 0)
+        or (len(cand_matched) >= max(1, len(ref_content_terms) - 1))
+    ):
+        for yr in matched_years:
+            for cname, en_pat, th_pat in _CROSS_SCRIPT_DOC_CLASSES:
+                if cname not in eff_classes:
+                    continue
+                target_pat = th_pat if eff_thai else en_pat
+                if not any(re.search(target_pat, s, re.IGNORECASE) for s in cand_surfaces):
+                    continue
+                other_match = any(
+                    str(other.id) != str(cand_doc.id)
+                    and yr in {_canonical_year(y) for y in _doc_observed_periods(other).get("year", set())}
+                    and any(
+                        re.search(target_pat, s, re.IGNORECASE)
+                        for s in (*filename_identity_surfaces(str(getattr(other, "name", "") or "")),
+                                  *(str(getattr(i, "title", "") or "") for i in active_title_identities(other)))
+                    )
+                    for other in documents
+                )
+                if not other_match and len(cand_matched) >= best_other_count:
+                    return (str(cand_doc.id),), _canonical_doc_title(cand_doc)
+
+    # Path B: majority distinctive content overlap with strict unique margin over all other docs
+    if not ref_content_terms:
+        return (), None
+    required_hits = max(1, math.ceil(len(ref_content_terms) * 0.6))
+    if len(cand_matched) < required_hits or len(cand_matched) <= best_other_count:
+        return (), None
+    if len(ref_content_terms) == 1:
+        sole_term = next(iter(cand_matched))
+        if len(sole_term) < 5 and not (has_strong_abbr or matched_years):
+            return (), None
     return (str(cand_doc.id),), _canonical_doc_title(cand_doc)
 
 
@@ -2170,6 +2343,13 @@ async def build_semantic_query_plan(
         if len(x_matches) == 1:
             identity_matches = x_matches
             resolved_canonical_title = x_title
+    if not identity_matches and effective_reference_text:
+        s_matches, s_title = _recover_same_script_natural_title_identity(
+            user_query, documents, effective_reference_text, decision,
+        )
+        if len(s_matches) == 1:
+            identity_matches = s_matches
+            resolved_canonical_title = s_title
     if decision.document_reference_kind == "topical" and not identity_matches and not edition_req:
         # A document name proposed from inventory is not identity evidence for
         # a topical request. Retain any name the user actually wrote so an

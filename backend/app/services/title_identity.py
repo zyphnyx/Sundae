@@ -1424,7 +1424,7 @@ def anchored_named_document_ids(
             if k == "year":
                 canon_obs = {_canonical_year(obs) for obs in obs_set}
                 canon_v = _canonical_year(v)
-                if canon_obs == {canon_v}:
+                if canon_obs == {canon_v} or (len(canon_obs) > 1 and canon_v in canon_obs):
                     return True
                 return len(v) == 2 and len(canon_obs) == 1 and any(obs.endswith(v) for obs in (obs_set | canon_obs))
             return obs_set == {v}
