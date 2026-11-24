@@ -2302,6 +2302,7 @@ async def generate_lean_response(
                         and original_protocol.draft is not None
                         and original_protocol.draft.status in {"answered", "partial"}
                         and original_protocol.payload is not None
+                        and not any(reason == "unsupported_negative_claim" for _, reason, _ in failing_entries)
                         and not any(original_protocol.draft.claims[idx].derivation is not None for idx, _, _ in failing_entries)
                     )
 
@@ -2313,7 +2314,7 @@ async def generate_lean_response(
                         retry_reason = "inline_acronym_expansion"
                     elif use_surgical_patch:
                         assert original_protocol.draft is not None and original_protocol.payload is not None
-                        retry_reason = "surgical_claim_patch"
+                        retry_reason = surgical_primary_reason or "surgical_claim_patch"
                         max_claims_cfg = min(CLAIM_CAPACITY, settings.rag_lean_max_claims)
                         patch_max_items = min(max(1, max_claims_cfg - len(passing_indices)), max(1, len(failing_entries) + 2))
                         patch_schema = _generation_schema(

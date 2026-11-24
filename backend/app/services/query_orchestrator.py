@@ -1958,6 +1958,9 @@ def _recover_same_script_natural_title_identity(
     )
     if ctx is None:
         return (), None
+    if _has_explicit_identity_syntax(ctx["eff_clean"], user_query):
+        # Quoted phrases and filenames assert an explicit literal title, never a paraphrase.
+        return (), None
     eff_clean = ctx["eff_clean"]
     ref_base = ctx["ref_base"] or eff_clean
     eff_thai = ctx["eff_thai"]
