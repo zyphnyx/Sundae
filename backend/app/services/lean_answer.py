@@ -16,7 +16,7 @@ import time
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from types import SimpleNamespace
-from typing import Any, Awaitable, Callable, Mapping
+from typing import Any, Awaitable, Callable, Mapping, Sequence
 
 import httpx
 from pydantic import ValidationError
@@ -27,6 +27,7 @@ from app.services.lean_source_spans import catalog_source_spans, quote_owned_by_
 from app.services.lean_verification import (
     EVIDENCE_CAPACITY,
     _is_entity_in_text,
+    _QUOTATION_REQUEST,
     CountDerivation,
     LeanClaim,
     LeanDraft,
@@ -49,12 +50,23 @@ from app.services.lean_verification import (
     normalize_span_payload,
     normalize_ocr_acronym_lookalikes,
     is_entity_clause_echo,
+    is_entity_supported_by_quotes,
     is_redundant_clause_wrapper_entity,
     is_span_address_mention,
     is_generic_noun_entity,
     find_unsupported_inline_acronym_expansions,
     _thai_word_numbers,
     review_reference_mapping,
+)
+from app.services.title_identity import (
+    active_title_identities,
+    is_page_furniture_title,
+    is_title_preamble,
+)
+from app.utils.text_normalization import (
+    extract_normalized_identifiers,
+    normalize_thai_pua_and_sara_am,
+    semantic_terms,
 )
 from app.services.vector_search import RetrievedParentChunk
 from app.services.refusal_utils import (
@@ -249,7 +261,6 @@ _ENGLISH_NUMBER_WORDS = {
 }
 _THAI_CHAR = re.compile(r"[฀-๿]")
 _STRICT_OPERATIONS = {"compare", "count", "calculate"}
-_QUOTATION_REQUEST = re.compile(r"\b(?:quote|quotation|verbatim|transcribe)\b|คัด(?:ข้อความ|ลอก)|ข้อความตามต้นฉบับ", re.IGNORECASE)
 _COUNT_REQUEST = re.compile(r"\b(?:how\s+many|count|number\s+of)\b|กี่(?:คน|รายการ|อย่าง|ข้อ|แห่ง|ตัว|ชิ้น|ประเภท)|จำนวน(?:ทั้งหมด|รวม)", re.IGNORECASE)
 _CLEAR_NON_COUNT_OPERATIONS = frozenset({"extract", "summarize", "compare", "explain", "analyze"})
 
@@ -1263,6 +1274,29 @@ def _inline_acronym_retry_instruction(
     )
 
 
+def _verified_doc_titles_by_id(planned: Any) -> dict[str, tuple[str, ...]]:
+    """Return active non-furniture document titles keyed by document_id."""
+    docs = getattr(getattr(planned, "plan", None), "resolved_documents", ()) or ()
+    titles_by_id: dict[str, tuple[str, ...]] = {}
+    for doc in docs:
+        doc_id = str(getattr(doc, "id", "") or "").strip()
+        if not doc_id:
+            continue
+        identities = active_title_identities(doc) or tuple(getattr(doc, "active_title_identities", ()) or ())
+        cleaned = tuple(
+            dict.fromkeys(
+                title
+                for identity in identities
+                if (title := str(getattr(identity, "title", "") or "").strip())
+                and not is_page_furniture_title(title)
+                and not is_title_preamble(title)
+            )
+        )
+        if cleaned:
+            titles_by_id[doc_id] = cleaned
+    return titles_by_id
+
+
 def _resolve_generation_guard_draft(
     draft: LeanDraft,
     planned: Any,
@@ -1286,6 +1320,49 @@ def _resolve_generation_guard_draft(
         )
     except ValueError:
         return None
+
+
+def _count_passing_guard_claims(
+    draft_obj: LeanDraft,
+    planned: Any,
+    spans: Sequence[Mapping[str, Any]],
+    *,
+    skip_absence: bool = False,
+    verified_doc_titles_by_id: Mapping[str, Sequence[str]] | None = None,
+) -> int:
+    if draft_obj.status == "not_found":
+        return 0
+    resolved = _resolve_generation_guard_draft(draft_obj, planned, spans)
+    if resolved is None:
+        return 0
+    resolved_draft, valid_quotes = resolved
+    parents = planned.rag_result.parent_chunks
+    question = planned.plan.standalone_query or ""
+    span_list = list(spans)
+    resolved_draft = _link_locator_heading_units(resolved_draft, planned, span_list, valid_quotes)
+    resolved_draft = _link_sibling_heading_units(resolved_draft, parents, span_list, valid_quotes, question=question)
+    question_numbers = (
+        _numbers(question) | _thai_word_numbers(question) | _english_word_numbers(question)
+    )
+    passing_count = 0
+    for claim in resolved_draft.claims:
+        if skip_absence and (
+            has_evidence_absence_cue(claim.text)
+            or is_pure_refusal(claim.text, query_text=question)
+        ):
+            continue
+        checked, _ = _check_claim(
+            claim,
+            resolved_draft,
+            valid_quotes,
+            parents,
+            question_numbers,
+            planned_question=question,
+            verified_doc_titles_by_id=verified_doc_titles_by_id,
+        )
+        if checked is not None:
+            passing_count += 1
+    return passing_count
 
 
 _SPAN_MATCH_STOPWORDS = frozenset({
@@ -1394,6 +1471,7 @@ def _unsupported_negative_retry_instruction(
     question_numbers = (
         _numbers(question) | _thai_word_numbers(question) | _english_word_numbers(question)
     )
+    verified_titles = _verified_doc_titles_by_id(planned)
     failed_negatives: list[tuple[str, str]] = []
     passing_claims_exist = False
     for claim in resolved_draft.claims:
@@ -1404,6 +1482,7 @@ def _unsupported_negative_retry_instruction(
             parents,
             question_numbers,
             planned_question=question,
+            verified_doc_titles_by_id=verified_titles,
         )
         if checked is not None and not has_evidence_absence_cue(claim.text) and not is_pure_refusal(claim.text, query_text=question):
             passing_claims_exist = True
@@ -1463,6 +1542,7 @@ def _unsupported_entity_retry_instruction(
     question_numbers = (
         _numbers(question) | _thai_word_numbers(question) | _english_word_numbers(question)
     )
+    verified_titles = _verified_doc_titles_by_id(planned)
     failed_entities: list[tuple[str, list[str], list[str | None]]] = []
     for claim in resolved_draft.claims:
         checked, reason = _check_claim(
@@ -1472,6 +1552,7 @@ def _unsupported_entity_retry_instruction(
             parents,
             question_numbers,
             planned_question=question,
+            verified_doc_titles_by_id=verified_titles,
         )
         if checked is None and reason == "unsupported_entity":
             span_ids = [
@@ -1563,6 +1644,7 @@ def _missing_numeric_span_retry_instruction(
             text = parents[source - 1].text[int(sp["start"]):int(sp["end"])]
             span_by_source.setdefault(source, []).append((str(sp["span_id"]), text))
 
+    verified_titles = _verified_doc_titles_by_id(planned)
     hints: list[tuple[str, list[str], list[str]]] = []
     for claim in resolved_draft.claims:
         if has_negative_proposition(claim.text) or is_pure_refusal(claim.text, query_text=question):
@@ -1574,6 +1656,7 @@ def _missing_numeric_span_retry_instruction(
             parents,
             question_numbers,
             planned_question=question,
+            verified_doc_titles_by_id=verified_titles,
         )
         if checked is not None or reason != "unsupported_number":
             continue
@@ -1674,6 +1757,7 @@ def _synthetic_numbering_retry_instruction(
     question_numbers = (
         _numbers(question) | _thai_word_numbers(question) | _english_word_numbers(question)
     )
+    verified_titles = _verified_doc_titles_by_id(planned)
     flagged: list[tuple[str, list[str]]] = []
     for claim in resolved_draft.claims:
         if has_negative_proposition(claim.text) or is_pure_refusal(claim.text, query_text=question):
@@ -1685,6 +1769,7 @@ def _synthetic_numbering_retry_instruction(
             parents,
             question_numbers,
             planned_question=question,
+            verified_doc_titles_by_id=verified_titles,
         )
         if checked is not None or reason != "unsupported_number":
             continue
@@ -2159,45 +2244,32 @@ async def generate_lean_response(
                     "unsupported_negative_claim",
                 }
                 and repaired.draft is not None
-                and repaired.draft.status == "not_found"
                 and original_protocol is not None
                 and original_protocol.draft is not None
                 and original_protocol.draft.status in {"answered", "partial"}
                 and original_protocol.payload is not None
             ):
-                resolved_orig = _resolve_generation_guard_draft(
-                    original_protocol.draft, planned, spans,
+                verified_titles = _verified_doc_titles_by_id(planned)
+                orig_passing = _count_passing_guard_claims(
+                    original_protocol.draft,
+                    planned,
+                    spans,
+                    skip_absence=(retry_reason == "unsupported_negative_claim"),
+                    verified_doc_titles_by_id=verified_titles,
                 )
-                passing_count = 0
-                if resolved_orig is not None:
-                    orig_resolved_draft, orig_valid_quotes = resolved_orig
-                    orig_parents = planned.rag_result.parent_chunks
-                    orig_question = planned.plan.standalone_query or ""
-                    orig_question_numbers = (
-                        _numbers(orig_question)
-                        | _thai_word_numbers(orig_question)
-                        | _english_word_numbers(orig_question)
-                    )
-                    for orig_claim in orig_resolved_draft.claims:
-                        if retry_reason == "unsupported_negative_claim" and (
-                            has_evidence_absence_cue(orig_claim.text)
-                            or is_pure_refusal(orig_claim.text, query_text=orig_question)
-                        ):
-                            continue
-                        checked, _ = _check_claim(
-                            orig_claim,
-                            orig_resolved_draft,
-                            orig_valid_quotes,
-                            orig_parents,
-                            orig_question_numbers,
-                            planned_question=orig_question,
-                        )
-                        if checked is not None:
-                            passing_count += 1
-                if passing_count >= 1:
+                repaired_passing = _count_passing_guard_claims(
+                    repaired.draft,
+                    planned,
+                    spans,
+                    skip_absence=(retry_reason == "unsupported_negative_claim"),
+                    verified_doc_titles_by_id=verified_titles,
+                )
+                if orig_passing >= 1 and repaired_passing < orig_passing:
                     if trace is not None:
                         trace["lean_retry"]["recovered"] = False
-                        trace["lean_retry"]["fallback_from_not_found"] = True
+                        trace["lean_retry"]["fallback_from_degraded_retry"] = True
+                        if repaired.draft.status == "not_found":
+                            trace["lean_retry"]["fallback_from_not_found"] = True
                     _clear_final_error(trace)
                     return json.dumps(original_protocol.payload, ensure_ascii=False)
             if trace is not None:
@@ -2959,7 +3031,7 @@ async def _request_repair_entity_batch(
     schema['properties'] = {'entity_mentions': schema['properties']['entity_mentions']}
     schema['required'] = ['entity_mentions']
     available = get_settings().ollama_num_ctx - _estimated_prompt_tokens(messages)
-    budget = min(384 + 104 * len(sub_pending), available)
+    budget = min(512 + 128 * len(sub_pending), available)
     if budget < 256 + 32 * len(sub_pending):
         raise ValueError('insufficient_budget')
     if trace is not None:
@@ -3024,10 +3096,23 @@ async def _sanitize_entity_mentions(
             clean.append([])
             ignored.append(list(entries))
             continue
-        addresses = [entry for entry in entries if is_span_address_mention(entry) or _is_formula_mention(entry) or is_generic_noun_entity(entry)]
+        norm_claim_key = _quote_match_key(normalize_thai_pua_and_sara_am(claim.text))
+        addresses = [
+            entry for entry in entries
+            if is_span_address_mention(entry)
+            or _is_formula_mention(entry)
+            or is_generic_noun_entity(entry)
+            or (
+                _is_entity_type_label(entry)
+                and _quote_match_key(normalize_thai_pua_and_sara_am(entry)) not in norm_claim_key
+            )
+        ]
         echoes = [entry for entry in entries if is_entity_clause_echo(entry, claim.text)]
-        outside = [entry for entry in entries if entry not in addresses
-                   and _quote_match_key(entry) not in _quote_match_key(claim.text)]
+        outside = [
+            entry for entry in entries
+            if entry not in addresses
+            and _quote_match_key(normalize_thai_pua_and_sara_am(entry)) not in norm_claim_key
+        ]
         base_clean = [entry for entry in entries if entry not in addresses]
         if not echoes and not outside:
             kept_clean, wrappers = _partition_clause_wrappers(base_clean)
@@ -3244,6 +3329,16 @@ def _heading_in_claim(title: str, claim_text: str) -> bool:
     return False
 
 
+def _is_table_span(text: str) -> bool:
+    stripped = text or ""
+    return (
+        "[Table row " in stripped
+        or "[Table column " in stripped
+        or "|---" in stripped
+        or bool(re.match(r"^\s*\|", stripped))
+    )
+
+
 def _link_sibling_heading_units(
     draft: LeanDraft,
     parents: Sequence[RetrievedParentChunk],
@@ -3255,10 +3350,11 @@ def _link_sibling_heading_units(
 ) -> LeanDraft:
     """Recover omitted sibling section heading and intra-parent spans within cited parents.
 
-    Only server-owned headings or shared bullet-list context within cited parents
-    may be linked when their content is associated with the claim.
+    Only server-owned headings or shared non-table header/adjacent prose context
+    within cited parents may be linked when their content is associated with the claim.
     """
-    if build_locator_plan(question).mentions or not any(q._unit_citation for q in draft.evidence):
+    has_locator = bool(build_locator_plan(question).mentions)
+    if not any(q._unit_citation for q in draft.evidence):
         return draft
 
     spans_by_source: dict[int, list[dict]] = {}
@@ -3267,6 +3363,31 @@ def _link_sibling_heading_units(
 
     is_quote_req = bool(_QUOTATION_REQUEST.search(question))
     evidence = list(draft.evidence)
+
+    from app.services.lean_verification import (
+        _COLLABORATION_ASSERTION,
+        _COLLABORATION_EVIDENCE,
+        has_negative_proposition,
+    )
+    from app.services.lean_source_spans import incomplete_fragment_reason
+
+    _sibling_stopwords = frozenset({
+        "the", "a", "an", "of", "in", "on", "at", "to", "for", "and", "or",
+        "is", "are", "was", "were", "be", "by", "with", "from", "as",
+        "การ", "ความ", "ใน", "ของ", "ที่", "และ", "หรือ", "จาก", "เพื่อ",
+        "โดย", "ให้", "ได้", "มี", "เป็น", "จะ", "ต้อง",
+    })
+    _lead_in_end_re = re.compile(
+        r"(?:[:：]|ดังต่อไปนี้|ดังนี้|ได้แก่|ประกอบด้วย|\bas\s+follows|\bfollowing|\bincluding)\s*$",
+        re.IGNORECASE,
+    )
+    _section_boundary_re = re.compile(
+        r"^\s*(?:Section|Article|Clause|Chapter|Part|มาตรา|ข้อ|หมวด|ส่วนที่)\s+[0-9๐-๙]+",
+        re.IGNORECASE,
+    )
+    _list_item_start_re = re.compile(
+        r"^\s*(?:\([0-9๐-๙a-zA-Zก-ฮ]+\)|[0-9๐-๙]+[.)]|[-•▪])\s+"
+    )
 
     def _ensure_span_ref(src: int, span_id: str, stext: str, links: list[int]) -> int | None:
         ref = next(
@@ -3284,6 +3405,29 @@ def _link_sibling_heading_units(
             valid_quotes.add(ref)
         return ref
 
+    def _safe_to_auto_link(stext: str, claim_text: str, cited_text: str, *, allow_first: bool = False) -> bool:
+        if _is_table_span(stext):
+            return False
+        if (
+            _COLLABORATION_ASSERTION.search(claim_text)
+            and _COLLABORATION_EVIDENCE.search(stext)
+            and not _COLLABORATION_EVIDENCE.search(cited_text)
+        ):
+            return False
+        claim_has_neg = has_negative_proposition(claim_text)
+        if claim_has_neg and not has_negative_proposition(stext) and not has_negative_proposition(cited_text):
+            return False
+        if (not allow_first and has_negative_proposition(stext)
+                and not claim_has_neg and not has_negative_proposition(cited_text)):
+            return False
+        return True
+
+    def _non_num_terms(txt: str) -> set[str]:
+        return {
+            t for t in semantic_terms(txt)
+            if len(t) >= 2 and not _numbers(t) and t not in _sibling_stopwords
+        }
+
     claims = []
     for claim in draft.claims:
         links = list(claim.evidence)
@@ -3292,6 +3436,7 @@ def _link_sibling_heading_units(
         cited_quotes_text = "\n".join(
             evidence[i - 1].quote or "" for i in links if 1 <= i <= len(evidence) and i in valid_quotes
         )
+        claim_is_substantive = not is_quote_req and claim.derivation is None and not is_pure_refusal(claim.text)
         for src in list(cited_sources):
             if src > len(parents):
                 continue
@@ -3301,104 +3446,315 @@ def _link_sibling_heading_units(
                 evidence[i - 1].source == src and re.match(r"^\s*[-•▪]\s+", (evidence[i - 1].quote or ""))
                 for i in links if 1 <= i <= len(evidence) and i in valid_quotes
             )
-            if cites_bullet_in_src and not is_quote_req and claim.derivation is None:
+            if cites_bullet_in_src and claim_is_substantive and not has_locator:
                 if src_spans:
                     first_s = src_spans[0]
                     first_text = p.text[first_s["start"]:first_s["end"]]
-                    if not re.match(r"^\s*[-•▪]\s+", first_text):
+                    if not re.match(r"^\s*[-•▪]\s+", first_text) and not _is_table_span(first_text):
                         ref = _ensure_span_ref(src, first_s["span_id"], first_text, links)
                         if ref is not None and ref not in links and len(links) < EVIDENCE_CAPACITY:
                             links.append(ref)
                             added_auto_refs.add(ref)
 
-            if src_spans and not is_quote_req and claim.derivation is None:
+            if src_spans and claim_is_substantive and not has_locator:
                 first_s = src_spans[0]
                 first_text = p.text[first_s["start"]:first_s["end"]]
-                from app.services.lean_verification import has_negative_proposition
-                if has_negative_proposition(claim.text) and has_negative_proposition(first_text):
+                if (
+                    not _is_table_span(first_text)
+                    and has_negative_proposition(claim.text)
+                    and has_negative_proposition(first_text)
+                ):
                     ref = _ensure_span_ref(src, first_s["span_id"], first_text, links)
                     if ref is not None and ref not in links and len(links) < EVIDENCE_CAPACITY:
                         links.append(ref)
                         added_auto_refs.add(ref)
 
-            span_entries: list[tuple[dict[str, Any], str, str, list[str], list[str]]] = []
-            part_span_counts: dict[str, int] = {}
-            for s in src_spans:
-                stext = p.text[s["start"]:s["end"]]
-                if stext.strip().endswith((".", "?", "!")):
-                    title = ""
-                else:
-                    title = re.sub(
-                        r"^(?:\([0-9๐-๙a-zA-Zก-ฮ]+\)|[0-9๐-๙]+(?:\.[0-9๐-๙]+)*|[0-9๐-๙a-zA-Zก-ฮ]+[.)]|[-•▪])\s*",
-                        "",
-                        stext,
-                    ).strip().rstrip(";:, ")
-                line_parts: list[str] = []
-                split_parts: list[str] = []
-                if "\n" in title or "\r" in title:
-                    line_parts = [ln.strip() for ln in re.split(r"[\r\n]+", title) if ln.strip()]
-                else:
-                    raw_splits = [
-                        p_part.strip() for p_part in re.split(r"\s+และ\s*|\s*/\s*", title) if p_part.strip()
-                    ]
-                    if len(raw_splits) > 1 or (raw_splits and raw_splits[0] != title):
-                        split_parts.extend(raw_splits)
-                    unit_match = re.match(r"^\s*(?:หน่วย|unit)\s*[:：]\s*(.+)$", stext.strip(), re.IGNORECASE)
-                    if unit_match:
-                        split_parts.append(unit_match.group(1).strip())
-                span_entries.append((s, stext, title, line_parts, split_parts))
-                seen_norm: set[str] = set()
-                for cand in (title, *line_parts, *split_parts):
-                    norm = " ".join(cand.split()).casefold()
-                    if norm and norm not in seen_norm:
-                        seen_norm.add(norm)
-                        part_span_counts[norm] = part_span_counts.get(norm, 0) + 1
-
-            for s, stext, title, line_parts, split_parts in span_entries:
-                parts_to_check = [*line_parts, *split_parts]
-                has_repeated_component = any(
-                    part_span_counts.get(" ".join(p_part.split()).casefold(), 0) > 1
-                    for p_part in parts_to_check
+            # (A) Parent-header entity / identifier / heading inheritance (src_spans[0], non-table header only)
+            if src_spans and claim_is_substantive:
+                first_s = src_spans[0]
+                first_text = p.text[first_s["start"]:first_s["end"]]
+                already_linked_first = any(
+                    evidence[i - 1].source == src and evidence[i - 1].span_id == first_s["span_id"]
+                    for i in links if 1 <= i <= len(evidence)
                 )
-                if has_repeated_component:
-                    sub_titles: list[str] = []
-                else:
-                    sub_titles = [title] + [
-                        p_part for p_part in split_parts
-                        if part_span_counts.get(" ".join(p_part.split()).casefold(), 0) == 1
-                    ]
-
-                should_link = any(len(p_part) >= 5 and _heading_in_claim(p_part, claim.text) for p_part in sub_titles)
-                if should_link:
-                    from app.services.lean_verification import (
-                        _COLLABORATION_ASSERTION, _COLLABORATION_EVIDENCE, has_negative_proposition,
+                first_stripped = first_text.strip()
+                is_parent_header = (
+                    first_s.get("role") == "heading"
+                    or bool(re.match(r"^\s*#{1,6}\s+", first_stripped))
+                    or (len(first_stripped) <= 240 and not first_stripped.endswith((".", "?", "!")))
+                )
+                if not already_linked_first and is_parent_header and not _is_table_span(first_text):
+                    current_quotes_now = "\n".join(
+                        evidence[i - 1].quote or "" for i in links if 1 <= i <= len(evidence) and i in valid_quotes
                     )
+                    missing_ent_in_header = any(
+                        not is_generic_noun_entity(ent)
+                        and _is_entity_in_text(ent, claim.text)
+                        and not is_entity_supported_by_quotes(ent, [current_quotes_now])
+                        and is_entity_supported_by_quotes(ent, [first_text])
+                        for ent in claim.entities
+                    )
+                    missing_id_in_header = bool(
+                        (extract_normalized_identifiers(claim.text) - extract_normalized_identifiers(current_quotes_now))
+                        & extract_normalized_identifiers(first_text)
+                    )
+                    missing_claim_terms = _non_num_terms(claim.text) - _non_num_terms(current_quotes_now)
+                    header_term_overlap = len(missing_claim_terms & _non_num_terms(first_text))
                     if (
-                        _COLLABORATION_ASSERTION.search(claim.text)
-                        and _COLLABORATION_EVIDENCE.search(stext)
-                        and not _COLLABORATION_EVIDENCE.search(cited_quotes_text)
+                        (missing_ent_in_header or missing_id_in_header or (header_term_overlap >= 2))
+                        and not (has_negative_proposition(first_text) and not has_negative_proposition(claim.text) and not has_negative_proposition(current_quotes_now))
+                        and not (_COLLABORATION_ASSERTION.search(claim.text) and _COLLABORATION_EVIDENCE.search(first_text) and not _COLLABORATION_EVIDENCE.search(current_quotes_now))
                     ):
-                        should_link = False
-                    # Lexical heading recovery cannot introduce a new negative
-                    # proposition from a later, uncited sibling. Governed
-                    # negative headers are bound separately before this loop.
-                    if (s != src_spans[0] and has_negative_proposition(stext)
-                            and not has_negative_proposition(cited_quotes_text)):
-                        should_link = False
+                        ref = _ensure_span_ref(src, first_s["span_id"], first_text, links)
+                        if ref is not None and ref not in links and len(links) < EVIDENCE_CAPACITY:
+                            links.append(ref)
+                            added_auto_refs.add(ref)
+                            cited_quotes_text = f"{cited_quotes_text}\n{first_text}"
+                            if trace is not None:
+                                trace.setdefault("lean_sibling_heading_links", []).append({
+                                    "claim": len(claims) + 1, "source": src, "span_id": first_s["span_id"],
+                                })
 
-                if should_link:
-                    ref = _ensure_span_ref(src, s["span_id"], stext, links)
-                    if ref is not None and ref not in links and len(links) < EVIDENCE_CAPACITY:
-                        links.append(ref)
-                        added_auto_refs.add(ref)
-                        if trace is not None:
-                            trace.setdefault("lean_sibling_heading_links", []).append({
-                                "claim": len(claims) + 1, "source": src, "span_id": s["span_id"],
-                            })
+            if not has_locator:
+                span_entries: list[tuple[dict[str, Any], str, str, list[str], list[str]]] = []
+                part_span_counts: dict[str, int] = {}
+                for s in src_spans:
+                    stext = p.text[s["start"]:s["end"]]
+                    if _is_table_span(stext):
+                        continue
+                    if stext.strip().endswith((".", "?", "!")):
+                        title = ""
+                    else:
+                        title = re.sub(
+                            r"^(?:\([0-9๐-๙a-zA-Zก-ฮ]+\)|[0-9๐-๙]+(?:\.[0-9๐-๙]+)*|[0-9๐-๙a-zA-Zก-ฮ]+[.)]|[-•▪])\s*",
+                            "",
+                            stext,
+                        ).strip().rstrip(";:, ")
+                    line_parts: list[str] = []
+                    split_parts: list[str] = []
+                    if "\n" in title or "\r" in title:
+                        line_parts = [ln.strip() for ln in re.split(r"[\r\n]+", title) if ln.strip()]
+                    else:
+                        raw_splits = [
+                            p_part.strip() for p_part in re.split(r"\s+และ\s*|\s*/\s*", title) if p_part.strip()
+                        ]
+                        if len(raw_splits) > 1 or (raw_splits and raw_splits[0] != title):
+                            split_parts.extend(raw_splits)
+                        unit_match = re.match(r"^\s*(?:หน่วย|unit)\s*[:：]\s*(.+)$", stext.strip(), re.IGNORECASE)
+                        if unit_match:
+                            split_parts.append(unit_match.group(1).strip())
+                    span_entries.append((s, stext, title, line_parts, split_parts))
+                    seen_norm: set[str] = set()
+                    for cand in (title, *line_parts, *split_parts):
+                        norm = " ".join(cand.split()).casefold()
+                        if norm and norm not in seen_norm:
+                            seen_norm.add(norm)
+                            part_span_counts[norm] = part_span_counts.get(norm, 0) + 1
 
-        if not is_quote_req and claim.derivation is None and not is_pure_refusal(claim.text):
-            from app.services.lean_source_spans import incomplete_fragment_reason
+                for s, stext, title, line_parts, split_parts in span_entries:
+                    parts_to_check = [*line_parts, *split_parts]
+                    has_repeated_component = any(
+                        part_span_counts.get(" ".join(p_part.split()).casefold(), 0) > 1
+                        for p_part in parts_to_check
+                    )
+                    if has_repeated_component:
+                        sub_titles: list[str] = []
+                    else:
+                        sub_titles = [title] + [
+                            p_part for p_part in split_parts
+                            if part_span_counts.get(" ".join(p_part.split()).casefold(), 0) == 1
+                        ]
 
+                    should_link = any(len(p_part) >= 5 and _heading_in_claim(p_part, claim.text) for p_part in sub_titles)
+                    if should_link:
+                        if (
+                            _COLLABORATION_ASSERTION.search(claim.text)
+                            and _COLLABORATION_EVIDENCE.search(stext)
+                            and not _COLLABORATION_EVIDENCE.search(cited_quotes_text)
+                        ):
+                            should_link = False
+                        # Lexical heading recovery cannot introduce a new negative
+                        # proposition from a later, uncited sibling. Governed
+                        # negative headers are bound separately before this loop.
+                        if (s != src_spans[0] and has_negative_proposition(stext)
+                                and not has_negative_proposition(cited_quotes_text)):
+                            should_link = False
+
+                    if should_link:
+                        ref = _ensure_span_ref(src, s["span_id"], stext, links)
+                        if ref is not None and ref not in links and len(links) < EVIDENCE_CAPACITY:
+                            links.append(ref)
+                            added_auto_refs.add(ref)
+                            if trace is not None:
+                                trace.setdefault("lean_sibling_heading_links", []).append({
+                                    "claim": len(claims) + 1, "source": src, "span_id": s["span_id"],
+                                })
+
+        # (B) Adjacent non-table lead-in (pos-1) and continuation (pos+1) recovery &
+        # (C) Off-by-one prose span shift recovery (pos±1)
+        if claim_is_substantive:
+            claim_terms = _non_num_terms(claim.text)
+            claim_nums = _numbers(claim.text)
+            claim_ids = extract_normalized_identifiers(claim.text)
+            for src in list(cited_sources):
+                if src > len(parents):
+                    continue
+                p = parents[src - 1]
+                src_spans = spans_by_source.get(src, [])
+                if not src_spans:
+                    continue
+                span_pos_map = {s["span_id"]: idx for idx, s in enumerate(src_spans)}
+                cited_unit_indices = [
+                    span_pos_map[evidence[i - 1].span_id]
+                    for i in links
+                    if 1 <= i <= len(evidence)
+                    and i in valid_quotes
+                    and evidence[i - 1].source == src
+                    and evidence[i - 1]._unit_citation
+                    and evidence[i - 1].span_id in span_pos_map
+                ]
+                current_quotes_now = "\n".join(
+                    evidence[i - 1].quote or "" for i in links if 1 <= i <= len(evidence) and i in valid_quotes
+                )
+                current_terms = _non_num_terms(current_quotes_now)
+                current_nums = _numbers(current_quotes_now)
+                current_ids = extract_normalized_identifiers(current_quotes_now)
+                missing_ents = [
+                    ent for ent in claim.entities
+                    if not is_generic_noun_entity(ent)
+                    and _is_entity_in_text(ent, claim.text)
+                    and not is_entity_supported_by_quotes(ent, [current_quotes_now])
+                ]
+                anchored_ents = [
+                    ent for ent in claim.entities
+                    if not is_generic_noun_entity(ent) and _is_entity_in_text(ent, current_quotes_now)
+                ]
+                missing_nums_now = claim_nums - current_nums
+                missing_ids_now = claim_ids - current_ids
+                missing_terms_now = claim_terms - current_terms
+
+                def _supplies_missing(cand_text: str) -> bool:
+                    return bool(
+                        (missing_nums_now & _numbers(cand_text))
+                        or (missing_ids_now & extract_normalized_identifiers(cand_text))
+                        or any(is_entity_supported_by_quotes(ent, [cand_text]) for ent in missing_ents)
+                        or (missing_terms_now & _non_num_terms(cand_text))
+                    )
+
+                for pos in cited_unit_indices:
+                    cited_s = src_spans[pos]
+                    cited_text = p.text[cited_s["start"]:cited_s["end"]]
+                    if _is_table_span(cited_text):
+                        continue
+                    # (B1) Lead-in (pos - 1)
+                    if pos > 0:
+                        prev_s = src_spans[pos - 1]
+                        prev_text = p.text[prev_s["start"]:prev_s["end"]]
+                        prev_linked = any(
+                            evidence[i - 1].source == src and evidence[i - 1].span_id == prev_s["span_id"]
+                            for i in links if 1 <= i <= len(evidence)
+                        )
+                        if (
+                            not prev_linked
+                            and not _is_table_span(prev_text)
+                            and _lead_in_end_re.search(prev_text.rstrip())
+                            and _supplies_missing(prev_text)
+                            and _safe_to_auto_link(prev_text, claim.text, current_quotes_now, allow_first=(pos - 1 == 0))
+                        ):
+                            ref = _ensure_span_ref(src, prev_s["span_id"], prev_text, links)
+                            if ref is not None and ref not in links and len(links) < EVIDENCE_CAPACITY:
+                                links.append(ref)
+                                added_auto_refs.add(ref)
+                                current_quotes_now = f"{current_quotes_now}\n{prev_text}"
+                                if trace is not None:
+                                    trace.setdefault("lean_sibling_heading_links", []).append({
+                                        "claim": len(claims) + 1, "source": src, "span_id": prev_s["span_id"],
+                                    })
+                    # (B2) Continuation (pos + 1)
+                    if pos + 1 < len(src_spans):
+                        next_s = src_spans[pos + 1]
+                        next_text = p.text[next_s["start"]:next_s["end"]]
+                        next_linked = any(
+                            evidence[i - 1].source == src and evidence[i - 1].span_id == next_s["span_id"]
+                            for i in links if 1 <= i <= len(evidence)
+                        )
+                        is_cited_lead_or_frag = bool(
+                            _lead_in_end_re.search(cited_text.rstrip())
+                            or incomplete_fragment_reason(cited_text) is not None
+                        )
+                        next_has_missing_fact_and_overlap = bool(
+                            (
+                                (missing_nums_now & _numbers(next_text))
+                                or (missing_ids_now & extract_normalized_identifiers(next_text))
+                                or any(is_entity_supported_by_quotes(ent, [next_text]) for ent in missing_ents)
+                            )
+                            and (claim_terms & _non_num_terms(next_text))
+                        )
+                        blocked_by_entity_item = bool(
+                            not is_cited_lead_or_frag
+                            and anchored_ents
+                            and _list_item_start_re.match(next_text)
+                            and not all(_is_entity_in_text(ent, next_text) for ent in anchored_ents)
+                        )
+                        if (
+                            not next_linked
+                            and not _is_table_span(next_text)
+                            and not _section_boundary_re.match(next_text)
+                            and not blocked_by_entity_item
+                            and (is_cited_lead_or_frag or next_has_missing_fact_and_overlap)
+                            and _safe_to_auto_link(next_text, claim.text, current_quotes_now, allow_first=False)
+                        ):
+                            ref = _ensure_span_ref(src, next_s["span_id"], next_text, links)
+                            if ref is not None and ref not in links and len(links) < EVIDENCE_CAPACITY:
+                                links.append(ref)
+                                added_auto_refs.add(ref)
+                                current_quotes_now = f"{current_quotes_now}\n{next_text}"
+                                if trace is not None:
+                                    trace.setdefault("lean_sibling_heading_links", []).append({
+                                        "claim": len(claims) + 1, "source": src, "span_id": next_s["span_id"],
+                                    })
+
+                # (C) Off-by-one prose span shift recovery (pos ± 1)
+                if len(cited_unit_indices) == 1 and len(claim_terms) >= 3:
+                    pos = cited_unit_indices[0]
+                    cited_s = src_spans[pos]
+                    cited_text = p.text[cited_s["start"]:cited_s["end"]]
+                    cited_overlap = len(claim_terms & _non_num_terms(cited_text))
+                    if not _is_table_span(cited_text) and cited_overlap <= 1:
+                        shift_matches: list[tuple[dict[str, Any], str]] = []
+                        for nbr_pos in (pos - 1, pos + 1):
+                            if not 0 <= nbr_pos < len(src_spans):
+                                continue
+                            nbr_s = src_spans[nbr_pos]
+                            nbr_text = p.text[nbr_s["start"]:nbr_s["end"]]
+                            nbr_linked = any(
+                                evidence[i - 1].source == src and evidence[i - 1].span_id == nbr_s["span_id"]
+                                for i in links if 1 <= i <= len(evidence)
+                            )
+                            if nbr_linked or not _safe_to_auto_link(nbr_text, claim.text, current_quotes_now, allow_first=(nbr_pos == 0)):
+                                continue
+                            nbr_overlap = len(claim_terms & _non_num_terms(nbr_text))
+                            if nbr_overlap < 2 or nbr_overlap <= cited_overlap + 1:
+                                continue
+                            covers_missing = (
+                                missing_nums_now.issubset(_numbers(nbr_text) | current_nums)
+                                and missing_ids_now.issubset(extract_normalized_identifiers(nbr_text) | current_ids)
+                                and all(is_entity_supported_by_quotes(ent, [nbr_text]) for ent in missing_ents)
+                            )
+                            if covers_missing:
+                                shift_matches.append((nbr_s, nbr_text))
+                        if len(shift_matches) == 1:
+                            nbr_s, nbr_text = shift_matches[0]
+                            ref = _ensure_span_ref(src, nbr_s["span_id"], nbr_text, links)
+                            if ref is not None and ref not in links and len(links) < EVIDENCE_CAPACITY:
+                                links.append(ref)
+                                added_auto_refs.add(ref)
+                                if trace is not None:
+                                    trace.setdefault("lean_sibling_heading_links", []).append({
+                                        "claim": len(claims) + 1, "source": src, "span_id": nbr_s["span_id"],
+                                    })
+
+        if not has_locator and claim_is_substantive:
             has_fragment_quote = any(
                 (reason := incomplete_fragment_reason(evidence[i - 1].quote or "")) is not None
                 and reason != "unbalanced_delimiter"
@@ -3421,17 +3777,6 @@ def _link_sibling_heading_units(
                 - question_nums
             )
             if missing_digit_nums and not has_fragment_quote:
-                from app.services.lean_verification import (
-                    _COLLABORATION_ASSERTION, _COLLABORATION_EVIDENCE, has_negative_proposition,
-                )
-                from app.utils.text_normalization import semantic_terms
-
-                _sibling_stopwords = frozenset({
-                    "the", "a", "an", "of", "in", "on", "at", "to", "for", "and", "or",
-                    "is", "are", "was", "were", "be", "by", "with", "from", "as",
-                    "การ", "ความ", "ใน", "ของ", "ที่", "และ", "หรือ", "จาก", "เพื่อ",
-                    "โดย", "ให้", "ได้", "มี", "เป็น", "จะ", "ต้อง",
-                })
                 claim_has_neg = has_negative_proposition(claim.text)
                 claim_all_terms = set(semantic_terms(claim.text))
                 claim_non_num_terms = {
@@ -3462,6 +3807,8 @@ def _link_sibling_heading_units(
                         )
                         for span_pos, s in enumerate(src_spans):
                             stext = p.text[s["start"]:s["end"]]
+                            if _is_table_span(stext):
+                                continue
                             span_nums = _numbers(strip_list_ordinals(stext))
                             hit_nums = span_nums & missing_digit_nums
                             if not hit_nums:
@@ -3833,11 +4180,13 @@ async def finalize_lean_response(
         | _thai_word_numbers(planned.plan.standalone_query)
         | _english_word_numbers(planned.plan.standalone_query)
     )
+    verified_titles = _verified_doc_titles_by_id(planned)
     kept: list[LeanClaim] = []
     dropped: list[tuple[str, str]] = []
     for claim in draft.claims:
         checked, reason = _check_claim(
             claim, draft, valid_quotes, parents, question_numbers, planned.plan.standalone_query,
+            verified_doc_titles_by_id=verified_titles,
         )
         if checked is None:
             dropped.append((claim.text, reason or "unverified"))
@@ -4218,12 +4567,28 @@ async def finalize_lean_response(
 
             for claim_index, (claim, mentions) in enumerate(zip(kept, entity_mentions)):
                 quote_texts, parent_texts, same_doc_parents = _claim_quote_and_parent_texts(claim)
+                cited_doc_title_keys: set[str] = set()
+                for q_idx in claim.evidence:
+                    q_obj = reviewed.evidence[q_idx - 1]
+                    if not 1 <= q_obj.source <= len(parents):
+                        continue
+                    c_parent = parents[q_obj.source - 1]
+                    d_name = (getattr(c_parent, "document_name", None) or "").strip()
+                    if d_name:
+                        cited_doc_title_keys.add(_quote_match_key(d_name))
+                        stem = d_name.rsplit(".", 1)[0].strip() if "." in d_name else ""
+                        if len(stem) >= 3:
+                            cited_doc_title_keys.add(_quote_match_key(stem))
+                    for vtitle in verified_titles.get(str(getattr(c_parent, "document_id", "") or ""), ()):
+                        if len(vtitle.strip()) >= 3:
+                            cited_doc_title_keys.add(_quote_match_key(vtitle))
                 authored_keys = {_quote_match_key(e) for e in claim.entities}
                 checked_mentions = list(dict.fromkeys([*claim.entities, *mentions]))
                 ungrounded = [
                     mention for mention in checked_mentions
                     if _quote_match_key(mention) in _quote_match_key(claim.text)
                     and not is_entity_supported_by_quotes(mention, quote_texts)
+                    and _quote_match_key(mention) not in cited_doc_title_keys
                 ]
                 question_echoes = [
                     mention for mention in ungrounded

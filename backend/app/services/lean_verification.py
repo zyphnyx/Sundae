@@ -283,7 +283,14 @@ _ENGLISH_NUMBER_WORDS = {
 _TABLE_LOCATOR = re.compile(r"\[/?Table\b[^\]]*\]\s*", re.IGNORECASE)
 _ELLIPSIS = re.compile(r"\s*(?:…|\.{3,})\s*")
 _QUOTATION_REQUEST = re.compile(
-    r"\b(?:quote|quotation|verbatim|transcribe)\b|คัด(?:ข้อความ|ลอก)|ข้อความตามต้นฉบับ",
+    r"\b(?:verbatim|transcribe|word[- ]for[- ]word|exact\s+wording)\b"
+    r"|(?<!\bprice\s)(?<!\bcost\s)(?<!\bvendor\s)(?<!\bsupplier\s)(?<!\bsales\s)"
+    r"(?<!\bpurchase\s)(?<!\bprocurement\s)(?<!\binsurance\s)(?<!\brate\s)(?<!\bfee\s)"
+    r"(?<!\bservice\s)(?<!\bbudget\s)(?<!\brepair\s)(?<!\bshipping\s)(?<!\bfreight\s)"
+    r"(?<!\bfor\s)(?<!\brfq\s)(?<!\bcommercial\s)(?<!\bbid\s)(?<!\bcontractor\s)"
+    r"\b(?:quote|quotation)s?\b"
+    r"(?!\s+(?:validity|valid|period|number|no\.?|id|amount|price|total|form|request|comparison|approval|submission|process|document|template|expiry|expiration)\b)"
+    r"|คัด(?:ข้อความ|ลอก)|ข้อความตามต้นฉบับ",
     re.IGNORECASE,
 )
 _COUNT_REQUEST = re.compile(
@@ -2292,6 +2299,7 @@ def check_claim(
     parents: list[RetrievedParentChunk] | tuple[RetrievedParentChunk, ...],
     question_numbers: set[str],
     planned_question: str = "",
+    verified_doc_titles_by_id: Mapping[str, Sequence[str]] | None = None,
 ) -> tuple[LeanClaim | None, str | None]:
     """Return a presentation-cleaned claim or its deterministic drop reason."""
     text = _CITATION_WITH_SPACE.sub("", claim.text).strip()
@@ -2577,16 +2585,23 @@ def check_claim(
     cited_doc_name_keys: set[str] = set()
     for parent in cited_parents:
         doc_name = (getattr(parent, "document_name", None) or "").strip()
-        if not doc_name:
-            continue
-        stem = doc_name.rsplit(".", 1)[0].strip() if "." in doc_name else ""
-        cited_doc_name_keys.add(quote_match_key(doc_name))
-        if len(stem) >= 3:
-            cited_doc_name_keys.add(quote_match_key(stem))
-        if is_quote_in_block(doc_name, text) or (
-            len(stem) >= 3 and is_quote_in_block(stem, text)
-        ):
-            cited_doc_name_identifiers |= extract_normalized_identifiers(doc_name)
+        if doc_name:
+            stem = doc_name.rsplit(".", 1)[0].strip() if "." in doc_name else ""
+            cited_doc_name_keys.add(quote_match_key(doc_name))
+            if len(stem) >= 3:
+                cited_doc_name_keys.add(quote_match_key(stem))
+            if is_quote_in_block(doc_name, text) or (
+                len(stem) >= 3 and is_quote_in_block(stem, text)
+            ):
+                cited_doc_name_identifiers |= extract_normalized_identifiers(doc_name)
+        if verified_doc_titles_by_id:
+            for raw_vtitle in verified_doc_titles_by_id.get(str(getattr(parent, "document_id", "") or ""), ()):
+                vtitle = (raw_vtitle or "").strip()
+                if len(vtitle) < 3:
+                    continue
+                cited_doc_name_keys.add(quote_match_key(vtitle))
+                if is_quote_in_block(vtitle, text):
+                    cited_doc_name_identifiers |= extract_normalized_identifiers(vtitle)
     allowed_identifiers = (
         extract_normalized_identifiers(source_text)
         | cited_doc_name_identifiers
