@@ -3491,6 +3491,7 @@ def _link_sibling_heading_units(
                     )
                     missing_ent_in_header = any(
                         not is_generic_noun_entity(ent)
+                        and not (len(ent.strip()) <= 4 and _is_entity_in_text(ent, question))
                         and _is_entity_in_text(ent, claim.text)
                         and not is_entity_supported_by_quotes(ent, [current_quotes_now])
                         and is_entity_supported_by_quotes(ent, [first_text])
@@ -3672,7 +3673,7 @@ def _link_sibling_heading_units(
                                     trace.setdefault("lean_sibling_heading_links", []).append({
                                         "claim": len(claims) + 1, "source": src, "span_id": prev_s["span_id"],
                                     })
-                    # (B2) Continuation (pos + 1)
+                    # (B2) Lead-in continuation (pos + 1): only when cited span ends with an explicit lead-in cue
                     if pos + 1 < len(src_spans):
                         next_s = src_spans[pos + 1]
                         next_text = p.text[next_s["start"]:next_s["end"]]
@@ -3680,30 +3681,12 @@ def _link_sibling_heading_units(
                             evidence[i - 1].source == src and evidence[i - 1].span_id == next_s["span_id"]
                             for i in links if 1 <= i <= len(evidence)
                         )
-                        is_cited_lead_or_frag = bool(
-                            _lead_in_end_re.search(cited_text.rstrip())
-                            or incomplete_fragment_reason(cited_text) is not None
-                        )
-                        next_has_missing_fact_and_overlap = bool(
-                            (
-                                (missing_nums_now & _numbers(next_text))
-                                or (missing_ids_now & extract_normalized_identifiers(next_text))
-                                or any(is_entity_supported_by_quotes(ent, [next_text]) for ent in missing_ents)
-                            )
-                            and (claim_terms & _non_num_terms(next_text))
-                        )
-                        blocked_by_entity_item = bool(
-                            not is_cited_lead_or_frag
-                            and anchored_ents
-                            and _list_item_start_re.match(next_text)
-                            and not all(_is_entity_in_text(ent, next_text) for ent in anchored_ents)
-                        )
                         if (
                             not next_linked
                             and not _is_table_span(next_text)
                             and not _section_boundary_re.match(next_text)
-                            and not blocked_by_entity_item
-                            and (is_cited_lead_or_frag or next_has_missing_fact_and_overlap)
+                            and _lead_in_end_re.search(cited_text.rstrip())
+                            and _supplies_missing(next_text)
                             and _safe_to_auto_link(next_text, claim.text, current_quotes_now, allow_first=False)
                         ):
                             ref = _ensure_span_ref(src, next_s["span_id"], next_text, links)
@@ -3716,13 +3699,13 @@ def _link_sibling_heading_units(
                                         "claim": len(claims) + 1, "source": src, "span_id": next_s["span_id"],
                                     })
 
-                # (C) Off-by-one prose span shift recovery (pos ± 1)
-                if len(cited_unit_indices) == 1 and len(claim_terms) >= 3:
+                # (C) Off-by-one prose span shift recovery (pos ± 1): genuine zero-overlap shifts only, without entity borrowing
+                if len(cited_unit_indices) == 1 and len(claim_terms) >= 3 and not missing_ents:
                     pos = cited_unit_indices[0]
                     cited_s = src_spans[pos]
                     cited_text = p.text[cited_s["start"]:cited_s["end"]]
                     cited_overlap = len(claim_terms & _non_num_terms(cited_text))
-                    if not _is_table_span(cited_text) and cited_overlap <= 1:
+                    if not _is_table_span(cited_text) and cited_overlap == 0:
                         shift_matches: list[tuple[dict[str, Any], str]] = []
                         for nbr_pos in (pos - 1, pos + 1):
                             if not 0 <= nbr_pos < len(src_spans):
@@ -3736,7 +3719,7 @@ def _link_sibling_heading_units(
                             if nbr_linked or not _safe_to_auto_link(nbr_text, claim.text, current_quotes_now, allow_first=(nbr_pos == 0)):
                                 continue
                             nbr_overlap = len(claim_terms & _non_num_terms(nbr_text))
-                            if nbr_overlap < 2 or nbr_overlap <= cited_overlap + 1:
+                            if nbr_overlap < 3:
                                 continue
                             covers_missing = (
                                 missing_nums_now.issubset(_numbers(nbr_text) | current_nums)
