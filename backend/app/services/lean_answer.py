@@ -4633,29 +4633,6 @@ def _is_collection_spec(spec: Any) -> bool:
     )
 
 
-def _claims_near_duplicate(left: str, right: str) -> bool:
-    """Detect trivially reworded duplicate translations of the same source item."""
-    a = re.sub(r"\s+", "", (left or "").casefold())
-    b = re.sub(r"\s+", "", (right or "").casefold())
-    if not a or not b:
-        return False
-    if a == b:
-        return True
-    if len(a) >= 3 and len(b) >= 3:
-        grams_a = {a[i:i + 3] for i in range(len(a) - 2)}
-        grams_b = {b[i:i + 3] for i in range(len(b) - 2)}
-        union = len(grams_a | grams_b)
-        if union and (len(grams_a & grams_b) / union) >= 0.45:
-            return True
-    tokens_a = {t for t in re.findall(r"[a-z0-9]+", (left or "").casefold()) if len(t) >= 3}
-    tokens_b = {t for t in re.findall(r"[a-z0-9]+", (right or "").casefold()) if len(t) >= 3}
-    if len(tokens_a) >= 2 and len(tokens_b) >= 2:
-        t_union = len(tokens_a | tokens_b)
-        if t_union and (len(tokens_a & tokens_b) / t_union) >= 0.50:
-            return True
-    return False
-
-
 def _xlingual_enumerated_item_catalog(
     draft: LeanDraft,
     parents: Sequence[RetrievedParentChunk],
@@ -4716,8 +4693,8 @@ def _xlingual_coarse_span_covered(
     """Verify translated multi-item coarse spans strictly via per-item reviewer mapping.
 
     Requires `enumerated_item_support` mapping each `span_id.i<ordinal>` (or bare
-    `ordinal`) to a distinct retained claim covering that item's meaning without
-    near-duplicate paraphrases, while still enforcing numeric and prohibition anchors.
+    `ordinal`) to a distinct retained claim covering that item's meaning, while
+    still enforcing numeric and prohibition anchors.
     """
     if len(markers) <= 1 or len(markers) > 16 or not linked:
         return False
@@ -4787,13 +4764,7 @@ def _xlingual_coarse_span_covered(
             used.remove(ci)
         return False
 
-    if not _match_explicit(0):
-        return False
-    for i in range(len(assigned)):
-        for j in range(i + 1, len(assigned)):
-            if _claims_near_duplicate(distinct_claims[assigned[i]].text, distinct_claims[assigned[j]].text):
-                return False
-    return True
+    return _match_explicit(0)
 
 
 def _uncovered_enumerated_span_ids(
@@ -4885,6 +4856,7 @@ def _uncovered_enumerated_span_ids(
                         kept_index_by_id=kept_index_by_id,
                     )
                 )
+                surviving_indices = set(kept_index_by_id.values())
                 for index, marker in enumerate(markers):
                     ordinal = int(marker['paren'] or marker['plain'])
                     style = (marker['end'] or 'paren', len(marker['indent'].expandtabs()))
@@ -4893,6 +4865,22 @@ def _uncovered_enumerated_span_ids(
                     key = _quote_match_key(body)
                     anchored = bool(linked) or any(
                         _is_quote_in_parent(body, quote.quote or '') for quote in quotes_by_source.get(source, []))
+                    item_key = f"{span['span_id']}.i{ordinal}" if span.get('span_id') else str(ordinal)
+                    has_explicit_item_mapping = bool(
+                        enumerated_item_support is not None
+                        and (item_key in enumerated_item_support or str(ordinal) in enumerated_item_support)
+                    )
+                    if has_explicit_item_mapping:
+                        raw_mapped = (
+                            enumerated_item_support[item_key]
+                            if item_key in enumerated_item_support
+                            else enumerated_item_support[str(ordinal)]
+                        )
+                        # An explicit empty mapping from the reviewer is authoritative:
+                        # bare ordinal tags like "(1)"/"(2)" in claims cannot override it.
+                        explicit_supported = any(idx in surviving_indices for idx in raw_mapped)
+                    else:
+                        explicit_supported = True
                     # A coarse unit containing several items does not by itself
                     # establish which items a surviving claim actually covers.
                     cited = bool(linked) and (len(markers) == 1 or any(
@@ -4911,7 +4899,7 @@ def _uncovered_enumerated_span_ids(
                         style,
                         key,
                         anchored,
-                        cited or mentioned or literal or xlingual_span_covered,
+                        explicit_supported and (cited or mentioned or literal or xlingual_span_covered),
                         span['span_id'],
                     ))
         uncovered.extend(collect_omitted(sequence))
@@ -5627,6 +5615,11 @@ async def finalize_lean_response(
                                              'reason': 'unrequested_auxiliary'})
         if trace is not None and pruned_auxiliary:
             trace['lean_pruned_auxiliary_claims'] = pruned_auxiliary
+        kept_review_indices = [
+            review_index_by_id.get(id(claim), idx)
+            for idx, (claim, ok) in enumerate(zip(kept, selected), 1)
+            if ok
+        ]
         kept = [claim for claim, ok in zip(kept, selected) if ok]
         if not kept:
             if trace is not None:
@@ -5642,6 +5635,10 @@ async def finalize_lean_response(
                 return LeanAnswerResult(None, rejection_reason='lean_evidence_limit')
             draft = reviewed
             kept = list(reviewed.claims)
+            review_index_by_id = {
+                id(claim): rev_idx
+                for claim, rev_idx in zip(kept, kept_review_indices)
+            }
         retained_refusal = (
             bool(kept)
             and not _QUOTATION_REQUEST.search(planned.plan.standalone_query)
