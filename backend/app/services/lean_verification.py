@@ -2361,6 +2361,175 @@ def _has_ungrounded_same_script_items(
     return False
 
 
+_EXPLICIT_SECTION_HEADER_RE = re.compile(
+    r"^\s*(?:section|part|subsection|chapter|article|clause|หมวด(?:ที่)?|ส่วน(?:ที่)?)"
+    r"\s+(?:[A-Za-z]|\d+(?:\.\d+)*)\b",
+    re.IGNORECASE,
+)
+_SECTION_HYPHEN_CODE_RE = re.compile(
+    r"(?<![A-Za-z0-9])[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)+(?![A-Za-z0-9])"
+)
+_SECTION_ALNUM_CODE_RE = re.compile(
+    r"(?<![A-Za-z0-9])[A-Za-z]+\d+[A-Za-z0-9]*(?![A-Za-z0-9])"
+)
+
+
+def _extract_section_code_tokens(header_line: str) -> set[str]:
+    """Return normalized code/model tokens from an explicit section heading line."""
+    stripped = _EXPLICIT_SECTION_HEADER_RE.sub("", header_line or "", count=1).strip()
+    if not stripped:
+        return set()
+    tokens: set[str] = set()
+    for match in _SECTION_HYPHEN_CODE_RE.findall(stripped):
+        # Only treat hyphenated phrases containing at least one digit as distinct
+        # model/entity codes so shared prose terms like "frost-purge" stay ignored.
+        if any(ch.isdigit() for ch in match):
+            tokens.add(match.casefold())
+    for match in _SECTION_ALNUM_CODE_RE.findall(stripped):
+        tokens.add(match.casefold())
+    return tokens
+
+
+def _code_token_in_text(token: str, text: str) -> bool:
+    return bool(
+        re.search(
+            rf"(?<![A-Za-z0-9]){re.escape(token)}(?![A-Za-z0-9])",
+            text or "",
+            re.IGNORECASE,
+        )
+    )
+
+
+def _parse_parent_entity_sections(
+    parent_text: str,
+) -> list[dict[str, Any]]:
+    """Split a parent chunk into explicit sections with unique model/code tokens."""
+    sections: list[dict[str, Any]] = []
+    cur_header: str | None = None
+    cur_body_lines: list[str] = []
+
+    for raw_line in (parent_text or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            if cur_header is not None and cur_body_lines:
+                cur_body_lines.append("")
+            continue
+        if len(line) <= 160 and _EXPLICIT_SECTION_HEADER_RE.match(line):
+            if cur_header is not None:
+                sections.append({
+                    "index": len(sections),
+                    "header": cur_header,
+                    "body": "\n".join(cur_body_lines).strip(),
+                    "tokens": _extract_section_code_tokens(cur_header),
+                })
+            cur_header = line
+            cur_body_lines = []
+        elif cur_header is not None:
+            cur_body_lines.append(line)
+
+    if cur_header is not None:
+        sections.append({
+            "index": len(sections),
+            "header": cur_header,
+            "body": "\n".join(cur_body_lines).strip(),
+            "tokens": _extract_section_code_tokens(cur_header),
+        })
+
+    if len(sections) < 2:
+        return []
+
+    for idx, sec in enumerate(sections):
+        other_tokens = set().union(*(s["tokens"] for j, s in enumerate(sections) if j != idx))
+        sec["unique_tokens"] = sec["tokens"] - other_tokens
+
+    distinct_sections = [s for s in sections if s["unique_tokens"]]
+    if len(distinct_sections) < 2:
+        return []
+    return sections
+
+
+def _has_cross_section_entity_mismatch(
+    claim_text: str,
+    claim_evidence_indices: Sequence[int],
+    draft: LeanDraft,
+    parents: Sequence[RetrievedParentChunk],
+    planned_question: str,
+) -> bool:
+    """Reject claims attributing a sibling section's body evidence to a wrong entity.
+
+    Activates only when a cited parent defines >=2 explicit sections carrying
+    disjoint alphanumeric/hyphenated model codes. Blocks:
+    - Rule A: Stitching quotes across disjoint sections (unless comparison query
+      targets both sections and the claim names both), or citing section H1's
+      body while naming sibling section H2's unique code in claim text.
+    - Rule B: Query targets specific section(s) T in the parent, yet the claim
+      cites a body quote governed exclusively by a non-target sibling section H1.
+    """
+    sections_by_source: dict[int, list[dict[str, Any]]] = {}
+    for index in claim_evidence_indices:
+        src = draft.evidence[index - 1].source
+        if src not in sections_by_source and 1 <= src <= len(parents):
+            sections_by_source[src] = _parse_parent_entity_sections(parents[src - 1].text)
+
+    for src, sections in sections_by_source.items():
+        if not sections:
+            continue
+        query_targets = {
+            s["index"]
+            for s in sections
+            if s["unique_tokens"] and any(_code_token_in_text(tok, planned_question) for tok in s["unique_tokens"])
+        }
+        claim_targets = {
+            s["index"]
+            for s in sections
+            if s["unique_tokens"] and any(_code_token_in_text(tok, claim_text) for tok in s["unique_tokens"])
+        }
+        body_sections: set[int] = set()
+        cited_sections: set[int] = set()
+        for index in claim_evidence_indices:
+            quote = draft.evidence[index - 1]
+            if quote.source != src or not quote.quote:
+                continue
+            q_key = quote_match_key(quote.quote)
+            if not q_key:
+                continue
+            for s in sections:
+                if not s["unique_tokens"]:
+                    continue
+                body_key = quote_match_key(s["body"]) if s["body"] else ""
+                hdr_key = quote_match_key(s["header"])
+                full_key = quote_match_key(f"{s['header']} {s['body']}")
+                in_body = bool(body_key) and (q_key in body_key or (len(full_key) >= len(q_key) and q_key in full_key and q_key != hdr_key))
+                in_hdr = bool(hdr_key) and (q_key in hdr_key or hdr_key in q_key)
+                if in_body:
+                    body_sections.add(s["index"])
+                    cited_sections.add(s["index"])
+                elif in_hdr:
+                    cited_sections.add(s["index"])
+
+        if not body_sections and not cited_sections:
+            continue
+
+        # Rule A1: Stitching across multiple disjoint-entity sections in one claim.
+        if len(cited_sections) >= 2 and body_sections:
+            is_valid_comparison = (
+                cited_sections <= query_targets
+                and cited_sections <= claim_targets
+            )
+            if not is_valid_comparison:
+                return True
+
+        # Rule A2: Body quote belongs to section(s) H1, but claim names sibling entity H2 not in body_sections.
+        if body_sections and claim_targets and not (claim_targets & body_sections):
+            return True
+
+        # Rule B: Question targets section(s) T in this parent, yet claim body comes exclusively from outside T.
+        if body_sections and query_targets and not (body_sections & query_targets):
+            return True
+
+    return False
+
+
 def check_claim(
     claim: LeanClaim,
     draft: LeanDraft,
@@ -2405,6 +2574,8 @@ def check_claim(
         if incomplete_fragment_reason(left.quote) and not _adjacent_fragment_spans(left, right, parents):
             return None, 'incomplete_fragment'
     source_text = "\n".join(quotes)
+    if _has_cross_section_entity_mismatch(text, links, draft, parents, planned_question):
+        return None, "cross_section_entity_mismatch"
     if unit_citation:
         causal_ok, causal_needs_review = _causal_clauses_support_status(text, quotes)
         if not causal_ok:
