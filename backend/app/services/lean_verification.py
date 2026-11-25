@@ -806,6 +806,53 @@ def is_entity_supported_by_quotes(entity: str, quotes: Sequence[str]) -> bool:
     return False
 
 
+_CROSS_LINGUAL_MEASUREMENT_UNITS: frozenset[str] = frozenset({
+    "ton", "tons", "tonne", "tonnes", "kg", "kilogram", "kilograms", "g", "gram", "grams",
+    "mg", "lb", "lbs", "liter", "liters", "litre", "litres", "l", "ml", "m", "meter", "meters",
+    "metre", "metres", "cm", "centimeter", "centimeters", "mm", "millimeter", "millimeters",
+    "km", "kilometer", "kilometers", "bar", "bars", "psi", "pa", "kpa", "mpa", "kw", "w", "mw",
+    "watt", "watts", "kilowatt", "kilowatts", "v", "vdc", "vac", "volt", "volts", "amp", "amps",
+    "ampere", "amperes", "hz", "khz", "mhz", "db", "dba", "hour", "hours", "hr", "hrs",
+    "minute", "minutes", "min", "mins", "second", "seconds", "sec", "secs", "day", "days",
+    "week", "weeks", "month", "months", "year", "years", "degree", "degrees", "celsius",
+    "fahrenheit", "c", "f", "percent", "percentage", "ppm", "ntu", "rpm", "knot", "knots",
+    "ohm", "ohms", "megaohm", "megaohms", "mohm", "kbps", "mbps", "baht", "thb", "usd", "eur",
+    "per", "of", "at", "to", "and",
+    "ตัน", "กิโลกรัม", "กรัม", "มิลลิกรัม", "ลิตร", "มิลลิลิตร", "เมตร", "เซนติเมตร", "ซม",
+    "มิลลิเมตร", "มม", "กิโลเมตร", "บาร์", "โวลต์", "วัตต์", "กิโลวัตต์", "แอมป์", "เดซิเบล",
+    "ชั่วโมง", "นาที", "วินาที", "วัน", "สัปดาห์", "เดือน", "ปี", "องศา", "เซลเซียส",
+    "องศาเซลเซียส", "ฟาเรนไฮต์", "บาท", "ดอลลาร์", "นอต", "เปอร์เซ็นต์", "เมกะโอห์ม",
+    "โอห์ม", "รอบ", "ต่อ",
+})
+
+
+def is_cross_lingual_measurement_scalar(
+    entity: str,
+    quotes: Sequence[str],
+    cited_text: str = "",
+    *,
+    allowed_numbers: set[str] | None = None,
+) -> bool:
+    """Verify translated numeric scalar+unit mentions across Thai/English evidence."""
+    ent_nums = numbers(entity) | thai_word_numbers(entity) | english_word_numbers(entity)
+    if not ent_nums:
+        return False
+    evidence_text = cited_text or " ".join(q for q in quotes if q)
+    if not evidence_text:
+        return False
+    if bool(re.search(r"[\u0e00-\u0e7f]", entity)) == bool(re.search(r"[\u0e00-\u0e7f]", evidence_text)):
+        return False
+    ev_nums = (
+        allowed_numbers
+        if allowed_numbers is not None
+        else (numbers(evidence_text) | thai_word_numbers(evidence_text) | english_word_numbers(evidence_text))
+    )
+    if not ent_nums.issubset(ev_nums):
+        return False
+    words = re.sub(r"[\d,.\-+%/°()]+", " ", (entity or "").casefold()).split()
+    return bool(words) and all(word in _CROSS_LINGUAL_MEASUREMENT_UNITS for word in words)
+
+
 def is_split_query_compound_supported(
     entity: str,
     quotes: Sequence[str],
@@ -2968,6 +3015,8 @@ def check_claim(
                         any(_is_entity_in_text(word, quote) for quote in quotes)
                         or _is_entity_in_text(word, cited_text)
                         for word in words
+                    ) or is_cross_lingual_measurement_scalar(
+                        entity, quotes, cited_text, allowed_numbers=allowed_numbers,
                     )
             if (
                 not supported

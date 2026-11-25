@@ -5260,6 +5260,7 @@ async def finalize_lean_response(
         from app.services.lean_verification import (
             _is_thai_ocr_relaxed_entity_in_text,
             find_unsupported_inline_acronym_expansions,
+            is_cross_lingual_measurement_scalar,
             is_entity_supported_by_quotes,
             is_split_query_compound_supported,
             same_document_parent_texts,
@@ -5525,6 +5526,7 @@ async def finalize_lean_response(
                     mention for mention in checked_mentions
                     if _quote_match_key(mention) in _quote_match_key(claim.text)
                     and not is_entity_supported_by_quotes(mention, quote_texts)
+                    and not is_cross_lingual_measurement_scalar(mention, quote_texts)
                     and _quote_match_key(mention) not in cited_doc_title_keys
                 ]
                 question_echoes = [
