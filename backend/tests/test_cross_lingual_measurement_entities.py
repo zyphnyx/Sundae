@@ -198,3 +198,103 @@ async def test_en_on_th_non_unit_identifier_with_matching_number_still_rejected(
     out = await finalize_response_for_path(raw, p, generation_trace=trace)
     assert out.outcome == AnswerOutcome.INSUFFICIENT_EVIDENCE
     assert out.rejection_reason == "lean_claim_unsupported"
+
+
+@pytest.mark.asyncio
+async def test_review_auxiliary_field_support_overlap_recovers_on_retry(monkeypatch) -> None:
+    source = (
+        "Pump Unit V4 Technical Note\n\n"
+        "Nominal flow rate is 60 L/min. Painted housing uses industrial gray epoxy."
+    )
+    p = _record_plan(
+        source,
+        "What is the nominal flow rate of Pump Unit V4?",
+        [("flow", "Nominal flow rate")],
+    )
+    draft = {
+        "status": "answered",
+        "missing_fields": [],
+        "claims": [
+            {"text": "Pump Unit V4 has a nominal flow rate of 60 L/min.", "spans": ["s1.b1", "s1.b2"], "entities": ["Pump Unit V4"]},
+            {"text": "Pump Unit V4 painted housing uses industrial gray epoxy.", "spans": ["s1.b1", "s1.b2"], "entities": ["Pump Unit V4"]},
+        ],
+    }
+    conflicting_review = {
+        "absence_claims": [],
+        "supported": [True, True],
+        "entity_mentions": [["Pump Unit V4"], ["Pump Unit V4"]],
+        "field_support": {"flow": [1]},
+        "auxiliary_claims": [1, 2],
+    }
+    clean_review = {
+        "absence_claims": [],
+        "supported": [True, True],
+        "entity_mentions": [["Pump Unit V4"], ["Pump Unit V4"]],
+        "field_support": {"flow": [1]},
+        "auxiliary_claims": [2],
+    }
+    _mock_generation_transport(
+        monkeypatch,
+        [
+            {"message": {"content": json.dumps(draft)}, "done": True, "done_reason": "stop"},
+            {"message": {"content": json.dumps(conflicting_review)}, "done": True, "done_reason": "stop"},
+            {"message": {"content": json.dumps(clean_review)}, "done": True, "done_reason": "stop"},
+        ],
+    )
+    trace: dict = {}
+    raw = await generate_lean_response(p, trace=trace)
+    out = await finalize_response_for_path(raw, p, generation_trace=trace)
+    assert out.outcome == AnswerOutcome.ANSWERED
+    assert out.rejection_reason is None
+    assert "60 L/min" in out.answer
+    assert "epoxy" not in out.answer
+    assert trace["lean_review_retry"] == {
+        "reason": "auxiliary_field_support_overlap",
+        "overlap": [1],
+        "recovered": True,
+    }
+
+
+@pytest.mark.asyncio
+async def test_review_auxiliary_field_support_overlap_unrecovered_still_fails_closed(monkeypatch) -> None:
+    source = (
+        "Pump Unit V4 Technical Note\n\n"
+        "Nominal flow rate is 60 L/min."
+    )
+    p = _record_plan(
+        source,
+        "What is the nominal flow rate of Pump Unit V4?",
+        [("flow", "Nominal flow rate")],
+    )
+    draft = {
+        "status": "answered",
+        "missing_fields": [],
+        "claims": [
+            {"text": "Pump Unit V4 has a nominal flow rate of 60 L/min.", "spans": ["s1.b1", "s1.b2"], "entities": ["Pump Unit V4"]},
+        ],
+    }
+    conflicting_review = {
+        "absence_claims": [],
+        "supported": [True],
+        "entity_mentions": [["Pump Unit V4"]],
+        "field_support": {"flow": [1]},
+        "auxiliary_claims": [1],
+    }
+    _mock_generation_transport(
+        monkeypatch,
+        [
+            {"message": {"content": json.dumps(draft)}, "done": True, "done_reason": "stop"},
+            {"message": {"content": json.dumps(conflicting_review)}, "done": True, "done_reason": "stop"},
+            {"message": {"content": json.dumps(conflicting_review)}, "done": True, "done_reason": "stop"},
+        ],
+    )
+    trace: dict = {}
+    raw = await generate_lean_response(p, trace=trace)
+    out = await finalize_response_for_path(raw, p, generation_trace=trace)
+    assert out.outcome == AnswerOutcome.SYSTEM_ERROR
+    assert out.rejection_reason == "lean_review_malformed_response"
+    assert trace["lean_review_retry"] == {
+        "reason": "auxiliary_field_support_overlap",
+        "overlap": [1],
+        "recovered": False,
+    }

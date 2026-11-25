@@ -3115,6 +3115,8 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
                'Rejected requested facts, missing items, values, conditions and units are substantive, never auxiliary; '
                'applicability conditions, prerequisites, thresholds, and exceptions governing a requested value or rule '
                'are NEVER auxiliary when the question or requested_fields asks for criteria, requirements, rules, guidelines, conditions, or exceptions. '
+               'auxiliary_claims and field_support are strictly mutually exclusive: NEVER include a claim index in '
+               'auxiliary_claims if it appears in any field_support list. '
                'Use [] when no claims are auxiliary.')
     if excluded_claims:
         prompt += ('\nUse 1-based indices into excluded_claims for both lists: absence_drops for every '
@@ -3360,38 +3362,85 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
                 trace=trace,
                 stage="review",
             )
-        try:
-            parsed = SupportReview.model_validate_json(raw)
+        def _parse_review(raw_json: str) -> SupportReview:
+            candidate = SupportReview.model_validate_json(raw_json)
             if excluded_claims:
                 for field in ('absence_drops', 'auxiliary_drops'):
-                    indices = getattr(parsed, field)
-                    if (field not in parsed.model_fields_set or len(set(indices)) != len(indices)
+                    indices = getattr(candidate, field)
+                    if (field not in candidate.model_fields_set or len(set(indices)) != len(indices)
                             or any(index > len(excluded_claims) for index in indices)):
                         raise ValueError('lean_review_malformed_response')
-            elif 'absence_drops' in parsed.model_fields_set:
+            elif 'absence_drops' in candidate.model_fields_set:
                 raise ValueError('lean_review_malformed_response')
-            if ('absence_claims' not in parsed.model_fields_set
-                    or len(set(parsed.absence_claims)) != len(parsed.absence_claims)
-                    or any(index > claim_count for index in parsed.absence_claims)):
+            if ('absence_claims' not in candidate.model_fields_set
+                    or len(set(candidate.absence_claims)) != len(candidate.absence_claims)
+                    or any(index > claim_count for index in candidate.absence_claims)):
                 raise ValueError('lean_review_malformed_response')
-            if unit_citations and parsed.entity_mentions is None:
+            if unit_citations and candidate.entity_mentions is None:
                 raise ValueError('lean_review_malformed_response')
-            if collection and parsed.collection_complete is None:
+            if collection and candidate.collection_complete is None:
                 raise ValueError('lean_review_malformed_response')
             if enumerated_item_ids:
                 if (
-                    parsed.enumerated_item_support is None
-                    or set(parsed.enumerated_item_support.keys()) != set(enumerated_item_ids)
+                    candidate.enumerated_item_support is None
+                    or set(candidate.enumerated_item_support.keys()) != set(enumerated_item_ids)
                 ):
                     raise ValueError('lean_review_malformed_response')
                 if any(
                     len(set(indices)) != len(indices)
                     or any(idx < 1 or idx > claim_count for idx in indices)
-                    for indices in parsed.enumerated_item_support.values()
+                    for indices in candidate.enumerated_item_support.values()
                 ):
                     raise ValueError('lean_review_malformed_response')
-            elif 'enumerated_item_support' in parsed.model_fields_set:
+            elif 'enumerated_item_support' in candidate.model_fields_set:
                 raise ValueError('lean_review_malformed_response')
+            return candidate
+
+        def _field_aux_overlap(rev: SupportReview) -> list[int]:
+            mapped = set().union(*(rev.field_support or {}).values()) if rev.field_support else set()
+            absences = set(getattr(rev, 'absence_claims', ()) or ())
+            aux = set(getattr(rev, 'auxiliary_claims', ()) or ())
+            return sorted((aux & mapped) - absences)
+
+        try:
+            parsed = _parse_review(raw)
+            overlap = _field_aux_overlap(parsed)
+            if overlap:
+                recovered = False
+                retry_messages = [
+                    *messages,
+                    {"role": "assistant", "content": raw},
+                    {
+                        "role": "user",
+                        "content": (
+                            f"Correction: claim indices {overlap} appear in both field_support and auxiliary_claims. "
+                            "field_support and auxiliary_claims are strictly mutually exclusive: remove each claim in "
+                            f"{overlap} from auxiliary_claims if it supplies a requested field, or remove it from "
+                            "field_support if it is auxiliary. Return the corrected SupportReview JSON."
+                        ),
+                    },
+                ]
+                if _prompt_fits(retry_messages, output_tokens):
+                    try:
+                        retry_raw = await _chat(
+                            retry_messages,
+                            schema,
+                            output_tokens=output_tokens,
+                            trace=trace,
+                            stage="review_overlap_retry",
+                        )
+                        retried = _parse_review(retry_raw)
+                        if not _field_aux_overlap(retried):
+                            parsed = retried
+                            recovered = True
+                    except Exception:
+                        recovered = False
+                if trace is not None:
+                    trace["lean_review_retry"] = {
+                        "reason": "auxiliary_field_support_overlap",
+                        "overlap": overlap,
+                        "recovered": recovered,
+                    }
             # Wire-level aggregate fields are obsolete and never authoritative.
             return parsed.model_copy(update={'query_satisfied': None, 'scope_complete': None, 'status': None,
                                              **({} if collection else {'collection_complete': None})})
