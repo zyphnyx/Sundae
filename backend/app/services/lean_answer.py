@@ -4580,9 +4580,82 @@ def _is_collection_spec(spec: Any) -> bool:
     )
 
 
+def _xlingual_coarse_span_covered(
+    span_text: str,
+    markers: Sequence[re.Match[str]],
+    linked: Sequence[LeanClaim],
+) -> bool:
+    """Verify translated multi-item coarse spans only when every item maps cleanly.
+
+    Requires distinct linked claims >= item count, cross-lingual surface mismatch
+    between the source span and linked claims, and a distinct claim match for
+    every numeric item containing all numbers of that item.
+    """
+    if len(markers) <= 1 or len(markers) > 16 or not linked:
+        return False
+    distinct_claims: list[LeanClaim] = []
+    seen_texts: set[str] = set()
+    for claim in linked:
+        norm = " ".join(claim.text.split())
+        if norm and norm not in seen_texts:
+            seen_texts.add(norm)
+            distinct_claims.append(claim)
+    if len(distinct_claims) < len(markers):
+        return False
+    joined_claims = " ".join(c.text for c in distinct_claims)
+    if _is_thai(span_text) == _is_thai(joined_claims):
+        return False
+
+    item_num_sets: list[set[str]] = []
+    for index, marker in enumerate(markers):
+        end = markers[index + 1].start() if index + 1 < len(markers) else len(span_text)
+        body = span_text[marker.end():end].strip()
+        item_num_sets.append(_numbers(body))
+
+    claim_num_sets = [_numbers(c.text) for c in distinct_claims]
+    adj: list[list[int]] = [
+        [
+            ci
+            for ci, c_nums in enumerate(claim_num_sets)
+            if (not req_nums) or (req_nums <= c_nums)
+        ]
+        for req_nums in item_num_sets
+    ]
+    # Order constrained (numeric) items first for fast exact matching.
+    order = sorted(range(len(markers)), key=lambda i: (0 if item_num_sets[i] else 1, len(adj[i])))
+    match_to_item: dict[int, int] = {}
+
+    def _dfs(pos: int, seen: set[int]) -> bool:
+        if pos == len(order):
+            return True
+        item_idx = order[pos]
+        for ci in adj[item_idx]:
+            if ci in seen:
+                continue
+            seen.add(ci)
+            if ci not in match_to_item or _dfs_reclaim(match_to_item[ci], seen):
+                match_to_item[ci] = item_idx
+                return _dfs(pos + 1, seen)
+        return False
+
+    def _dfs_reclaim(item_idx: int, seen: set[int]) -> bool:
+        for ci in adj[item_idx]:
+            if ci in seen:
+                continue
+            seen.add(ci)
+            if ci not in match_to_item or _dfs_reclaim(match_to_item[ci], seen):
+                match_to_item[ci] = item_idx
+                return True
+        return False
+
+    return _dfs(0, set())
+
+
 def _uncovered_enumerated_span_ids(
     kept: Sequence[LeanClaim], parents: list[RetrievedParentChunk] | tuple[RetrievedParentChunk, ...],
     spans: list[dict[str, Any]], evidence: list[LeanQuote],
+    *,
+    semantic_collection_complete: bool = False,
 ) -> list[str]:
     """Return omitted item span IDs in evidenced sibling sequences, preserving order."""
     from app.services.lean_source_spans import starts_new_plain_block
@@ -4649,6 +4722,10 @@ def _uncovered_enumerated_span_ids(
                     uncovered.extend(collect_omitted(sequence))
                     sequence = []
                 linked = references.get((source, span['span_id']), [])
+                xlingual_span_covered = (
+                    semantic_collection_complete
+                    and _xlingual_coarse_span_covered(text, markers, linked)
+                )
                 for index, marker in enumerate(markers):
                     ordinal = int(marker['paren'] or marker['plain'])
                     style = (marker['end'] or 'paren', len(marker['indent'].expandtabs()))
@@ -4670,7 +4747,14 @@ def _uncovered_enumerated_span_ids(
                             and not (ordinal == sequence[-1][0] and key == sequence[-1][2]))):
                         uncovered.extend(collect_omitted(sequence))
                         sequence = []
-                    sequence.append((ordinal, style, key, anchored, cited or mentioned or literal, span['span_id']))
+                    sequence.append((
+                        ordinal,
+                        style,
+                        key,
+                        anchored,
+                        cited or mentioned or literal or xlingual_span_covered,
+                        span['span_id'],
+                    ))
         uncovered.extend(collect_omitted(sequence))
     return list(dict.fromkeys(uncovered))
 
@@ -4678,13 +4762,23 @@ def _uncovered_enumerated_span_ids(
 def _has_uncovered_enumerated_items(
     kept: list[LeanClaim], parents: list[RetrievedParentChunk],
     spans: list[dict[str, Any]], evidence: list[LeanQuote],
+    *,
+    semantic_collection_complete: bool = False,
 ) -> bool:
     """Veto observable omissions in an evidenced sibling sequence, never prove completeness.
 
     Restarted lists, headings, distinct sources/runs and physical gaps terminate
     a sequence. Ordinals are positions, never item counts or document aliases.
     """
-    return bool(_uncovered_enumerated_span_ids(kept, parents, spans, evidence))
+    return bool(
+        _uncovered_enumerated_span_ids(
+            kept,
+            parents,
+            spans,
+            evidence,
+            semantic_collection_complete=semantic_collection_complete,
+        )
+    )
 
 
 async def finalize_lean_response(
@@ -5445,8 +5539,18 @@ async def finalize_lean_response(
                                 else getattr(review, 'scope_complete', None))
         collection_covered = (not collection or required_count or
             (coverage_attestation is True and getattr(review, 'status', None) != 'partial'))
-        uncovered_enumerated_items = bool(collection and
-            _has_uncovered_enumerated_items(kept, parents, spans, draft.evidence))
+        uncovered_enumerated_items = bool(
+            collection
+            and _has_uncovered_enumerated_items(
+                kept,
+                parents,
+                spans,
+                draft.evidence,
+                semantic_collection_complete=(
+                    coverage_attestation is True and getattr(review, 'status', None) != 'partial'
+                ),
+            )
+        )
         if uncovered_enumerated_items:
             collection_covered = False
         cardinality = spec.cardinality.casefold() if spec else ''
