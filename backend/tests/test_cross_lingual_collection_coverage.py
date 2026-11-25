@@ -573,3 +573,60 @@ async def test_legitimately_similar_translated_items_inlet_vs_outlet_pass(monkey
     assert out.outcome == AnswerOutcome.ANSWERED
     assert out.rejection_reason is None
     assert "ขาเข้า" in out.answer and "ขาออก" in out.answer
+
+
+@pytest.mark.asyncio
+async def test_numbered_wrong_quantity_cannot_bypass_nonempty_item_support(monkeypatch):
+    source = (
+        "Dispatch Line Closing Steps\n"
+        "(1) Print 12 labels.\n"
+        "(2) Pack 8 cards."
+    )
+    base = _collection_plan(
+        source,
+        "ขั้นตอนปิดงานจัดส่งมีครบทั้ง 2 ข้ออะไรบ้าง?",
+        "dispatch_steps",
+        "All dispatch steps",
+        resp_lang="th",
+    )
+    p = replace(
+        base,
+        plan=replace(
+            base.plan,
+            answer_spec=replace(base.plan.answer_spec, allow_partial=False),
+        ),
+    )
+    draft_wrong_qty = {
+        "status": "answered",
+        "missing_fields": [],
+        "claims": [
+            {"text": "(1) พิมพ์ฉลากจำนวน 12 แผ่น", "spans": ["s1.b1"], "entities": []},
+            {"text": "(2) บรรจุการ์ดจำนวน 12 ใบ", "spans": ["s1.b1"], "entities": []},
+        ],
+    }
+    review = {
+        "absence_claims": [],
+        "supported": [True, True],
+        "entity_mentions": [[], []],
+        "collection_complete": True,
+        "field_support": {"dispatch_steps": [1, 2]},
+        "enumerated_item_support": {
+            "s1.b1.i1": [1],
+            "s1.b1.i2": [2],
+        },
+        "auxiliary_claims": [],
+    }
+    _mock_generation_transport(
+        monkeypatch,
+        [
+            {"message": {"content": json.dumps(draft_wrong_qty)}, "done": True, "done_reason": "stop"},
+            {"message": {"content": json.dumps(review)}, "done": True, "done_reason": "stop"},
+        ],
+    )
+    trace: dict = {}
+    raw = await generate_lean_response(p, trace=trace)
+    out = await finalize_response_for_path(raw, p, generation_trace=trace)
+    assert out.outcome == AnswerOutcome.INSUFFICIENT_EVIDENCE
+    assert out.rejection_reason == "lean_required_scope_incomplete"
+    assert trace["lean_scope_completeness"]["uncovered_enumerated_items"] is True
+    assert trace["lean_scope_completeness"]["collection_covered"] is False

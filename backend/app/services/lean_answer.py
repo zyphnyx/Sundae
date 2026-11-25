@@ -4857,6 +4857,19 @@ def _uncovered_enumerated_span_ids(
                     )
                 )
                 surviving_indices = set(kept_index_by_id.values())
+                has_explicit_span_mapping = bool(
+                    enumerated_item_support is not None
+                    and len(markers) > 1
+                    and any(
+                        (
+                            f"{span['span_id']}.i{int(m['paren'] or m['plain'])}"
+                            if span.get('span_id')
+                            else str(int(m['paren'] or m['plain']))
+                        ) in enumerated_item_support
+                        or str(int(m['paren'] or m['plain'])) in enumerated_item_support
+                        for m in markers
+                    )
+                )
                 for index, marker in enumerate(markers):
                     ordinal = int(marker['paren'] or marker['plain'])
                     style = (marker['end'] or 'paren', len(marker['indent'].expandtabs()))
@@ -4899,7 +4912,11 @@ def _uncovered_enumerated_span_ids(
                         style,
                         key,
                         anchored,
-                        explicit_supported and (cited or mentioned or literal or xlingual_span_covered),
+                        (
+                            bool(xlingual_span_covered)
+                            if (has_explicit_span_mapping or (has_explicit_item_mapping and len(markers) > 1))
+                            else (explicit_supported and (cited or mentioned or literal or xlingual_span_covered))
+                        ),
                         span['span_id'],
                     ))
         uncovered.extend(collect_omitted(sequence))
