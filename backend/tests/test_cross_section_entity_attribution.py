@@ -167,3 +167,78 @@ async def test_allows_multi_section_comparison_when_query_targets_both_entities(
     out = await finalize_response_for_path(raw, p, generation_trace=trace)
     assert out.outcome == AnswerOutcome.ANSWERED
     assert "40 MW" in out.answer and "65 MW" in out.answer
+
+
+_IDENTICAL_WORDING_STUDIOS = (
+    "Section 1 Studio A-1\n\n"
+    "Bookings are held for six days.\n\n"
+    "Section 2 Studio B-2\n\n"
+    "Bookings are held for six days."
+)
+
+
+@pytest.mark.asyncio
+async def test_identical_body_wording_resolves_via_span_offsets_without_false_rejection(monkeypatch):
+    p = planned(
+        _IDENTICAL_WORDING_STUDIOS,
+        query="For Studio B-2, how long are bookings held?",
+    )
+    good_draft = {
+        "status": "answered",
+        "missing_fields": [],
+        "claims": [
+            {
+                "text": "Studio B-2 bookings are held for six days.",
+                "spans": ["s1.b3", "s1.b4"],
+                "entities": ["Studio B-2"],
+            },
+        ],
+    }
+    review = {
+        "absence_claims": [],
+        "supported": [True],
+        "entity_mentions": [["Studio B-2", "six days"]],
+        "auxiliary_claims": [],
+    }
+    _mock_generation_transport(
+        monkeypatch,
+        [
+            {"message": {"content": json.dumps(good_draft)}, "done": True, "done_reason": "stop"},
+            {"message": {"content": json.dumps(review)}, "done": True, "done_reason": "stop"},
+        ],
+    )
+    trace: dict = {}
+    raw = await generate_lean_response(p, trace=trace)
+    out = await finalize_response_for_path(raw, p, generation_trace=trace)
+    assert out.outcome == AnswerOutcome.ANSWERED
+    assert "six days" in out.answer
+
+
+@pytest.mark.asyncio
+async def test_identical_body_wording_still_rejects_wrong_section_span(monkeypatch):
+    p = planned(
+        _IDENTICAL_WORDING_STUDIOS,
+        query="For Studio B-2, how long are bookings held?",
+    )
+    wrong_section_draft = {
+        "status": "answered",
+        "missing_fields": [],
+        "claims": [
+            {
+                "text": "Studio B-2 bookings are held for six days.",
+                "spans": ["s1.b2", "s1.b3"],
+                "entities": ["Studio B-2"],
+            },
+        ],
+    }
+    _mock_generation_transport(
+        monkeypatch,
+        [
+            {"message": {"content": json.dumps(wrong_section_draft)}, "done": True, "done_reason": "stop"},
+        ],
+    )
+    trace: dict = {}
+    raw = await generate_lean_response(p, trace=trace)
+    out = await finalize_response_for_path(raw, p, generation_trace=trace)
+    assert out.outcome == AnswerOutcome.INSUFFICIENT_EVIDENCE
+    assert out.rejection_reason == "lean_cross_section_entity_mismatch"
