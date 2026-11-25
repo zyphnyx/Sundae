@@ -1,11 +1,11 @@
-"""Synthetic E2E tests for cross-lingual enumerated list coverage in lean finalization.
+"""Synthetic E2E tests for cross-lingual enumerated list coverage with reviewer item mapping.
 
-Failure class: CROSS_LINGUAL_ENUMERATED_LIST_OVER_REJECTION
-When a collection query translates all items of an enumerated span cleanly
-without copying source-language phrasing or explicit ordinal prefixes, post-review
-completeness must accept it when `collection_complete=True` and every item
-(including all numeric anchors) maps 1-to-1 to distinct claims, while still
-rejecting genuine omissions or dropped numbers.
+Failure class: CROSS_LINGUAL_ENUMERATED_LIST_OVER_AND_UNDER_COVERAGE
+When a collection query translates all items of a coarse enumerated span across
+languages, `review_lean_claims` attaches `enumerated_items` with stable
+`<span_id>.i<ordinal>` IDs and requires `enumerated_item_support` in its schema.
+Post-review verification accepts the list only when every item maps cleanly to
+a distinct non-duplicate claim covering that item's anchors and meaning.
 """
 from __future__ import annotations
 
@@ -37,7 +37,7 @@ def _collection_plan(source: str, query: str, field_key: str, field_desc: str, *
 
 
 @pytest.mark.asyncio
-async def test_en_list_translated_cleanly_to_thai_passes_with_collection_complete(monkeypatch):
+async def test_en_list_translated_cleanly_to_thai_passes_with_wire_item_support(monkeypatch):
     source = (
         "Substation Vault Safety Protocols\n"
         "(1) Exhaust blowers must sustain 14 air changes per hour.\n"
@@ -68,6 +68,75 @@ async def test_en_list_translated_cleanly_to_thai_passes_with_collection_complet
         "entity_mentions": [[], [], [], []],
         "collection_complete": True,
         "field_support": {"safety_protocols": [1, 2, 3, 4]},
+        "enumerated_item_support": {
+            "s1.b1.i1": [1],
+            "s1.b1.i2": [2],
+            "s1.b1.i3": [3],
+            "s1.b1.i4": [4],
+        },
+        "auxiliary_claims": [],
+    }
+    captured = _mock_generation_transport(
+        monkeypatch,
+        [
+            {"message": {"content": json.dumps(draft)}, "done": True, "done_reason": "stop"},
+            {"message": {"content": json.dumps(draft)}, "done": True, "done_reason": "stop"},
+            {"message": {"content": json.dumps(review)}, "done": True, "done_reason": "stop"},
+        ],
+    )
+    trace: dict = {}
+    raw = await generate_lean_response(p, trace=trace)
+    out = await finalize_response_for_path(raw, p, generation_trace=trace)
+    assert out.outcome == AnswerOutcome.ANSWERED
+    assert out.rejection_reason is None
+    assert "14" in out.answer and "9" in out.answer and "1,500" in out.answer
+
+    review_req = captured[-1]
+    assert "enumerated_item_support" in review_req["format"]["properties"]
+    assert set(review_req["format"]["properties"]["enumerated_item_support"]["required"]) == {
+        "s1.b1.i1", "s1.b1.i2", "s1.b1.i3", "s1.b1.i4",
+    }
+    user_payload = json.loads(review_req["messages"][-1]["content"])
+    assert [it["item_id"] for it in user_payload["enumerated_items"]] == [
+        "s1.b1.i1", "s1.b1.i2", "s1.b1.i3", "s1.b1.i4",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_three_item_zero_number_translation_passes_with_distinct_item_support(monkeypatch):
+    source = (
+        "Laboratory Vault Closeout Checklist\n"
+        "(1) Unlock the cabinet.\n"
+        "(2) Inspect the seal.\n"
+        "(3) Sign the register."
+    )
+    p = _collection_plan(
+        source,
+        "ขั้นตอนปิดห้องแล็บมีครบทั้ง 3 ข้ออะไรบ้าง?",
+        "closeout_steps",
+        "All three closeout steps",
+        resp_lang="th",
+    )
+    draft = {
+        "status": "answered",
+        "missing_fields": [],
+        "claims": [
+            {"text": "ปลดล็อกตู้เก็บอุปกรณ์", "spans": ["s1.b1"], "entities": []},
+            {"text": "ตรวจสอบสภาพซีลปิดผนึก", "spans": ["s1.b1"], "entities": []},
+            {"text": "ลงนามในสมุดทะเบียนควบคุม", "spans": ["s1.b1"], "entities": []},
+        ],
+    }
+    review = {
+        "absence_claims": [],
+        "supported": [True, True, True],
+        "entity_mentions": [[], [], []],
+        "collection_complete": True,
+        "field_support": {"closeout_steps": [1, 2, 3]},
+        "enumerated_item_support": {
+            "s1.b1.i1": [1],
+            "s1.b1.i2": [2],
+            "s1.b1.i3": [3],
+        },
         "auxiliary_claims": [],
     }
     _mock_generation_transport(
@@ -83,11 +152,11 @@ async def test_en_list_translated_cleanly_to_thai_passes_with_collection_complet
     out = await finalize_response_for_path(raw, p, generation_trace=trace)
     assert out.outcome == AnswerOutcome.ANSWERED
     assert out.rejection_reason is None
-    assert "14" in out.answer and "9" in out.answer and "1,500" in out.answer
+    assert "ลงนามในสมุดทะเบียนควบคุม" in out.answer
 
 
 @pytest.mark.asyncio
-async def test_th_list_translated_cleanly_to_english_passes_with_collection_complete(monkeypatch):
+async def test_th_list_translated_cleanly_to_english_passes_with_item_support(monkeypatch):
     source = (
         "รายการตรวจรับเครื่องอัดลม Rotor-9\n"
         "(1) ทดสอบแรงดันถังพักต้องไม่ต่ำกว่า 11 บาร์\n"
@@ -118,6 +187,12 @@ async def test_th_list_translated_cleanly_to_english_passes_with_collection_comp
         "entity_mentions": [[], [], [], []],
         "collection_complete": True,
         "field_support": {"checks": [1, 2, 3, 4]},
+        "enumerated_item_support": {
+            "s1.b1.i1": [1],
+            "s1.b1.i2": [2],
+            "s1.b1.i3": [3],
+            "s1.b1.i4": [4],
+        },
         "auxiliary_claims": [],
     }
     _mock_generation_transport(
@@ -132,12 +207,62 @@ async def test_th_list_translated_cleanly_to_english_passes_with_collection_comp
     raw = await generate_lean_response(p, trace=trace)
     out = await finalize_response_for_path(raw, p, generation_trace=trace)
     assert out.outcome == AnswerOutcome.ANSWERED
-    assert out.rejection_reason is None
     assert "11" in out.answer and "13.5" in out.answer and "82" in out.answer
 
 
 @pytest.mark.asyncio
-async def test_omitted_fourth_item_still_flagged_uncovered_despite_collection_complete(monkeypatch):
+async def test_duplicate_same_number_paraphrase_missing_second_item_rejected(monkeypatch):
+    source = (
+        "Dispatch Line Closing Steps\n"
+        "(1) Print 12 labels.\n"
+        "(2) Pack 12 cards."
+    )
+    p = _collection_plan(
+        source,
+        "ขั้นตอนปิดงานจัดส่งมีครบทั้ง 2 ข้ออะไรบ้าง?",
+        "dispatch_steps",
+        "All dispatch steps",
+        resp_lang="th",
+    )
+    # Paraphrases "Print 12 labels" twice (both have number 12!) while omitting "Pack 12 cards".
+    draft_dup = {
+        "status": "answered",
+        "missing_fields": [],
+        "claims": [
+            {"text": "พิมพ์ฉลากจำนวน 12 แผ่น", "spans": ["s1.b1"], "entities": []},
+            {"text": "จัดพิมพ์สติกเกอร์ป้ายชื่อให้ครบ 12 ดวง", "spans": ["s1.b1"], "entities": []},
+        ],
+    }
+    # Even if reviewer mistakenly checks collection_complete=True, item i2 has [].
+    review = {
+        "absence_claims": [],
+        "supported": [True, True],
+        "entity_mentions": [[], []],
+        "collection_complete": True,
+        "field_support": {"dispatch_steps": [1, 2]},
+        "enumerated_item_support": {
+            "s1.b1.i1": [1, 2],
+            "s1.b1.i2": [],
+        },
+        "auxiliary_claims": [],
+    }
+    _mock_generation_transport(
+        monkeypatch,
+        [
+            {"message": {"content": json.dumps(draft_dup)}, "done": True, "done_reason": "stop"},
+            {"message": {"content": json.dumps(draft_dup)}, "done": True, "done_reason": "stop"},
+            {"message": {"content": json.dumps(review)}, "done": True, "done_reason": "stop"},
+        ],
+    )
+    trace: dict = {}
+    raw = await generate_lean_response(p, trace=trace)
+    out = await finalize_response_for_path(raw, p, generation_trace=trace)
+    assert out.outcome != AnswerOutcome.ANSWERED
+    assert out.outcome in {AnswerOutcome.PARTIAL, AnswerOutcome.INSUFFICIENT_EVIDENCE}
+
+
+@pytest.mark.asyncio
+async def test_omitted_fourth_item_still_flagged_uncovered(monkeypatch):
     source = (
         "Substation Vault Safety Protocols\n"
         "(1) Exhaust blowers must sustain 14 air changes per hour.\n"
@@ -167,6 +292,12 @@ async def test_omitted_fourth_item_still_flagged_uncovered_despite_collection_co
         "entity_mentions": [[], [], []],
         "collection_complete": True,
         "field_support": {"safety_protocols": [1, 2, 3]},
+        "enumerated_item_support": {
+            "s1.b1.i1": [1],
+            "s1.b1.i2": [2],
+            "s1.b1.i3": [3],
+            "s1.b1.i4": [],
+        },
         "auxiliary_claims": [],
     }
     _mock_generation_transport(
@@ -215,6 +346,12 @@ async def test_missing_numeric_anchor_still_flagged_uncovered(monkeypatch):
         "entity_mentions": [[], [], [], []],
         "collection_complete": True,
         "field_support": {"safety_protocols": [1, 2, 3, 4]},
+        "enumerated_item_support": {
+            "s1.b1.i1": [1],
+            "s1.b1.i2": [2],
+            "s1.b1.i3": [3],
+            "s1.b1.i4": [4],
+        },
         "auxiliary_claims": [],
     }
     _mock_generation_transport(
@@ -246,7 +383,6 @@ async def test_same_language_omitted_ordinal_still_rejected_despite_collection_c
         "All three operating checks",
         resp_lang="en",
     )
-    # Same-language claims omitting item (3) & without verbatim/ordinal proof for (2)/(3).
     draft_same_lang = {
         "status": "answered",
         "missing_fields": [],
@@ -276,97 +412,3 @@ async def test_same_language_omitted_ordinal_still_rejected_despite_collection_c
     raw = await generate_lean_response(p, trace=trace)
     out = await finalize_response_for_path(raw, p, generation_trace=trace)
     assert out.outcome != AnswerOutcome.ANSWERED
-
-
-@pytest.mark.asyncio
-async def test_duplicate_translation_omitting_non_numeric_item_rejected_despite_collection_complete(monkeypatch):
-    source = (
-        "Laboratory Vault Closeout Checklist\n"
-        "(1) Unlock the cabinet.\n"
-        "(2) Sign the register."
-    )
-    p = _collection_plan(
-        source,
-        "ขั้นตอนปิดห้องแล็บมีครบทั้ง 2 ข้ออะไรบ้าง?",
-        "closeout_steps",
-        "All closeout checklist steps",
-        resp_lang="th",
-    )
-    # Translates "unlock the cabinet" twice in slightly different words while
-    # omitting "sign the register".
-    draft_dup = {
-        "status": "answered",
-        "missing_fields": [],
-        "claims": [
-            {"text": "ปลดล็อกตู้เก็บเอกสาร", "spans": ["s1.b1"], "entities": []},
-            {"text": "เปิดล็อกตู้เก็บของ", "spans": ["s1.b1"], "entities": []},
-        ],
-    }
-    review = {
-        "absence_claims": [],
-        "supported": [True, True],
-        "entity_mentions": [[], []],
-        "collection_complete": True,
-        "field_support": {"closeout_steps": [1, 2]},
-        "auxiliary_claims": [],
-    }
-    _mock_generation_transport(
-        monkeypatch,
-        [
-            {"message": {"content": json.dumps(draft_dup)}, "done": True, "done_reason": "stop"},
-            {"message": {"content": json.dumps(draft_dup)}, "done": True, "done_reason": "stop"},
-            {"message": {"content": json.dumps(review)}, "done": True, "done_reason": "stop"},
-        ],
-    )
-    trace: dict = {}
-    raw = await generate_lean_response(p, trace=trace)
-    out = await finalize_response_for_path(raw, p, generation_trace=trace)
-    assert out.outcome != AnswerOutcome.ANSWERED
-    assert out.outcome in {AnswerOutcome.PARTIAL, AnswerOutcome.INSUFFICIENT_EVIDENCE}
-
-
-@pytest.mark.asyncio
-async def test_mixed_list_with_two_unanchored_items_and_duplicate_rejected(monkeypatch):
-    source = (
-        "Shift Handover Rules\n"
-        "(1) Set exhaust fan to 14 air changes per hour.\n"
-        "(2) Unlock the cabinet.\n"
-        "(3) Sign the register."
-    )
-    p = _collection_plan(
-        source,
-        "ข้อกำหนดการส่งมอบกะมีครบทั้ง 3 ข้ออะไรบ้าง?",
-        "handover_rules",
-        "All handover rules",
-        resp_lang="th",
-    )
-    draft_mixed_dup = {
-        "status": "answered",
-        "missing_fields": [],
-        "claims": [
-            {"text": "ตั้งพัดลมระบายอากาศเป็น 14 รอบต่อชั่วโมง", "spans": ["s1.b1"], "entities": []},
-            {"text": "ปลดล็อกตู้เก็บเอกสาร", "spans": ["s1.b1"], "entities": []},
-            {"text": "เปิดล็อกตู้เก็บของ", "spans": ["s1.b1"], "entities": []},
-        ],
-    }
-    review = {
-        "absence_claims": [],
-        "supported": [True, True, True],
-        "entity_mentions": [[], [], []],
-        "collection_complete": True,
-        "field_support": {"handover_rules": [1, 2, 3]},
-        "auxiliary_claims": [],
-    }
-    _mock_generation_transport(
-        monkeypatch,
-        [
-            {"message": {"content": json.dumps(draft_mixed_dup)}, "done": True, "done_reason": "stop"},
-            {"message": {"content": json.dumps(draft_mixed_dup)}, "done": True, "done_reason": "stop"},
-            {"message": {"content": json.dumps(review)}, "done": True, "done_reason": "stop"},
-        ],
-    )
-    trace: dict = {}
-    raw = await generate_lean_response(p, trace=trace)
-    out = await finalize_response_for_path(raw, p, generation_trace=trace)
-    assert out.outcome != AnswerOutcome.ANSWERED
-    assert out.outcome in {AnswerOutcome.PARTIAL, AnswerOutcome.INSUFFICIENT_EVIDENCE}

@@ -2898,7 +2898,8 @@ async def generate_lean_response(
 def _review_schema(claim_count: int, *, unit_citations: bool = False,
                    derived_counts: bool = False, required_fields: tuple[str, ...] = (),
                    item_counts: tuple[int, ...] = (), excluded_count: int = 0,
-                   collection: bool = False) -> dict:
+                   collection: bool = False,
+                   enumerated_item_ids: tuple[str, ...] = ()) -> dict:
     schema = SupportReview.model_json_schema()
     for field in ('query_satisfied', 'scope_complete', 'status', 'entities_complete'):
         schema['properties'].pop(field, None)
@@ -2949,7 +2950,24 @@ def _review_schema(claim_count: int, *, unit_citations: bool = False,
         schema['required'].append('field_support')
     else:
         schema['properties'].pop('field_support', None)
-    schema['properties'].pop('enumerated_item_support', None)
+    if enumerated_item_ids:
+        schema['properties']['enumerated_item_support'] = {
+            'type': 'object',
+            'additionalProperties': False,
+            'required': list(enumerated_item_ids),
+            'properties': {
+                item_id: {
+                    'type': 'array',
+                    'uniqueItems': True,
+                    'items': {'type': 'integer', 'minimum': 1, 'maximum': claim_count},
+                    'maxItems': claim_count,
+                }
+                for item_id in enumerated_item_ids
+            },
+        }
+        schema['required'].append('enumerated_item_support')
+    else:
+        schema['properties'].pop('enumerated_item_support', None)
     schema['properties']['auxiliary_claims'] = {
         'type': 'array', 'uniqueItems': True, 'maxItems': claim_count,
         'items': {'type': 'integer', 'minimum': 1, 'maximum': max(1, claim_count)},
@@ -3028,12 +3046,24 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
             }
             for claim_index, claim in enumerate(draft.claims, 1)
         ]
+    xlingual_items = (
+        _xlingual_enumerated_item_catalog(
+            draft,
+            planned.rag_result.parent_chunks,
+            catalog_source_spans(planned.rag_result.parent_chunks),
+        )
+        if collection and unit_citations
+        else []
+    )
+    enumerated_item_ids = tuple(item["item_id"] for item in xlingual_items)
     review_payload = {
         "request": request,
         "draft": draft_view,
         "reference_mapping": review_reference_mapping(draft),
         "excluded_claims": [{'text': text, 'reason': reason} for text, reason in excluded_claims],
     }
+    if xlingual_items:
+        review_payload["enumerated_items"] = xlingual_items
     if claim_evidence is not None:
         review_payload["claim_evidence"] = claim_evidence
     content = json.dumps(review_payload, ensure_ascii=False, separators=(",", ":"))
@@ -3206,6 +3236,11 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
                    'part of the requested name. Preserve the source text and verify from its context '
                    'that the annotation has that function. Neither a name match nor an annotation '
                    'proves the requested role, eligibility or completeness; verify those independently.')
+    if xlingual_items:
+        prompt += ('\nReturn enumerated_item_support: an object mapping EVERY item_id in enumerated_items '
+                   'to an array of 1-based claim indices from draft.claims that faithfully translate and '
+                   'establish THAT exact item\'s distinct meaning and facts. Map an omitted or unsupported '
+                   'item to []. Never map two paraphrases of the same source item onto two different item_ids.')
     messages = [
         {"role": "system", "content": prompt},
         {"role": "user", "content": content},
@@ -3237,6 +3272,8 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
     extra_tokens += (estimate_tokens(json.dumps({key: list(range(1, claim_count + 1))
                           for key in required_fields})) if required_fields else 0)
     extra_tokens += 16 if collection else 0
+    if enumerated_item_ids:
+        extra_tokens += estimate_tokens(json.dumps({item_id: [1] for item_id in enumerated_item_ids}))
     if derived_counts:
         extra_tokens += estimate_tokens(json.dumps([[False] * count for count in item_counts]))
     output_tokens += extra_tokens
@@ -3290,6 +3327,7 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
         claim_count, unit_citations=unit_citations, derived_counts=derived_counts,
         required_fields=required_fields, item_counts=item_counts,
         excluded_count=len(excluded_claims), collection=collection,
+        enumerated_item_ids=enumerated_item_ids,
     )
     try:
         try:
@@ -3339,6 +3377,20 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
             if unit_citations and parsed.entity_mentions is None:
                 raise ValueError('lean_review_malformed_response')
             if collection and parsed.collection_complete is None:
+                raise ValueError('lean_review_malformed_response')
+            if enumerated_item_ids:
+                if (
+                    parsed.enumerated_item_support is None
+                    or set(parsed.enumerated_item_support.keys()) != set(enumerated_item_ids)
+                ):
+                    raise ValueError('lean_review_malformed_response')
+                if any(
+                    len(set(indices)) != len(indices)
+                    or any(idx < 1 or idx > claim_count for idx in indices)
+                    for indices in parsed.enumerated_item_support.values()
+                ):
+                    raise ValueError('lean_review_malformed_response')
+            elif 'enumerated_item_support' in parsed.model_fields_set:
                 raise ValueError('lean_review_malformed_response')
             # Wire-level aggregate fields are obsolete and never authoritative.
             return parsed.model_copy(update={'query_satisfied': None, 'scope_complete': None, 'status': None,
@@ -4604,7 +4656,56 @@ def _claims_near_duplicate(left: str, right: str) -> bool:
     return False
 
 
+def _xlingual_enumerated_item_catalog(
+    draft: LeanDraft,
+    parents: Sequence[RetrievedParentChunk],
+    spans: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Build stable per-item span descriptors for cross-lingual coarse lists."""
+    references: dict[tuple[int, str | None], list[LeanClaim]] = {}
+    for claim in draft.claims:
+        for index in claim.evidence:
+            quote = draft.evidence[index - 1]
+            references.setdefault((quote.source, quote.span_id), []).append(claim)
+
+    items: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for span in spans:
+        source = span["source"]
+        span_id = span.get("span_id")
+        if not span_id or not 1 <= source <= len(parents):
+            continue
+        linked = references.get((source, span_id), [])
+        if not linked:
+            continue
+        text = parents[source - 1].text[span["start"]:span["end"]]
+        if span.get("role") or re.search(r"\[/?Table\b", text):
+            continue
+        markers = list(_COLLECTION_ORDINAL.finditer(text))
+        if len(markers) <= 1 or len(markers) > 16:
+            continue
+        joined_claims = " ".join(c.text for c in linked)
+        if _is_thai(text) == _is_thai(joined_claims):
+            continue
+        for index, marker in enumerate(markers):
+            ordinal = int(marker["paren"] or marker["plain"])
+            end = markers[index + 1].start() if index + 1 < len(markers) else len(text)
+            body = text[marker.end():end].strip()
+            item_id = f"{span_id}.i{ordinal}"
+            if item_id in seen_ids:
+                continue
+            seen_ids.add(item_id)
+            items.append({
+                "item_id": item_id,
+                "span_id": span_id,
+                "ordinal": ordinal,
+                "text": body,
+            })
+    return items
+
+
 def _xlingual_coarse_span_covered(
+    span_id: str | None,
     span_text: str,
     markers: Sequence[re.Match[str]],
     linked: Sequence[LeanClaim],
@@ -4612,14 +4713,15 @@ def _xlingual_coarse_span_covered(
     enumerated_item_support: Mapping[str, Sequence[int]] | None = None,
     kept_index_by_id: Mapping[int, int] | None = None,
 ) -> bool:
-    """Verify translated multi-item coarse spans only when every item maps cleanly.
+    """Verify translated multi-item coarse spans strictly via per-item reviewer mapping.
 
-    Requires distinct non-duplicate linked claims >= item count, cross-lingual
-    surface mismatch, deterministic 1-to-1 matching on numeric and negative
-    anchors, and either <=1 unanchored item or explicit per-ordinal
-    `enumerated_item_support` proof for non-numeric items.
+    Requires `enumerated_item_support` mapping each `span_id.i<ordinal>` (or bare
+    `ordinal`) to a distinct retained claim covering that item's meaning without
+    near-duplicate paraphrases, while still enforcing numeric and prohibition anchors.
     """
     if len(markers) <= 1 or len(markers) > 16 or not linked:
+        return False
+    if not enumerated_item_support or kept_index_by_id is None:
         return False
     distinct_claims: list[LeanClaim] = []
     seen_texts: set[str] = set()
@@ -4640,104 +4742,56 @@ def _xlingual_coarse_span_covered(
         end = markers[index + 1].start() if index + 1 < len(markers) else len(span_text)
         body = span_text[marker.end():end].strip()
         item_nums = _numbers(body)
-        # Only use polarity as an anchor on non-numeric items; Thai numeric bounds
-        # (e.g. "ไม่ต่ำกว่า 11") legitimately translate to "at least 11" in English.
         item_anchors.append((ordinal, item_nums, (not item_nums) and has_negative_proposition(body)))
 
     claim_num_sets = [_numbers(c.text) for c in distinct_claims]
     claim_negs = [has_negative_proposition(c.text) for c in distinct_claims]
 
-    # When explicit per-ordinal support is supplied, verify every ordinal maps
-    # to a distinct, anchor-compatible, non-duplicate linked claim.
-    if enumerated_item_support and kept_index_by_id is not None:
-        linked_by_kept_idx = {
-            kept_index_by_id[id(c)]: ci
-            for ci, c in enumerate(distinct_claims)
-            if id(c) in kept_index_by_id
-        }
-        explicit_adj: list[list[int]] = []
-        for ordinal, req_nums, req_neg in item_anchors:
+    linked_by_kept_idx = {
+        kept_index_by_id[id(c)]: ci
+        for ci, c in enumerate(distinct_claims)
+        if id(c) in kept_index_by_id
+    }
+    explicit_adj: list[list[int]] = []
+    for ordinal, req_nums, req_neg in item_anchors:
+        item_key = f"{span_id}.i{ordinal}" if span_id else str(ordinal)
+        if item_key in enumerated_item_support:
+            mapped = enumerated_item_support.get(item_key, ())
+        else:
             mapped = enumerated_item_support.get(str(ordinal), ())
-            cands = [
-                linked_by_kept_idx[idx]
-                for idx in mapped
-                if idx in linked_by_kept_idx
-                and ((not req_nums) or (req_nums <= claim_num_sets[linked_by_kept_idx[idx]]))
-                and ((not req_neg) or claim_negs[linked_by_kept_idx[idx]])
-            ]
-            explicit_adj.append(cands)
-        if all(explicit_adj):
-            used: set[int] = set()
-            assigned: list[int] = []
-
-            def _match_explicit(pos: int) -> bool:
-                if pos == len(explicit_adj):
-                    return True
-                for ci in explicit_adj[pos]:
-                    if ci in used:
-                        continue
-                    used.add(ci)
-                    assigned.append(ci)
-                    if _match_explicit(pos + 1):
-                        return True
-                    assigned.pop()
-                    used.remove(ci)
-                return False
-
-            if _match_explicit(0):
-                for i in range(len(assigned)):
-                    for j in range(i + 1, len(assigned)):
-                        if _claims_near_duplicate(distinct_claims[assigned[i]].text, distinct_claims[assigned[j]].text):
-                            return False
-                return True
-        return False
-
-    # Fail closed if >=2 items lack deterministic numeric or polarity anchors
-    # and no explicit per-item ordinal support is present.
-    unanchored_count = sum(1 for _, nums, neg in item_anchors if not nums and not neg)
-    if unanchored_count >= 2:
-        return False
-
-    adj: list[list[int]] = [
-        [
-            ci
-            for ci, (c_nums, c_neg) in enumerate(zip(claim_num_sets, claim_negs))
-            if ((not req_nums) or (req_nums <= c_nums)) and ((not req_neg) or c_neg)
+        cands = [
+            linked_by_kept_idx[idx]
+            for idx in mapped
+            if idx in linked_by_kept_idx
+            and ((not req_nums) or (req_nums <= claim_num_sets[linked_by_kept_idx[idx]]))
+            and ((not req_neg) or claim_negs[linked_by_kept_idx[idx]])
         ]
-        for _, req_nums, req_neg in item_anchors
-    ]
-    order = sorted(range(len(markers)), key=lambda i: (0 if (item_anchors[i][1] or item_anchors[i][2]) else 1, len(adj[i])))
-    match_to_item: dict[int, int] = {}
+        explicit_adj.append(cands)
+    if not all(explicit_adj):
+        return False
 
-    def _dfs(pos: int, seen: set[int]) -> bool:
-        if pos == len(order):
+    used: set[int] = set()
+    assigned: list[int] = []
+
+    def _match_explicit(pos: int) -> bool:
+        if pos == len(explicit_adj):
             return True
-        item_idx = order[pos]
-        for ci in adj[item_idx]:
-            if ci in seen:
+        for ci in explicit_adj[pos]:
+            if ci in used:
                 continue
-            seen.add(ci)
-            if ci not in match_to_item or _dfs_reclaim(match_to_item[ci], seen):
-                match_to_item[ci] = item_idx
-                return _dfs(pos + 1, seen)
-        return False
-
-    def _dfs_reclaim(item_idx: int, seen: set[int]) -> bool:
-        for ci in adj[item_idx]:
-            if ci in seen:
-                continue
-            seen.add(ci)
-            if ci not in match_to_item or _dfs_reclaim(match_to_item[ci], seen):
-                match_to_item[ci] = item_idx
+            used.add(ci)
+            assigned.append(ci)
+            if _match_explicit(pos + 1):
                 return True
+            assigned.pop()
+            used.remove(ci)
         return False
 
-    if not _dfs(0, set()):
+    if not _match_explicit(0):
         return False
-    chosen = list(match_to_item.keys())
-    for i in range(len(chosen)):
-        for j in range(i + 1, len(chosen)):
-            if _claims_near_duplicate(distinct_claims[chosen[i]].text, distinct_claims[chosen[j]].text):
+    for i in range(len(assigned)):
+        for j in range(i + 1, len(assigned)):
+            if _claims_near_duplicate(distinct_claims[assigned[i]].text, distinct_claims[assigned[j]].text):
                 return False
     return True
 
@@ -4748,6 +4802,7 @@ def _uncovered_enumerated_span_ids(
     *,
     semantic_collection_complete: bool = False,
     enumerated_item_support: Mapping[str, Sequence[int]] | None = None,
+    review_index_by_id: Mapping[int, int] | None = None,
 ) -> list[str]:
     """Return omitted item span IDs in evidenced sibling sequences, preserving order."""
     from app.services.lean_source_spans import starts_new_plain_block
@@ -4814,10 +4869,15 @@ def _uncovered_enumerated_span_ids(
                     uncovered.extend(collect_omitted(sequence))
                     sequence = []
                 linked = references.get((source, span['span_id']), [])
-                kept_index_by_id = {id(claim): idx for idx, claim in enumerate(kept, 1)}
+                kept_index_by_id = (
+                    review_index_by_id
+                    if review_index_by_id is not None
+                    else {id(claim): idx for idx, claim in enumerate(kept, 1)}
+                )
                 xlingual_span_covered = (
                     semantic_collection_complete
                     and _xlingual_coarse_span_covered(
+                        span['span_id'],
                         text,
                         markers,
                         linked,
@@ -4864,6 +4924,7 @@ def _has_uncovered_enumerated_items(
     *,
     semantic_collection_complete: bool = False,
     enumerated_item_support: Mapping[str, Sequence[int]] | None = None,
+    review_index_by_id: Mapping[int, int] | None = None,
 ) -> bool:
     """Veto observable omissions in an evidenced sibling sequence, never prove completeness.
 
@@ -4878,6 +4939,7 @@ def _has_uncovered_enumerated_items(
             evidence,
             semantic_collection_complete=semantic_collection_complete,
             enumerated_item_support=enumerated_item_support,
+            review_index_by_id=review_index_by_id,
         )
     )
 
@@ -5054,7 +5116,11 @@ async def finalize_lean_response(
         )
     draft = reviewed
     kept = list(reviewed.claims)
+    review_index_by_id = {id(claim): idx for idx, claim in enumerate(reviewed.claims, 1)}
     strict_scope = not _partial_allowed(planned) or required_count
+    review_index_by_id = review_index_by_id if "review_index_by_id" in locals() else {
+        id(claim): idx for idx, claim in enumerate(kept, 1)
+    }
     spec = planned.plan.answer_spec
     required_fields = tuple(field.key for field in spec.requested_fields if field.required) if spec else ()
     semantic_reviewed = False
@@ -5651,6 +5717,7 @@ async def finalize_lean_response(
                     coverage_attestation is True and getattr(review, 'status', None) != 'partial'
                 ),
                 enumerated_item_support=getattr(review, 'enumerated_item_support', None),
+                review_index_by_id=review_index_by_id,
             )
         )
         if uncovered_enumerated_items:
