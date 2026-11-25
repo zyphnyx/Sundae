@@ -105,6 +105,9 @@ class SupportReview(BaseModel):
     # One-based claim references let the server recompute required-field
     # coverage after pruning without asking the reviewer a second time.
     field_support: dict[str, list[Annotated[int, Field(ge=1, le=CLAIM_CAPACITY)]]] | None = None
+    # Optional per-ordinal mapping (e.g. {"1": [1], "2": [2]}) proving
+    # distinct translated non-numeric items cover each source item.
+    enumerated_item_support: dict[str, list[Annotated[int, Field(ge=1, le=CLAIM_CAPACITY)]]] | None = None
     # Explicit scope findings; these never rehabilitate a rejected fact.
     auxiliary_claims: list[Annotated[int, Field(ge=1, le=CLAIM_CAPACITY)]] = Field(default_factory=list, max_length=CLAIM_CAPACITY)
     auxiliary_drops: list[Annotated[int, Field(ge=1, le=CLAIM_CAPACITY)]] = Field(default_factory=list, max_length=CLAIM_CAPACITY)

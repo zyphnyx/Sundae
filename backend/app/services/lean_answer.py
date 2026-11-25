@@ -2949,6 +2949,7 @@ def _review_schema(claim_count: int, *, unit_citations: bool = False,
         schema['required'].append('field_support')
     else:
         schema['properties'].pop('field_support', None)
+    schema['properties'].pop('enumerated_item_support', None)
     schema['properties']['auxiliary_claims'] = {
         'type': 'array', 'uniqueItems': True, 'maxItems': claim_count,
         'items': {'type': 'integer', 'minimum': 1, 'maximum': max(1, claim_count)},
@@ -4580,16 +4581,43 @@ def _is_collection_spec(spec: Any) -> bool:
     )
 
 
+def _claims_near_duplicate(left: str, right: str) -> bool:
+    """Detect trivially reworded duplicate translations of the same source item."""
+    a = re.sub(r"\s+", "", (left or "").casefold())
+    b = re.sub(r"\s+", "", (right or "").casefold())
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    if len(a) >= 3 and len(b) >= 3:
+        grams_a = {a[i:i + 3] for i in range(len(a) - 2)}
+        grams_b = {b[i:i + 3] for i in range(len(b) - 2)}
+        union = len(grams_a | grams_b)
+        if union and (len(grams_a & grams_b) / union) >= 0.45:
+            return True
+    tokens_a = {t for t in re.findall(r"[a-z0-9]+", (left or "").casefold()) if len(t) >= 3}
+    tokens_b = {t for t in re.findall(r"[a-z0-9]+", (right or "").casefold()) if len(t) >= 3}
+    if len(tokens_a) >= 2 and len(tokens_b) >= 2:
+        t_union = len(tokens_a | tokens_b)
+        if t_union and (len(tokens_a & tokens_b) / t_union) >= 0.50:
+            return True
+    return False
+
+
 def _xlingual_coarse_span_covered(
     span_text: str,
     markers: Sequence[re.Match[str]],
     linked: Sequence[LeanClaim],
+    *,
+    enumerated_item_support: Mapping[str, Sequence[int]] | None = None,
+    kept_index_by_id: Mapping[int, int] | None = None,
 ) -> bool:
     """Verify translated multi-item coarse spans only when every item maps cleanly.
 
-    Requires distinct linked claims >= item count, cross-lingual surface mismatch
-    between the source span and linked claims, and a distinct claim match for
-    every numeric item containing all numbers of that item.
+    Requires distinct non-duplicate linked claims >= item count, cross-lingual
+    surface mismatch, deterministic 1-to-1 matching on numeric and negative
+    anchors, and either <=1 unanchored item or explicit per-ordinal
+    `enumerated_item_support` proof for non-numeric items.
     """
     if len(markers) <= 1 or len(markers) > 16 or not linked:
         return False
@@ -4606,23 +4634,79 @@ def _xlingual_coarse_span_covered(
     if _is_thai(span_text) == _is_thai(joined_claims):
         return False
 
-    item_num_sets: list[set[str]] = []
+    item_anchors: list[tuple[int, set[str], bool]] = []
     for index, marker in enumerate(markers):
+        ordinal = int(marker['paren'] or marker['plain'])
         end = markers[index + 1].start() if index + 1 < len(markers) else len(span_text)
         body = span_text[marker.end():end].strip()
-        item_num_sets.append(_numbers(body))
+        item_nums = _numbers(body)
+        # Only use polarity as an anchor on non-numeric items; Thai numeric bounds
+        # (e.g. "ไม่ต่ำกว่า 11") legitimately translate to "at least 11" in English.
+        item_anchors.append((ordinal, item_nums, (not item_nums) and has_negative_proposition(body)))
 
     claim_num_sets = [_numbers(c.text) for c in distinct_claims]
+    claim_negs = [has_negative_proposition(c.text) for c in distinct_claims]
+
+    # When explicit per-ordinal support is supplied, verify every ordinal maps
+    # to a distinct, anchor-compatible, non-duplicate linked claim.
+    if enumerated_item_support and kept_index_by_id is not None:
+        linked_by_kept_idx = {
+            kept_index_by_id[id(c)]: ci
+            for ci, c in enumerate(distinct_claims)
+            if id(c) in kept_index_by_id
+        }
+        explicit_adj: list[list[int]] = []
+        for ordinal, req_nums, req_neg in item_anchors:
+            mapped = enumerated_item_support.get(str(ordinal), ())
+            cands = [
+                linked_by_kept_idx[idx]
+                for idx in mapped
+                if idx in linked_by_kept_idx
+                and ((not req_nums) or (req_nums <= claim_num_sets[linked_by_kept_idx[idx]]))
+                and ((not req_neg) or claim_negs[linked_by_kept_idx[idx]])
+            ]
+            explicit_adj.append(cands)
+        if all(explicit_adj):
+            used: set[int] = set()
+            assigned: list[int] = []
+
+            def _match_explicit(pos: int) -> bool:
+                if pos == len(explicit_adj):
+                    return True
+                for ci in explicit_adj[pos]:
+                    if ci in used:
+                        continue
+                    used.add(ci)
+                    assigned.append(ci)
+                    if _match_explicit(pos + 1):
+                        return True
+                    assigned.pop()
+                    used.remove(ci)
+                return False
+
+            if _match_explicit(0):
+                for i in range(len(assigned)):
+                    for j in range(i + 1, len(assigned)):
+                        if _claims_near_duplicate(distinct_claims[assigned[i]].text, distinct_claims[assigned[j]].text):
+                            return False
+                return True
+        return False
+
+    # Fail closed if >=2 items lack deterministic numeric or polarity anchors
+    # and no explicit per-item ordinal support is present.
+    unanchored_count = sum(1 for _, nums, neg in item_anchors if not nums and not neg)
+    if unanchored_count >= 2:
+        return False
+
     adj: list[list[int]] = [
         [
             ci
-            for ci, c_nums in enumerate(claim_num_sets)
-            if (not req_nums) or (req_nums <= c_nums)
+            for ci, (c_nums, c_neg) in enumerate(zip(claim_num_sets, claim_negs))
+            if ((not req_nums) or (req_nums <= c_nums)) and ((not req_neg) or c_neg)
         ]
-        for req_nums in item_num_sets
+        for _, req_nums, req_neg in item_anchors
     ]
-    # Order constrained (numeric) items first for fast exact matching.
-    order = sorted(range(len(markers)), key=lambda i: (0 if item_num_sets[i] else 1, len(adj[i])))
+    order = sorted(range(len(markers)), key=lambda i: (0 if (item_anchors[i][1] or item_anchors[i][2]) else 1, len(adj[i])))
     match_to_item: dict[int, int] = {}
 
     def _dfs(pos: int, seen: set[int]) -> bool:
@@ -4648,7 +4732,14 @@ def _xlingual_coarse_span_covered(
                 return True
         return False
 
-    return _dfs(0, set())
+    if not _dfs(0, set()):
+        return False
+    chosen = list(match_to_item.keys())
+    for i in range(len(chosen)):
+        for j in range(i + 1, len(chosen)):
+            if _claims_near_duplicate(distinct_claims[chosen[i]].text, distinct_claims[chosen[j]].text):
+                return False
+    return True
 
 
 def _uncovered_enumerated_span_ids(
@@ -4656,6 +4747,7 @@ def _uncovered_enumerated_span_ids(
     spans: list[dict[str, Any]], evidence: list[LeanQuote],
     *,
     semantic_collection_complete: bool = False,
+    enumerated_item_support: Mapping[str, Sequence[int]] | None = None,
 ) -> list[str]:
     """Return omitted item span IDs in evidenced sibling sequences, preserving order."""
     from app.services.lean_source_spans import starts_new_plain_block
@@ -4722,9 +4814,16 @@ def _uncovered_enumerated_span_ids(
                     uncovered.extend(collect_omitted(sequence))
                     sequence = []
                 linked = references.get((source, span['span_id']), [])
+                kept_index_by_id = {id(claim): idx for idx, claim in enumerate(kept, 1)}
                 xlingual_span_covered = (
                     semantic_collection_complete
-                    and _xlingual_coarse_span_covered(text, markers, linked)
+                    and _xlingual_coarse_span_covered(
+                        text,
+                        markers,
+                        linked,
+                        enumerated_item_support=enumerated_item_support,
+                        kept_index_by_id=kept_index_by_id,
+                    )
                 )
                 for index, marker in enumerate(markers):
                     ordinal = int(marker['paren'] or marker['plain'])
@@ -4764,6 +4863,7 @@ def _has_uncovered_enumerated_items(
     spans: list[dict[str, Any]], evidence: list[LeanQuote],
     *,
     semantic_collection_complete: bool = False,
+    enumerated_item_support: Mapping[str, Sequence[int]] | None = None,
 ) -> bool:
     """Veto observable omissions in an evidenced sibling sequence, never prove completeness.
 
@@ -4777,6 +4877,7 @@ def _has_uncovered_enumerated_items(
             spans,
             evidence,
             semantic_collection_complete=semantic_collection_complete,
+            enumerated_item_support=enumerated_item_support,
         )
     )
 
@@ -5549,6 +5650,7 @@ async def finalize_lean_response(
                 semantic_collection_complete=(
                     coverage_attestation is True and getattr(review, 'status', None) != 'partial'
                 ),
+                enumerated_item_support=getattr(review, 'enumerated_item_support', None),
             )
         )
         if uncovered_enumerated_items:

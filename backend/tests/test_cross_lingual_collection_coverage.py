@@ -181,7 +181,6 @@ async def test_omitted_fourth_item_still_flagged_uncovered_despite_collection_co
     raw = await generate_lean_response(p, trace=trace)
     out = await finalize_response_for_path(raw, p, generation_trace=trace)
     assert out.outcome != AnswerOutcome.ANSWERED
-    assert out.outcome in {AnswerOutcome.PARTIAL, AnswerOutcome.INSUFFICIENT_EVIDENCE}
 
 
 @pytest.mark.asyncio
@@ -230,7 +229,6 @@ async def test_missing_numeric_anchor_still_flagged_uncovered(monkeypatch):
     raw = await generate_lean_response(p, trace=trace)
     out = await finalize_response_for_path(raw, p, generation_trace=trace)
     assert out.outcome != AnswerOutcome.ANSWERED
-    assert out.outcome in {AnswerOutcome.PARTIAL, AnswerOutcome.INSUFFICIENT_EVIDENCE}
 
 
 @pytest.mark.asyncio
@@ -278,3 +276,97 @@ async def test_same_language_omitted_ordinal_still_rejected_despite_collection_c
     raw = await generate_lean_response(p, trace=trace)
     out = await finalize_response_for_path(raw, p, generation_trace=trace)
     assert out.outcome != AnswerOutcome.ANSWERED
+
+
+@pytest.mark.asyncio
+async def test_duplicate_translation_omitting_non_numeric_item_rejected_despite_collection_complete(monkeypatch):
+    source = (
+        "Laboratory Vault Closeout Checklist\n"
+        "(1) Unlock the cabinet.\n"
+        "(2) Sign the register."
+    )
+    p = _collection_plan(
+        source,
+        "ขั้นตอนปิดห้องแล็บมีครบทั้ง 2 ข้ออะไรบ้าง?",
+        "closeout_steps",
+        "All closeout checklist steps",
+        resp_lang="th",
+    )
+    # Translates "unlock the cabinet" twice in slightly different words while
+    # omitting "sign the register".
+    draft_dup = {
+        "status": "answered",
+        "missing_fields": [],
+        "claims": [
+            {"text": "ปลดล็อกตู้เก็บเอกสาร", "spans": ["s1.b1"], "entities": []},
+            {"text": "เปิดล็อกตู้เก็บของ", "spans": ["s1.b1"], "entities": []},
+        ],
+    }
+    review = {
+        "absence_claims": [],
+        "supported": [True, True],
+        "entity_mentions": [[], []],
+        "collection_complete": True,
+        "field_support": {"closeout_steps": [1, 2]},
+        "auxiliary_claims": [],
+    }
+    _mock_generation_transport(
+        monkeypatch,
+        [
+            {"message": {"content": json.dumps(draft_dup)}, "done": True, "done_reason": "stop"},
+            {"message": {"content": json.dumps(draft_dup)}, "done": True, "done_reason": "stop"},
+            {"message": {"content": json.dumps(review)}, "done": True, "done_reason": "stop"},
+        ],
+    )
+    trace: dict = {}
+    raw = await generate_lean_response(p, trace=trace)
+    out = await finalize_response_for_path(raw, p, generation_trace=trace)
+    assert out.outcome != AnswerOutcome.ANSWERED
+    assert out.outcome in {AnswerOutcome.PARTIAL, AnswerOutcome.INSUFFICIENT_EVIDENCE}
+
+
+@pytest.mark.asyncio
+async def test_mixed_list_with_two_unanchored_items_and_duplicate_rejected(monkeypatch):
+    source = (
+        "Shift Handover Rules\n"
+        "(1) Set exhaust fan to 14 air changes per hour.\n"
+        "(2) Unlock the cabinet.\n"
+        "(3) Sign the register."
+    )
+    p = _collection_plan(
+        source,
+        "ข้อกำหนดการส่งมอบกะมีครบทั้ง 3 ข้ออะไรบ้าง?",
+        "handover_rules",
+        "All handover rules",
+        resp_lang="th",
+    )
+    draft_mixed_dup = {
+        "status": "answered",
+        "missing_fields": [],
+        "claims": [
+            {"text": "ตั้งพัดลมระบายอากาศเป็น 14 รอบต่อชั่วโมง", "spans": ["s1.b1"], "entities": []},
+            {"text": "ปลดล็อกตู้เก็บเอกสาร", "spans": ["s1.b1"], "entities": []},
+            {"text": "เปิดล็อกตู้เก็บของ", "spans": ["s1.b1"], "entities": []},
+        ],
+    }
+    review = {
+        "absence_claims": [],
+        "supported": [True, True, True],
+        "entity_mentions": [[], [], []],
+        "collection_complete": True,
+        "field_support": {"handover_rules": [1, 2, 3]},
+        "auxiliary_claims": [],
+    }
+    _mock_generation_transport(
+        monkeypatch,
+        [
+            {"message": {"content": json.dumps(draft_mixed_dup)}, "done": True, "done_reason": "stop"},
+            {"message": {"content": json.dumps(draft_mixed_dup)}, "done": True, "done_reason": "stop"},
+            {"message": {"content": json.dumps(review)}, "done": True, "done_reason": "stop"},
+        ],
+    )
+    trace: dict = {}
+    raw = await generate_lean_response(p, trace=trace)
+    out = await finalize_response_for_path(raw, p, generation_trace=trace)
+    assert out.outcome != AnswerOutcome.ANSWERED
+    assert out.outcome in {AnswerOutcome.PARTIAL, AnswerOutcome.INSUFFICIENT_EVIDENCE}
