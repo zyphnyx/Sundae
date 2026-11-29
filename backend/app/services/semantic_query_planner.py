@@ -52,6 +52,46 @@ _REPAIRABLE_STRUCTURE_ERRORS = {
     "comparison_terms_required",
     "invalid_requested_fields",
 }
+_NON_REPAIRABLE_SECURITY_OR_INVENTORY_ERRORS = frozenset({
+    "unauthorized_document_handle",
+    "unauthorized_document_id",
+    "unauthorized_selected_document_id",
+    "conflicting_document_addresses",
+    "missing_document_handles",
+    "invalid_document_handles",
+    "invalid_document_ids",
+    "invalid_authorized_document_inventory",
+    "invalid_selected_document_ids",
+    "structure_repair_changed_document_handles",
+    "constraint_repair_changed_existing_data",
+    "planner_unavailable",
+})
+_REPAIRABLE_SCHEMA_VALIDATION_ERRORS = frozenset({
+    "planner_output_not_object",
+    "missing_document_reference",
+    "invalid_document_reference",
+    "invalid_requested_field",
+    "invalid_scope",
+    "invalid_cardinality",
+    "invalid_filters",
+    "invalid_comparison_terms",
+    "invalid_confidence",
+    "missing_evidence_domains",
+    "invalid_evidence_domain",
+    "invalid_qualifiers",
+    "invalid_relations",
+    "invalid_qualifiers_item",
+    "invalid_relations_item",
+})
+
+
+def _is_repairable_structure_error(error_code: str) -> bool:
+    """Return True for recoverable LLM schema/format validation errors only."""
+    if error_code in _NON_REPAIRABLE_SECURITY_OR_INVENTORY_ERRORS:
+        return False
+    if error_code in (_REPAIRABLE_STRUCTURE_ERRORS | _REPAIRABLE_SCHEMA_VALIDATION_ERRORS):
+        return True
+    return error_code.startswith(("missing_", "oversized_", "invalid_"))
 
 
 class SemanticPlannerError(RuntimeError):
@@ -966,8 +1006,9 @@ async def plan_semantic_query(
                 except SemanticPlannerError as exc:
                     original_error_code = str(exc)
                     rejected("original", content, original_error_code)
-                    if original_error_code not in (
-                        _REPAIRABLE_CONSTRAINT_ERRORS | _REPAIRABLE_STRUCTURE_ERRORS
+                    if (
+                        original_error_code not in _REPAIRABLE_CONSTRAINT_ERRORS
+                        and not _is_repairable_structure_error(original_error_code)
                     ):
                         raise
                     repair_error = original_error_code
