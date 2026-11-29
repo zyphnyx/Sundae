@@ -1378,6 +1378,51 @@ def _parent_slot_ids(parent: RetrievedParentChunk) -> tuple[str, ...]:
     )))
 
 
+def _prune_low_score_tail_chunks(
+    selected: Sequence[RetrievedParentChunk],
+    *,
+    required_slots: Sequence[Any],
+    overview: bool,
+    is_toc_query: bool,
+    trace: dict[str, Any] | None = None,
+) -> list[RetrievedParentChunk]:
+    """Drop extreme low-score tail noise without risking recall or sole slot carriers."""
+    selected_list = list(selected)
+    if len(selected_list) <= 4 or overview or is_toc_query:
+        return selected_list
+    scores = [getattr(parent, "reranker_score", None) for parent in selected_list]
+    if any(not _is_valid_rerank_score(score) for score in scores):
+        return selected_list
+    numeric_scores = [float(score) for score in scores]
+    max_score = max(numeric_scores)
+    if max_score < 0.35:
+        if trace is not None:
+            trace["lean_tail_noise_pruned_count"] = 0
+        return selected_list
+    tail_floor = min(0.08, max_score * 0.10)
+    min_keep = max(4, len(required_slots) + 2)
+    slot_carriers: dict[str, list[tuple[str, str]]] = {}
+    required_slot_ids = {getattr(slot, "slot_id", None) for slot in required_slots} - {None}
+    for parent in selected_list:
+        unit_key = _parent_unit_key(parent)
+        for slot_id in _parent_slot_ids(parent):
+            if slot_id in required_slot_ids:
+                slot_carriers.setdefault(slot_id, []).append(unit_key)
+    sole_slot_carrier_keys = {
+        carriers[0] for carriers in slot_carriers.values() if len(carriers) == 1
+    }
+    pruned = [
+        parent
+        for idx, (parent, score) in enumerate(zip(selected_list, numeric_scores))
+        if idx < min_keep
+        or _parent_unit_key(parent) in sole_slot_carrier_keys
+        or score >= tail_floor
+    ]
+    if trace is not None:
+        trace["lean_tail_noise_pruned_count"] = len(selected_list) - len(pruned)
+    return pruned
+
+
 def _select_with_required_slot_coverage(
     *,
     parents: Sequence[RetrievedParentChunk],
@@ -2854,6 +2899,13 @@ async def plan_lean_retrieval(
             return result([], "lean_relevance_floor", retrieved=retrieved, embedding=embedding)
     if not selected and not required_slots:
         selected = parents[:max(1, rerank_top_k)]
+    selected = _prune_low_score_tail_chunks(
+        selected,
+        required_slots=required_slots,
+        overview=overview,
+        is_toc_query=is_toc_query,
+        trace=trace,
+    )
     selected = await _include_boundary_continuations(selected, available=parents, plan=plan,
         organization_id=organization_id, bot_id=bot_id, supabase=supabase,
         context_budget_chars=context_budget_chars, trace=trace)
