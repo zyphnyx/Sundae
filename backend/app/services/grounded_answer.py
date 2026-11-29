@@ -910,6 +910,7 @@ async def finalize_response_for_path(
         )
         if structural_failure is not None:
             message, reason = structural_failure
+            generation_trace["lean_underlying_rejection_reason"] = result.rejection_reason
             message = answer_message("structure_incomplete" if reason == StructuralReasonCode.STRUCTURE_BOUNDARY_INCOMPLETE.value else "structure_generation", planned.plan.standalone_query)
             return FinalizedGeneratedAnswer(answer=message, parent_chunks=(),
                 strategy=GroundedAnswerStrategy.STRUCTURE_STATUS, rejection_reason=reason)

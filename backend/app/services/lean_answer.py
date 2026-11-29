@@ -5849,7 +5849,7 @@ async def finalize_lean_response(
         and (open_collection or not _COUNT_REQUEST.search(planned.plan.standalone_query)) and not required_count)
     retained_single_record = bool(spec and spec.cardinality.casefold() == 'one'
         and spec.answer_shape.value in {'record', 'scalar'} and required_fields
-        and substantive_drop_count > 0 and draft.status != 'partial' and not draft.missing_fields)
+        and draft.status != 'partial' and not draft.missing_fields)
     deliver_retained_partial = (non_strict_request and (open_collection or retained_single_record)
         and semantic_reviewed
         and verified_query_satisfied and retained_fields_complete)
