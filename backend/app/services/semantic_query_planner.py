@@ -415,26 +415,51 @@ def _validate_constraint_repair(
         raise SemanticPlannerError(f"invalid_{label}_item")
     original_items = [item for item in original_items if meaningful(item)]
     repaired_items = [item for item in repaired_items if meaningful(item)]
-    if len(original_items) != len(repaired_items):
-        raise SemanticPlannerError("constraint_repair_changed_existing_data")
 
-    for original_item, candidate in zip(original_items, repaired_items):
-        if not isinstance(original_item, Mapping):
-            raise SemanticPlannerError(f"invalid_{label}_item")
-        anchored = {
-            name: normalized
-            for name in ("kind", "key", "value", "description")
-            if (normalized := _normalized_optional_text(original_item.get(name)))
-        }
-        excluded = bool(original_item.get("excluded", False))
-        if not (
-            bool(candidate.get("excluded", False)) is excluded
+    def _anchored_fields(item: Mapping[str, Any]) -> tuple[bool, dict[str, str]]:
+        return (
+            bool(item.get("excluded", False)),
+            {
+                name: normalized
+                for name in ("kind", "key", "value", "description")
+                if (normalized := _normalized_optional_text(item.get(name)))
+            },
+        )
+
+    def _matches_anchored(orig: Mapping[str, Any], cand: Mapping[str, Any]) -> bool:
+        excluded, anchored = _anchored_fields(orig)
+        return (
+            bool(cand.get("excluded", False)) is excluded
             and all(
-                _normalized_optional_text(candidate.get(name)) == value
+                _normalized_optional_text(cand.get(name)) == value
                 for name, value in anchored.items()
             )
-        ):
+        )
+
+    if len(original_items) == len(repaired_items):
+        for original_item, candidate in zip(original_items, repaired_items):
+            if not _matches_anchored(original_item, candidate):
+                raise SemanticPlannerError("constraint_repair_changed_existing_data")
+        return
+
+    if len(repaired_items) > len(original_items):
+        raise SemanticPlannerError("constraint_repair_changed_existing_data")
+
+    # Allow omitting ONLY a non-excluded empty-value stub hallucinated from
+    # scratch; every exclusion and every populated value must stay intact.
+    cand_idx = 0
+    for original_item in original_items:
+        if cand_idx < len(repaired_items) and _matches_anchored(original_item, repaired_items[cand_idx]):
+            cand_idx += 1
+            continue
+        is_droppable_stub = (
+            not bool(original_item.get("excluded", False))
+            and not _normalized_optional_text(original_item.get("value"))
+        )
+        if not is_droppable_stub:
             raise SemanticPlannerError("constraint_repair_changed_existing_data")
+    if cand_idx != len(repaired_items):
+        raise SemanticPlannerError("constraint_repair_changed_existing_data")
 
 
 def _has_deictic_reference_in_query(query: str) -> bool:

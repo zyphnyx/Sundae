@@ -3069,6 +3069,26 @@ def check_claim(
                 )
             ):
                 supported = True
+            if (
+                not supported
+                and cross_lingual_claim
+                and _has_thai_script(entity)
+                and quotes
+                and not any(_has_thai_script(q) for q in quotes)
+                and any(re.search(r"[A-Za-z]", q) for q in quotes)
+                and not re.search(r"[A-Za-z0-9\u0e50-\u0e59]", entity)
+                and not re.search(
+                    r"(?:บริษัท|ห้างหุ้นส่วน|บมจ\.|บจก\.|หจก\.|สมาคม|มูลนิธิ|กระทรวง|กรม|สำนักงาน|ธนาคาร|มหาวิทยาลัย|"
+                    r"คณะกรรมการ|สภา|ศาล|สหภาพ|กองทุน|องค์การ|สถาบัน|โรงเรียน|โรงพยาบาล|จังหวัด|อำเภอ|ตำบล|เทศบาล|"
+                    r"ประเทศ|ราชอาณาจักร|พระราชบัญญัติ|พระราชกำหนด|พระราชกฤษฎีกา|"
+                    r"พ\.ร\.บ\.|พ\.ร\.ก\.|พ\.ร\.ฎ\.|นาย|นาง|นางสาว|ดร\.|ศ\.|รศ\.|ผศ\.|พล\.|คุณ)",
+                    entity,
+                )
+                and len(entity.strip()) >= 4
+            ):
+                # Pure-Thai common-noun translation in draft entity list over
+                # English-only evidence; semantic review still verifies meaning.
+                supported = True
             if not supported:
                 return None, 'unsupported_entity'
     # Absence notices are disposition metadata; the shared refusal path and

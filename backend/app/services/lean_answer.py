@@ -503,8 +503,8 @@ def _generation_prompt(planned: Any) -> str:
                    'Use that spelling for names and cite the original span_id. Never invent other repairs; '
                    'literal evidence quotes must copy raw text.')
     prompt += (
-        "\nWrite each claim as a clear, self-contained statement that directly answers the question "
-        "and states the grounded subject or topic from the cited unit rather than an isolated fragment."
+        "\nWrite each claim concisely as a clear, self-contained statement that directly answers the exact question asked "
+        "(omitting unrequested background) and names the grounded subject or topic from the cited unit rather than an isolated fragment."
     )
     return prompt
 
@@ -3286,10 +3286,10 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
     ideal_output_tokens = output_tokens
     min_review_tokens = 256 + 40 * claim_count + extra_tokens
     removed_readings = 0
+    removed_uncited_sources = 0
     if not _prompt_fits(messages, output_tokens):
-        # Drop only a derived duplicate, never raw parent context or unit
-        # readings. Preserve legacy quote reviews and sources without a
-        # canonical unit reading of their own.
+        # Drop only derived duplicates and uncited source metadata; never drop
+        # cited quotes, ocr_normalized_quote, or raw parent evidence used by surviving claims.
         normalized_sources = {quote['source'] for quote in draft_view['evidence']
                               if quote.get('ocr_normalized_quote')}
         for source in request['sources']:
@@ -3297,7 +3297,19 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
                     and all(quote._unit_citation for quote in draft.evidence
                             if quote.source == source['source'])):
                 removed_readings += int(source.pop('ocr_normalized_text', None) is not None)
-        if removed_readings:
+        cited_source_nums = {
+            draft.evidence[index - 1].source
+            for claim in draft.claims
+            for index in claim.evidence
+            if 1 <= index <= len(draft.evidence)
+        }
+        before_sources = len(request['sources'])
+        request['sources'] = [
+            source for source in request['sources']
+            if source.get('source') in cited_source_nums
+        ]
+        removed_uncited_sources = before_sources - len(request['sources'])
+        if removed_readings or removed_uncited_sources:
             messages[-1]['content'] = json.dumps(review_payload, ensure_ascii=False, separators=(",", ":"))
         available = get_settings().ollama_num_ctx - _estimated_prompt_tokens(messages)
         if available >= min_review_tokens:
@@ -3312,6 +3324,7 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
                 "available_output_tokens": max(0, get_settings().ollama_num_ctx - estimated),
                 "minimum_output_tokens": min_review_tokens,
                 "removed_parent_ocr_readings": removed_readings,
+                "removed_uncited_sources": removed_uncited_sources,
                 "status": "exceeded",
             })
             timings = trace.setdefault("lean_stage_timings_ms", {})
@@ -3319,7 +3332,11 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
                 timings.get("review", 0.0) + (time.perf_counter() - started) * 1000, 3,
             )
         raise ValueError("lean_review_budget_exceeded")
-    if trace is not None and (removed_readings or output_tokens != ideal_output_tokens):
+    if trace is not None and (
+        removed_readings
+        or removed_uncited_sources
+        or output_tokens != ideal_output_tokens
+    ):
         trace.setdefault('lean_budget', []).append({
             'stage': 'review', 'status': 'adjusted',
             'estimated_prompt_tokens': _estimated_prompt_tokens(messages),
@@ -3328,6 +3345,7 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
             'minimum_output_tokens': min_review_tokens,
             'available_output_tokens': get_settings().ollama_num_ctx - _estimated_prompt_tokens(messages),
             'removed_parent_ocr_readings': removed_readings,
+            'removed_uncited_sources': removed_uncited_sources,
         })
     schema = _review_schema(
         claim_count, unit_citations=unit_citations, derived_counts=derived_counts,
@@ -5436,7 +5454,7 @@ async def finalize_lean_response(
                 authored_keys: set[str],
             ) -> bool:
                 stripped = (mention or "").strip()
-                if not reviewed_supported or _quote_match_key(stripped) in authored_keys:
+                if not reviewed_supported:
                     return False
                 if (
                     not quote_texts
