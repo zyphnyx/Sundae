@@ -378,8 +378,28 @@ def _validate_constraint_repair(
     """Allow blanks to be filled without changing the original decision."""
 
     for key in original.keys() | repaired.keys():
-        if key != label and repaired.get(key) != original.get(key):
-            raise SemanticPlannerError("constraint_repair_changed_existing_data")
+        if key == label:
+            continue
+        orig_val = original.get(key)
+        rep_val = repaired.get(key)
+        if rep_val == orig_val:
+            continue
+        if (
+            key == "confidence"
+            and isinstance(orig_val, (int, float))
+            and isinstance(rep_val, (int, float))
+            and not isinstance(orig_val, bool)
+            and not isinstance(rep_val, bool)
+        ):
+            continue
+        if (
+            key == "retrieval_query"
+            and isinstance(orig_val, str)
+            and isinstance(rep_val, str)
+            and _normalized_optional_text(rep_val) == _normalized_optional_text(orig_val)
+        ):
+            continue
+        raise SemanticPlannerError("constraint_repair_changed_existing_data")
 
     original_items = original.get(label)
     repaired_items = repaired.get(label)
@@ -1070,6 +1090,7 @@ async def plan_semantic_query(
                         "_constraint"
                     )
                     _validate_constraint_repair(parsed, repaired, label=repair_label)
+                    repaired = {**parsed, repair_label: repaired[repair_label]}
                 elif isinstance(parsed, Mapping) and "document_handles" in parsed:
                     if (
                         "document_ids" in repaired
