@@ -502,6 +502,10 @@ def _generation_prompt(planned: Any) -> str:
         prompt += ('\nServer-supplied ocr_normalized_text is the canonical acronym reading of its raw unit. '
                    'Use that spelling for names and cite the original span_id. Never invent other repairs; '
                    'literal evidence quotes must copy raw text.')
+    prompt += (
+        "\nWrite each claim as a clear, self-contained statement that directly answers the question "
+        "and states the grounded subject or topic from the cited unit rather than an isolated fragment."
+    )
     return prompt
 
 
@@ -5446,7 +5450,7 @@ async def finalize_lean_response(
                     or thai_proper_classifier_re.search(stripped)
                 ):
                     return False
-                return len(stripped) >= 8 and bool(thai_descriptive_prefix_re.match(stripped))
+                return len(stripped) >= 4
 
             en_generic_terms = frozenset({
                 "data", "personal", "sensitive", "biometric", "public", "private", "general",

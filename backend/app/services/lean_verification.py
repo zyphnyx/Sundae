@@ -2975,6 +2975,44 @@ def check_claim(
     raw_src_for_sep = normalize_known_ocr_artifacts(source_text).translate(_THAI_DIGITS).translate(_QUOTE_AND_DASH)
     raw_text_for_sep = normalize_known_ocr_artifacts(text).translate(_THAI_DIGITS).translate(_QUOTE_AND_DASH)
     cross_lingual_claim = bool(source_text and text) and (_has_thai_script(text) != _has_thai_script(source_text))
+    if cross_lingual_claim:
+        norm_src_digits = source_text.translate(_THAI_DIGITS)
+        norm_claim_digits = text.translate(_THAI_DIGITS)
+        source_years = {
+            int(match[1])
+            for match in (
+                *list(_QUESTION_YEAR.finditer(norm_src_digits)),
+                *list(_COORDINATED_QUESTION_YEAR.finditer(norm_src_digits)),
+            )
+        }
+        claim_year_ints = {
+            int(match[1])
+            for match in (
+                *list(_QUESTION_YEAR.finditer(norm_claim_digits)),
+                *list(_COORDINATED_QUESTION_YEAR.finditer(norm_claim_digits)),
+            )
+        }
+        src_bare_years = {int(y) for y in re.findall(r"(?<!\d)\d{4}(?!\d|\.\d)", norm_src_digits)}
+        claim_bare_years = {int(y) for y in re.findall(r"(?<!\d)\d{4}(?!\d|\.\d)", norm_claim_digits)}
+        for sy in (source_years | (src_bare_years if claim_year_ints else set())):
+            if 1900 <= sy <= 2100 and (sy + 543) in claim_year_ints:
+                allowed_numbers.add(str(sy + 543))
+            elif 2443 <= sy <= 2643 and (sy - 543) in (claim_year_ints | (claim_bare_years if sy in source_years else set())):
+                allowed_numbers.add(str(sy - 543))
+        english_ordinals = {
+            "first": "1", "second": "2", "third": "3", "fourth": "4",
+            "fifth": "5", "sixth": "6", "seventh": "7", "eighth": "8",
+            "ninth": "9", "tenth": "10", "eleventh": "11", "twelfth": "12",
+        }
+        if _has_thai_script(text) and not _has_thai_script(source_text):
+            src_lower = source_text.casefold()
+            claim_ord_matches = {
+                m.group(1)
+                for m in re.finditer(r"(?:ที่|ลำดับที่|ครั้งที่|ขั้นที่|ระดับที่|ระยะที่|ข้อที่|ส่วนที่|ชั้นที่|ปีที่)\s*(\d{1,2})\b", raw_text_for_sep)
+            }
+            for ord_word, ord_num in english_ordinals.items():
+                if ord_num in claim_ord_matches and re.search(rf"\b{ord_word}\b", src_lower):
+                    allowed_numbers.add(ord_num)
     for sep_match in _LATIN_IDENTIFIER_ALIAS_RE.finditer(raw_src_for_sep):
         sep = sep_match.group("separator")
         if not re.search(r"[-–—/_]", sep):
