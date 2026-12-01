@@ -1146,13 +1146,37 @@ async def plan_semantic_query(
                         or repaired.get("document_handles") != parsed.get("document_handles")
                     ):
                         raise SemanticPlannerError("structure_repair_changed_document_handles")
-                decision = parse_semantic_decision(
-                    repaired,
-                    user_query=user_query,
-                    authorized_documents=authorized_documents,
-                    selected_document_ids=selected_document_ids,
-                    require_handles=True,
-                )
+                try:
+                    decision = parse_semantic_decision(
+                        repaired,
+                        user_query=user_query,
+                        authorized_documents=authorized_documents,
+                        selected_document_ids=selected_document_ids,
+                        require_handles=True,
+                    )
+                except SemanticPlannerError as post_exc:
+                    if not (is_constraint_repair and str(post_exc) in _REPAIRABLE_CONSTRAINT_ERRORS):
+                        raise
+                    cleaned_repaired = dict(repaired)
+                    for constraint_label in ("qualifiers", "relations"):
+                        items = cleaned_repaired.get(constraint_label)
+                        if isinstance(items, list):
+                            cleaned_repaired[constraint_label] = [
+                                item
+                                for item in items
+                                if not (
+                                    isinstance(item, Mapping)
+                                    and not bool(item.get("excluded", False))
+                                    and not _normalized_optional_text(item.get("value"))
+                                )
+                            ]
+                    decision = parse_semantic_decision(
+                        cleaned_repaired,
+                        user_query=user_query,
+                        authorized_documents=authorized_documents,
+                        selected_document_ids=selected_document_ids,
+                        require_handles=True,
+                    )
                 return replace(decision, planner_retry={**planner_retry,
                     "recovered": True, "recovered_attempts": 1})
     except SemanticPlannerError as exc:
