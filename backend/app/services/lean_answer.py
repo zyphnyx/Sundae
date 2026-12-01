@@ -3005,8 +3005,69 @@ _ENTITY_MENTION_BOUNDARY_GUIDANCE = (
 )
 
 
+def _merge_split_support_reviews(
+    left: SupportReview,
+    right: SupportReview,
+    *,
+    left_claim_count: int,
+    required_fields: Sequence[str],
+    collection: bool,
+    enumerated_item_ids: Sequence[str],
+) -> SupportReview:
+    """Losslessly merge adjacent SupportReview halves with offset claim indices."""
+    def _offset_indices(left_vals: Sequence[int] | None, right_vals: Sequence[int] | None) -> list[int]:
+        return sorted(set(left_vals or ()) | {idx + left_claim_count for idx in (right_vals or ())})
+
+    def _concat_optional(left_vals: list[Any] | None, right_vals: list[Any] | None) -> list[Any] | None:
+        if left_vals is None or right_vals is None:
+            return None
+        return list(left_vals) + list(right_vals)
+
+    field_support: dict[str, list[int]] | None = None
+    if left.field_support is not None or right.field_support is not None:
+        field_keys = tuple(dict.fromkeys([
+            *required_fields,
+            *(left.field_support or {}).keys(),
+            *(right.field_support or {}).keys(),
+        ]))
+        field_support = {
+            key: _offset_indices((left.field_support or {}).get(key), (right.field_support or {}).get(key))
+            for key in field_keys
+        }
+
+    enumerated_item_support: dict[str, list[int]] | None = None
+    if enumerated_item_ids:
+        enumerated_item_support = {
+            item_id: _offset_indices(
+                (left.enumerated_item_support or {}).get(item_id),
+                (right.enumerated_item_support or {}).get(item_id),
+            )
+            for item_id in enumerated_item_ids
+        }
+
+    return SupportReview(
+        supported=list(left.supported) + list(right.supported),
+        absence_claims=_offset_indices(left.absence_claims, right.absence_claims),
+        query_satisfied=None,
+        scope_complete=None,
+        status=None,
+        entities_complete=_concat_optional(left.entities_complete, right.entities_complete),
+        entity_mentions=_concat_optional(left.entity_mentions, right.entity_mentions),
+        collection_complete=(
+            None if not collection else (left.collection_complete is True and right.collection_complete is True)
+        ),
+        items_supported=_concat_optional(left.items_supported, right.items_supported),
+        field_support=field_support,
+        enumerated_item_support=enumerated_item_support,
+        auxiliary_claims=_offset_indices(left.auxiliary_claims, right.auxiliary_claims),
+        auxiliary_drops=list(left.auxiliary_drops or ()),
+        absence_drops=list(left.absence_drops or ()),
+    )
+
+
 async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str, Any] | None = None,
-                           excluded_claims: tuple[tuple[str, str], ...] = ()) -> SupportReview:
+                           excluded_claims: tuple[tuple[str, str], ...] = (),
+                           _split_depth: int = 0) -> SupportReview:
     started = time.perf_counter()
     claim_count = len(draft.claims)
     unit_citations = any(quote._unit_citation for quote in draft.evidence)
@@ -3316,6 +3377,47 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
             output_tokens = min(output_tokens, available)
     if not _prompt_fits(messages, output_tokens):
         estimated = _estimated_prompt_tokens(messages)
+        available_output = max(0, get_settings().ollama_num_ctx - estimated)
+        if (
+            claim_count >= 2
+            and _split_depth < 3
+            and (available_output <= min_review_tokens // 2 or claim_count > 12)
+        ):
+            mid = claim_count // 2
+            left_draft = _compact_review_draft(draft, list(draft.claims[:mid]))
+            right_draft = _compact_review_draft(draft, list(draft.claims[mid:]))
+            if trace is not None:
+                trace.setdefault("lean_budget", []).append({
+                    "stage": "review",
+                    "status": "split_batched",
+                    "estimated_prompt_tokens": estimated,
+                    "claim_count": claim_count,
+                    "left_claims": mid,
+                    "right_claims": claim_count - mid,
+                    "split_depth": _split_depth + 1,
+                })
+            left_rev = await review_lean_claims(
+                planned,
+                left_draft,
+                trace=trace,
+                excluded_claims=excluded_claims,
+                _split_depth=_split_depth + 1,
+            )
+            right_rev = await review_lean_claims(
+                planned,
+                right_draft,
+                trace=trace,
+                excluded_claims=(),
+                _split_depth=_split_depth + 1,
+            )
+            return _merge_split_support_reviews(
+                left_rev,
+                right_rev,
+                left_claim_count=mid,
+                required_fields=required_fields,
+                collection=collection,
+                enumerated_item_ids=enumerated_item_ids,
+            )
         if trace is not None:
             trace.setdefault("lean_budget", []).append({
                 "stage": "review",
