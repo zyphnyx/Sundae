@@ -393,7 +393,7 @@ def _validate_constraint_repair(
         ):
             continue
         if (
-            key == "retrieval_query"
+            key in {"retrieval_query", "standalone_query"}
             and isinstance(orig_val, str)
             and isinstance(rep_val, str)
             and _normalized_optional_text(rep_val) == _normalized_optional_text(orig_val)
@@ -417,11 +417,17 @@ def _validate_constraint_repair(
     repaired_items = [item for item in repaired_items if meaningful(item)]
 
     def _anchored_fields(item: Mapping[str, Any]) -> tuple[bool, dict[str, str]]:
+        # Incomplete items (missing key or value) may refine or promote
+        # description into key/value during constraint repair.
+        incomplete = not _normalized_optional_text(item.get("key")) or not _normalized_optional_text(
+            item.get("value")
+        )
+        anchored_keys = ("kind", "key", "value") if incomplete else ("kind", "key", "value", "description")
         return (
             bool(item.get("excluded", False)),
             {
                 name: normalized
-                for name in ("kind", "key", "value", "description")
+                for name in anchored_keys
                 if (normalized := _normalized_optional_text(item.get(name)))
             },
         )

@@ -5203,6 +5203,8 @@ async def finalize_lean_response(
     verified_query_satisfied = False
     verified_scope_complete = False
     retained_fields_complete = False
+    collection_complete = None
+    uncovered_enumerated_items = False
     substantive_drop_count = len(dropped)
     if get_settings().rag_lean_semantic_review:
         # One review supplies claim verdicts and required-field references.
@@ -5872,7 +5874,18 @@ async def finalize_lean_response(
     retained_single_record = bool(spec and spec.cardinality.casefold() == 'one'
         and spec.answer_shape.value in {'record', 'scalar'} and required_fields
         and draft.status != 'partial' and not draft.missing_fields)
-    deliver_retained_partial = (non_strict_request and (open_collection or retained_single_record)
+    retained_unlocated_list = bool(
+        spec
+        and spec.answer_shape.value == "records"
+        and spec.cardinality.casefold() == "all"
+        and not has_structural_locator
+        and not uncovered_enumerated_items
+        and collection_complete is not False
+        and required_fields
+        and draft.status != "partial"
+        and not draft.missing_fields
+    )
+    deliver_retained_partial = (non_strict_request and (open_collection or retained_single_record or retained_unlocated_list)
         and semantic_reviewed
         and verified_query_satisfied and retained_fields_complete)
     if partial and strict_scope and not deliver_retained_partial:
