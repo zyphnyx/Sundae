@@ -374,11 +374,13 @@ def _validate_constraint_repair(
     repaired: Mapping[str, Any],
     *,
     label: str,
+    repairable_labels: tuple[str, ...] | None = None,
 ) -> None:
     """Allow blanks to be filled without changing the original decision."""
 
+    labels_to_check = tuple(dict.fromkeys((label, *(repairable_labels or ()))))
     for key in original.keys() | repaired.keys():
-        if key == label:
+        if key in labels_to_check:
             continue
         orig_val = original.get(key)
         rep_val = repaired.get(key)
@@ -401,20 +403,10 @@ def _validate_constraint_repair(
             continue
         raise SemanticPlannerError("constraint_repair_changed_existing_data")
 
-    original_items = original.get(label)
-    repaired_items = repaired.get(label)
-    if not isinstance(original_items, list) or not isinstance(repaired_items, list):
-        raise SemanticPlannerError(f"invalid_{label}")
-
     def meaningful(item: Mapping[str, Any]) -> bool:
         return bool(item.get("excluded", False)) or any(
             _normalized_optional_text(item.get(name)) for name in ("kind", "key", "value", "description")
         )
-
-    if not all(isinstance(item, Mapping) for item in [*original_items, *repaired_items]):
-        raise SemanticPlannerError(f"invalid_{label}_item")
-    original_items = [item for item in original_items if meaningful(item)]
-    repaired_items = [item for item in repaired_items if meaningful(item)]
 
     def _anchored_fields(item: Mapping[str, Any]) -> tuple[bool, dict[str, str]]:
         # Incomplete items (missing key or value) may refine or promote
@@ -442,30 +434,44 @@ def _validate_constraint_repair(
             )
         )
 
-    if len(original_items) == len(repaired_items):
-        for original_item, candidate in zip(original_items, repaired_items):
-            if not _matches_anchored(original_item, candidate):
-                raise SemanticPlannerError("constraint_repair_changed_existing_data")
-        return
+    def _validate_label_items(target_label: str) -> None:
+        original_items = original.get(target_label)
+        repaired_items = repaired.get(target_label)
+        if not isinstance(original_items, list) or not isinstance(repaired_items, list):
+            raise SemanticPlannerError(f"invalid_{target_label}")
+        if not all(isinstance(item, Mapping) for item in [*original_items, *repaired_items]):
+            raise SemanticPlannerError(f"invalid_{target_label}_item")
+        orig_clean = [item for item in original_items if meaningful(item)]
+        rep_clean = [item for item in repaired_items if meaningful(item)]
 
-    if len(repaired_items) > len(original_items):
-        raise SemanticPlannerError("constraint_repair_changed_existing_data")
+        if len(orig_clean) == len(rep_clean):
+            for original_item, candidate in zip(orig_clean, rep_clean):
+                if not _matches_anchored(original_item, candidate):
+                    raise SemanticPlannerError("constraint_repair_changed_existing_data")
+            return
 
-    # Allow omitting ONLY a non-excluded empty-value stub hallucinated from
-    # scratch; every exclusion and every populated value must stay intact.
-    cand_idx = 0
-    for original_item in original_items:
-        if cand_idx < len(repaired_items) and _matches_anchored(original_item, repaired_items[cand_idx]):
-            cand_idx += 1
-            continue
-        is_droppable_stub = (
-            not bool(original_item.get("excluded", False))
-            and not _normalized_optional_text(original_item.get("value"))
-        )
-        if not is_droppable_stub:
+        if len(rep_clean) > len(orig_clean):
             raise SemanticPlannerError("constraint_repair_changed_existing_data")
-    if cand_idx != len(repaired_items):
-        raise SemanticPlannerError("constraint_repair_changed_existing_data")
+
+        # Allow omitting ONLY a non-excluded empty-value stub hallucinated from
+        # scratch; every exclusion and every populated value must stay intact.
+        cand_idx = 0
+        for original_item in orig_clean:
+            if cand_idx < len(rep_clean) and _matches_anchored(original_item, rep_clean[cand_idx]):
+                cand_idx += 1
+                continue
+            is_droppable_stub = (
+                not bool(original_item.get("excluded", False))
+                and not _normalized_optional_text(original_item.get("value"))
+            )
+            if not is_droppable_stub:
+                raise SemanticPlannerError("constraint_repair_changed_existing_data")
+        if cand_idx != len(rep_clean):
+            raise SemanticPlannerError("constraint_repair_changed_existing_data")
+
+    for target_label in labels_to_check:
+        if target_label == label or original.get(target_label) != repaired.get(target_label):
+            _validate_label_items(target_label)
 
 
 def _has_deictic_reference_in_query(query: str) -> bool:
@@ -1071,7 +1077,10 @@ async def plan_semantic_query(
                         f"Validation error: {repair_error}. Complete the partially "
                         "populated qualifier or relation without dropping "
                         "conditions, exclusions, zero values, or changing "
-                        "document_handles. Do not add facts or document access."
+                        "document_handles. Keep all other fields identical to your "
+                        "previous JSON; if a non-excluded qualifier or relation has "
+                        "no value in the user query, omit that blank item instead "
+                        "of leaving empty fields. Do not add facts or document access."
                     )
                     if is_constraint_repair
                     else (
@@ -1120,8 +1129,17 @@ async def plan_semantic_query(
                     repair_label = repair_error.removeprefix("incomplete_").removesuffix(
                         "_constraint"
                     )
-                    _validate_constraint_repair(parsed, repaired, label=repair_label)
-                    repaired = {**parsed, repair_label: repaired[repair_label]}
+                    repairable = ("qualifiers", "relations")
+                    _validate_constraint_repair(
+                        parsed,
+                        repaired,
+                        label=repair_label,
+                        repairable_labels=repairable,
+                    )
+                    repaired = {
+                        **parsed,
+                        **{k: repaired[k] for k in repairable if k in repaired},
+                    }
                 elif isinstance(parsed, Mapping) and "document_handles" in parsed:
                     if (
                         "document_ids" in repaired

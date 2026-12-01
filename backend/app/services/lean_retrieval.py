@@ -1388,7 +1388,7 @@ def _prune_low_score_tail_chunks(
 ) -> list[RetrievedParentChunk]:
     """Drop extreme low-score tail noise without risking recall or sole slot carriers."""
     selected_list = list(selected)
-    if len(selected_list) <= 3 or overview or is_toc_query:
+    if len(selected_list) <= 4 or overview or is_toc_query:
         return selected_list
     scores = [getattr(parent, "reranker_score", None) for parent in selected_list]
     if any(not _is_valid_rerank_score(score) for score in scores):
@@ -1399,12 +1399,8 @@ def _prune_low_score_tail_chunks(
         if trace is not None:
             trace["lean_tail_noise_pruned_count"] = 0
         return selected_list
-    if max_score >= 0.50:
-        tail_floor = max(0.08, min(0.15, max_score * 0.15))
-        min_keep = max(3, len(required_slots) + 1)
-    else:
-        tail_floor = min(0.08, max_score * 0.10)
-        min_keep = max(4, len(required_slots) + 2)
+    tail_floor = min(0.08, max_score * 0.10)
+    min_keep = max(4, len(required_slots) + 2)
     slot_carriers: dict[str, list[tuple[str, str]]] = {}
     required_slot_ids = {getattr(slot, "slot_id", None) for slot in required_slots} - {None}
     for parent in selected_list:

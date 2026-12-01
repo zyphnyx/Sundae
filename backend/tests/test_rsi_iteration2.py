@@ -285,7 +285,7 @@ async def test_strict_all_list_still_rejects_when_collection_false_or_located(
     assert res.rejection_reason == "lean_required_scope_incomplete"
 
 
-def test_tail_noise_pruner_high_confidence_tightens_floor_and_keeps_top3_and_sole_carrier() -> None:
+def test_tail_noise_pruner_high_confidence_keeps_top4_and_sole_carrier_and_prunes_extreme_noise() -> None:
     from app.services.evidence_slots import EvidenceSlot, SlotRequirement
 
     slot = EvidenceSlot(
@@ -301,9 +301,9 @@ def test_tail_noise_pruner_high_confidence_tightens_floor_and_keeps_top3_and_sol
         _chunk(1, 0.80),
         _chunk(2, 0.72),
         _chunk(3, 0.65),
-        _chunk(4, 0.09),  # < 0.80 * 0.15 (0.12) and past min_keep=3
+        _chunk(4, 0.09),  # preserved by min_keep=4 and >= 0.08 floor
         _chunk(5, 0.05, slot_id="slot-required"),  # sole carrier kept
-        _chunk(6, 0.11),  # < 0.12 dropped
+        _chunk(6, 0.05),  # < min(0.08, 0.80 * 0.10 = 0.08) dropped
     ]
     trace: dict = {}
     pruned = _prune_low_score_tail_chunks(
@@ -313,8 +313,8 @@ def test_tail_noise_pruner_high_confidence_tightens_floor_and_keeps_top3_and_sol
         is_toc_query=False,
         trace=trace,
     )
-    assert [c.id for c in pruned] == ["chunk-1", "chunk-2", "chunk-3", "chunk-5"]
-    assert trace["lean_tail_noise_pruned_count"] == 2
+    assert [c.id for c in pruned] == ["chunk-1", "chunk-2", "chunk-3", "chunk-4", "chunk-5"]
+    assert trace["lean_tail_noise_pruned_count"] == 1
 
 
 def test_tail_noise_pruner_medium_confidence_preserves_top4_baseline() -> None:
