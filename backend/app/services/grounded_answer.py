@@ -12,6 +12,7 @@ import time
 from dataclasses import dataclass, field, replace
 from typing import Any, Awaitable, Callable, Mapping
 
+from app.core.config import get_settings
 from app.services.answer_acceptance import (
     AnswerAcceptance,
     AnswerAcceptanceStatus,
@@ -875,6 +876,16 @@ async def finalize_response_for_path(
                 acceptance=acceptance, rejection_reason=acceptance.failure_reason,
             )
         delivered = result.substantive_answer if result.substantive_answer is not None else result.answer
+        if get_settings().rag_lean_prose_synthesis and delivered:
+            from app.services.verified_prose_renderer import render_verified_prose
+
+            target_lang = getattr(getattr(planned.plan, "answer_spec", None), "response_language", None)
+            delivered = await render_verified_prose(
+                planned.plan.standalone_query,
+                delivered,
+                response_language=target_lang,
+                trace=generation_trace,
+            )
         notices: list[SystemNotice] = []
         if result.limitation_notice:
             notices.append(SystemNotice("partial_answer_limitation", result.limitation_notice))

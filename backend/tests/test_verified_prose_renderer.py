@@ -1,0 +1,218 @@
+"""Synthetic unit and Argon-compliant E2E tests for Verified Prose Renderer:
+- LEAN_BULLETED_ATOMIC_CLAIM_RELEVANCY_GAP
+"""
+from __future__ import annotations
+
+from dataclasses import replace
+import json
+from types import SimpleNamespace
+
+import httpx
+import pytest
+
+from app.core import config as app_config
+from app.services import grounded_answer
+from app.services import lean_answer as lean
+from app.services import verified_prose_renderer as prose
+from app.services.answer_outcome import AnswerOutcome
+from app.services.answer_spec import AnswerShape, AnswerSpecification, RequestedField
+from tests.test_lean_answer import planned
+
+_REAL_ASYNC_CLIENT = httpx.AsyncClient
+_REAL_GET_SETTINGS = app_config.get_settings
+
+
+def _mock_prose_http(monkeypatch, handler):
+    captured: list[tuple[httpx.Request, dict]] = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        captured.append((request, body))
+        return handler(request, body)
+
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kwargs: _REAL_ASYNC_CLIENT(transport=httpx.MockTransport(respond), **kwargs),
+    )
+    return captured
+
+
+def _prose_settings(**overrides):
+    return SimpleNamespace(**{**_REAL_GET_SETTINGS().model_dump(), **overrides})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("query", "lang", "source_bullets", "rendered_ok"),
+    [
+        (
+            "What is the standby pressure of Coolant Valve V-4?",
+            "en",
+            "- Standby pressure is 18 bar under normal operating mode [1].\n- Relief valve opens at 25 bar [2].",
+            "Coolant Valve V-4 maintains a standby pressure of 18 bar under normal operating mode [1], with the relief valve opening at 25 bar [2].",
+        ),
+        (
+            "วาล์วระบายความร้อน V-4 มีแรงดันใช้งานปกติเท่าไร",
+            "th",
+            "- แรงดันใช้งานปกติอยู่ที่ 18 บาร์ [1]\n- วาล์วนิรภัยเปิดที่ 25 บาร์ [2]",
+            "วาล์วระบายความร้อน V-4 มีแรงดันใช้งานปกติอยู่ที่ 18 บาร์ [1] และวาล์วนิรภัยจะเปิดทำงานที่ 25 บาร์ [2]",
+        ),
+    ],
+)
+async def test_render_verified_prose_applies_clean_thai_and_english_synthesis(
+    monkeypatch, query: str, lang: str, source_bullets: str, rendered_ok: str
+) -> None:
+    settings_obj = _prose_settings(llm_model="qwen3.5:9b", ollama_num_ctx=12288)
+    monkeypatch.setattr(prose, "get_settings", lambda: settings_obj)
+    captured = _mock_prose_http(
+        monkeypatch,
+        lambda _req, _body: httpx.Response(200, json={"message": {"content": rendered_ok}}),
+    )
+
+    trace: dict = {}
+    out = await prose.render_verified_prose(query, source_bullets, response_language=lang, trace=trace)
+
+    assert out == rendered_ok
+    assert len(captured) == 1
+    req, req_body = captured[0]
+    assert req.method == "POST"
+    assert req.url.path.endswith("/api/chat")
+    assert req_body["options"]["temperature"] == 0.0
+    assert req_body["think"] is False
+    assert trace["lean_prose_synthesis"]["status"] == "applied"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("rendered_bad", "expected_reason"),
+    [
+        ("Coolant Valve V-4 runs at 18 bar and 99 bar maximum [1].", "fabricated_number"),
+        ("Coolant Valve V-4 operates normally according to the manual [1].", "dropped_number"),
+        ("Coolant Valve V-4 maintains 18 bar under normal operation [1] [2].", "citation_mismatch"),
+        ("Coolant Valve V-4 maintains 18 bar under normal operation.", "citation_mismatch"),
+    ],
+)
+async def test_render_verified_prose_falls_back_on_numeric_or_citation_drift(
+    monkeypatch, rendered_bad: str, expected_reason: str
+) -> None:
+    query = "What is Coolant Valve V-4 standby pressure?"
+    source_bullets = "- Standby pressure is 18 bar under normal operating mode [1]."
+    settings_obj = _prose_settings()
+    monkeypatch.setattr(prose, "get_settings", lambda: settings_obj)
+    _mock_prose_http(
+        monkeypatch,
+        lambda _req, _body: httpx.Response(200, json={"message": {"content": rendered_bad}}),
+    )
+
+    trace: dict = {}
+    out = await prose.render_verified_prose(query, source_bullets, response_language="en", trace=trace)
+
+    assert out == source_bullets
+    assert trace["lean_prose_synthesis"]["status"] == "fallback"
+    assert trace["lean_prose_synthesis"]["reason"] == expected_reason
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["http_500", "timeout"])
+async def test_render_verified_prose_falls_back_on_http_or_timeout(monkeypatch, mode: str) -> None:
+    query = "What is Coolant Valve V-4 standby pressure?"
+    source_bullets = "- Standby pressure is 18 bar under normal operating mode [1]."
+    settings_obj = _prose_settings()
+    monkeypatch.setattr(prose, "get_settings", lambda: settings_obj)
+
+    def fail_handler(_req, _body):
+        if mode == "timeout":
+            raise httpx.ReadTimeout("timed out")
+        return httpx.Response(500, json={"error": "server error"})
+
+    _mock_prose_http(monkeypatch, fail_handler)
+    trace: dict = {}
+    out = await prose.render_verified_prose(query, source_bullets, response_language="en", trace=trace)
+
+    assert out == source_bullets
+    assert trace["lean_prose_synthesis"]["status"] == "fallback"
+    assert trace["lean_prose_synthesis"]["reason"] == ("timeout" if mode == "timeout" else "http_error")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enable_prose", [False, True])
+async def test_finalize_response_for_path_honors_prose_flag_and_preserves_notices(
+    monkeypatch, enable_prose: bool
+) -> None:
+    source = "Hydraulic Press Spec\n\nMaximum clamping force is 240 kN during pressing."
+    query = "What is the maximum clamping force of the hydraulic press?"
+    base = planned(source, query=query)
+    spec = AnswerSpecification(
+        answer_shape=AnswerShape.RECORD,
+        operation="extract",
+        cardinality="one",
+        requested_fields=(RequestedField("force", "Maximum clamping force", True),),
+        scope={"subject": "hydraulic press"},
+        allow_partial=False,
+        response_language="en",
+    )
+    p = replace(
+        base,
+        plan=replace(base.plan, standalone_query=query, answer_spec=spec),
+        rag_result=replace(base.rag_result, coverage_mode="bounded_summary"),
+    )
+    draft_payload = {
+        "status": "answered",
+        "missing_fields": [],
+        "claims": [
+            {
+                "text": "Maximum clamping force is 240 kN during pressing.",
+                "spans": ["s1.b2"],
+                "entities": [],
+            }
+        ],
+    }
+    review_payload = {
+        "absence_claims": [],
+        "supported": [True],
+        "entity_mentions": [[]],
+        "field_support": {"force": [1]},
+        "auxiliary_claims": [],
+    }
+    rendered_answer = "The hydraulic press achieves a maximum clamping force of 240 kN during pressing [1]."
+
+    settings_obj = _prose_settings(rag_lean_prose_synthesis=enable_prose, llm_model="qwen3.5:9b")
+    monkeypatch.setattr(lean, "get_settings", lambda: settings_obj)
+    monkeypatch.setattr(grounded_answer, "get_settings", lambda: settings_obj)
+    monkeypatch.setattr(prose, "get_settings", lambda: settings_obj)
+
+    lean_responses = [
+        {"message": {"content": json.dumps(draft_payload)}, "done": True, "done_reason": "stop"},
+        {"message": {"content": json.dumps(review_payload)}, "done": True, "done_reason": "stop"},
+    ]
+    all_captured = _mock_prose_http(
+        monkeypatch,
+        lambda _req, body: httpx.Response(
+            200,
+            json=(
+                {"message": {"content": rendered_answer}}
+                if "Rewrite ONLY the provided verified claims" in body["messages"][0]["content"]
+                else lean_responses.pop(0)
+            ),
+        ),
+    )
+
+    trace: dict = {}
+    raw = await lean.generate_lean_response(p, trace=trace)
+    out = await grounded_answer.finalize_response_for_path(raw, p, generation_trace=trace)
+
+    prose_calls = [
+        body for _req, body in all_captured
+        if "Rewrite ONLY the provided verified claims" in body["messages"][0]["content"]
+    ]
+    assert len(all_captured) == (3 if enable_prose else 2)
+    assert out.outcome == AnswerOutcome.PARTIAL
+    assert any(n.code == "partial_answer_limitation" for n in out.system_notices)
+    if enable_prose:
+        assert len(prose_calls) == 1
+        assert out.answer == rendered_answer
+        assert trace["lean_prose_synthesis"]["status"] == "applied"
+    else:
+        assert len(prose_calls) == 0
+        assert out.answer.startswith("- Maximum clamping force is 240 kN")

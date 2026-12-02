@@ -15,14 +15,14 @@ from tests.test_planner_and_cross_lingual_fixes import _mock_planner_transport
 from tests.test_semantic_query_planner import READY_DOCUMENT, _planner_wire_payload
 
 
-def test_generation_prompt_encourages_direct_question_anchored_claims() -> None:
+def test_generation_prompt_preserves_concise_952caf9_focus_guidance() -> None:
     p = planned(
         "Auxiliary Coolant Loop Manual\n\nPrimary valve standby pressure is 18 bar.",
         query="What is the primary valve standby pressure?",
     )
     prompt = lean._generation_prompt(p)
-    assert "Lead with a direct, self-contained answer to the user's question" in prompt
-    assert "explicitly names the asked subject and requested property/aspect" in prompt
+    assert "Focus each claim on the requested subject/category in question/requested_fields;" in prompt
+    assert "Lead with a direct, self-contained answer" not in prompt
 
 
 @pytest.mark.asyncio
