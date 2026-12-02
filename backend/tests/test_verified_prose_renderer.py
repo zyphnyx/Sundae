@@ -216,3 +216,113 @@ async def test_finalize_response_for_path_honors_prose_flag_and_preserves_notice
     else:
         assert len(prose_calls) == 0
         assert out.answer.startswith("- Maximum clamping force is 240 kN")
+
+
+@pytest.mark.parametrize(
+    ("query", "lang", "source_bullets", "rendered", "expected_ok", "expected_reason"),
+    [
+        (
+            "What is the standby pressure of Coolant Valve V-4?",
+            "en",
+            "- Standby pressure is 18 bar under normal operating mode [1].",
+            "What is the standby pressure of Coolant Valve V-4?\n\nCoolant Valve V-4 maintains 18 bar [1].",
+            False,
+            "question_echo",
+        ),
+        (
+            "วาล์วระบายความร้อน V-4 มีแรงดันใช้งานปกติเท่าไร?",
+            "th",
+            "- แรงดันใช้งานปกติอยู่ที่ 18 บาร์ [1]",
+            "คำถาม: วาล์วระบายความร้อน V-4 มีแรงดันใช้งานปกติเท่าไร?\n\nวาล์วระบายความร้อน V-4 มีแรงดันใช้งานปกติ 18 บาร์ [1]",
+            False,
+            "question_echo",
+        ),
+        (
+            "What is the standby pressure of Coolant Valve V-4?",
+            "en",
+            "- Standby pressure is 18 bar under normal operating mode [1].",
+            "What is the standby pressure of Coolant Valve V-4? Coolant Valve V-4 maintains 18 bar [1].",
+            False,
+            "question_echo",
+        ),
+        (
+            "What is the standby pressure of Coolant Valve V-4?",
+            "en",
+            "- Standby pressure is 18 bar under normal operating mode [1].",
+            "Coolant Valve V-4 maintains a standby pressure of 18 bar under normal operating mode [1].",
+            True,
+            "ok",
+        ),
+        (
+            "วาล์วระบายความร้อน V-4 มีแรงดันใช้งานปกติเท่าไร?",
+            "th",
+            "- แรงดันใช้งานปกติอยู่ที่ 18 บาร์ [1]",
+            "วาล์วระบายความร้อน V-4 มีแรงดันใช้งานปกติอยู่ที่ 18 บาร์ [1]",
+            True,
+            "ok",
+        ),
+    ],
+)
+def test_validate_rendered_prose_rejects_question_echo_and_allows_declarative_openings(
+    query: str,
+    lang: str,
+    source_bullets: str,
+    rendered: str,
+    expected_ok: bool,
+    expected_reason: str,
+) -> None:
+    ok, reason = prose.validate_rendered_prose(
+        query,
+        source_bullets,
+        rendered,
+        response_language=lang,
+    )
+    assert ok is expected_ok
+    assert reason == expected_reason
+
+
+@pytest.mark.asyncio
+async def test_render_verified_prose_strips_standalone_question_echo_and_falls_back_on_inline_echo(
+    monkeypatch,
+) -> None:
+    query = "What is the standby pressure of Coolant Valve V-4?"
+    source_bullets = "- Standby pressure is 18 bar under normal operating mode [1]."
+    settings_obj = _prose_settings(llm_model="qwen3.5:9b", ollama_num_ctx=12288)
+    monkeypatch.setattr(prose, "get_settings", lambda: settings_obj)
+
+    standalone_echo_reply = (
+        "What is the standby pressure of Coolant Valve V-4?\n\n"
+        "Coolant Valve V-4 maintains a standby pressure of 18 bar under normal operating mode [1]."
+    )
+    captured_standalone = _mock_prose_http(
+        monkeypatch,
+        lambda _req, _body: httpx.Response(200, json={"message": {"content": standalone_echo_reply}}),
+    )
+    trace_stripped: dict = {}
+    out_stripped = await prose.render_verified_prose(
+        query, source_bullets, response_language="en", trace=trace_stripped
+    )
+
+    assert out_stripped == (
+        "Coolant Valve V-4 maintains a standby pressure of 18 bar under normal operating mode [1]."
+    )
+    assert trace_stripped["lean_prose_synthesis"]["status"] == "applied"
+    assert trace_stripped["lean_prose_synthesis"]["stripped_question_echo"] is True
+    assert "Never repeat, quote, or restate the user's question" in captured_standalone[0][1]["messages"][0]["content"]
+
+    inline_echo_reply = (
+        "What is the standby pressure of Coolant Valve V-4? "
+        "Coolant Valve V-4 maintains a standby pressure of 18 bar under normal operating mode [1]."
+    )
+    _mock_prose_http(
+        monkeypatch,
+        lambda _req, _body: httpx.Response(200, json={"message": {"content": inline_echo_reply}}),
+    )
+    trace_inline: dict = {}
+    out_inline = await prose.render_verified_prose(
+        query, source_bullets, response_language="en", trace=trace_inline
+    )
+
+    assert out_inline == source_bullets
+    assert trace_inline["lean_prose_synthesis"]["status"] == "fallback"
+    assert trace_inline["lean_prose_synthesis"]["reason"] == "question_echo"

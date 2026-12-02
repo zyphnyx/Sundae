@@ -1,6 +1,7 @@
 """Fail-safe presentation synthesis for already-verified Lean claims."""
 from __future__ import annotations
 
+from difflib import SequenceMatcher
 import re
 import time
 from typing import Any
@@ -30,6 +31,8 @@ _REFUSAL_PHRASES = (
     "ไม่พบข้อมูลในเอกสาร",
     "could not find supporting information",
 )
+_QUESTION_LABEL_RE = re.compile(r"^(?:question|คำถาม)\s*[:：]\s*", re.IGNORECASE)
+_LEADING_MARKUP_RE = re.compile(r"^[\s#>*•\-–—\"'“”‘’]+")
 
 _PROSE_SYSTEM_PROMPT = (
     "Rewrite ONLY the provided verified claims into a clear, cohesive, natural direct answer "
@@ -39,7 +42,8 @@ _PROSE_SYSTEM_PROMPT = (
     "1. Use ONLY facts explicitly present in the verified claims. Do NOT add, infer, generalize, or extrapolate any fact.\n"
     "2. Preserve EVERY citation marker like [1], [2] attached to the facts it supports, and never invent new citation numbers.\n"
     "3. Keep every number, date, percentage, monetary amount, unit, code, and proper name accurate.\n"
-    "4. Write strictly in the requested language without meta-commentary, greetings, or apologies."
+    "4. Write strictly in the requested language without meta-commentary, greetings, or apologies.\n"
+    "5. Never repeat, quote, or restate the user's question as a heading or opening line; start directly with the declarative answer."
 )
 
 
@@ -50,6 +54,59 @@ def _extract_numbers(text: str) -> set[str]:
         normalized = token.replace(",", "") if re.fullmatch(r"\d{1,3}(?:,\d{3})+(?:\.\d+)?", token) else token
         nums.add(normalized)
     return nums
+
+
+def _normalize_for_echo(text: str) -> str:
+    cleaned = _LEADING_MARKUP_RE.sub("", (text or "").strip())
+    cleaned = _QUESTION_LABEL_RE.sub("", cleaned)
+    cleaned = cleaned.rstrip(" \t\r\n?？:：.!*_\"'“”‘’")
+    return " ".join(cleaned.split()).casefold()
+
+
+def _is_question_echo_line(line: str, query: str) -> bool:
+    line_clean = (line or "").strip()
+    if not line_clean or _CITATION_RE.search(line_clean):
+        return False
+    norm_q = _normalize_for_echo(query or "")
+    norm_l = _normalize_for_echo(line_clean)
+    if not norm_q or not norm_l:
+        return False
+    if norm_l == norm_q:
+        return True
+    ends_with_qmark = line_clean.rstrip("*_\"'“”‘’ ").endswith(("?", "？"))
+    if ends_with_qmark and len(norm_l) >= 8:
+        if SequenceMatcher(None, norm_l, norm_q).ratio() >= 0.70 or norm_l in norm_q or norm_q in norm_l:
+            return True
+    return False
+
+
+def _has_leading_question_echo(query: str, rendered_clean: str) -> bool:
+    lines = [line for line in (rendered_clean or "").splitlines() if line.strip()]
+    if not lines:
+        return False
+    first_line = lines[0]
+    if _is_question_echo_line(first_line, query):
+        return True
+    qmarks = [idx for idx in (first_line.find("?"), first_line.find("？")) if idx != -1]
+    if qmarks:
+        prefix = first_line[: min(qmarks) + 1]
+        if _CITATION_RE.search(prefix) is None:
+            norm_q = _normalize_for_echo(query or "")
+            norm_p = _normalize_for_echo(prefix)
+            if len(norm_q) >= 12 and (
+                norm_p == norm_q or SequenceMatcher(None, norm_p, norm_q).ratio() >= 0.85
+            ):
+                return True
+    return False
+
+
+def _strip_leading_question_echo(query: str, rendered: str) -> tuple[str, bool]:
+    raw_clean = (rendered or "").strip()
+    lines = raw_clean.splitlines()
+    non_empty = [idx for idx, line in enumerate(lines) if line.strip()]
+    if len(non_empty) >= 2 and _is_question_echo_line(lines[non_empty[0]], query):
+        return "\n".join(lines[non_empty[1]:]).strip(), True
+    return raw_clean, False
 
 
 def validate_rendered_prose(
@@ -72,6 +129,8 @@ def validate_rendered_prose(
     lowered = rendered_clean.casefold()
     if any(lowered.startswith(prefix) for prefix in _PREAMBLE_PREFIXES):
         return False, "meta_preamble"
+    if _has_leading_question_echo(query, rendered_clean):
+        return False, "question_echo"
 
     src_cites = set(_CITATION_RE.findall(src_clean))
     out_cites = set(_CITATION_RE.findall(rendered_clean))
@@ -176,10 +235,11 @@ async def render_verified_prose(
         return source_bullets
 
     latency_ms = round((time.perf_counter() - started) * 1000, 1)
+    candidate, stripped_echo = _strip_leading_question_echo(query, rendered)
     ok, reason = validate_rendered_prose(
         query,
         src_clean,
-        rendered,
+        candidate,
         response_language=response_language,
     )
     if not ok:
@@ -192,9 +252,12 @@ async def render_verified_prose(
         return source_bullets
 
     if trace is not None:
-        trace["lean_prose_synthesis"] = {
+        entry: dict[str, Any] = {
             "status": "applied",
             "reason": "ok",
             "latency_ms": latency_ms,
         }
-    return rendered.strip()
+        if stripped_echo:
+            entry["stripped_question_echo"] = True
+        trace["lean_prose_synthesis"] = entry
+    return candidate
