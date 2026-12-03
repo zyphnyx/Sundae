@@ -401,6 +401,19 @@ def _validate_constraint_repair(
         ):
             continue
         if (
+            key == "requested_fields"
+            and isinstance(orig_val, list)
+            and isinstance(rep_val, list)
+            and len(orig_val) == len(rep_val)
+            and all(isinstance(o, Mapping) and isinstance(r, Mapping) for o, r in zip(orig_val, rep_val))
+            and all(
+                _normalized_optional_text(o.get("key")) == _normalized_optional_text(r.get("key"))
+                and bool(o.get("required", True)) is bool(r.get("required", True))
+                for o, r in zip(orig_val, rep_val)
+            )
+        ):
+            continue
+        if (
             key in {"retrieval_query", "standalone_query"}
             and isinstance(orig_val, str)
             and isinstance(rep_val, str)
@@ -415,6 +428,10 @@ def _validate_constraint_repair(
         )
 
     def _anchored_fields(item: Mapping[str, Any]) -> tuple[bool, dict[str, str]]:
+        # Empty-value non-excluded stubs may be refined (or dropped) during repair;
+        # populated constraints and exclusions stay strictly anchored.
+        if not bool(item.get("excluded", False)) and not _normalized_optional_text(item.get("value")):
+            return (False, {})
         # Incomplete items (missing kind, key, or value) may refine or promote
         # description into structured constraint fields during repair.
         incomplete = not all(
