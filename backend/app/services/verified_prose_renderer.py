@@ -12,8 +12,10 @@ from app.core.config import get_settings
 
 _THAI_DIGITS = str.maketrans("๐๑๒๓๔๕๖๗๘๙", "0123456789")
 _CITATION_RE = re.compile(r"\[(\d+)\]")
+_GROUPED_CITATION_RE = re.compile(r"\[(\d+(?:\s*,\s*\d+)+)\]")
 _NUMBER_RE = re.compile(r"\d+(?:[.,]\d+)*")
 _THAI_CHAR_RE = re.compile(r"[\u0e00-\u0e7f]")
+_LATIN_CHAR_RE = re.compile(r"[A-Za-z]")
 _QUOTATION_RE = re.compile(
     r"\b(?:quote|verbatim|exact\s+wording)\b|ยกข้อความตรง|คัดลอกข้อความตรง",
     re.IGNORECASE,
@@ -47,8 +49,16 @@ _PROSE_SYSTEM_PROMPT = (
 )
 
 
+def _expand_grouped_citations(text: str) -> str:
+    def _replace(match: re.Match[str]) -> str:
+        nums = [part.strip() for part in match.group(1).split(",") if part.strip()]
+        return " ".join(f"[{n}]" for n in nums)
+
+    return _GROUPED_CITATION_RE.sub(_replace, text or "")
+
+
 def _extract_numbers(text: str) -> set[str]:
-    stripped = _CITATION_RE.sub("", text or "").translate(_THAI_DIGITS)
+    stripped = _CITATION_RE.sub("", _expand_grouped_citations(text or "")).translate(_THAI_DIGITS)
     nums: set[str] = set()
     for token in _NUMBER_RE.findall(stripped):
         normalized = token.replace(",", "") if re.fullmatch(r"\d{1,3}(?:,\d{3})+(?:\.\d+)?", token) else token
@@ -118,7 +128,7 @@ def validate_rendered_prose(
 ) -> tuple[bool, str]:
     """Deterministically validate rendered prose against verified source claims."""
     src_clean = (source_bullets or "").strip()
-    rendered_clean = (rendered or "").strip()
+    rendered_clean = _expand_grouped_citations((rendered or "").strip())
     if not rendered_clean:
         return False, "empty_output"
     if len(rendered_clean) < max(15, int(len(src_clean) * 0.35)):
@@ -157,7 +167,10 @@ def validate_rendered_prose(
     if expect_thai and not _THAI_CHAR_RE.search(rendered_clean):
         return False, "language_mismatch"
     if not expect_thai and not _THAI_CHAR_RE.search(src_clean) and _THAI_CHAR_RE.search(rendered_clean):
-        return False, "language_mismatch"
+        thai_chars = len(_THAI_CHAR_RE.findall(rendered_clean))
+        latin_chars = len(_LATIN_CHAR_RE.findall(rendered_clean))
+        if latin_chars == 0 or (thai_chars > 0 and thai_chars / (thai_chars + latin_chars) > 0.20):
+            return False, "language_mismatch"
 
     src_lower = src_clean.casefold()
     for phrase in _REFUSAL_PHRASES:
@@ -236,6 +249,7 @@ async def render_verified_prose(
 
     latency_ms = round((time.perf_counter() - started) * 1000, 1)
     candidate, stripped_echo = _strip_leading_question_echo(query, rendered)
+    candidate = _expand_grouped_citations(candidate)
     ok, reason = validate_rendered_prose(
         query,
         src_clean,

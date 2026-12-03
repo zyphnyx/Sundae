@@ -326,3 +326,65 @@ async def test_render_verified_prose_strips_standalone_question_echo_and_falls_b
     assert out_inline == source_bullets
     assert trace_inline["lean_prose_synthesis"]["status"] == "fallback"
     assert trace_inline["lean_prose_synthesis"]["reason"] == "question_echo"
+
+
+@pytest.mark.asyncio
+async def test_render_verified_prose_canonicalizes_grouped_citations_and_allows_brief_thai_terms(
+    monkeypatch,
+) -> None:
+    query = "What are the standby and relief valve pressures of Coolant Valve V-4?"
+    source_bullets = (
+        "- Standby pressure is 18 bar under normal operating mode [1].\n"
+        "- Relief valve opens at 25 bar [2]."
+    )
+    settings_obj = _prose_settings(llm_model="qwen3.5:9b", ollama_num_ctx=12288)
+    monkeypatch.setattr(prose, "get_settings", lambda: settings_obj)
+
+    grouped_reply = (
+        "Coolant Valve V-4 operates at a standby pressure of 18 bar and opens its relief valve "
+        "(วาล์วนิรภัย) at 25 bar [1, 2]."
+    )
+    _mock_prose_http(
+        monkeypatch,
+        lambda _req, _body: httpx.Response(200, json={"message": {"content": grouped_reply}}),
+    )
+    trace_ok: dict = {}
+    out_ok = await prose.render_verified_prose(
+        query, source_bullets, response_language="en", trace=trace_ok
+    )
+
+    assert out_ok == (
+        "Coolant Valve V-4 operates at a standby pressure of 18 bar and opens its relief valve "
+        "(วาล์วนิรภัย) at 25 bar [1] [2]."
+    )
+    assert trace_ok["lean_prose_synthesis"]["status"] == "applied"
+
+    bad_grouped_reply = (
+        "Coolant Valve V-4 operates at a standby pressure of 18 bar and opens its relief valve at 25 bar [1, 3]."
+    )
+    _mock_prose_http(
+        monkeypatch,
+        lambda _req, _body: httpx.Response(200, json={"message": {"content": bad_grouped_reply}}),
+    )
+    trace_bad_cite: dict = {}
+    out_bad_cite = await prose.render_verified_prose(
+        query, source_bullets, response_language="en", trace=trace_bad_cite
+    )
+
+    assert out_bad_cite == source_bullets
+    assert trace_bad_cite["lean_prose_synthesis"]["status"] == "fallback"
+    assert trace_bad_cite["lean_prose_synthesis"]["reason"] == "citation_mismatch"
+
+    thai_dominant_reply = "วาล์วระบายความร้อนมีแรงดันใช้งาน 18 บาร์ และเปิดที่ 25 บาร์ [1] [2]"
+    _mock_prose_http(
+        monkeypatch,
+        lambda _req, _body: httpx.Response(200, json={"message": {"content": thai_dominant_reply}}),
+    )
+    trace_lang: dict = {}
+    out_lang = await prose.render_verified_prose(
+        query, source_bullets, response_language="en", trace=trace_lang
+    )
+
+    assert out_lang == source_bullets
+    assert trace_lang["lean_prose_synthesis"]["status"] == "fallback"
+    assert trace_lang["lean_prose_synthesis"]["reason"] == "language_mismatch"
