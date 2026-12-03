@@ -5308,6 +5308,8 @@ async def finalize_lean_response(
     collection_complete = None
     uncovered_enumerated_items = False
     substantive_drop_count = len(dropped)
+    requested_absences: set[int] = set()
+    requested_absence_drops: set[int] = set()
     if get_settings().rag_lean_semantic_review:
         # One review supplies claim verdicts and required-field references.
         try:
@@ -5978,8 +5980,11 @@ async def finalize_lean_response(
         and draft.status != 'partial' and not draft.missing_fields)
     retained_unlocated_list = bool(
         spec
-        and spec.answer_shape.value == "records"
-        and spec.cardinality.casefold() == "all"
+        and spec.answer_shape.value in {"records", "record"}
+        and (
+            spec.cardinality.casefold() == "all"
+            or (spec.cardinality.casefold().startswith("exact:") and collection_covered)
+        )
         and not has_structural_locator
         and not uncovered_enumerated_items
         and collection_complete is not False
@@ -5987,9 +5992,31 @@ async def finalize_lean_response(
         and draft.status != "partial"
         and not draft.missing_fields
     )
-    deliver_retained_partial = (non_strict_request and (open_collection or retained_single_record or retained_unlocated_list)
+    retained_verified_comparison = bool(
+        spec
+        and spec.answer_shape.value == "comparison"
+        and spec.operation.casefold() not in {"count", "calculate"}
+        and not _QUOTATION_REQUEST.search(planned.plan.standalone_query)
+        and not _COUNT_REQUEST.search(planned.plan.standalone_query)
+        and not required_count
+        and planned.rag_result.coverage_mode == "bounded_summary"
+        and not substantive_drop_count
+        and not (requested_absences or requested_absence_drops)
+        and collection_complete is not False
+        and (review.scope_complete is not False if semantic_reviewed else False)
+        and required_fields
+        and draft.status != "partial"
+        and not draft.missing_fields
+    )
+    deliver_retained_partial = (
+        (
+            (non_strict_request and (open_collection or retained_single_record or retained_unlocated_list))
+            or retained_verified_comparison
+        )
         and semantic_reviewed
-        and verified_query_satisfied and retained_fields_complete)
+        and verified_query_satisfied
+        and retained_fields_complete
+    )
     if partial and strict_scope and not deliver_retained_partial:
         return LeanAnswerResult(None, rejection_reason="lean_required_scope_incomplete", dropped=tuple(dropped))
 
