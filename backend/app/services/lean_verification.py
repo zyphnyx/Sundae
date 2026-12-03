@@ -16,7 +16,7 @@ from typing import Annotated, Any, Literal, Mapping, Sequence
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
 from app.services.lean_source_spans import CAUSAL_CONNECTOR, catalog_source_spans, incomplete_fragment_reason, starts_new_plain_block, has_incomplete_enumeration_tail
-from app.services.refusal_utils import has_evidence_absence_cue, has_negative_proposition, is_bare_denial, is_pure_refusal, negative_proposition_fragments, scope_tail_is_query_owned
+from app.services.refusal_utils import has_evidence_absence_cue, has_explicit_negation, has_negative_proposition, is_bare_denial, is_pure_refusal, negative_proposition_fragments, scope_tail_is_query_owned
 from app.services.vector_search import RetrievedParentChunk
 from app.utils.text_normalization import (
     _LATIN_IDENTIFIER_ALIAS_RE,
@@ -1981,7 +1981,54 @@ def _all_numeric_tokens(text: str) -> set[str]:
     return numbers(text) | thai_word_numbers(text) | english_word_numbers(text)
 
 
-def _cross_lingual_negative_supported(proposition: str, negative_support: Sequence[str]) -> bool:
+_NEGATIVE_CLAUSE_LINKS = frozenset({
+    "และ", "แต่", "เว้นแต่", "ซึ่ง", "โดย", "เพื่อ", "รวมถึง", "รวมทั้ง", "เมื่อ", "หาก", "ถ้า",
+})
+
+
+def _expand_be_ce_years(tokens: set[str]) -> set[str]:
+    expanded = set(tokens)
+    for tok in tokens:
+        if len(tok) == 4 and tok.isdigit():
+            year = int(tok)
+            if 2400 <= year <= 2700:
+                expanded.add(str(year - 543))
+            elif 1900 <= year <= 2200:
+                expanded.add(str(year + 543))
+    return expanded
+
+
+def _same_clause_negative_numbers(quotes: Sequence[str], *, target_is_thai: bool) -> set[str]:
+    nums: set[str] = set()
+    for quote in quotes:
+        for block in re.split(r"\n\s*\n|[;|]+", quote or ""):
+            normalized = " ".join(block.split())
+            for clause in re.split(r"(?<=[.!?])\s+|[:,()\[\]]", normalized):
+                if not clause.strip():
+                    continue
+                if _has_thai_script(clause):
+                    from pythainlp.tokenize import word_tokenize
+
+                    sub_clauses: list[str] = []
+                    start = 0
+                    offset = 0
+                    for token in word_tokenize(clause, engine="newmm", keep_whitespace=True):
+                        if token in _NEGATIVE_CLAUSE_LINKS and offset > start:
+                            sub_clauses.append(clause[start:offset])
+                            start = offset
+                        offset += len(token)
+                    sub_clauses.append(clause[start:])
+                else:
+                    sub_clauses = [clause]
+                for sub in sub_clauses:
+                    if bool(_has_thai_script(sub)) != target_is_thai and has_explicit_negation(sub):
+                        nums.update(_all_numeric_tokens(sub))
+    return _expand_be_ce_years(nums)
+
+
+def _cross_lingual_negative_supported(
+    proposition: str, negative_support: Sequence[str], quotes: Sequence[str] = (),
+) -> bool:
     """Delegate translated negative propositions to semantic review only when cited text carries opposite-script negative polarity."""
     prop_thai = _has_thai_script(proposition)
     opposite = [sup for sup in negative_support if sup and _has_thai_script(sup) != prop_thai]
@@ -1990,8 +2037,10 @@ def _cross_lingual_negative_supported(proposition: str, negative_support: Sequen
     prop_nums = _all_numeric_tokens(proposition)
     if not prop_nums:
         return True
-    opposite_nums = {tok for sup in opposite for tok in _all_numeric_tokens(sup)}
-    return prop_nums <= opposite_nums and any(prop_nums & _all_numeric_tokens(sup) for sup in opposite)
+    opposite_nums = _expand_be_ce_years({tok for sup in opposite for tok in _all_numeric_tokens(sup)})
+    if quotes:
+        opposite_nums.update(_same_clause_negative_numbers(quotes, target_is_thai=prop_thai))
+    return prop_nums <= opposite_nums and bool(prop_nums & opposite_nums)
 
 
 _EXCEPTION_POLARITY_RE = re.compile(
@@ -3166,7 +3215,7 @@ def check_claim(
             if any(is_quote_in_block(proposition, quote) for quote in quotes):
                 requires_semantic_review = True
                 continue
-            if (_cross_lingual_negative_supported(proposition, negative_support)
+            if (_cross_lingual_negative_supported(proposition, negative_support, quotes)
                     or _same_script_negative_paraphrase_supported(
                         proposition, text, negative_support, quotes,
                     )

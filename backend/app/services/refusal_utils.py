@@ -19,7 +19,7 @@ NO_EVIDENCE_MESSAGE = "ไม่พบข้อมูลในเอกสาร
 # Linguistic polarity markers are a necessary check, never proof of the
 # proposition they negate. Subject, condition and exception remain review duties.
 _NEGATION_MARKER_RE = re.compile(
-    r"ไม่|มิได้|ห้าม|ยกเว้น|\b(?:no|not|never|neither|without|prohibited|forbidden)\b|"
+    r"ไม่|มิได้|มิให้|มิใช่|ห้าม|ยกเว้น|งดเว้น|\b(?:no|not|never|neither|without|prohibited|forbidden)\b|"
     r"\b\w+n['’]t\b", re.IGNORECASE,
 )
 _BARE_DENIAL_RE = re.compile(
