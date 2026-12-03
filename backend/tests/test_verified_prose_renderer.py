@@ -388,3 +388,71 @@ async def test_render_verified_prose_canonicalizes_grouped_citations_and_allows_
     assert out_lang == source_bullets
     assert trace_lang["lean_prose_synthesis"]["status"] == "fallback"
     assert trace_lang["lean_prose_synthesis"]["reason"] == "language_mismatch"
+
+
+@pytest.mark.asyncio
+async def test_render_verified_prose_normalizes_decimals_citation_ranges_and_sends_citation_checklist(
+    monkeypatch,
+) -> None:
+    query = "What are the setpoint values and operating years for Coolant Valve V-4?"
+    source_bullets = (
+        "- Setpoint is 1.00 bar during standby [1].\n"
+        "- Warmup hold is 05 minutes [2].\n"
+        "- Inspection record covers [2020-2024] logs [3]."
+    )
+    settings_obj = _prose_settings(llm_model="qwen3.5:9b", ollama_num_ctx=12288)
+    monkeypatch.setattr(prose, "get_settings", lambda: settings_obj)
+
+    range_and_decimal_reply = (
+        "Coolant Valve V-4 uses a 1 bar standby setpoint with a 5-minute warmup hold, "
+        "and its inspection record covers [2020-2024] logs [1-3]."
+    )
+    captured = _mock_prose_http(
+        monkeypatch,
+        lambda _req, _body: httpx.Response(200, json={"message": {"content": range_and_decimal_reply}}),
+    )
+    trace_ok: dict = {}
+    out_ok = await prose.render_verified_prose(
+        query, source_bullets, response_language="en", trace=trace_ok
+    )
+
+    assert len(captured) == 1
+    assert "Required citation markers (preserve all): [1] [2] [3]" in captured[0][1]["messages"][1]["content"]
+    assert out_ok == (
+        "Coolant Valve V-4 uses a 1 bar standby setpoint with a 5-minute warmup hold, "
+        "and its inspection record covers [2020-2024] logs [1] [2] [3]."
+    )
+    assert trace_ok["lean_prose_synthesis"]["status"] == "applied"
+
+    semicolon_reply = (
+        "Coolant Valve V-4 uses a 1.0 bar standby setpoint with a 5-minute warmup [1; 2], "
+        "covering [2020-2024] logs [3]."
+    )
+    _mock_prose_http(
+        monkeypatch,
+        lambda _req, _body: httpx.Response(200, json={"message": {"content": semicolon_reply}}),
+    )
+    trace_semi: dict = {}
+    out_semi = await prose.render_verified_prose(
+        query, source_bullets, response_language="en", trace=trace_semi
+    )
+
+    assert out_semi.endswith("[1] [2], covering [2020-2024] logs [3].")
+    assert trace_semi["lean_prose_synthesis"]["status"] == "applied"
+
+    numeric_drift_reply = (
+        "Coolant Valve V-4 uses a 2 bar standby setpoint with a 5-minute warmup hold, "
+        "covering [2020-2024] logs [1-3]."
+    )
+    _mock_prose_http(
+        monkeypatch,
+        lambda _req, _body: httpx.Response(200, json={"message": {"content": numeric_drift_reply}}),
+    )
+    trace_bad: dict = {}
+    out_bad = await prose.render_verified_prose(
+        query, source_bullets, response_language="en", trace=trace_bad
+    )
+
+    assert out_bad == source_bullets
+    assert trace_bad["lean_prose_synthesis"]["status"] == "fallback"
+    assert trace_bad["lean_prose_synthesis"]["reason"] == "fabricated_number"
