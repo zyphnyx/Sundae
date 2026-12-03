@@ -456,3 +456,39 @@ async def test_render_verified_prose_normalizes_decimals_citation_ranges_and_sen
     assert out_bad == source_bullets
     assert trace_bad["lean_prose_synthesis"]["status"] == "fallback"
     assert trace_bad["lean_prose_synthesis"]["reason"] == "fabricated_number"
+
+
+@pytest.mark.asyncio
+async def test_render_verified_prose_expands_mixed_grouped_ranges_and_keeps_completeness_prompt(
+    monkeypatch,
+) -> None:
+    assert "without omitting any supported detail" in prose._PROSE_SYSTEM_PROMPT
+
+    query = "What are all operating limits and inspection years for Coolant Valve V-4?"
+    source_bullets = (
+        "- Standby pressure is 18 bar [1].\n"
+        "- Relief valve opens at 25 bar [2].\n"
+        "- Warmup hold is 5 minutes [3].\n"
+        "- Inspection record covers [2020-2024] logs [4]."
+    )
+    settings_obj = _prose_settings(llm_model="qwen3.5:9b", ollama_num_ctx=12288)
+    monkeypatch.setattr(prose, "get_settings", lambda: settings_obj)
+
+    mixed_reply = (
+        "Coolant Valve V-4 has a 18 bar standby pressure, 25 bar relief limit, "
+        "5 minutes warmup hold, and [2020-2024] logs [1, 2-4]."
+    )
+    _mock_prose_http(
+        monkeypatch,
+        lambda _req, _body: httpx.Response(200, json={"message": {"content": mixed_reply}}),
+    )
+    trace: dict = {}
+    out = await prose.render_verified_prose(
+        query, source_bullets, response_language="en", trace=trace
+    )
+
+    assert out == (
+        "Coolant Valve V-4 has a 18 bar standby pressure, 25 bar relief limit, "
+        "5 minutes warmup hold, and [2020-2024] logs [1] [2] [3] [4]."
+    )
+    assert trace["lean_prose_synthesis"]["status"] == "applied"

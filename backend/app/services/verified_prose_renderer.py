@@ -13,8 +13,7 @@ from app.core.config import get_settings
 
 _THAI_DIGITS = str.maketrans("๐๑๒๓๔๕๖๗๘๙", "0123456789")
 _CITATION_RE = re.compile(r"\[(\d+)\]")
-_GROUPED_CITATION_RE = re.compile(r"\[(\d+(?:\s*[,;]\s*\d+)+)\]")
-_CITATION_RANGE_RE = re.compile(r"\[(\d+)\s*[-–—]\s*(\d+)\]")
+_MIXED_CITATION_RE = re.compile(r"\[(\d+(?:\s*(?:[,;]|[-–—])\s*\d+)+)\]")
 _NUMBER_RE = re.compile(r"\d+(?:[.,]\d+)*")
 _THAI_CHAR_RE = re.compile(r"[\u0e00-\u0e7f]")
 _LATIN_CHAR_RE = re.compile(r"[A-Za-z]")
@@ -40,9 +39,9 @@ _LEADING_MARKUP_RE = re.compile(r"^[\s#>*•\-–—\"'“”‘’]+")
 
 _PROSE_SYSTEM_PROMPT = (
     "Rewrite ONLY the provided verified claims into a clear, cohesive, natural direct answer "
-    "to the user's question. Lead immediately with a concise, tightly focused topic sentence that "
-    "directly answers what the user asked using the question's key terms in the requested language, "
-    "then weave the remaining verified points smoothly without padding or tangential framing.\n"
+    "to the user's question. Open the first sentence directly answering what the user asked "
+    "(explicitly naming the subject and requested aspect), then weave ALL remaining verified "
+    "points, conditions, and qualifications smoothly without omitting any supported detail.\n"
     "Strict rules:\n"
     "1. Use ONLY facts explicitly present in the verified claims. Do NOT add, infer, generalize, or extrapolate any fact.\n"
     "2. Preserve EVERY citation marker like [1], [2] attached to the facts it supports, and never invent new citation numbers.\n"
@@ -53,18 +52,26 @@ _PROSE_SYSTEM_PROMPT = (
 
 
 def _expand_grouped_citations(text: str) -> str:
-    def _replace_range(match: re.Match[str]) -> str:
-        start, end = int(match.group(1)), int(match.group(2))
-        if 1 <= start < end <= 20 and (end - start) <= 10:
-            return " ".join(f"[{n}]" for n in range(start, end + 1))
-        return match.group(0)
+    def _replace_mixed(match: re.Match[str]) -> str:
+        tokens: list[str] = []
+        for raw_part in re.split(r"[,;]", match.group(1)):
+            part = raw_part.strip()
+            if not part:
+                continue
+            range_match = re.fullmatch(r"(\d+)\s*[-–—]\s*(\d+)", part)
+            if range_match:
+                start, end = int(range_match.group(1)), int(range_match.group(2))
+                if 1 <= start < end <= 20 and (end - start) <= 10:
+                    tokens.extend(f"[{n}]" for n in range(start, end + 1))
+                    continue
+                return match.group(0)
+            if part.isdigit():
+                tokens.append(f"[{part}]")
+                continue
+            return match.group(0)
+        return " ".join(tokens) if tokens else match.group(0)
 
-    def _replace_group(match: re.Match[str]) -> str:
-        nums = [part.strip() for part in re.split(r"[,;]", match.group(1)) if part.strip()]
-        return " ".join(f"[{n}]" for n in nums)
-
-    expanded = _CITATION_RANGE_RE.sub(_replace_range, text or "")
-    return _GROUPED_CITATION_RE.sub(_replace_group, expanded)
+    return _MIXED_CITATION_RE.sub(_replace_mixed, text or "")
 
 
 def _normalize_number_token(token: str) -> str:
