@@ -210,3 +210,118 @@ async def test_constraint_repair_still_blocks_requested_field_key_or_required_mu
         )
 
     assert len(requests) == 2
+
+
+@pytest.mark.asyncio
+async def test_constraint_repair_fills_missing_kind_and_key_for_populated_non_excluded_qualifier(
+    monkeypatch,
+) -> None:
+    populated_blank_meta = {
+        "kind": "",
+        "key": "",
+        "value": "high-pressure",
+        "description": "โหมดแรงดันสูง",
+        "excluded": False,
+    }
+    original = _planner_wire_payload(qualifiers=[populated_blank_meta])
+    repaired = _planner_wire_payload(qualifiers=[populated_blank_meta])
+    requests = _mock_planner_transport(
+        monkeypatch,
+        [
+            {"message": {"content": json.dumps(original)}},
+            {"message": {"content": json.dumps(repaired)}},
+        ],
+    )
+
+    decision = await planner.plan_semantic_query(
+        user_query="ค่าความดันในโหมดแรงดันสูงคือเท่าไร",
+        previous_query=None,
+        authorized_documents=(READY_DOCUMENT,),
+    )
+
+    assert len(requests) == 2
+    assert decision.planner_retry is not None
+    assert decision.planner_retry["recovered"] is True
+    assert [(q.kind, q.key, q.value) for q in decision.qualifiers] == [
+        ("qualifier", "condition", "high-pressure")
+    ]
+
+
+@pytest.mark.asyncio
+async def test_constraint_repair_allows_benign_retrieval_query_rewording_and_preserves_original(
+    monkeypatch,
+) -> None:
+    empty_stub = {
+        "kind": "scope",
+        "key": "year",
+        "value": "",
+        "description": "operating fiscal year",
+        "excluded": False,
+    }
+    fixed_qualifier = {
+        "kind": "temporal",
+        "key": "fiscal_year",
+        "value": "2024",
+        "description": "fiscal year 2024",
+        "excluded": False,
+    }
+    original = {
+        **_planner_wire_payload(qualifiers=[empty_stub]),
+        "retrieval_query": "ความดันใช้งานโหมดสำรอง 2024",
+    }
+    repaired = {
+        **_planner_wire_payload(qualifiers=[fixed_qualifier]),
+        "retrieval_query": "ความดันโหมดสำรองปี 2024",
+    }
+    requests = _mock_planner_transport(
+        monkeypatch,
+        [
+            {"message": {"content": json.dumps(original)}},
+            {"message": {"content": json.dumps(repaired)}},
+        ],
+    )
+
+    decision = await planner.plan_semantic_query(
+        user_query="ความดันใช้งานปี 2024 มีค่าเท่าไร",
+        previous_query=None,
+        authorized_documents=(READY_DOCUMENT,),
+    )
+
+    assert len(requests) == 2
+    assert decision.planner_retry is not None
+    assert decision.planner_retry["recovered"] is True
+    assert decision.retrieval_query == "ความดันใช้งานโหมดสำรอง 2024"
+
+
+@pytest.mark.asyncio
+async def test_constraint_repair_still_fails_closed_for_excluded_constraint_with_blank_value(
+    monkeypatch,
+) -> None:
+    excluded_blank_value = {
+        "kind": "",
+        "key": "",
+        "value": "",
+        "description": "exclude standby mode",
+        "excluded": True,
+    }
+    original = _planner_wire_payload(qualifiers=[excluded_blank_value])
+    repaired = _planner_wire_payload(qualifiers=[excluded_blank_value])
+    requests = _mock_planner_transport(
+        monkeypatch,
+        [
+            {"message": {"content": json.dumps(original)}},
+            {"message": {"content": json.dumps(repaired)}},
+        ],
+    )
+
+    with pytest.raises(
+        planner.SemanticPlannerError,
+        match="incomplete_qualifiers_constraint",
+    ):
+        await planner.plan_semantic_query(
+            user_query="ความดันใช้งานที่ไม่รวมโหมดสำรองคือเท่าไร",
+            previous_query=None,
+            authorized_documents=(READY_DOCUMENT,),
+        )
+
+    assert len(requests) == 2

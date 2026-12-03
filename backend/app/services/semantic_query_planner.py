@@ -414,7 +414,13 @@ def _validate_constraint_repair(
         ):
             continue
         if (
-            key in {"retrieval_query", "standalone_query"}
+            key == "retrieval_query"
+            and isinstance(orig_val, str)
+            and isinstance(rep_val, str)
+        ):
+            continue
+        if (
+            key == "standalone_query"
             and isinstance(orig_val, str)
             and isinstance(rep_val, str)
             and _normalized_optional_text(rep_val) == _normalized_optional_text(orig_val)
@@ -1184,15 +1190,25 @@ async def plan_semantic_query(
                     for constraint_label in ("qualifiers", "relations"):
                         items = cleaned_repaired.get(constraint_label)
                         if isinstance(items, list):
-                            cleaned_repaired[constraint_label] = [
-                                item
-                                for item in items
-                                if not (
-                                    isinstance(item, Mapping)
-                                    and not bool(item.get("excluded", False))
-                                    and not _normalized_optional_text(item.get("value"))
-                                )
-                            ]
+                            cleaned_items: list[Any] = []
+                            for item in items:
+                                if isinstance(item, Mapping) and not bool(
+                                    item.get("excluded", False)
+                                ):
+                                    norm_value = _normalized_optional_text(item.get("value"))
+                                    if not norm_value:
+                                        continue
+                                    if constraint_label == "qualifiers":
+                                        norm_kind = _normalized_optional_text(item.get("kind"))
+                                        norm_key = _normalized_optional_text(item.get("key"))
+                                        if not norm_kind or not norm_key:
+                                            item = {
+                                                **item,
+                                                "kind": norm_kind or "qualifier",
+                                                "key": norm_key or (norm_kind or "condition"),
+                                            }
+                                cleaned_items.append(item)
+                            cleaned_repaired[constraint_label] = cleaned_items
                     decision = parse_semantic_decision(
                         cleaned_repaired,
                         user_query=user_query,
