@@ -5916,8 +5916,6 @@ async def finalize_lean_response(
         and not _QUOTATION_REQUEST.search(planned.plan.standalone_query)
         and not _COUNT_REQUEST.search(planned.plan.standalone_query)
         and not required_count
-        and planned.rag_result.coverage_mode == "bounded_summary"
-        and not substantive_drop_count
         and not (requested_absences or requested_absence_drops)
         and collection_complete is not False
         and (review.scope_complete is not False if semantic_reviewed else False)
