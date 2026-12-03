@@ -1596,12 +1596,21 @@ def _unsupported_entity_retry_instruction(
             f" Wrong-span hint: {hint_text}. You MUST update claims[].spans to cite the matching span_id (do NOT merely clear entities: [] while keeping a mismatched span_id!)."
         )
     target_lang = target_language or "the requested language"
+    lang_norm = (target_language or "").strip().casefold()
+    expects_english = (lang_norm in {"english", "en"}) or (not lang_norm and not _is_thai(question))
+    has_thai_cited_quote = any(_is_thai(q.quote or "") for q in resolved_draft.evidence)
+    cross_lingual_note = (
+        " (4) For English claims over Thai sources, do NOT place translated English phrases or English names of Thai concepts in claims[].entities — leave entities: [] unless that exact Latin acronym or name appears verbatim in the cited span."
+        if expects_english and has_thai_cited_quote
+        else ""
+    )
     return (
         f"Entity/span grounding check failed: {sample}. "
         f"Regenerate cleanly in {target_lang}: "
         "(1) Re-check the exact span_id for each claim across Source 1..N so the cited span(s) actually contain that claim's facts and terms (do NOT cite an adjacent span from another section). "
         "(2) In claims[].entities, list ONLY specific proper names or acronyms copied verbatim from the cited span(s); leave entities: [] for ordinary common nouns, economic indicators, general categories, or descriptive phrases. "
         "(3) Keep every claim strictly grounded to the exact subject stated in its cited span (never attribute one subject's factor or cause to another subject)."
+        + cross_lingual_note
         + hint_note
     )
 
@@ -5440,6 +5449,7 @@ async def finalize_lean_response(
             is_cross_lingual_measurement_scalar,
             is_entity_supported_by_quotes,
             is_split_query_compound_supported,
+            is_supported_cross_lingual_generic_english_entity,
             same_document_parent_texts,
         )
 
@@ -5576,78 +5586,6 @@ async def finalize_lean_response(
                     return False
                 return len(stripped) >= 4
 
-            en_generic_terms = frozenset({
-                "data", "personal", "sensitive", "biometric", "public", "private", "general",
-                "official", "national", "central", "local", "primary", "secondary", "annual",
-                "technical", "safety", "security", "inspection", "operational", "operating",
-                "regulatory", "statutory", "legal", "administrative", "financial", "medical",
-                "emergency", "mandatory", "minimum", "maximum", "standard", "internal", "external",
-                "competent", "designated", "authorized", "authorised", "relevant", "applicable",
-                "controller", "controllers", "processor", "processors", "officer", "officers",
-                "authority", "authorities", "committee", "committees", "commission", "council",
-                "board", "office", "agency", "agencies", "department", "ministry", "government",
-                "state", "organization", "organisation", "organizations", "organisations",
-                "institution", "institutions", "entity", "entities", "body", "unit", "division",
-                "bureau", "secretariat", "center", "centre", "fund", "bank", "court", "tribunal",
-                "operator", "operators", "provider", "providers", "recipient", "recipients",
-                "applicant", "applicants", "visitor", "visitors", "escort", "escorts", "staff",
-                "personnel", "employee", "employees", "employer", "employers", "worker", "workers",
-                "member", "members", "owner", "owners", "subject", "subjects", "party", "parties",
-                "individual", "individuals", "person", "persons", "user", "users", "customer", "customers",
-                "regulation", "regulations", "rule", "rules", "law", "laws", "act", "policy",
-                "policies", "guideline", "guidelines", "manual", "procedure", "procedures",
-                "system", "systems", "service", "services", "record", "records", "report", "reports",
-                "area", "areas", "zone", "zones", "facility", "facilities", "equipment",
-                "tour", "tours", "period", "schedule", "limit", "limits", "threshold", "fee", "fees",
-                "protection", "director", "directors", "executive", "audit", "risk", "governance",
-                "compliance", "disclosure", "management", "administration", "supervision",
-                "enforcement", "appeal", "expert", "advisory", "subcommittee", "secretary",
-                "chairman", "president", "commissioner", "auditor", "counsel", "representative",
-                "association", "foundation", "institute", "university", "hospital", "school",
-                "commercial", "industrial", "environmental", "finance", "financial", "justice",
-                "health", "education", "foreign", "affairs", "trade", "investment", "framework",
-                "structure", "mechanism", "method", "model", "code", "order", "decree",
-                "notification", "announcement", "directive", "circular", "charter", "statute",
-                "amendment", "schedule", "annex", "chapter", "section", "article", "clause",
-                "paragraph", "item", "part", "title", "company", "enterprise", "parent",
-                "subsidiary", "affiliate", "joint", "venture", "shareholder", "shareholders",
-                "right", "rights", "duty", "duties", "obligation", "obligations", "consent",
-                "exemption", "exemptions", "exception", "exceptions", "prohibition", "penalty",
-                "penalties", "liability", "notice", "application", "registration", "license",
-                "licence", "permit", "approval", "review", "verification", "certification",
-                "january", "february", "march", "april", "may", "june", "july", "august",
-                "september", "october", "november", "december",
-                "quarter", "fiscal", "calendar", "buddhist", "era", "phase", "stage", "tier",
-                "level", "category", "class", "criteria", "criterion", "requirement", "condition",
-                "provision", "measure", "plan", "strategy", "program", "programme", "project",
-                "operation", "process", "specification", "parameter", "formula", "equation",
-                "value", "unit", "range", "capacity", "total", "average", "rate", "ratio",
-                "percent", "percentage", "index", "day", "days", "week", "weeks", "month",
-                "months", "year", "years", "hour", "hours",
-                "of", "the", "a", "an", "for", "and", "or", "in", "on", "to", "by", "with", "under",
-            })
-
-            _EN_INSTITUTIONAL_TO_THAI_CUES: dict[str, str] = {
-                "ministry": r"กระทรวง",
-                "department": r"กรม",
-                "bureau": r"สำนัก",
-                "office": r"สำนักงาน",
-                "commission": r"คณะกรรมการ",
-                "committee": r"คณะกรรมการ",
-                "board": r"คณะกรรมการ",
-                "council": r"สภา",
-                "court": r"ศาล",
-                "tribunal": r"ศาล",
-                "bank": r"ธนาคาร",
-                "university": r"มหาวิทยาลัย",
-                "hospital": r"โรงพยาบาล",
-                "institute": r"สถาบัน",
-                "association": r"สมาคม",
-                "foundation": r"มูลนิธิ",
-                "authority": r"(?:หน่วยงาน|องค์กร|สำนักงาน|การไฟฟ้า|การประปา|กรม|คณะกรรมการ)",
-                "agency": r"(?:หน่วยงาน|องค์กร|สำนักงาน|การไฟฟ้า|การประปา|กรม|คณะกรรมการ)",
-            }
-
             def _is_cross_lingual_descriptive_english_phrase(
                 mention: str,
                 quote_texts: list[str],
@@ -5655,30 +5593,9 @@ async def finalize_lean_response(
                 reviewed_supported: bool,
                 authored_keys: set[str],
             ) -> bool:
-                stripped = (mention or "").strip()
-                if not reviewed_supported or not stripped or _quote_match_key(stripped) in authored_keys:
+                if not reviewed_supported:
                     return False
-                if (
-                    not quote_texts
-                    or not any(_is_thai(q) for q in quote_texts)
-                    or _is_thai(stripped)
-                    or re.search(r"[^A-Za-z\s'-]", stripped)
-                ):
-                    return False
-                if re.search(r"\b[A-Z]{2,}\b", stripped) or re.search(
-                    r"\b(?:corp|corporation|inc|incorporated|ltd|limited|llc|plc|gmbh|mr|mrs|ms|dr|prof)\b\.?",
-                    stripped,
-                    re.IGNORECASE,
-                ):
-                    return False
-                tokens = [tok.casefold() for tok in re.findall(r"[A-Za-z]+", stripped)]
-                if not tokens or not all(tok in en_generic_terms for tok in tokens):
-                    return False
-                for tok in tokens:
-                    cue_pat = _EN_INSTITUTIONAL_TO_THAI_CUES.get(tok)
-                    if cue_pat and not any(re.search(cue_pat, q) for q in quote_texts):
-                        return False
-                return True
+                return is_supported_cross_lingual_generic_english_entity(mention, quote_texts)
 
             for claim_index, (claim, mentions) in enumerate(zip(kept, entity_mentions)):
                 quote_texts, parent_texts, same_doc_parents = _claim_quote_and_parent_texts(claim)

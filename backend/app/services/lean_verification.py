@@ -1977,6 +1977,108 @@ def _has_thai_script(text: str) -> bool:
     return bool(re.search(r"[\u0e00-\u0e7f]", text or ""))
 
 
+EN_GENERIC_ENTITY_TERMS = frozenset({
+    "data", "personal", "sensitive", "biometric", "public", "private", "general",
+    "official", "national", "central", "local", "primary", "secondary", "annual",
+    "technical", "safety", "security", "inspection", "operational", "operating",
+    "regulatory", "statutory", "legal", "administrative", "financial", "medical",
+    "emergency", "mandatory", "minimum", "maximum", "standard", "internal", "external",
+    "competent", "designated", "authorized", "authorised", "relevant", "applicable",
+    "controller", "controllers", "processor", "processors", "officer", "officers",
+    "authority", "authorities", "committee", "committees", "commission", "council",
+    "board", "office", "agency", "agencies", "department", "ministry", "government",
+    "state", "organization", "organisation", "organizations", "organisations",
+    "institution", "institutions", "entity", "entities", "body", "unit", "division",
+    "bureau", "secretariat", "center", "centre", "fund", "bank", "court", "tribunal",
+    "operator", "operators", "provider", "providers", "recipient", "recipients",
+    "applicant", "applicants", "visitor", "visitors", "escort", "escorts", "staff",
+    "personnel", "employee", "employees", "employer", "employers", "worker", "workers",
+    "member", "members", "owner", "owners", "subject", "subjects", "party", "parties",
+    "individual", "individuals", "person", "persons", "user", "users", "customer", "customers",
+    "regulation", "regulations", "rule", "rules", "law", "laws", "act", "policy",
+    "policies", "guideline", "guidelines", "manual", "procedure", "procedures",
+    "system", "systems", "service", "services", "record", "records", "report", "reports",
+    "area", "areas", "zone", "zones", "facility", "facilities", "equipment",
+    "tour", "tours", "period", "schedule", "limit", "limits", "threshold", "fee", "fees",
+    "protection", "director", "directors", "executive", "audit", "risk", "governance",
+    "compliance", "disclosure", "management", "administration", "supervision",
+    "enforcement", "appeal", "expert", "advisory", "subcommittee", "secretary",
+    "chairman", "president", "commissioner", "auditor", "counsel", "representative",
+    "association", "foundation", "institute", "university", "hospital", "school",
+    "commercial", "industrial", "environmental", "finance", "financial", "justice",
+    "health", "education", "foreign", "affairs", "trade", "investment", "framework",
+    "structure", "mechanism", "method", "model", "code", "order", "decree",
+    "notification", "announcement", "directive", "circular", "charter", "statute",
+    "amendment", "schedule", "annex", "chapter", "section", "article", "clause",
+    "paragraph", "item", "part", "title", "company", "enterprise", "parent",
+    "subsidiary", "affiliate", "joint", "venture", "shareholder", "shareholders",
+    "right", "rights", "duty", "duties", "obligation", "obligations", "consent",
+    "exemption", "exemptions", "exception", "exceptions", "prohibition", "penalty",
+    "penalties", "liability", "notice", "application", "registration", "license",
+    "licence", "permit", "approval", "review", "verification", "certification",
+    "january", "february", "march", "april", "may", "june", "july", "august",
+    "september", "october", "november", "december",
+    "quarter", "fiscal", "calendar", "buddhist", "era", "phase", "stage", "tier",
+    "level", "category", "class", "criteria", "criterion", "requirement", "condition",
+    "provision", "measure", "plan", "strategy", "program", "programme", "project",
+    "operation", "process", "specification", "parameter", "formula", "equation",
+    "value", "unit", "range", "capacity", "total", "average", "rate", "ratio",
+    "percent", "percentage", "index", "day", "days", "week", "weeks", "month",
+    "months", "year", "years", "hour", "hours",
+    "of", "the", "a", "an", "for", "and", "or", "in", "on", "to", "by", "with", "under",
+})
+
+EN_INSTITUTIONAL_TO_THAI_CUES: dict[str, str] = {
+    "ministry": r"กระทรวง",
+    "department": r"กรม",
+    "bureau": r"สำนัก",
+    "office": r"สำนักงาน",
+    "commission": r"คณะกรรมการ",
+    "committee": r"คณะกรรมการ",
+    "board": r"คณะกรรมการ",
+    "council": r"สภา",
+    "court": r"ศาล",
+    "tribunal": r"ศาล",
+    "bank": r"ธนาคาร",
+    "university": r"มหาวิทยาลัย",
+    "hospital": r"โรงพยาบาล",
+    "institute": r"สถาบัน",
+    "association": r"สมาคม",
+    "foundation": r"มูลนิธิ",
+    "authority": r"(?:หน่วยงาน|องค์กร|สำนักงาน|การไฟฟ้า|การประปา|กรม|คณะกรรมการ)",
+    "agency": r"(?:หน่วยงาน|องค์กร|สำนักงาน|การไฟฟ้า|การประปา|กรม|คณะกรรมการ)",
+}
+
+
+def is_supported_cross_lingual_generic_english_entity(
+    entity: str, quote_texts: Sequence[str]
+) -> bool:
+    """Permit generic English descriptive/institutional nouns over Thai evidence when Thai institutional cues match."""
+    stripped = (entity or "").strip()
+    if (
+        not stripped
+        or not quote_texts
+        or not any(_has_thai_script(q) for q in quote_texts)
+        or _has_thai_script(stripped)
+        or re.search(r"[^A-Za-z\s'-]", stripped)
+    ):
+        return False
+    if re.search(r"\b[A-Z]{2,}\b", stripped) or re.search(
+        r"\b(?:corp|corporation|inc|incorporated|ltd|limited|llc|plc|gmbh|mr|mrs|ms|dr|prof)\b\.?",
+        stripped,
+        re.IGNORECASE,
+    ):
+        return False
+    tokens = [tok.casefold() for tok in re.findall(r"[A-Za-z]+", stripped)]
+    if not tokens or not all(tok in EN_GENERIC_ENTITY_TERMS for tok in tokens):
+        return False
+    for tok in tokens:
+        cue_pat = EN_INSTITUTIONAL_TO_THAI_CUES.get(tok)
+        if cue_pat and not any(re.search(cue_pat, q) for q in quote_texts):
+            return False
+    return True
+
+
 def _all_numeric_tokens(text: str) -> set[str]:
     return numbers(text) | thai_word_numbers(text) | english_word_numbers(text)
 
@@ -3138,6 +3240,13 @@ def check_claim(
                 # Pure-Thai common-noun translation in draft entity list over
                 # English-only evidence; semantic review still verifies meaning.
                 supported = True
+            if (
+                not supported
+                and cross_lingual_claim
+                and is_supported_cross_lingual_generic_english_entity(entity, quotes)
+            ):
+                supported = True
+                requires_semantic_review = True
             if not supported:
                 return None, 'unsupported_entity'
     # Absence notices are disposition metadata; the shared refusal path and
