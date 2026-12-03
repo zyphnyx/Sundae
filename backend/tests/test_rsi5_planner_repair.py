@@ -325,3 +325,133 @@ async def test_constraint_repair_still_fails_closed_for_excluded_constraint_with
         )
 
     assert len(requests) == 2
+
+
+@pytest.mark.asyncio
+async def test_structure_repair_downgrades_empty_named_document_reference_to_none_on_content_query(
+    monkeypatch,
+) -> None:
+    empty_named_ref = {"kind": "named", "text": None}
+    original = {
+        **_planner_wire_payload(),
+        "document_reference": empty_named_ref,
+    }
+    repaired = {
+        **_planner_wire_payload(),
+        "document_reference": empty_named_ref,
+    }
+    requests = _mock_planner_transport(
+        monkeypatch,
+        [
+            {"message": {"content": json.dumps(original)}},
+            {"message": {"content": json.dumps(repaired)}},
+        ],
+    )
+
+    decision = await planner.plan_semantic_query(
+        user_query="ความดันใช้งานในโหมดสำรองมีค่าเท่าไร",
+        previous_query=None,
+        authorized_documents=(READY_DOCUMENT,),
+    )
+
+    assert len(requests) == 2
+    assert "set document_reference.kind to 'topical'" in requests[1]["messages"][-1]["content"]
+    assert decision.planner_retry is not None
+    assert decision.planner_retry["recovered"] is True
+    assert decision.document_reference_kind == "none"
+    assert decision.document_reference_text is None
+    assert decision.document_ids == ()
+
+
+@pytest.mark.asyncio
+async def test_structure_repair_downgrades_empty_named_document_reference_to_topical_on_overview(
+    monkeypatch,
+) -> None:
+    empty_named_ref = {"kind": "named", "text": ""}
+    original = {
+        **_planner_wire_payload(
+            intent="document_overview",
+            operation="summarize",
+            answer_shape="summary",
+        ),
+        "document_reference": empty_named_ref,
+    }
+    repaired = {
+        **_planner_wire_payload(
+            intent="document_overview",
+            operation="summarize",
+            answer_shape="summary",
+        ),
+        "document_reference": empty_named_ref,
+    }
+    requests = _mock_planner_transport(
+        monkeypatch,
+        [
+            {"message": {"content": json.dumps(original)}},
+            {"message": {"content": json.dumps(repaired)}},
+        ],
+    )
+
+    decision = await planner.plan_semantic_query(
+        user_query="สรุปภาพรวมมาตรการบำรุงรักษาประจำปี",
+        previous_query=None,
+        authorized_documents=(READY_DOCUMENT,),
+    )
+
+    assert len(requests) == 2
+    assert decision.planner_retry is not None
+    assert decision.planner_retry["recovered"] is True
+    assert decision.document_reference_kind == "topical"
+    assert decision.document_reference_text is None
+    assert decision.document_ids == ()
+
+
+@pytest.mark.asyncio
+async def test_structure_repair_preserves_literal_named_reference_when_model_fills_text(
+    monkeypatch,
+) -> None:
+    orchard_doc = planner.AuthorizedDocument(
+        id="doc-orchard",
+        name="Orchard Safety Manual.pdf",
+        status="ready",
+        active_ingestion_run_id="run-1",
+    )
+    original = {
+        **_planner_wire_payload(
+            authorized_documents=(orchard_doc,),
+            document_ids=["doc-orchard"],
+            intent="document_overview",
+            operation="summarize",
+            answer_shape="summary",
+        ),
+        "document_reference": {"kind": "named", "text": None},
+    }
+    repaired = {
+        **_planner_wire_payload(
+            authorized_documents=(orchard_doc,),
+            document_ids=["doc-orchard"],
+            intent="document_overview",
+            operation="summarize",
+            answer_shape="summary",
+        ),
+        "document_reference": {"kind": "named", "text": "Orchard Safety Manual"},
+    }
+    requests = _mock_planner_transport(
+        monkeypatch,
+        [
+            {"message": {"content": json.dumps(original)}},
+            {"message": {"content": json.dumps(repaired)}},
+        ],
+    )
+
+    decision = await planner.plan_semantic_query(
+        user_query='สรุปข้อมูลจาก "Orchard Safety Manual"',
+        previous_query=None,
+        authorized_documents=(orchard_doc,),
+    )
+
+    assert len(requests) == 2
+    assert decision.planner_retry is not None
+    assert decision.planner_retry["recovered"] is True
+    assert decision.document_reference_kind == "named"
+    assert decision.document_reference_text == "Orchard Safety Manual"

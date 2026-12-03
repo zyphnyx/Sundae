@@ -1118,9 +1118,11 @@ async def plan_semantic_query(
                         f"descriptions concise, emit at most {MAX_REQUESTED_FIELDS} "
                         "requested_fields, set document_reference.text to null unless "
                         "document_reference.kind is 'named' with a literal document name "
-                        "from the user query, include at least 2 comparison_terms "
-                        "whenever intent is 'comparison', and never add facts or change "
-                        "document_handles."
+                        "from the user query (if the user query does not literally name "
+                        "a document, set document_reference.kind to 'topical' for "
+                        "overviews/summaries or 'none' with text set to null), include "
+                        "at least 2 comparison_terms whenever intent is 'comparison', "
+                        "and never add facts or change document_handles."
                     )
                 )
                 repair_reason = (
@@ -1184,38 +1186,68 @@ async def plan_semantic_query(
                         require_handles=True,
                     )
                 except SemanticPlannerError as post_exc:
-                    if not (is_constraint_repair and str(post_exc) in _REPAIRABLE_CONSTRAINT_ERRORS):
+                    if (
+                        not is_constraint_repair
+                        and str(post_exc) == "missing_document_reference_text"
+                        and isinstance(repaired.get("document_reference"), Mapping)
+                        and str(repaired["document_reference"].get("kind") or "").strip().casefold() == "named"
+                        and not _normalized_optional_text(repaired["document_reference"].get("text"))
+                    ):
+                        cleaned_repaired = dict(repaired)
+                        raw_intent = _normalized_optional_text(cleaned_repaired.get("intent")).casefold()
+                        raw_op = _normalized_optional_text(cleaned_repaired.get("operation")).casefold()
+                        fallback_kind = (
+                            "topical"
+                            if raw_intent in {"document_overview", "document_outline"}
+                            or raw_op == "summarize"
+                            else "none"
+                        )
+                        cleaned_repaired["document_reference"] = {
+                            "kind": fallback_kind,
+                            "text": None,
+                        }
+                        if "document_handles" in cleaned_repaired:
+                            cleaned_repaired["document_handles"] = []
+                        decision = parse_semantic_decision(
+                            cleaned_repaired,
+                            user_query=user_query,
+                            authorized_documents=authorized_documents,
+                            selected_document_ids=selected_document_ids,
+                            require_handles=True,
+                        )
+                    elif is_constraint_repair and str(post_exc) in _REPAIRABLE_CONSTRAINT_ERRORS:
+                        cleaned_repaired = dict(repaired)
+                        for constraint_label in ("qualifiers", "relations"):
+                            items = cleaned_repaired.get(constraint_label)
+                            if isinstance(items, list):
+                                cleaned_items: list[Any] = []
+                                for item in items:
+                                    if isinstance(item, Mapping) and not bool(
+                                        item.get("excluded", False)
+                                    ):
+                                        norm_value = _normalized_optional_text(item.get("value"))
+                                        if not norm_value:
+                                            continue
+                                        if constraint_label == "qualifiers":
+                                            norm_kind = _normalized_optional_text(item.get("kind"))
+                                            norm_key = _normalized_optional_text(item.get("key"))
+                                            if not norm_kind or not norm_key:
+                                                item = {
+                                                    **item,
+                                                    "kind": norm_kind or "qualifier",
+                                                    "key": norm_key or (norm_kind or "condition"),
+                                                }
+                                    cleaned_items.append(item)
+                                cleaned_repaired[constraint_label] = cleaned_items
+                        decision = parse_semantic_decision(
+                            cleaned_repaired,
+                            user_query=user_query,
+                            authorized_documents=authorized_documents,
+                            selected_document_ids=selected_document_ids,
+                            require_handles=True,
+                        )
+                    else:
                         raise
-                    cleaned_repaired = dict(repaired)
-                    for constraint_label in ("qualifiers", "relations"):
-                        items = cleaned_repaired.get(constraint_label)
-                        if isinstance(items, list):
-                            cleaned_items: list[Any] = []
-                            for item in items:
-                                if isinstance(item, Mapping) and not bool(
-                                    item.get("excluded", False)
-                                ):
-                                    norm_value = _normalized_optional_text(item.get("value"))
-                                    if not norm_value:
-                                        continue
-                                    if constraint_label == "qualifiers":
-                                        norm_kind = _normalized_optional_text(item.get("kind"))
-                                        norm_key = _normalized_optional_text(item.get("key"))
-                                        if not norm_kind or not norm_key:
-                                            item = {
-                                                **item,
-                                                "kind": norm_kind or "qualifier",
-                                                "key": norm_key or (norm_kind or "condition"),
-                                            }
-                                cleaned_items.append(item)
-                            cleaned_repaired[constraint_label] = cleaned_items
-                    decision = parse_semantic_decision(
-                        cleaned_repaired,
-                        user_query=user_query,
-                        authorized_documents=authorized_documents,
-                        selected_document_ids=selected_document_ids,
-                        require_handles=True,
-                    )
                 return replace(decision, planner_retry={**planner_retry,
                     "recovered": True, "recovered_attempts": 1})
     except SemanticPlannerError as exc:
