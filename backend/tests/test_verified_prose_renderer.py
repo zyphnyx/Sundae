@@ -611,3 +611,80 @@ async def test_render_verified_prose_does_not_retry_fabricated_number_and_caps_r
     assert trace_cap["lean_prose_synthesis"]["status"] == "fallback"
     assert trace_cap["lean_prose_synthesis"]["reason"] == "citation_mismatch"
     assert trace_cap["lean_prose_synthesis"]["retried"] is True
+
+
+@pytest.mark.asyncio
+async def test_render_verified_prose_normalizes_fullwidth_thai_digit_and_labelled_citations(
+    monkeypatch,
+) -> None:
+    assert "using the question's key subject and aspect terms in the requested language" in prose._PROSE_SYSTEM_PROMPT
+    assert "without omitting any supported detail" in prose._PROSE_SYSTEM_PROMPT
+    assert "reuse that exact marker" in prose._PROSE_SYSTEM_PROMPT
+
+    query = "What are the standby limits and inspection logs for Coolant Valve V-4?"
+    source_bullets = (
+        "- Standby pressure is 18 bar during normal operation [1].\n"
+        "- Inspection record covers [2020-2024] logs [2]."
+    )
+    settings_obj = _prose_settings(llm_model="qwen3.5:9b", ollama_num_ctx=12288)
+    monkeypatch.setattr(prose, "get_settings", lambda: settings_obj)
+
+    unicode_and_labelled_reply = (
+        "Coolant Valve V-4 standby pressure is 18 bar [Source 1] 【๑】, "
+        "with [2020-2024] inspection logs [ 2 ] [แหล่งที่มา ๒]."
+    )
+    captured = _mock_prose_http(
+        monkeypatch,
+        lambda _req, _body: httpx.Response(200, json={"message": {"content": unicode_and_labelled_reply}}),
+    )
+
+    trace: dict = {}
+    out = await prose.render_verified_prose(
+        query, source_bullets, response_language="en", trace=trace
+    )
+
+    assert len(captured) == 1
+    assert out == (
+        "Coolant Valve V-4 standby pressure is 18 bar [1] [1], "
+        "with [2020-2024] inspection logs [2] [2]."
+    )
+    assert trace["lean_prose_synthesis"]["status"] == "applied"
+
+
+@pytest.mark.asyncio
+async def test_render_verified_prose_retries_shared_single_source_over_incremented_citation_and_recovers(
+    monkeypatch,
+) -> None:
+    query = "What are the standby and relief valve pressures of Coolant Valve V-4?"
+    source_bullets = (
+        "- Standby pressure is 18 bar under normal operating mode [1].\n"
+        "- Relief valve opens at 25 bar [1]."
+    )
+    settings_obj = _prose_settings(llm_model="qwen3.5:9b", ollama_num_ctx=12288)
+    monkeypatch.setattr(prose, "get_settings", lambda: settings_obj)
+
+    replies = [
+        "Coolant Valve V-4 standby pressure is 18 bar [1] and its relief valve opens at 25 bar [2].",
+        "Coolant Valve V-4 standby pressure is 18 bar [1] and its relief valve opens at 25 bar [1].",
+    ]
+    captured = _mock_prose_http(
+        monkeypatch,
+        lambda _req, _body: httpx.Response(200, json={"message": {"content": replies.pop(0)}}),
+    )
+
+    trace: dict = {}
+    out = await prose.render_verified_prose(
+        query, source_bullets, response_language="en", trace=trace
+    )
+
+    assert len(captured) == 2
+    retry_user_prompt = captured[1][1]["messages"][-1]["content"]
+    assert "Required citation markers: [1]." in retry_user_prompt
+    assert "Remove unauthorized citation markers: [2]." in retry_user_prompt
+    assert "Reuse the exact required markers" in retry_user_prompt
+    assert out == (
+        "Coolant Valve V-4 standby pressure is 18 bar [1] and its relief valve opens at 25 bar [1]."
+    )
+    assert trace["lean_prose_synthesis"]["status"] == "applied"
+    assert trace["lean_prose_synthesis"]["retried"] is True
+    assert trace["lean_prose_synthesis"]["initial_reason"] == "citation_mismatch"

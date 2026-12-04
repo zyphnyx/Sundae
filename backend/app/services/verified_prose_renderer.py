@@ -13,7 +13,17 @@ from app.core.config import get_settings
 
 _THAI_DIGITS = str.maketrans("๐๑๒๓๔๕๖๗๘๙", "0123456789")
 _CITATION_RE = re.compile(r"\[(\d+)\]")
-_MIXED_CITATION_RE = re.compile(r"\[(\d+(?:\s*(?:[,;]|[-–—])\s*\d+)+)\]")
+_FULLWIDTH_BRACKET_CITE_RE = re.compile(
+    r"[【［]\s*([0-9๐-๙]+(?:\s*(?:[,;]|[-–—])\s*[0-9๐-๙]+)*)\s*[】］]"
+)
+_LABELLED_CITATION_RE = re.compile(
+    r"\[\s*(?:source|ref\.?|citation|อ้างอิง|แหล่งที่มา)\s*([0-9๐-๙]+)\s*\]",
+    re.IGNORECASE,
+)
+_SPACED_OR_THAI_CITATION_RE = re.compile(r"\[\s*([0-9๐-๙]+)\.?\s*\]")
+_MIXED_CITATION_RE = re.compile(
+    r"\[\s*([0-9๐-๙]+(?:\s*(?:[,;]|[-–—])\s*[0-9๐-๙]+)+)\s*\]"
+)
 _NUMBER_RE = re.compile(r"\d+(?:[.,]\d+)*")
 _THAI_CHAR_RE = re.compile(r"[\u0e00-\u0e7f]")
 _LATIN_CHAR_RE = re.compile(r"[A-Za-z]")
@@ -40,11 +50,12 @@ _LEADING_MARKUP_RE = re.compile(r"^[\s#>*•\-–—\"'“”‘’]+")
 _PROSE_SYSTEM_PROMPT = (
     "Rewrite ONLY the provided verified claims into a clear, cohesive, natural direct answer "
     "to the user's question. Open the first sentence directly answering what the user asked "
-    "(explicitly naming the subject and requested aspect), then weave ALL remaining verified "
-    "points, conditions, and qualifications smoothly without omitting any supported detail.\n"
+    "using the question's key subject and aspect terms in the requested language, then weave "
+    "ALL remaining verified points, conditions, and qualifications smoothly without omitting "
+    "any supported detail.\n"
     "Strict rules:\n"
     "1. Use ONLY facts explicitly present in the verified claims. Do NOT add, infer, generalize, or extrapolate any fact.\n"
-    "2. Preserve EVERY citation marker like [1], [2] attached to the facts it supports, and never invent new citation numbers.\n"
+    "2. Preserve EVERY citation marker like [1], [2] attached to the facts it supports using ASCII digits in square brackets; if multiple claims share the same marker (e.g. [1]), reuse that exact marker and never invent new citation numbers.\n"
     "3. Keep every number, date, percentage, monetary amount, unit, code, and proper name accurate.\n"
     "4. Write strictly in the requested language without meta-commentary, greetings, or apologies.\n"
     "5. Never repeat, quote, or restate the user's question as a heading or opening line; start directly with the declarative answer."
@@ -52,9 +63,23 @@ _PROSE_SYSTEM_PROMPT = (
 
 
 def _expand_grouped_citations(text: str) -> str:
+    normalized = _FULLWIDTH_BRACKET_CITE_RE.sub(
+        lambda m: f"[{m.group(1).translate(_THAI_DIGITS)}]",
+        text or "",
+    )
+    normalized = _LABELLED_CITATION_RE.sub(
+        lambda m: f"[{m.group(1).translate(_THAI_DIGITS)}]",
+        normalized,
+    )
+    normalized = _SPACED_OR_THAI_CITATION_RE.sub(
+        lambda m: f"[{m.group(1).translate(_THAI_DIGITS)}]",
+        normalized,
+    )
+
     def _replace_mixed(match: re.Match[str]) -> str:
         tokens: list[str] = []
-        for raw_part in re.split(r"[,;]", match.group(1)):
+        inner = match.group(1).translate(_THAI_DIGITS)
+        for raw_part in re.split(r"[,;]", inner):
             part = raw_part.strip()
             if not part:
                 continue
@@ -71,7 +96,7 @@ def _expand_grouped_citations(text: str) -> str:
             return match.group(0)
         return " ".join(tokens) if tokens else match.group(0)
 
-    return _MIXED_CITATION_RE.sub(_replace_mixed, text or "")
+    return _MIXED_CITATION_RE.sub(_replace_mixed, normalized)
 
 
 def _normalize_number_token(token: str) -> str:
@@ -217,9 +242,12 @@ def _build_prose_retry_instruction(
     if reason == "citation_mismatch":
         src_cites = set(_CITATION_RE.findall(src_clean))
         out_cites = set(_CITATION_RE.findall(candidate))
+        required = sorted(src_cites, key=int)
         missing = sorted(src_cites - out_cites, key=int)
         extra = sorted(out_cites - src_cites, key=int)
         parts = []
+        if required:
+            parts.append("Required citation markers: " + " ".join(f"[{c}]" for c in required) + ".")
         if missing:
             parts.append("Missing required citation markers: " + " ".join(f"[{c}]" for c in missing) + ".")
         if extra:
@@ -227,8 +255,9 @@ def _build_prose_retry_instruction(
         detail = " ".join(parts) or "Ensure citation markers match the required list exactly."
         return (
             f"Citation validation failed. {detail} "
-            f"Rewrite cleanly in {lang_label} preserving ALL required citation markers attached to their supported facts, "
-            "keeping every number and verified fact accurate without adding new facts."
+            f"Rewrite cleanly in {lang_label} preserving ALL required citation markers attached to their supported facts. "
+            "Reuse the exact required markers from the list (e.g. [1]) across multiple facts from the same source using ASCII brackets; "
+            "never invent extra citation numbers, and keep every number and verified fact accurate without adding new facts."
         )
     missing_nums = sorted(_extract_numbers(src_clean) - _extract_numbers(candidate))[:12]
     detail = f"Dropped number(s) from verified claims: {', '.join(missing_nums)}." if missing_nums else "Every number from the verified claims must be preserved."
