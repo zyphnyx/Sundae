@@ -204,6 +204,64 @@ def validate_rendered_prose(
     return True, "ok"
 
 
+_RETRYABLE_PROSE_REASONS = frozenset({"citation_mismatch", "dropped_number"})
+
+
+def _build_prose_retry_instruction(
+    src_clean: str,
+    candidate: str,
+    reason: str,
+    lang_label: str,
+) -> str:
+    """Build a targeted single-turn repair prompt for recoverable citation or number omissions."""
+    if reason == "citation_mismatch":
+        src_cites = set(_CITATION_RE.findall(src_clean))
+        out_cites = set(_CITATION_RE.findall(candidate))
+        missing = sorted(src_cites - out_cites, key=int)
+        extra = sorted(out_cites - src_cites, key=int)
+        parts = []
+        if missing:
+            parts.append("Missing required citation markers: " + " ".join(f"[{c}]" for c in missing) + ".")
+        if extra:
+            parts.append("Remove unauthorized citation markers: " + " ".join(f"[{c}]" for c in extra) + ".")
+        detail = " ".join(parts) or "Ensure citation markers match the required list exactly."
+        return (
+            f"Citation validation failed. {detail} "
+            f"Rewrite cleanly in {lang_label} preserving ALL required citation markers attached to their supported facts, "
+            "keeping every number and verified fact accurate without adding new facts."
+        )
+    missing_nums = sorted(_extract_numbers(src_clean) - _extract_numbers(candidate))[:12]
+    detail = f"Dropped number(s) from verified claims: {', '.join(missing_nums)}." if missing_nums else "Every number from the verified claims must be preserved."
+    return (
+        f"Numeric completeness validation failed. {detail} "
+        f"Rewrite cleanly in {lang_label} preserving every number, unit, and required citation marker "
+        "from the verified claims accurately without adding any new facts."
+    )
+
+
+def _prose_trace_entry(
+    *,
+    status: str,
+    reason: str,
+    latency_ms: float,
+    stripped_echo: bool = False,
+    retried: bool = False,
+    initial_reason: str | None = None,
+) -> dict[str, Any]:
+    entry: dict[str, Any] = {
+        "status": status,
+        "reason": reason,
+        "latency_ms": latency_ms,
+    }
+    if stripped_echo:
+        entry["stripped_question_echo"] = True
+    if retried:
+        entry["retried"] = True
+        if initial_reason is not None:
+            entry["initial_reason"] = initial_reason
+    return entry
+
+
 async def render_verified_prose(
     query: str,
     source_bullets: str,
@@ -256,53 +314,91 @@ async def render_verified_prose(
     }
     started = time.perf_counter()
     timeout_s = min(60.0, float(settings.rag_lean_timeout_seconds))
+    retried = False
+    initial_reason: str | None = None
     try:
         async with httpx.AsyncClient(timeout=timeout_s) as client:
             response = await client.post(f"{settings.ollama_base_url}/api/chat", json=payload)
             response.raise_for_status()
             rendered = response.json().get("message", {}).get("content", "")
+            candidate, stripped_echo = _strip_leading_question_echo(query, rendered)
+            candidate = _expand_grouped_citations(candidate)
+            ok, reason = validate_rendered_prose(
+                query,
+                src_clean,
+                candidate,
+                response_language=response_language,
+            )
+            if not ok and reason in _RETRYABLE_PROSE_REASONS:
+                retried = True
+                initial_reason = reason
+                retry_payload = {
+                    **payload,
+                    "messages": [
+                        *payload["messages"],
+                        {"role": "assistant", "content": rendered},
+                        {
+                            "role": "user",
+                            "content": _build_prose_retry_instruction(
+                                src_clean, candidate, reason, lang_label
+                            ),
+                        },
+                    ],
+                }
+                retry_response = await client.post(
+                    f"{settings.ollama_base_url}/api/chat", json=retry_payload
+                )
+                retry_response.raise_for_status()
+                rendered = retry_response.json().get("message", {}).get("content", "")
+                candidate, retry_stripped_echo = _strip_leading_question_echo(query, rendered)
+                stripped_echo = retry_stripped_echo
+                candidate = _expand_grouped_citations(candidate)
+                ok, reason = validate_rendered_prose(
+                    query,
+                    src_clean,
+                    candidate,
+                    response_language=response_language,
+                )
     except httpx.TimeoutException:
         if trace is not None:
-            trace["lean_prose_synthesis"] = {
-                "status": "fallback",
-                "reason": "timeout",
-                "latency_ms": round((time.perf_counter() - started) * 1000, 1),
-            }
+            trace["lean_prose_synthesis"] = _prose_trace_entry(
+                status="fallback",
+                reason="timeout",
+                latency_ms=round((time.perf_counter() - started) * 1000, 1),
+                retried=retried,
+                initial_reason=initial_reason,
+            )
         return source_bullets
     except (httpx.HTTPError, ValueError, TypeError):
         if trace is not None:
-            trace["lean_prose_synthesis"] = {
-                "status": "fallback",
-                "reason": "http_error",
-                "latency_ms": round((time.perf_counter() - started) * 1000, 1),
-            }
+            trace["lean_prose_synthesis"] = _prose_trace_entry(
+                status="fallback",
+                reason="http_error",
+                latency_ms=round((time.perf_counter() - started) * 1000, 1),
+                retried=retried,
+                initial_reason=initial_reason,
+            )
         return source_bullets
 
     latency_ms = round((time.perf_counter() - started) * 1000, 1)
-    candidate, stripped_echo = _strip_leading_question_echo(query, rendered)
-    candidate = _expand_grouped_citations(candidate)
-    ok, reason = validate_rendered_prose(
-        query,
-        src_clean,
-        candidate,
-        response_language=response_language,
-    )
     if not ok:
         if trace is not None:
-            trace["lean_prose_synthesis"] = {
-                "status": "fallback",
-                "reason": reason,
-                "latency_ms": latency_ms,
-            }
+            trace["lean_prose_synthesis"] = _prose_trace_entry(
+                status="fallback",
+                reason=reason,
+                latency_ms=latency_ms,
+                retried=retried,
+                initial_reason=initial_reason,
+            )
         return source_bullets
 
     if trace is not None:
-        entry: dict[str, Any] = {
-            "status": "applied",
-            "reason": "ok",
-            "latency_ms": latency_ms,
-        }
-        if stripped_echo:
-            entry["stripped_question_echo"] = True
-        trace["lean_prose_synthesis"] = entry
+        trace["lean_prose_synthesis"] = _prose_trace_entry(
+            status="applied",
+            reason="ok",
+            latency_ms=latency_ms,
+            stripped_echo=stripped_echo,
+            retried=retried,
+            initial_reason=initial_reason,
+        )
     return candidate

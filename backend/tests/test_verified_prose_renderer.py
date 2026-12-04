@@ -492,3 +492,122 @@ async def test_render_verified_prose_expands_mixed_grouped_ranges_and_keeps_comp
         "5 minutes warmup hold, and [2020-2024] logs [1] [2] [3] [4]."
     )
     assert trace["lean_prose_synthesis"]["status"] == "applied"
+
+
+@pytest.mark.asyncio
+async def test_render_verified_prose_retries_once_on_citation_mismatch_and_recovers(
+    monkeypatch,
+) -> None:
+    query = "What are the standby and relief valve pressures of Coolant Valve V-4?"
+    source_bullets = (
+        "- Standby pressure is 18 bar under normal operating mode [1].\n"
+        "- Relief valve opens at 25 bar [2]."
+    )
+    settings_obj = _prose_settings(llm_model="qwen3.5:9b", ollama_num_ctx=12288)
+    monkeypatch.setattr(prose, "get_settings", lambda: settings_obj)
+
+    replies = [
+        "Coolant Valve V-4 maintains a standby pressure of 18 bar and opens its relief valve at 25 bar [1].",
+        "Coolant Valve V-4 maintains a standby pressure of 18 bar [1] and opens its relief valve at 25 bar [2].",
+    ]
+    captured = _mock_prose_http(
+        monkeypatch,
+        lambda _req, _body: httpx.Response(200, json={"message": {"content": replies.pop(0)}}),
+    )
+
+    trace: dict = {}
+    out = await prose.render_verified_prose(
+        query, source_bullets, response_language="en", trace=trace
+    )
+
+    assert len(captured) == 2
+    assert "[2]" in captured[1][1]["messages"][-1]["content"]
+    assert out == (
+        "Coolant Valve V-4 maintains a standby pressure of 18 bar [1] and opens its relief valve at 25 bar [2]."
+    )
+    assert trace["lean_prose_synthesis"]["status"] == "applied"
+    assert trace["lean_prose_synthesis"]["retried"] is True
+    assert trace["lean_prose_synthesis"]["initial_reason"] == "citation_mismatch"
+
+
+@pytest.mark.asyncio
+async def test_render_verified_prose_retries_once_on_dropped_number_and_recovers(
+    monkeypatch,
+) -> None:
+    query = "What are the standby and relief valve pressures of Coolant Valve V-4?"
+    source_bullets = (
+        "- Standby pressure is 18 bar under normal operating mode [1].\n"
+        "- Relief valve opens at 25 bar [2]."
+    )
+    settings_obj = _prose_settings(llm_model="qwen3.5:9b", ollama_num_ctx=12288)
+    monkeypatch.setattr(prose, "get_settings", lambda: settings_obj)
+
+    replies = [
+        "Coolant Valve V-4 maintains a standby pressure of 18 bar [1] and opens its relief valve under high pressure [2].",
+        "Coolant Valve V-4 maintains a standby pressure of 18 bar [1] and opens its relief valve at 25 bar [2].",
+    ]
+    captured = _mock_prose_http(
+        monkeypatch,
+        lambda _req, _body: httpx.Response(200, json={"message": {"content": replies.pop(0)}}),
+    )
+
+    trace: dict = {}
+    out = await prose.render_verified_prose(
+        query, source_bullets, response_language="en", trace=trace
+    )
+
+    assert len(captured) == 2
+    assert "25" in captured[1][1]["messages"][-1]["content"]
+    assert trace["lean_prose_synthesis"]["status"] == "applied"
+    assert trace["lean_prose_synthesis"]["retried"] is True
+    assert trace["lean_prose_synthesis"]["initial_reason"] == "dropped_number"
+
+
+@pytest.mark.asyncio
+async def test_render_verified_prose_does_not_retry_fabricated_number_and_caps_retry_at_one(
+    monkeypatch,
+) -> None:
+    query = "What are the standby and relief valve pressures of Coolant Valve V-4?"
+    source_bullets = (
+        "- Standby pressure is 18 bar under normal operating mode [1].\n"
+        "- Relief valve opens at 25 bar [2]."
+    )
+    settings_obj = _prose_settings(llm_model="qwen3.5:9b", ollama_num_ctx=12288)
+    monkeypatch.setattr(prose, "get_settings", lambda: settings_obj)
+
+    fab_reply = "Coolant Valve V-4 runs at 18 bar [1] and 99 bar maximum [2]."
+    captured_fab = _mock_prose_http(
+        monkeypatch,
+        lambda _req, _body: httpx.Response(200, json={"message": {"content": fab_reply}}),
+    )
+    trace_fab: dict = {}
+    out_fab = await prose.render_verified_prose(
+        query, source_bullets, response_language="en", trace=trace_fab
+    )
+
+    assert len(captured_fab) == 1
+    assert out_fab == source_bullets
+    assert trace_fab["lean_prose_synthesis"]["status"] == "fallback"
+    assert trace_fab["lean_prose_synthesis"]["reason"] == "fabricated_number"
+    assert "retried" not in trace_fab["lean_prose_synthesis"]
+
+    bad_cite_replies = [
+        "Coolant Valve V-4 maintains 18 bar [1] and opens relief at 25 bar.",
+        "Coolant Valve V-4 maintains 18 bar [1] and opens relief at 25 bar.",
+    ]
+    captured_cap = _mock_prose_http(
+        monkeypatch,
+        lambda _req, _body: httpx.Response(
+            200, json={"message": {"content": bad_cite_replies.pop(0)}}
+        ),
+    )
+    trace_cap: dict = {}
+    out_cap = await prose.render_verified_prose(
+        query, source_bullets, response_language="en", trace=trace_cap
+    )
+
+    assert len(captured_cap) == 2
+    assert out_cap == source_bullets
+    assert trace_cap["lean_prose_synthesis"]["status"] == "fallback"
+    assert trace_cap["lean_prose_synthesis"]["reason"] == "citation_mismatch"
+    assert trace_cap["lean_prose_synthesis"]["retried"] is True
