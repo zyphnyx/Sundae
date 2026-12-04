@@ -455,3 +455,105 @@ async def test_structure_repair_preserves_literal_named_reference_when_model_fil
     assert decision.planner_retry["recovered"] is True
     assert decision.document_reference_kind == "named"
     assert decision.document_reference_text == "Orchard Safety Manual"
+
+
+@pytest.mark.asyncio
+async def test_structure_repair_trims_excess_comparison_terms_for_comparison_intent(
+    monkeypatch,
+) -> None:
+    terms = ["Valve A", "Valve B", "Valve C", "Valve D"]
+    original = _planner_wire_payload(
+        intent="comparison",
+        operation="compare",
+        answer_shape="comparison",
+        comparison_terms=terms,
+    )
+    repaired = _planner_wire_payload(
+        intent="comparison",
+        operation="compare",
+        answer_shape="comparison",
+        comparison_terms=terms,
+    )
+    requests = _mock_planner_transport(
+        monkeypatch,
+        [
+            {"message": {"content": json.dumps(original)}},
+            {"message": {"content": json.dumps(repaired)}},
+        ],
+    )
+
+    decision = await planner.plan_semantic_query(
+        user_query="เปรียบเทียบแรงดันระหว่าง Valve A, Valve B, Valve C และ Valve D",
+        previous_query=None,
+        authorized_documents=(READY_DOCUMENT,),
+    )
+
+    assert len(requests) == 2
+    assert "2 to 3 comparison_terms" in requests[1]["messages"][-1]["content"]
+    assert decision.planner_retry is not None
+    assert decision.planner_retry["recovered"] is True
+    assert decision.comparison_terms == ("Valve A", "Valve B", "Valve C")
+
+
+@pytest.mark.asyncio
+async def test_structure_repair_clears_excess_comparison_terms_for_non_comparison_intent(
+    monkeypatch,
+) -> None:
+    terms = ["Valve A", "Valve B", "Valve C", "Valve D"]
+    original = _planner_wire_payload(intent="fact_qa", comparison_terms=terms)
+    repaired = _planner_wire_payload(intent="fact_qa", comparison_terms=terms)
+    requests = _mock_planner_transport(
+        monkeypatch,
+        [
+            {"message": {"content": json.dumps(original)}},
+            {"message": {"content": json.dumps(repaired)}},
+        ],
+    )
+
+    decision = await planner.plan_semantic_query(
+        user_query="สรุปค่าแรงดันใช้งานของวาล์วในระบบ",
+        previous_query=None,
+        authorized_documents=(READY_DOCUMENT,),
+    )
+
+    assert len(requests) == 2
+    assert decision.planner_retry is not None
+    assert decision.planner_retry["recovered"] is True
+    assert decision.comparison_terms == ()
+
+
+@pytest.mark.asyncio
+async def test_structure_repair_still_fails_closed_for_non_list_comparison_terms(
+    monkeypatch,
+) -> None:
+    original = _planner_wire_payload(
+        intent="comparison",
+        operation="compare",
+        answer_shape="comparison",
+        comparison_terms="Valve A vs Valve B",
+    )
+    repaired = _planner_wire_payload(
+        intent="comparison",
+        operation="compare",
+        answer_shape="comparison",
+        comparison_terms="Valve A vs Valve B",
+    )
+    requests = _mock_planner_transport(
+        monkeypatch,
+        [
+            {"message": {"content": json.dumps(original)}},
+            {"message": {"content": json.dumps(repaired)}},
+        ],
+    )
+
+    with pytest.raises(
+        planner.SemanticPlannerError,
+        match="invalid_comparison_terms",
+    ):
+        await planner.plan_semantic_query(
+            user_query="เปรียบเทียบ Valve A และ Valve B",
+            previous_query=None,
+            authorized_documents=(READY_DOCUMENT,),
+        )
+
+    assert len(requests) == 2

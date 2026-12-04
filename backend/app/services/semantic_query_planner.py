@@ -1121,7 +1121,8 @@ async def plan_semantic_query(
                         "from the user query (if the user query does not literally name "
                         "a document, set document_reference.kind to 'topical' for "
                         "overviews/summaries or 'none' with text set to null), include "
-                        "at least 2 comparison_terms whenever intent is 'comparison', "
+                        "2 to 3 comparison_terms whenever intent is 'comparison' "
+                        "(at most 3, and [] for non-comparison), "
                         "and never add facts or change document_handles."
                     )
                 )
@@ -1208,6 +1209,41 @@ async def plan_semantic_query(
                         }
                         if "document_handles" in cleaned_repaired:
                             cleaned_repaired["document_handles"] = []
+                        decision = parse_semantic_decision(
+                            cleaned_repaired,
+                            user_query=user_query,
+                            authorized_documents=authorized_documents,
+                            selected_document_ids=selected_document_ids,
+                            require_handles=True,
+                        )
+                    elif (
+                        not is_constraint_repair
+                        and str(post_exc) == "invalid_comparison_terms"
+                        and isinstance(repaired.get("comparison_terms"), list)
+                        and len(repaired["comparison_terms"]) > 3
+                        and all(
+                            isinstance(term, str) and bool(_normalized_optional_text(term))
+                            for term in repaired["comparison_terms"]
+                        )
+                    ):
+                        cleaned_repaired = dict(repaired)
+                        raw_intent = _normalized_optional_text(cleaned_repaired.get("intent")).casefold()
+                        if raw_intent == "comparison":
+                            seen_terms: set[str] = set()
+                            deduped_terms: list[str] = []
+                            for term in cleaned_repaired["comparison_terms"]:
+                                norm_term = _normalized_optional_text(term)
+                                key_term = norm_term.casefold()
+                                if key_term not in seen_terms:
+                                    seen_terms.add(key_term)
+                                    deduped_terms.append(norm_term)
+                                if len(deduped_terms) == 3:
+                                    break
+                            if len(deduped_terms) < 2:
+                                raise
+                            cleaned_repaired["comparison_terms"] = deduped_terms
+                        else:
+                            cleaned_repaired["comparison_terms"] = []
                         decision = parse_semantic_decision(
                             cleaned_repaired,
                             user_query=user_query,
