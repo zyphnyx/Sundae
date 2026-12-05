@@ -50,12 +50,11 @@ _LEADING_MARKUP_RE = re.compile(r"^[\s#>*•\-–—\"'“”‘’]+")
 _PROSE_SYSTEM_PROMPT = (
     "Rewrite ONLY the provided verified claims into a clear, cohesive, natural direct answer "
     "to the user's question. Open the first sentence directly answering what the user asked "
-    "using the question's key subject and aspect terms in the requested language, then weave "
-    "ALL remaining verified points, conditions, and qualifications smoothly without omitting "
-    "any supported detail.\n"
+    "(explicitly naming the subject and requested aspect), then weave ALL remaining verified "
+    "points, conditions, and qualifications smoothly without omitting any supported detail.\n"
     "Strict rules:\n"
     "1. Use ONLY facts explicitly present in the verified claims. Do NOT add, infer, generalize, or extrapolate any fact.\n"
-    "2. Preserve EVERY citation marker like [1], [2] attached to the facts it supports using ASCII digits in square brackets; if multiple claims share the same marker (e.g. [1]), reuse that exact marker and never invent new citation numbers.\n"
+    "2. Preserve EVERY citation marker like [1], [2] attached to the facts it supports, and never invent new citation numbers.\n"
     "3. Keep every number, date, percentage, monetary amount, unit, code, and proper name accurate.\n"
     "4. Write strictly in the requested language without meta-commentary, greetings, or apologies.\n"
     "5. Never repeat, quote, or restate the user's question as a heading or opening line; start directly with the declarative answer."
@@ -342,7 +341,7 @@ async def render_verified_prose(
         },
     }
     started = time.perf_counter()
-    timeout_s = min(60.0, float(settings.rag_lean_timeout_seconds))
+    timeout_s = min(90.0, float(settings.rag_lean_timeout_seconds))
     retried = False
     initial_reason: str | None = None
     try:

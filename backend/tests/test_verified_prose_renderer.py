@@ -617,9 +617,8 @@ async def test_render_verified_prose_does_not_retry_fabricated_number_and_caps_r
 async def test_render_verified_prose_normalizes_fullwidth_thai_digit_and_labelled_citations(
     monkeypatch,
 ) -> None:
-    assert "using the question's key subject and aspect terms in the requested language" in prose._PROSE_SYSTEM_PROMPT
+    assert "(explicitly naming the subject and requested aspect)" in prose._PROSE_SYSTEM_PROMPT
     assert "without omitting any supported detail" in prose._PROSE_SYSTEM_PROMPT
-    assert "reuse that exact marker" in prose._PROSE_SYSTEM_PROMPT
 
     query = "What are the standby limits and inspection logs for Coolant Valve V-4?"
     source_bullets = (
@@ -688,3 +687,44 @@ async def test_render_verified_prose_retries_shared_single_source_over_increment
     assert trace["lean_prose_synthesis"]["status"] == "applied"
     assert trace["lean_prose_synthesis"]["retried"] is True
     assert trace["lean_prose_synthesis"]["initial_reason"] == "citation_mismatch"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("configured_timeout", "expected_timeout"), [(120.0, 90.0), (45.0, 45.0)])
+async def test_render_verified_prose_uses_90s_timeout_ceiling(
+    monkeypatch, configured_timeout: float, expected_timeout: float
+) -> None:
+    query = "What is the standby pressure of Coolant Valve V-4?"
+    source_bullets = "- Standby pressure is 18 bar under normal operating mode [1]."
+    settings_obj = _prose_settings(
+        llm_model="qwen3.5:9b",
+        ollama_num_ctx=12288,
+        rag_lean_timeout_seconds=configured_timeout,
+    )
+    monkeypatch.setattr(prose, "get_settings", lambda: settings_obj)
+
+    seen_timeouts: list[float] = []
+
+    async def respond(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "message": {
+                    "content": "Coolant Valve V-4 standby pressure is 18 bar under normal operating mode [1]."
+                }
+            },
+        )
+
+    def client_factory(**kwargs):
+        seen_timeouts.append(kwargs.get("timeout"))
+        return _REAL_ASYNC_CLIENT(transport=httpx.MockTransport(respond), **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", client_factory)
+    trace: dict = {}
+    out = await prose.render_verified_prose(
+        query, source_bullets, response_language="en", trace=trace
+    )
+
+    assert seen_timeouts == [expected_timeout]
+    assert out == "Coolant Valve V-4 standby pressure is 18 bar under normal operating mode [1]."
+    assert trace["lean_prose_synthesis"]["status"] == "applied"
