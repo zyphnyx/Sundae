@@ -1062,6 +1062,10 @@ async def plan_semantic_query(
         "format": _planner_schema(handles),
         "options": {
             "temperature": 0,
+            "seed": 42,
+            "top_k": 1,
+            "top_p": 1.0,
+            "presence_penalty": 0.0,
             "num_predict": PLANNER_NUM_PREDICT,
             "num_ctx": int(getattr(settings, "ollama_num_ctx", 8192)),
         },

@@ -336,6 +336,10 @@ async def render_verified_prose(
         "think": False,
         "options": {
             "temperature": 0.0,
+            "seed": 42,
+            "top_k": 1,
+            "top_p": 1.0,
+            "presence_penalty": 0.0,
             "num_ctx": settings.ollama_num_ctx,
             "num_predict": min(1536, max(512, len(src_clean) * 2)),
         },
