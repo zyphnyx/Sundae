@@ -1384,6 +1384,7 @@ def _prune_low_score_tail_chunks(
     required_slots: Sequence[Any],
     overview: bool,
     is_toc_query: bool,
+    is_comparison: bool = False,
     trace: dict[str, Any] | None = None,
 ) -> list[RetrievedParentChunk]:
     """Drop extreme low-score tail noise without risking recall or sole slot carriers."""
@@ -1401,6 +1402,16 @@ def _prune_low_score_tail_chunks(
         return selected_list
     tail_floor = min(0.08, max_score * 0.10)
     min_keep = max(4, len(required_slots) + 2)
+    if not is_comparison and max_score >= 0.70:
+        dominant_doc_ids = {
+            parent.document_id
+            for parent, score in zip(selected_list, numeric_scores)
+            if parent.document_id and score >= max_score * 0.75
+        }
+        cross_doc_floor = max(tail_floor, min(0.25, max_score * 0.25))
+    else:
+        dominant_doc_ids = set()
+        cross_doc_floor = tail_floor
     slot_carriers: dict[str, list[tuple[str, str]]] = {}
     required_slot_ids = {getattr(slot, "slot_id", None) for slot in required_slots} - {None}
     for parent in selected_list:
@@ -1416,7 +1427,11 @@ def _prune_low_score_tail_chunks(
         for idx, (parent, score) in enumerate(zip(selected_list, numeric_scores))
         if idx < min_keep
         or _parent_unit_key(parent) in sole_slot_carrier_keys
-        or score >= tail_floor
+        or score >= (
+            cross_doc_floor
+            if (dominant_doc_ids and parent.document_id and parent.document_id not in dominant_doc_ids)
+            else tail_floor
+        )
     ]
     if trace is not None:
         trace["lean_tail_noise_pruned_count"] = len(selected_list) - len(pruned)
@@ -1448,6 +1463,13 @@ def _select_with_required_slot_coverage(
         if body_ord:
             ordered = body_ord + toc_ord
     by_key = {_parent_unit_key(parent): parent for parent in ordered}
+    scored_ordered = [
+        float(p.reranker_score)
+        for p in ordered
+        if _is_valid_rerank_score(getattr(p, "reranker_score", None))
+    ]
+    max_ranked_score = max(scored_ordered) if scored_ordered else 0.0
+    anchor_noise_floor = min(0.08, max_ranked_score * 0.10) if max_ranked_score >= 0.35 else 0.0
     eligible_anchor_keys: list[tuple[str, str]] = []
     for anchor in preselection_anchors:
         a_key = _parent_unit_key(anchor)
@@ -1455,6 +1477,13 @@ def _select_with_required_slot_coverage(
         if cand is None or a_key in eligible_anchor_keys:
             continue
         if not is_toc_query and _is_navigational_toc_chunk(cand.text):
+            continue
+        anchor_score = getattr(cand, "reranker_score", None)
+        if (
+            anchor_noise_floor > 0.0
+            and _is_valid_rerank_score(anchor_score)
+            and float(anchor_score) < anchor_noise_floor
+        ):
             continue
         eligible_anchor_keys.append(a_key)
     hybrid_reserve = (2 if limit >= 7 else 1) if (limit >= 5 and eligible_anchor_keys) else 0
@@ -2782,7 +2811,12 @@ async def plan_lean_retrieval(
     )
     global_rerank_limit = (
         max(1, len(parents))
-        if (required_slots or has_mixed_body_and_toc or retrieve_fn is not retrieve_and_rerank)
+        if (
+            required_slots
+            or has_mixed_body_and_toc
+            or retrieve_fn is not retrieve_and_rerank
+            or (relevance_floor <= 0 and rerank_top_k >= 5 and bool(preselection_anchors))
+        )
         else max(1, rerank_top_k)
     )
 
@@ -2904,6 +2938,10 @@ async def plan_lean_retrieval(
         required_slots=required_slots,
         overview=overview,
         is_toc_query=is_toc_query,
+        is_comparison=(
+            plan.effective_intent is QueryIntent.COMPARISON
+            or bool(getattr(plan, "comparison_terms", ()))
+        ),
         trace=trace,
     )
     selected = await _include_boundary_continuations(selected, available=parents, plan=plan,
