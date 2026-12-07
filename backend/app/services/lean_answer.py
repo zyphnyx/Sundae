@@ -3881,8 +3881,14 @@ async def _request_repair_entity_batch(
         raise ValueError('invalid_entity_extraction')
     raw_extracted = extracted
     extracted = [
-        [name for name in names
-         if not (_is_entity_type_label(name) and _quote_match_key(name) not in _quote_match_key(claim.text))]
+        [
+            _normalize_percent_prefixed_acronym(name)
+            for name in names
+            if not (
+                (_is_entity_type_label(name) or is_generic_noun_entity(name))
+                and _quote_match_key(_normalize_percent_prefixed_acronym(name)) not in _quote_match_key(claim.text)
+            )
+        ]
         for names, (_, claim, _) in zip(extracted, sub_pending)
     ]
     return raw_extracted, extracted
@@ -4020,7 +4026,7 @@ async def _sanitize_entity_mentions(
         if any(
             raw_names and not kept and any(
                 is_span_address_mention(name) or _is_formula_mention(name)
-                or _quote_match_key(name) not in _quote_match_key(claim.text)
+                or _quote_match_key(_normalize_percent_prefixed_acronym(name)) not in _quote_match_key(claim.text)
                 for name in raw_names
             )
             for raw_names, kept, (_, claim, _) in zip(raw_extracted, filtered, pending)
@@ -5497,6 +5503,9 @@ async def finalize_lean_response(
                 code = (str(exc) if isinstance(exc, ValueError) and str(exc).startswith('lean_')
                         else 'lean_review_timeout' if isinstance(exc, httpx.TimeoutException)
                         else 'lean_review_transport_error')
+                if trace is not None:
+                    trace['lean_error'] = 'entity_mention_repair_failed'
+                    trace['lean_error_code'] = code
                 _record_final_error(trace, stage='entity_mention_repair', code=code, exc=exc)
                 if trace is not None:
                     diagnostic = trace.setdefault('lean_entity_mention_repair', {'attempts': 0})
