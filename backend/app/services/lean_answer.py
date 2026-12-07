@@ -5595,6 +5595,7 @@ async def finalize_lean_response(
                     not _is_thai(stripped)
                     or re.search(r"[A-Za-z0-9\u0e50-\u0e59]", stripped)
                     or thai_proper_classifier_re.search(stripped)
+                    or re.match(r"^(?:ภายใต้|ใน|ตาม|จาก)\s*", stripped)
                 ):
                     return False
                 return len(stripped) >= 4

@@ -260,3 +260,72 @@ def test_generation_prompt_requests_self_contained_claims() -> None:
     p = planned("Pump-3 flow rate is 40 liters per minute.", query="What is Pump-3 flow rate?")
     prompt = lean._generation_prompt(p)
     assert "self-contained statement" in prompt
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("source", "claim_text", "mention", "should_pass"),
+    [
+        (
+            "Dockyard Handbook\n\nSeal pressure checks run every 12 hours.",
+            "ตามคู่มือท่าเรือปลอม ต้องตรวจวัดแรงดันซีลทุก 12 ชั่วโมง",
+            "ตามคู่มือท่าเรือปลอม",
+            False,
+        ),
+        (
+            "Greenhouse Protocol\n\nHumidity vents open at 75% relative humidity.",
+            "ภายใต้ระเบียบเรือนเพาะชำสมมติ ช่องระบายความชื้นจะเปิดที่ 75%",
+            "ภายใต้ระเบียบเรือนเพาะชำสมมติ",
+            False,
+        ),
+        (
+            "Greenhouse Protocol\n\nOperators must complete pressure inspection before opening valves.",
+            "ผู้ปฏิบัติงานต้องทำขั้นตอนการตรวจวัดความดันก่อนเปิดวาล์ว",
+            "ขั้นตอนการตรวจวัดความดัน",
+            True,
+        ),
+    ],
+)
+async def test_th_on_en_framed_invented_doc_bypass_is_blocked(
+    monkeypatch, source: str, claim_text: str, mention: str, should_pass: bool
+) -> None:
+    query = "ข้อกำหนดที่ระบุคืออะไร"
+    base = planned(source, query=query)
+    spec = AnswerSpecification(
+        answer_shape=AnswerShape.RECORD,
+        operation="extract",
+        cardinality="one",
+        requested_fields=(RequestedField("rule", "Applicable rule", True),),
+        scope={},
+        allow_partial=False,
+        response_language="th",
+    )
+    p = replace(base, plan=replace(base.plan, standalone_query=query, answer_spec=spec))
+    draft = {
+        "status": "answered",
+        "missing_fields": [],
+        "claims": [{"text": claim_text, "spans": ["s1.b1", "s1.b2"], "entities": []}],
+    }
+    review = {
+        "absence_claims": [],
+        "supported": [True],
+        "entity_mentions": [[mention]],
+        "field_support": {"rule": [1]},
+        "auxiliary_claims": [],
+    }
+    _mock_generation_transport(
+        monkeypatch,
+        [
+            {"message": {"content": json.dumps(draft)}, "done": True, "done_reason": "stop"},
+            {"message": {"content": json.dumps(review)}, "done": True, "done_reason": "stop"},
+        ],
+    )
+    trace: dict = {}
+    raw = await lean.generate_lean_response(p, trace=trace)
+    out = await finalize_response_for_path(raw, p, generation_trace=trace)
+
+    if should_pass:
+        assert out.outcome == AnswerOutcome.ANSWERED
+    else:
+        assert out.outcome == AnswerOutcome.INSUFFICIENT_EVIDENCE
+        assert out.rejection_reason == "lean_claim_unsupported"
