@@ -11,7 +11,7 @@ from tests.test_grounded_answer import _planned
 DOMAINS = ["harbor crane", "orchard pump"]
 
 def payloads(domain, valid=True):
-    partial = {"kind": "period", "key": "cycle", "value": "", "description": "requested cycle", "excluded": False}
+    partial = {"kind": "period", "key": "cycle", "value": "", "description": "requested cycle", "excluded": not valid}
     original = _planner_wire_payload(subject=domain, qualifiers=[partial])
     fixed = _planner_wire_payload(subject=domain, qualifiers=[{**partial, "value": "winter" if valid else ""}])
     return original, fixed

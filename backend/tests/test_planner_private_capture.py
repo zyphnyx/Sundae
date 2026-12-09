@@ -20,7 +20,7 @@ DOMAINS = ['What is the workshop access condition?', 'แปลงสมุน�
 def client_setup(monkeypatch, query, *, recover=False):
     original = _planner_wire_payload(standalone_query=query, qualifiers=[{
         'kind': 'condition', 'key': 'access', 'value': '',
-        'description': 'private synthetic condition', 'excluded': False,
+        'description': 'private synthetic condition', 'excluded': not recover,
     }])
     repaired = _planner_wire_payload(standalone_query=query, qualifiers=[{
         **original['qualifiers'][0], 'value': 'permit required' if recover else '',
@@ -78,15 +78,19 @@ async def test_default_live_planner_has_no_payload_capture(monkeypatch):
 @pytest.mark.parametrize('repair', [False, True])
 async def test_malformed_json_body_is_captured_without_logging(monkeypatch, repair, caplog):
     _, _, client = client_setup(monkeypatch, DOMAINS[0])
-    client.responses = [client.responses[0], 'Malformed synthetic JSON'] if repair else ['Malformed synthetic JSON']
+    client.responses = (
+        [client.responses[0], 'Malformed synthetic JSON']
+        if repair
+        else ['Malformed synthetic JSON', 'Malformed synthetic JSON']
+    )
     trace = {}
     with pytest.raises(planner.SemanticPlannerError):
         await planner.plan_semantic_query(user_query=DOMAINS[0], previous_query=None,
             authorized_documents=(READY_DOCUMENT,), private_trace=trace)
     captures = trace['_planner_private_rejected_payloads']
-    assert [p['stage'] for p in captures] == (['original', 'repair'] if repair else ['original'])
+    assert [p['stage'] for p in captures] == ['original', 'repair']
     assert json.loads(captures[-1]['raw_json']) == 'Malformed synthetic JSON'
-    assert len(client.calls) == (2 if repair else 1)
+    assert len(client.calls) == 2
     assert 'Malformed synthetic JSON' not in caplog.text
 
 

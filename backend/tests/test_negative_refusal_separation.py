@@ -475,7 +475,7 @@ async def test_generation_prompt_requires_not_found_for_absent_premise_and_final
     (
         "ห้ามผู้เข้าชมนำภาชนะที่ไม่ได้ปิดผนึกเข้าห้องเก็บเมล็ดพันธุ์",
         "ผู้เข้าชมสามารถนำภาชนะที่ไม่ได้ปิดผนึกเข้าห้องเก็บเมล็ดพันธุ์ได้หรือไม่?",
-        "ผู้เข้าชมไม่สามารถนำภาชนะที่ไม่ได้ปิดผนึกเข้าห้องเก็บเมล็ดพันธุ์ได้",
+        "ผู้เข้าชมไม่สามารถนำกระเป๋าเป้เข้าห้องเก็บเมล็ดพันธุ์ได้",
         {"claims": [{"text": "ห้ามผู้เข้าชมนำภาชนะที่ไม่ได้ปิดผนึกเข้าห้องเก็บเมล็ดพันธุ์", "spans": ["s1.b1"], "entities": []}], "status": "answered", "missing_fields": []},
         {"supported": [True], "absence_claims": [], "field_support": {"admission": [1]}, "entity_mentions": [[]]},
         AnswerOutcome.ANSWERED,

@@ -371,7 +371,15 @@ def test_proven_anchor_with_incomplete_boundary_reports_boundary_status():
 
 
 @pytest.mark.asyncio
-async def test_execute_grounded_turn_runs_the_canonical_path_once():
+async def test_execute_grounded_turn_runs_the_canonical_path_once(monkeypatch):
+    import app.core.config as app_config
+
+    monkeypatch.setenv("RAG_ANSWER_PATH", "legacy")
+    monkeypatch.setattr(
+        app_config,
+        "_settings",
+        app_config.get_settings().model_copy(update={"rag_answer_path": "legacy"}),
+    )
     planned = _planned(authoritative=True)
     planner = AsyncMock(return_value=planned)
     generator = AsyncMock(return_value="- บริษัทมีทุนจดทะเบียน 100 บาท [1]")
