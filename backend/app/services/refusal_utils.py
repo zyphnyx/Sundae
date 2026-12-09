@@ -58,6 +58,15 @@ def has_negative_proposition(text: str) -> bool:
     return has_explicit_negation(content)
 
 
+_THAI_INDEPENDENT_CLAUSE_STARTERS = frozenset({
+    "สามารถ", "อนุญาต", "ทั้งนี้", "อย่างไรก็ตาม", "นอกจากนี้",
+})
+_THAI_PRE_CLAUSE_CONTINUERS = frozenset({
+    "ไม่", "มิ", "มิได้", "ไม่ได้", "ห้าม", "จะ", "ต้อง", "ควร", "อาจ",
+    "ที่", "ซึ่ง", "อัน", "และ", "หรือ", "แต่", "เพื่อ", "โดย",
+})
+
+
 def negative_proposition_fragments(text: str) -> tuple[str, ...]:
     """Return polarity and its following proposition within a sentence/cell.
 
@@ -80,9 +89,20 @@ def negative_proposition_fragments(text: str) -> tuple[str, ...]:
             if re.search(r'[\u0e00-\u0e7f]', clause):
                 from pythainlp.tokenize import word_tokenize
                 offset = 0
+                saw_ws = False
+                prev_non_ws = ''
                 for token in word_tokenize(clause, engine='newmm', keep_whitespace=True):
-                    if token in clause_links:
-                        boundaries.append(offset)
+                    if token.isspace():
+                        saw_ws = True
+                    else:
+                        if token in clause_links or (
+                            saw_ws
+                            and token in _THAI_INDEPENDENT_CLAUSE_STARTERS
+                            and prev_non_ws not in _THAI_PRE_CLAUSE_CONTINUERS
+                        ):
+                            boundaries.append(offset)
+                        prev_non_ws = token
+                        saw_ws = False
                     offset += len(token)
             for match in _NEGATION_MARKER_RE.finditer(clause):
                 end = next((offset for offset in boundaries if offset >= match.end()), len(clause))
