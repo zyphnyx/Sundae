@@ -79,7 +79,7 @@
     {
       "version": "20261209_0007",
       "name": "thai_aware_hybrid_lexical_scoring",
-      "checksum_sha256": "fc2ad4b0c656edbbc0c7dbac30506c6071e62f6ed440e3175d53b43d078c6719",
+      "checksum_sha256": "d3201c886b6e2f12a948643cb89c1e486f3d67c20b230c4d77818d6ed0d51565",
       "sources": [
         "20261209_0007_thai_aware_hybrid_lexical_scoring.sql"
       ]

@@ -89,7 +89,8 @@ BEGIN
         SELECT
             count(*) FILTER (WHERE is_thai) AS total_thai_tokens,
             count(*) FILTER (WHERE NOT is_thai) AS total_non_thai_tokens,
-            coalesce(sum(tok_len) FILTER (WHERE is_thai), 0) AS total_thai_chars
+            coalesce(sum(tok_len) FILTER (WHERE is_thai), 0) AS total_thai_chars,
+            coalesce(sum(tok_len), 0) AS total_all_chars
         FROM split_tokens
     ),
     requested_runs AS (
@@ -160,16 +161,19 @@ BEGIN
             CASE
                 WHEN (
                     token_totals.total_thai_tokens >= 2
-                    AND count(*) >= 2
-                    AND (sum(split_tokens.tok_len)::FLOAT / greatest(token_totals.total_thai_chars, 1)::FLOAT) >= 0.35
+                    AND count(*) FILTER (WHERE split_tokens.is_thai) >= 2
+                    AND (
+                        coalesce(sum(split_tokens.tok_len) FILTER (WHERE split_tokens.is_thai), 0)::FLOAT
+                        / greatest(token_totals.total_thai_chars, 1)::FLOAT
+                    ) >= 0.35
                 ) OR (
                     token_totals.total_thai_tokens = 1
                     AND token_totals.total_non_thai_tokens = 0
-                    AND count(*) = 1
-                    AND sum(split_tokens.tok_len) >= 3
+                    AND count(*) FILTER (WHERE split_tokens.is_thai) = 1
+                    AND coalesce(sum(split_tokens.tok_len) FILTER (WHERE split_tokens.is_thai), 0) >= 3
                 )
                 THEN least(
-                    sum(split_tokens.tok_len)::FLOAT / greatest(token_totals.total_thai_chars, 1)::FLOAT,
+                    sum(split_tokens.tok_len)::FLOAT / greatest(token_totals.total_all_chars, 1)::FLOAT,
                     1.0
                 )::FLOAT
                 ELSE 0.0::FLOAT
@@ -177,14 +181,14 @@ BEGIN
         FROM base
         CROSS JOIN token_totals
         JOIN split_tokens
-          ON split_tokens.is_thai
-         AND token_totals.total_thai_tokens > 0
+          ON token_totals.total_thai_tokens > 0
          AND strpos(lower(coalesce(base.text, '')), split_tokens.tok) > 0
         GROUP BY
             base.id,
             token_totals.total_thai_tokens,
             token_totals.total_non_thai_tokens,
-            token_totals.total_thai_chars
+            token_totals.total_thai_chars,
+            token_totals.total_all_chars
     ),
     lexical AS (
         SELECT

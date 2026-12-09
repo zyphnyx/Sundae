@@ -117,7 +117,10 @@ def test_migration_0007_sql_and_manifests_verified() -> None:
     assert "strpos(lower(coalesce(base.text, '')), split_tokens.tok) > 0" in sql
     assert ">= 0.35" in sql
     assert "token_totals.total_non_thai_tokens = 0" in sql
-    assert "sum(split_tokens.tok_len) >= 3" in sql
+    assert "coalesce(sum(split_tokens.tok_len) FILTER (WHERE split_tokens.is_thai), 0) >= 3" in sql
+    assert "total_all_chars" in sql
+    assert "FILTER (WHERE split_tokens.is_thai)" in sql
+    assert "token_totals.total_all_chars" in sql
     assert "* 0.7)" in sql
     assert "* 0.3)" in sql
     assert "REVOKE ALL ON FUNCTION match_child_chunks_hybrid_parent_aware_v2(" in sql
