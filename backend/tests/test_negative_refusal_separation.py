@@ -703,5 +703,67 @@ async def test_thai_threshold_and_conditional_connector_prompts_reach_generation
     assert "60 องศาเซลเซียส" in result.answer
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("source_en", "fact_th", "venue_th", "notice_th", "query_th"),
+    [
+        (
+            "Harbor depot inventory.",
+            "ท่าเรือมีระบบไฟฟ้าสำรอง",
+            "หอท่าเรือ",
+            "ไม่พบข้อมูลในเอกสารที่ระบุกฎของหอท่าเรือ",
+            "ท่าเรือมีอะไรบ้างและกฎของหอท่าเรือมีอะไรบ้าง",
+        ),
+        (
+            "Cold-room log.",
+            "ห้องเย็นมีบันทึกอุณหภูมิ",
+            "อาคารห้องเย็น",
+            "ไม่พบข้อมูลในเอกสารที่ระบุระเบียบของอาคารห้องเย็น",
+            "ห้องเย็นมีบันทึกอะไรและระเบียบของอาคารห้องเย็นมีอะไรบ้าง",
+        ),
+    ],
+)
+async def test_thai_absence_notice_over_english_source_drops_fabricated_entity(
+    monkeypatch, source_en: str, fact_th: str, venue_th: str, notice_th: str, query_th: str
+) -> None:
+    """Thai absence notices claiming an unbacked Thai entity over English quotes must drop as unsupported_entity."""
+    p = planned(source_en, fact_th, query=query_th)
+    p = replace(
+        p,
+        plan=replace(
+            p.plan,
+            standalone_query=query_th,
+            answer_spec=AnswerSpecification(
+                AnswerShape.RECORD,
+                cardinality="one",
+                allow_partial=False,
+                requested_fields=(RequestedField("summary", "Requested summary", True),),
+            ),
+        ),
+    )
+    draft = json.loads(response(notice_th, [venue_th]))
+    draft["claims"].append({"text": fact_th, "spans": ["s2.b1"], "entities": []})
+    review_verdict = {
+        "supported": [True],
+        "entity_mentions": [[]],
+        "field_support": {"summary": [1]},
+        "absence_claims": [],
+        "auxiliary_claims": [],
+        "absence_drops": [1],
+        "auxiliary_drops": [],
+    }
+    calls = _mock_generation_transport(
+        monkeypatch, [{"message": {"content": json.dumps(review_verdict)}}]
+    )
+    trace: dict = {}
+    result = await finalize_response_for_path(json.dumps(draft), p, generation_trace=trace)
+
+    assert len(calls) == 1
+    payload = json.loads(calls[0]["messages"][-1]["content"])
+    assert payload["excluded_claims"] == [{"text": notice_th, "reason": "unsupported_entity"}]
+    assert result.outcome is AnswerOutcome.INSUFFICIENT_EVIDENCE
+    assert result.rejection_reason == "lean_required_scope_incomplete"
+
+
 
 

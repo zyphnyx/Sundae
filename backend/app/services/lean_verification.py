@@ -3278,6 +3278,7 @@ def check_claim(
                 not supported
                 and cross_lingual_claim
                 and _has_thai_script(entity)
+                and not has_evidence_absence_cue(text)
                 and quotes
                 and not any(_has_thai_script(q) for q in quotes)
                 and any(re.search(r"[A-Za-z]", q) for q in quotes)
