@@ -16,6 +16,7 @@ SECURITY:
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass, field
 from typing import Any, List, Mapping, Optional, Sequence
 
@@ -208,7 +209,7 @@ async def search_child_chunks_hybrid(
 
     rpc_params: dict = {
         "query_embedding": query_embedding,
-        "query_text": query_text,
+        "query_text": _prepare_hybrid_lexical_query_text(query_text),
         "target_org_id": organization_id,
         "match_count": top_k,
         "target_bot_id": bot_id,
@@ -400,6 +401,100 @@ async def search_child_chunks_parent_aware(
     )
 
 
+_THAI_CHAR_RE = re.compile(r"[\u0e00-\u0e7f]")
+_THAI_LEXICAL_STOPWORDS = frozenset(
+    {
+        "คือ",
+        "อะไร",
+        "ไหม",
+        "มั้ย",
+        "หรือ",
+        "หรือไม่",
+        "อย่างไร",
+        "ยังไง",
+        "เท่าไร",
+        "เท่าไหร่",
+        "กี่",
+        "ได้",
+        "บ้าง",
+        "นะ",
+        "ครับ",
+        "ค่ะ",
+        "คะ",
+        "ของ",
+        "ใน",
+        "ที่",
+        "และ",
+        "กับ",
+        "จาก",
+        "ถึง",
+        "ให้",
+        "เป็น",
+        "มี",
+        "อยู่",
+        "จะ",
+        "ไป",
+        "มา",
+        "ว่า",
+        "ซึ่ง",
+        "อัน",
+        "ใด",
+        "ไหน",
+        "ผู้",
+        "การ",
+        "ความ",
+        "นี้",
+        "นั้น",
+        "เหล่านั้น",
+        "ดังกล่าว",
+        "ช่วย",
+        "บอก",
+        "สรุป",
+        "อธิบาย",
+        "ขอ",
+        "อยาก",
+        "ทราบ",
+        "รู้",
+        "หน่อย",
+    }
+)
+
+
+def _prepare_hybrid_lexical_query_text(query_text: str) -> str:
+    """Segment unspaced Thai hybrid queries into space-delimited content tokens.
+
+    Non-Thai queries and short structural locator queries (<= 24 chars matching
+    an explicit locator) are returned byte-identically so PostgreSQL 'simple'
+    FTS and pg_trgm behavior stays unchanged.
+    """
+
+    raw = str(query_text or "")
+    if not raw.strip() or not _THAI_CHAR_RE.search(raw):
+        return raw
+
+    from app.utils.query_intent import extract_query_locators
+    from app.utils.text_normalization import semantic_terms
+
+    stripped = raw.strip()
+    if len(stripped) <= 24 and extract_query_locators(stripped):
+        return raw
+
+    tokens: list[str] = []
+    seen: set[str] = set()
+    for term in semantic_terms(stripped):
+        if term in seen:
+            continue
+        if _THAI_CHAR_RE.search(term):
+            if term in _THAI_LEXICAL_STOPWORDS or len(term) < 2:
+                continue
+        seen.add(term)
+        tokens.append(term)
+        if len(tokens) >= 16:
+            break
+
+    return " ".join(tokens) if tokens else raw
+
+
 async def search_child_chunks_hybrid_parent_aware(
     query_embedding: List[float],
     query_text: str,
@@ -419,7 +514,7 @@ async def search_child_chunks_hybrid_parent_aware(
     normalized_runs = _normalize_document_runs(document_runs, document_ids, target_run_id)
     rpc_params: dict = {
         "query_embedding": query_embedding,
-        "query_text": query_text,
+        "query_text": _prepare_hybrid_lexical_query_text(query_text),
         "target_org_id": organization_id,
         "parent_match_count": max(0, int(top_k)),
         "child_pool_multiplier": settings.retrieval_child_pool_multiplier,
