@@ -419,6 +419,10 @@ async def _transform_with_ollama(
         "stream": False,
         "options": {
             "temperature": 0,
+            "seed": 42,
+            "top_k": 1,
+            "top_p": 1.0,
+            "presence_penalty": 0.0,
             "num_predict": 160,
         },
         "keep_alive": "4h",

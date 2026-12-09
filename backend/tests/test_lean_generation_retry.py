@@ -154,6 +154,28 @@ async def test_zero_reference_gets_one_fact_preserving_protocol_repair_for_lab_c
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["protocol", "truncation"])
+async def test_non_language_repair_preserves_valid_wrong_language_draft(monkeypatch, reason):
+    source = "Validated assay markers: cobalt, neon."
+    facts = dict(quote=source, claim="There are two validated assay markers.", items=["cobalt", "neon"])
+    repaired = _count_draft(**facts)
+    first = (
+        {"message": {"content": _count_draft(**facts, reference=0)}, "done_reason": "stop"}
+        if reason == "protocol" else {"message": {"content": '{"evidence":['}, "done_reason": "length"}
+    )
+    calls = _mock_generation_transport(monkeypatch, [
+        first, {"message": {"content": repaired}, "done_reason": "stop"},
+    ])
+    plan = _strict_count_plan(source, "มีสารที่ผ่านการตรวจสอบกี่ชนิด")
+    trace = {}
+    assert await lean.generate_lean_response(plan, trace=trace) == repaired
+    assert len(calls) == 2
+    assert trace["lean_language_source"] == "legacy_script"
+    assert trace["lean_retry"] == {"attempts": 1, "reason": reason, "recovered": True}
+    assert "lean_error_code" not in trace
+
+
+@pytest.mark.asyncio
 async def test_protocol_repair_that_expands_facts_fails_closed_without_third_call(monkeypatch):
     source = "Validated assay markers: cobalt, neon."
     malformed = _count_draft(

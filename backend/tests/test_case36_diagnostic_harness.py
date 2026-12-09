@@ -341,6 +341,7 @@ async def test_entity_repair_trigger_stopped_before_dispatch(temp_artifact_dir):
             "entities_complete": [True],
             "entity_mentions": [["outside_unrelated_entity_xyz"]],
             "items_supported": [],
+            "absence_claims": [],
             "auxiliary_claims": [],
             "auxiliary_drops": [],
         }
@@ -389,6 +390,7 @@ async def test_shared_retry_allowance_exhaustion(temp_artifact_dir):
             "entities_complete": [True],
             "entity_mentions": [["CardioPulse"]],
             "items_supported": [],
+            "absence_claims": [],
             "auxiliary_claims": [],
             "auxiliary_drops": [],
         }
@@ -454,6 +456,7 @@ async def test_shared_retry_allowance_exhaustion_across_e1_and_e2(temp_artifact_
             "entities_complete": [True],
             "entity_mentions": [["CardioPulse"]],
             "items_supported": [],
+            "absence_claims": [],
             "auxiliary_claims": [],
             "auxiliary_drops": [],
         }
@@ -496,6 +499,7 @@ async def test_entity_repair_trigger_in_e1_marks_experiment_incomplete(temp_arti
                 "entities_complete": [True],
                 "entity_mentions": [["unrelated_outside_name"]],
                 "items_supported": [],
+                "absence_claims": [],
                 "auxiliary_claims": [],
                 "auxiliary_drops": [],
             }
@@ -506,6 +510,7 @@ async def test_entity_repair_trigger_in_e1_marks_experiment_incomplete(temp_arti
                 "entities_complete": [True],
                 "entity_mentions": [["CardioPulse"]],
                 "items_supported": [],
+                "absence_claims": [],
                 "auxiliary_claims": [],
                 "auxiliary_drops": [],
             }
@@ -535,6 +540,7 @@ async def test_auxiliary_requests_file_persisted_separately_on_disk(temp_artifac
             "entities_complete": [True],
             "entity_mentions": [["unrelated_outside_name"]],
             "items_supported": [],
+            "absence_claims": [],
             "auxiliary_claims": [],
             "auxiliary_drops": [],
         }
@@ -586,6 +592,7 @@ async def test_production_request_parity_at_http_boundary(temp_artifact_dir):
             "entities_complete": [True],
             "entity_mentions": [["CardioPulse"]],
             "items_supported": [],
+            "absence_claims": [],
             "auxiliary_claims": [],
             "auxiliary_drops": [],
         }
@@ -661,6 +668,7 @@ async def test_supported_123_classified_as_parse_failure(temp_artifact_dir):
             "entities_complete": [True],
             "entity_mentions": [["CardioPulse"]],
             "items_supported": [],
+            "absence_claims": [],
             "auxiliary_claims": [],
             "auxiliary_drops": [],
         }
@@ -691,6 +699,7 @@ async def test_empty_and_wrong_length_verdict_arrays_classified_as_parse_failure
                 "entities_complete": [True],
                 "entity_mentions": [["CardioPulse"]],
                 "items_supported": [],
+                "absence_claims": [],
                 "auxiliary_claims": [],
                 "auxiliary_drops": [],
             }
@@ -719,6 +728,7 @@ async def test_invalid_field_references_classified_as_parse_failure(temp_artifac
             "entities_complete": [True],
             "entity_mentions": [["CardioPulse"]],
             "items_supported": [],
+            "absence_claims": [],
             "auxiliary_claims": [],
             "auxiliary_drops": [],
         }
@@ -804,6 +814,7 @@ async def test_finalizer_unhandled_exception_does_not_leak_as_semantic_verdict(t
             "entities_complete": [True],
             "entity_mentions": [["CardioPulse"]],
             "items_supported": [],
+            "absence_claims": [],
             "auxiliary_claims": [],
             "auxiliary_drops": [],
         }
@@ -1241,6 +1252,7 @@ async def test_authorized_live_code_path_with_mocked_adapters(temp_artifact_dir,
                 "entities_complete": [True],
                 "entity_mentions": entities,
                 "items_supported": [],
+                "absence_claims": [],
                 "auxiliary_claims": [],
                 "auxiliary_drops": [],
             }
@@ -1251,6 +1263,7 @@ async def test_authorized_live_code_path_with_mocked_adapters(temp_artifact_dir,
                 "entities_complete": [True],
                 "entity_mentions": entities,
                 "items_supported": [],
+                "absence_claims": [],
                 "auxiliary_claims": [],
                 "auxiliary_drops": [],
             }
@@ -1337,6 +1350,7 @@ async def test_endpoint_routing_all_destinations_target_verified_diagnostic_endp
             "entities_complete": [True],
             "entity_mentions": [["CardioPulse"]],
             "items_supported": [],
+            "absence_claims": [],
             "auxiliary_claims": [],
             "auxiliary_drops": [],
         }
@@ -1785,6 +1799,7 @@ async def test_actual_request_bytes_independently_captured_and_byte_for_byte_ver
             "entities_complete": [True],
             "entity_mentions": [["CardioPulse"]],
             "items_supported": [],
+            "absence_claims": [],
             "auxiliary_claims": [],
             "auxiliary_drops": [],
         }
@@ -1896,6 +1911,7 @@ async def test_honest_settings_effective_settings_unknown_unless_runtime_evidenc
             "entities_complete": [True],
             "entity_mentions": [["CardioPulse"]],
             "items_supported": [],
+            "absence_claims": [],
             "auxiliary_claims": [],
             "auxiliary_drops": [],
         }
@@ -1937,6 +1953,7 @@ async def test_model_drift_digest_change_after_request_stops_before_next_inferen
             "entities_complete": [True],
             "entity_mentions": [["CardioPulse"]],
             "items_supported": [],
+            "absence_claims": [],
             "auxiliary_claims": [],
             "auxiliary_drops": [],
         }
@@ -2033,6 +2050,7 @@ async def test_exclusivity_acquisition_failure_and_loss(temp_artifact_dir):
             "entities_complete": [True],
             "entity_mentions": [["CardioPulse"]],
             "items_supported": [],
+            "absence_claims": [],
             "auxiliary_claims": [],
             "auxiliary_drops": [],
         }
@@ -2131,6 +2149,7 @@ async def test_drift_during_e3_trial_aborts_before_next_inference_and_preserves_
             "entities_complete": [True],
             "entity_mentions": [["CardioPulse"]],
             "items_supported": [],
+            "absence_claims": [],
             "auxiliary_claims": [],
             "auxiliary_drops": [],
         }
@@ -2482,6 +2501,7 @@ async def test_loss_of_previously_verified_control_latches_abort_and_dispatches_
             "entities_complete": [True],
             "entity_mentions": [["CardioPulse"]],
             "items_supported": [],
+            "absence_claims": [],
             "auxiliary_claims": [],
             "auxiliary_drops": [],
         }
@@ -2607,6 +2627,7 @@ async def test_loss_of_simulated_verification_latches_abort_and_stops_subsequent
             "entities_complete": [True],
             "entity_mentions": [["CardioPulse"]],
             "items_supported": [],
+            "absence_claims": [],
             "auxiliary_claims": [],
             "auxiliary_drops": [],
         }
@@ -2746,10 +2767,8 @@ def test_persist_diagnostic_summary_succeeds_in_fresh_directory(tmp_path):
 # Verifier Evidence Verification & Binding Tests
 # ==============================================================================
 
-def test_verifier_valid_simulated_evidence_succeeds(tmp_path):
-    """Verify that a properly bound evidence file matching daemon PID, start_time,
-    endpoint, fresh TTL, and mechanism succeeds during exclusivity verification.
-    """
+def test_verifier_self_declared_filter_evidence_fails_closed(tmp_path):
+    """A matching descriptor does not establish an independently enforced filter."""
     ev_file = tmp_path / "valid_evidence.json"
     ev_data = {
         "mechanism": "loopback_filter_token",
@@ -2774,9 +2793,9 @@ def test_verifier_valid_simulated_evidence_succeeds(tmp_path):
     with patch.object(adapter, "get_listener_process_details", return_value=(24516, 1000.0, None, {})):
         ok, msg, data = adapter.verify_exclusivity_evidence()
 
-    assert ok is True
-    assert data.get("status") == "CONFIRMED"
-    assert "Exclusivity verified via 'loopback_filter_token'" in msg
+    assert ok is False
+    assert data.get("status") == "UNAVAILABLE"
+    assert data.get("error") == "UNVERIFIED_HOST_FILTER"
 
 
 def test_verifier_missing_evidence_file_fails_closed(tmp_path):
@@ -3031,6 +3050,115 @@ def test_verifier_cli_and_harness_integration_with_evidence_path(tmp_path):
     )
     assert harness.evidence_path == str(tmp_path / "ev.json")
     assert getattr(harness.controller, "evidence_path", None) == str(tmp_path / "ev.json")
+
+
+@pytest.mark.asyncio
+async def test_exclusivity_evidence_is_captured_and_secrets_are_redacted(temp_artifact_dir):
+    """Preserve verified identity in both preflight and per-attempt immutable artifacts."""
+    controller = MockLifecycleAdapter()
+    proof = {"status": "CONFIRMED", "mechanism": "test", "evidence": {
+        "evidence_id": "proof-1", "daemon_pid": 42, "daemon_start_time": 123.0,
+        "token": "do-not-store", "token_hash": "do-not-store-either"}}
+    harness = DiagnosticHarness(temp_artifact_dir, mock_controller=controller)
+    with patch.object(controller, "check_exclusive_access", return_value=(True, "verified", proof)):
+        await harness.run_preflight()
+        record = await harness._execute_single_attempt("E1", "capture", FROZEN_HAZARD_TARGET)
+
+    preflight = json.loads((temp_artifact_dir / "manifest_provenance.json").read_text(encoding="utf-8"))
+    attempt = json.loads((temp_artifact_dir / record.run_id / "attempt_manifest.json").read_text(encoding="utf-8"))
+    for item in (preflight["exclusivity_evidence"], attempt["exclusivity_evidence"]):
+        assert item["verified_at_utc"]
+        assert item["endpoint"] == harness.ollama_base_url
+        assert item["controller"]["evidence"]["daemon_pid"] == 42
+        assert item["controller"]["evidence"]["evidence_id"] == "proof-1"
+        assert "do-not-store" not in json.dumps(item)
+
+
+def test_namespace_path_does_not_prove_exclusive_control():
+    adapter = LiveLifecycleAdapter(exclusivity_mechanism="network_namespace_isolation")
+    with patch("sys.platform", "linux"), patch.object(Path, "exists", return_value=True):
+        ok, _, data = adapter._verify_host_namespace_active({"namespace_id": "claimed"}, 123)
+    assert not ok
+    assert data["error"] == "UNVERIFIED_NAMESPACE"
+
+
+def test_restricted_socket_does_not_prove_tcp_endpoint_is_isolated(tmp_path):
+    import stat
+    from types import SimpleNamespace
+    evidence = {"mechanism": "unix_socket_isolation", "endpoint": "http://localhost:11434",
+                "daemon_pid": 123, "daemon_start_time": 1000.0,
+                "issued_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                "ttl_seconds": 60, "socket_path": str(tmp_path / "other.sock")}
+    path = tmp_path / "evidence.json"
+    path.write_text(json.dumps(evidence), encoding="utf-8")
+    adapter = LiveLifecycleAdapter(exclusivity_mechanism="unix_socket_isolation", evidence_path=str(path))
+    with patch.object(adapter, "get_listener_process_details", return_value=(123, 1000.0, None, {})), \
+         patch.object(Path, "exists", return_value=True), \
+         patch.object(Path, "stat", return_value=SimpleNamespace(st_mode=stat.S_IFSOCK | 0o600)):
+        ok, _, data = adapter.verify_exclusivity_evidence()
+    assert not ok
+    assert data["error"] == "UNVERIFIED_SOCKET_ENDPOINT"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport_failure,expected_calls", [(False, 12), (True, 13)])
+async def test_live_e2_waits_between_calls_including_retry(temp_artifact_dir, transport_failure, expected_calls):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    harness = DiagnosticHarness(temp_artifact_dir, is_live=True)
+    call_count = 0
+    async def fake_attempt(phase, step, fixture, seed_setting=None, is_retry=False):
+        nonlocal call_count
+        call_count += 1
+        classification = (VerdictClassification.TRANSPORT_ERROR
+                          if transport_failure and call_count == 1
+                          else VerdictClassification.REVIEWER_REJECTION)
+        return SimpleNamespace(classification=classification, is_retry=is_retry,
+                               seed_mode="unset" if seed_setting is None else "explicit",
+                               requested_settings={} if seed_setting is None else {"seed": seed_setting})
+    with patch.object(harness, "_execute_single_attempt", side_effect=fake_attempt), \
+         patch("scripts.case36_diagnostic_harness.asyncio.sleep", new_callable=AsyncMock) as sleep:
+        result = await harness.execute_e2_seed_sensitivity()
+    assert call_count == expected_calls
+    assert sleep.await_count == expected_calls - 1
+    assert all(call.args == (2,) for call in sleep.await_args_list)
+    assert result.status == ("INCOMPLETE" if transport_failure else "COMPLETE")
+
+
+@pytest.mark.parametrize("field,bad_value", [
+    ("ttl_seconds", float("nan")), ("ttl_seconds", float("inf")),
+    ("ttl_seconds", True), ("ttl_seconds", 0),
+    ("daemon_start_time", float("nan")), ("daemon_start_time", float("inf")),
+    ("daemon_start_time", "not-a-time"), ("daemon_start_time", True),
+    ("daemon_pid", True), ("daemon_pid", -1),
+])
+def test_verifier_rejects_invalid_identity_and_expiry(tmp_path, field, bad_value):
+    evidence = {"mechanism": "loopback_filter_token", "endpoint": "http://localhost:11434",
+                "daemon_pid": 123, "daemon_start_time": 1000.0,
+                "issued_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                "ttl_seconds": 60, "token_hash": "non-secret-placeholder", "filter_active": True,
+                "filter_status": "ENFORCING"}
+    evidence[field] = bad_value
+    path = tmp_path / "descriptor.json"
+    path.write_text(json.dumps(evidence), encoding="utf-8")
+    adapter = LiveLifecycleAdapter(exclusivity_mechanism="loopback_filter_token", evidence_path=str(path))
+    with patch.object(adapter, "get_listener_process_details", return_value=(123, 1000.0, None, {})):
+        ok, _, details = adapter.verify_exclusivity_evidence()
+    assert not ok
+    assert details["status"] == "INVALID_EVIDENCE"
+
+
+def test_proxy_listener_cannot_confirm_backend_restart():
+    """A stable proxy PID does not prove that a backend daemon was restarted."""
+    adapter = LiveLifecycleAdapter(restart_command="mock-only", timeout_seconds=0.001, poll_interval=0.001)
+    with patch.object(adapter, "get_instance_token", return_value="proxy_pid_1_started_1"), \
+         patch.object(adapter, "check_health", return_value=True), \
+         patch("subprocess.run", return_value=subprocess.CompletedProcess(args="mock-only", returncode=0)) as run, \
+         patch("time.sleep"):
+        assert adapter.restart_and_confirm() is False
+    assert run.call_count == 1
+    assert adapter.restart_count == 0
 
 
 

@@ -59,9 +59,9 @@ async def test_unresolved_ellipsis_cannot_bypass_semantic_review(monkeypatch, do
 
 @pytest.mark.asyncio
 async def test_ellipsis_expansion_respects_evidence_limit_before_review():
-    source = "Harbor inspection passed. Laboratory assay completed."
-    quote = {"source": 1, "quote": "Harbor inspection passed ... Laboratory assay completed."}
-    raw = json.dumps({"evidence": [quote] * 13, "claims": [{"text": "Inspection and assay completed.", "evidence": list(range(1, 14))}], "status": "answered", "missing_fields": []})
+    source = "\n\n".join([f"Harbor inspection {i} passed." for i in range(65)])
+    quote = {"source": 1, "quote": " ... ".join([f"Harbor inspection {i} passed." for i in range(65)])}
+    raw = json.dumps({"evidence": [quote], "claims": [{"text": "Harbor inspection 0 passed.", "evidence": [1]}], "status": "answered", "missing_fields": []})
     review = reviewer(True)
     result = await lean.finalize_lean_response(raw, planned(source), review_fn=review)
     assert not result.answer and result.rejection_reason == "lean_evidence_limit"

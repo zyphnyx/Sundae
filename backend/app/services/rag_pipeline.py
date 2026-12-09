@@ -1664,7 +1664,7 @@ def _binder_span_has_explicit_proof(
     # not by a literal ``heading`` label.  The locator layer (or the active
     # line-oriented heading detector) is the authority for this case.
     structural_heading_proven = property_name in {"heading", "section_identity"} and bool(
-        extract_heading_locators(text) or extract_heading_locators(scope_text)
+        _extract_major_heading_locators(text) or _extract_major_heading_locators(scope_text)
     )
     structural_locator_content_proven = bool(
         obligation_kind == "structural_locator"
@@ -2096,7 +2096,7 @@ def _parent_line_units(
         start = match.start() + len(raw_line) - len(raw_line.lstrip())
         end = start + len(text)
         if (
-            extract_heading_locators(text)
+            _extract_major_heading_locators(text)
             or re.fullmatch(r"\s*#{1,6}\s+\S.*", text)
         ):
             structural_scope = text
@@ -2370,9 +2370,18 @@ def _record_key_value_fields(
     return tuple(fields)
 
 
+def _extract_major_heading_locators(text: str):
+    """Return heading locators excluding dotted subsection items such as 3.1."""
+    return [
+        loc
+        for loc in extract_heading_locators(text)
+        if not (getattr(loc, "kind", None) == "ordinal" and "." in str(getattr(loc, "ordinal", "") or ""))
+    ]
+
+
 def _source_scope_boundary(text: str) -> bool:
     return bool(
-        extract_heading_locators(text)
+        _extract_major_heading_locators(text)
         or re.fullmatch(r"\s*#{1,6}\s+\S.*", str(text or ""))
         or re.match(r"^(?:page|หน้า)\s*\d+\b", text, re.IGNORECASE)
         or re.match(r"^(?:next\s+steps?\b|action\s+items?\b|ขั้นตอนถัดไป|มติที่ประชุม)", text, re.IGNORECASE)
@@ -3204,7 +3213,7 @@ def _vertical_layout_slot_bindings(
         # the actual heading candidate below.
         if (
             property_name in {"heading", "section_identity"}
-            and not extract_heading_locators(raw)
+            and not _extract_major_heading_locators(raw)
         ):
             continue
         raw_key = _binder_compact(raw)
@@ -3336,7 +3345,7 @@ def _vertical_layout_slot_bindings(
                 or extract_normalized_identifiers(raw)
             ):
                 pass
-            elif property_name in {"heading", "section_identity"} and not extract_heading_locators(raw):
+            elif property_name in {"heading", "section_identity"} and not _extract_major_heading_locators(raw):
                 pass
             elif property_name == "page" and not re.search(
                 r"\bpage\s*\d+\b|หน้า\s*\d+",

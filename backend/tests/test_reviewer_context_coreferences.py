@@ -57,7 +57,7 @@ async def test_question_topic_echo_defers_to_affirmative_semantic_verdict(name):
 async def test_unanchored_extra_audit_name_still_fails_closed(monkeypatch, name):
     monkeypatch.setattr(lean, "_chat", AsyncMock(return_value='{"entity_mentions":[["Still Outside"]]}'))
     claim = 'The company opens at noon.'
-    result = await lean.finalize_lean_response(response(claim), planned(claim),
+    result = await lean.finalize_lean_response(response(claim), planned('The company opens its doors at noon.'),
         review_fn=AsyncMock(return_value=lean.SupportReview(supported=[True], entity_mentions=[[name]])))
     assert not result.answer and result.rejection_reason == 'lean_support_review_failed'
 
@@ -65,6 +65,7 @@ async def test_unanchored_extra_audit_name_still_fails_closed(monkeypatch, name)
 @pytest.mark.asyncio
 async def test_reviewer_prompt_requires_literal_names_without_coreference(monkeypatch):
     calls = _mock_generation_transport(monkeypatch, [{'message': {'content': json.dumps({
+        "absence_claims": [],
         'supported': [True], 'entity_mentions': [[]]})}}])
     claim = 'The company opens at noon.'
     result = await lean.finalize_lean_response(response(claim), planned(claim))

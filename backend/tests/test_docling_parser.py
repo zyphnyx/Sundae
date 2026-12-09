@@ -1950,3 +1950,148 @@ def test_structured_chunking_repairs_safe_thai_layout_gaps_before_storage():
         "บริษัท โทรคมนาคมแห่งชาติ จำกัด และเป็นบริษัทมหาชน"
     )
     assert parents[0].children[0].text == parents[0].text
+
+
+
+@pytest.mark.parametrize(
+    "intro,header,row1,row2",
+    [
+        (
+            "บทนำการตั้งค่าเครื่องกลึงและระยะปลอดภัยในโรงฝึกงาน",
+            "[Table header p1.t1]\nรหัสเครื่อง | แรงบิดสูงสุด\n[/Table header p1.t1]",
+            "[Table row p1.t1.r2]\nรหัสเครื่อง: LATHE-01\nแรงบิดสูงสุด: 45 Nm\n[/Table row p1.t1.r2]",
+            "[Table row p1.t1.r3]\nรหัสเครื่อง: LATHE-02\nแรงบิดสูงสุด: 60 Nm\n[/Table row p1.t1.r3]",
+        ),
+        (
+            "คำแนะนำการควบคุมความชื้นและการให้น้ำในเรือนเพาะชำกล้วยไม้",
+            "[Table header p2.t1]\nแปลงเพาะ | ปริมาณน้ำ\n[/Table header p2.t1]",
+            "[Table row p2.t1.r2]\nแปลงเพาะ: ORCHID-A1\nปริมาณน้ำ: 10 ลิตร/วัน\n[/Table row p2.t1.r2]",
+            "[Table row p2.t1.r3]\nแปลงเพาะ: ORCHID-A2\nปริมาณน้ำ: 15 ลิตร/วัน\n[/Table row p2.t1.r3]",
+        ),
+    ],
+)
+def test_table_header_not_stranded_and_repeated_on_split_table_parents(intro, header, row1, row2):
+    segments = [
+        StructuredTextSegment(intro, page_start=1, page_end=1),
+        StructuredTextSegment(header, page_start=1, page_end=1),
+        StructuredTextSegment(row1, page_start=1, page_end=1),
+        StructuredTextSegment(row2, page_start=1, page_end=1),
+    ]
+    # Size budget allows intro + header, but row1 overflows; header must move with row1,
+    # and when row2 overflows into the next parent, header must be prepended to parent.text.
+    budget = len(intro) + len(header) + 5
+    parents = create_parent_child_chunks_from_segments(
+        segments,
+        document_id="doc-table-continuity",
+        parent_chunk_size=budget,
+    )
+    assert len(parents) == 3
+    assert header not in parents[0].text
+    assert header in parents[1].text and row1 in parents[1].text
+    assert header in parents[2].text and row2 in parents[2].text
+
+
+def test_two_consecutive_tables_transition_flushes_and_never_mixes_headers():
+    t1_header = "[Table header p1.t1]\nรหัสวัสดุ | ความหนาแน่น\n[/Table header p1.t1]"
+    t1_row1 = "[Table row p1.t1.r1]\nรหัสวัสดุ: MAT-01\nความหนาแน่น: 2.7 g/cm3\n[/Table row p1.t1.r1]"
+    t2_header = "[Table header p1.t2]\nเกรดสารเคมี | จุดเดือด\n[/Table header p1.t2]"
+    t2_row1 = "[Table row p1.t2.r1]\nเกรดสารเคมี: CHEM-A\nจุดเดือด: 120 C\n[/Table row p1.t2.r1]"
+
+    segments = [
+        StructuredTextSegment(t1_header, page_start=1, page_end=1),
+        StructuredTextSegment(t1_row1, page_start=1, page_end=1),
+        StructuredTextSegment(t2_header, page_start=1, page_end=1),
+        StructuredTextSegment(t2_row1, page_start=1, page_end=1),
+    ]
+    parents = create_parent_child_chunks_from_segments(
+        segments,
+        document_id="doc-two-tables",
+        parent_chunk_size=5000,
+    )
+    assert len(parents) == 2
+    # Table 1 chunk must contain T1 header and row, but NOT T2
+    assert "p1.t1" in parents[0].text
+    assert "MAT-01" in parents[0].text
+    assert "p1.t2" not in parents[0].text
+    assert "CHEM-A" not in parents[0].text
+
+    # Table 2 chunk must contain T2 header and row, but NOT T1
+    assert "p1.t2" in parents[1].text
+    assert "CHEM-A" in parents[1].text
+    assert "p1.t1" not in parents[1].text
+    assert "MAT-01" not in parents[1].text
+
+
+def test_table_across_pages_preserves_page_provenance_on_continuation():
+    header = "[Table header p1.t1]\nรหัสส่วนประกอบ | จำนวน\n[/Table header p1.t1]"
+    row1 = "[Table row p1.t1.r1]\nรหัสส่วนประกอบ: PART-A\nจำนวน: 10\n[/Table row p1.t1.r1]"
+    row2 = "[Table row p1.t1.r2]\nรหัสส่วนประกอบ: PART-B\nจำนวน: 20\n[/Table row p1.t1.r2]"
+
+    segments = [
+        StructuredTextSegment(header, page_start=1, page_end=1),
+        StructuredTextSegment(row1, page_start=1, page_end=1),
+        StructuredTextSegment(row2, page_start=2, page_end=2),
+    ]
+    # Budget fits header + row1, forcing row2 into a continuation parent
+    budget = len(header) + len(row1) + 10
+    parents = create_parent_child_chunks_from_segments(
+        segments,
+        document_id="doc-cross-page-table",
+        parent_chunk_size=budget,
+    )
+    assert len(parents) == 2
+    assert parents[0].page_start == 1 and parents[0].page_end == 1
+    # Continuation parent receives the prepended header text
+    assert header in parents[1].text
+    assert row2 in parents[1].text
+    # Continuation parent preserves header page provenance (page 1 from header, page 2 from row)
+    assert parents[1].page_start == 1
+    assert parents[1].page_end == 2
+    # Continuation parent does not duplicate child chunks
+    assert len(parents[1].children) == 1
+    assert parents[1].children[0].text == row2
+    assert parents[1].children[0].page_start == 2
+
+
+def test_table_without_header_never_prepends_fabricated_header():
+    row1 = "[Table row p1.t1.r1]\nรายการ: ค่าเช่า\nจำนวนเงิน: 5000\n[/Table row p1.t1.r1]"
+    row2 = "[Table row p1.t1.r2]\nรายการ: ค่าไฟ\nจำนวนเงิน: 1200\n[/Table row p1.t1.r2]"
+
+    segments = [
+        StructuredTextSegment(row1, page_start=1, page_end=1),
+        StructuredTextSegment(row2, page_start=1, page_end=1),
+    ]
+    budget = len(row1) + 5
+    parents = create_parent_child_chunks_from_segments(
+        segments,
+        document_id="doc-headerless-table",
+        parent_chunk_size=budget,
+    )
+    assert len(parents) == 2
+    assert "[Table header" not in parents[0].text
+    assert "[Table header" not in parents[1].text
+    assert len(parents[0].children) == 1 and parents[0].children[0].text == row1
+    assert len(parents[1].children) == 1 and parents[1].children[0].text == row2
+
+
+def test_consecutive_table_headers_without_rows_flush_cleanly():
+    t1_header = "[Table header p1.t1]\nรหัสส่วนงาน | หน้าที่\n[/Table header p1.t1]"
+    t2_header = "[Table header p1.t2]\nรหัสโครงการ | งบประมาณ\n[/Table header p1.t2]"
+    t2_row1 = "[Table row p1.t2.r1]\nรหัสโครงการ: PROJ-01\nงบประมาณ: 500,000 บาท\n[/Table row p1.t2.r1]"
+
+    segments = [
+        StructuredTextSegment(t1_header, page_start=1, page_end=1),
+        StructuredTextSegment(t2_header, page_start=1, page_end=1),
+        StructuredTextSegment(t2_row1, page_start=1, page_end=1),
+    ]
+    parents = create_parent_child_chunks_from_segments(
+        segments,
+        document_id="doc-consecutive-headers",
+        parent_chunk_size=5000,
+    )
+    assert len(parents) == 2
+    assert "p1.t1" in parents[0].text
+    assert "p1.t2" not in parents[0].text
+    assert "p1.t2" in parents[1].text
+    assert "p1.t1" not in parents[1].text
+

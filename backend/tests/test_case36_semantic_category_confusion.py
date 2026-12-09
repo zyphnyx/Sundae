@@ -61,6 +61,7 @@ def test_field_support_reviewer_prompt_instructs_property_distinction():
     async def _mock_chat(messages, schema, **kwargs):
         captured_prompt.append(messages[0]["content"])
         return json.dumps({
+            "absence_claims": [],
             "supported": [True],
             "field_support": {"hazard_class": [1]},
             "entities_complete": [True],

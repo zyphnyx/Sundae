@@ -56,7 +56,7 @@ async def test_parallel_signature_roles_and_conditions(monkeypatch, example, var
     draft = {'claims': [{'text': claim, 'entities': entities, 'spans': refs}],
              'status': 'answered', 'missing_fields': []}
     accepted = variant == 'correct'
-    verdict = {'supported': [accepted], 'entity_mentions': [entities],
+    verdict = {'absence_claims': [], 'supported': [accepted], 'entity_mentions': [entities],
                'field_support': {'approver': [1] if accepted else [], 'condition': [1] if accepted else []}}
     calls = _mock_generation_transport(monkeypatch, [
         {'message': {'content': json.dumps(draft, ensure_ascii=False)}},

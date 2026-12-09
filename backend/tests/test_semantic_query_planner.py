@@ -25,6 +25,7 @@ from app.services.semantic_query_planner import (
     parse_semantic_decision,
     plan_semantic_query,
     authorized_document_handles,
+    reconcile_document_selection,
 )
 from app.services.rag_pipeline import RerankedResult
 from app.services.vector_search import RetrievedParentChunk
@@ -77,6 +78,7 @@ def _planner_payload(**overrides):
         "allow_partial": False,
         "confidence": 0.98,
         "document_reference": {"kind": "none", "text": None},
+        "response_language": "en",
     }
     payload.update(overrides)
     return payload
@@ -122,6 +124,112 @@ class _PlannerClient:
         if self.block_after is not None and len(self.calls) > self.block_after:
             await asyncio.Event().wait()
         return _PlannerResponse(self.responses.pop(0))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("language", ["en", "th"])
+@pytest.mark.parametrize("domain", ["document_metadata", "document_content"])
+@pytest.mark.parametrize("contradictory_domain", [False, True])
+async def test_synthetic_inventory_content_decisions_control_slot_acquisition(monkeypatch, language, domain, contradictory_domain):
+    """PLANNER_EVIDENCE_DOMAIN_VARIATION: fixture decisions, not model accuracy."""
+    from app.services import semantic_query_planner as module, lean_retrieval
+    subject = "Workshop tools" if language == "en" else "เครื่องมือโรงฝึกงาน"
+    inventory_query = "Which documents are connected to this bot?" if language == "en" else "มีเอกสารใดผูกกับบอตนี้บ้าง"
+    content_query = "How long are workshop tool inspection records retained?" if language == "en" else "เก็บบันทึกการตรวจเครื่องมือโรงฝึกงานนานเท่าใด"
+    content = domain == "document_content"
+    query = content_query if content else inventory_query
+    doc = AuthorizedDocument(id="synthetic-workshop", name="WorkshopManual.pdf", status="ready",
+                             active_ingestion_run_id="synthetic-revision")
+    payload = _planner_wire_payload(authorized_documents=(doc,), document_ids=[doc.id],
+        intent="fact_qa" if content else "document_metadata", operation="extract" if content else "show",
+        answer_shape="scalar" if content else "records", cardinality="one" if content else "many",
+        evidence_domains=[("document_metadata" if content else "document_content") if contradictory_domain else domain],
+        standalone_query=query, retrieval_query=query if content else "",
+        subject=subject if content else None,
+        requested_fields=[{"key":"duration", "description":"inspection record retention period", "required":True}] if content else [])
+    client = _PlannerClient([payload])
+    monkeypatch.setattr(module, "get_settings", lambda: _planner_settings())
+    monkeypatch.setattr(module.httpx, "AsyncClient", lambda **_: client)
+    plan = await build_semantic_query_plan(query, organization_id="synthetic-org", bot_id="synthetic-bot",
+                                          authorized_documents=(doc,))
+    assert len(client.calls) == 1
+    expected_domains = ("document_metadata", "document_content") if content and contradictory_domain else (domain,)
+    assert plan.evidence_domains == expected_domains
+    assert plan.resolved_documents == (doc,)
+    assert len(plan.evidence_slot_plan.required_slots) == (1 if content else 0)
+    assert (plan.direct_answer is None) == content
+    # Exercise the real acquisition branch using transport/service doubles only.
+    parent = RetrievedParentChunk(id="synthetic-parent", document_id=doc.id, document_name=doc.name,
+        ingestion_run_id=doc.active_ingestion_run_id, text=subject + " inspection records remain for seven months.")
+    fetch = AsyncMock(return_value=[parent])
+    rerank = AsyncMock(return_value=[SimpleNamespace(original_index=0, score=0.9)])
+    monkeypatch.setattr(lean_retrieval, "fetch_document_overview_chunks", fetch)
+    monkeypatch.setattr(lean_retrieval, "get_reranker_service", lambda: SimpleNamespace(rerank=rerank))
+    trace = {"candidate_decisions": []}
+    result, _ = await lean_retrieval._retrieve_missing_slots(plan=plan, parents=[parent],
+        owned_document_ids={doc.id}, organization_id="synthetic-org", bot_id="synthetic-bot",
+        supabase=object(), authorized_document_ids=[doc.id], trace=trace, proof_context={})
+    assert all(p.document_id == doc.id and p.ingestion_run_id == doc.active_ingestion_run_id for p in result)
+    if content:
+        fetch.assert_awaited_once()
+        assert fetch.await_args.kwargs["document_ids"] == [doc.id]
+        rerank.assert_awaited_once()
+        assert rerank.await_args.kwargs["passages"] == [parent.text]
+        assert len(trace["per_slot_acquisition_queries"]) == 1
+        slot_id = plan.evidence_slot_plan.required_slots[0].slot_id
+        assert any(slot_id in p.evidence_slot_ids for p in result)
+    else:
+        fetch.assert_not_awaited()
+        rerank.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("query", [
+    "Does the workshop manual require inspection before storage?",
+    "คู่มือโรงฝึกงานกำหนดให้ตรวจอุปกรณ์ก่อนเก็บหรือไม่",
+])
+async def test_metadata_only_fact_decision_preserves_content_acquisition(monkeypatch, query):
+    """Intent/domain reconciliation intentionally replaces the old no-recovery contract.
+
+    This is the authorized behavior change for PLANNER_EVIDENCE_DOMAIN_VARIATION;
+    it does not assert that an LLM will choose the correct intent on live inputs.
+    """
+    from app.services import semantic_query_planner as module
+    doc = AuthorizedDocument(id="synthetic-manual", name="WorkshopManual.pdf", status="ready",
+                             active_ingestion_run_id="synthetic-revision")
+    payload = _planner_wire_payload(authorized_documents=(doc,), document_ids=[doc.id],
+        intent="fact_qa", evidence_domains=["document_metadata"], standalone_query=query,
+        retrieval_query=query, subject="Workshop tools")
+    client = _PlannerClient([payload])
+    monkeypatch.setattr(module, "get_settings", lambda: _planner_settings())
+    monkeypatch.setattr(module.httpx, "AsyncClient", lambda **_: client)
+    plan = await build_semantic_query_plan(query, organization_id="synthetic-org", bot_id="synthetic-bot",
+                                          authorized_documents=(doc,))
+    assert len(client.calls) == 1
+    assert plan.evidence_domains == ("document_metadata", "document_content")
+    assert len(plan.evidence_slot_plan.required_slots) == 1
+    assert plan.no_content_answer is not None
+
+
+@pytest.mark.parametrize("intent", [
+    "fact_qa", "document_overview", "document_outline", "section_lookup", "comparison",
+    "document_metadata", "clarify", "refuse",
+])
+def test_evidence_domain_reconciliation_is_idempotent_and_preserves_other_fields(intent):
+    from dataclasses import replace
+    decision = _decision(intent=intent, evidence_domains=("document_metadata",),
+        document_ids=(READY_DOCUMENT.id,), document_reference_kind="named",
+        document_reference_text=READY_DOCUMENT.name,
+        requested_fields=(PlannedField("duration", "synthetic inspection interval", True),),
+        qualifiers=(PlannedConstraint("period", "year", "2033", "synthetic year"),),
+        allow_partial=False)
+    expected_domains = (("document_metadata",) if intent in {"document_metadata", "clarify", "refuse"}
+                        else ("document_metadata", "document_content"))
+    observed = reconcile_document_selection(decision, user_query=READY_DOCUMENT.name,
+                                            authorized_documents=(READY_DOCUMENT,))
+    assert observed == replace(decision, evidence_domains=expected_domains)
+    assert reconcile_document_selection(observed, user_query=READY_DOCUMENT.name,
+                                        authorized_documents=(READY_DOCUMENT,)) == observed
 
 
 def _planner_settings(*, timeout: float = 1.0):
@@ -296,6 +404,31 @@ async def test_metadata_answer_skips_transform_retrieval_and_generation() -> Non
     transform.assert_not_awaited()
     retrieve.assert_not_awaited()
     generate.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("query,language", [
+    ("Please describe the drawer in Thai.", "th"),
+    ("ช่วยอธิบายลิ้นชักเป็นภาษาอังกฤษ", "en"),
+    ("Describe the drawer in another language.", "und"),
+])
+async def test_response_language_round_trip_from_planner_request(monkeypatch, query, language):
+    from app.services import semantic_query_planner as module
+
+    client = _PlannerClient([_planner_wire_payload(response_language=language)])
+    monkeypatch.setattr(module, "get_settings", lambda: _planner_settings(timeout=45.0))
+    monkeypatch.setattr(module.httpx, "AsyncClient", lambda **kwargs: client)
+    plan = await build_semantic_query_plan(
+        query, organization_id="org-1", bot_id="bot-1",
+        authorized_documents=(READY_DOCUMENT,), semantic_plan_fn=plan_semantic_query,
+    )
+    assert len(client.calls) == 1
+    schema = client.calls[0][1]["format"]
+    assert schema["properties"]["response_language"]["enum"] == ["th", "en", "und"]
+    assert "response_language" in schema["required"]
+    assert plan.answer_spec.response_language == language
+    restored = query_plan_from_metadata(original_query=query, metadata=plan.user_message_metadata)
+    assert restored.answer_spec.response_language == language
 
 
 @pytest.mark.asyncio
@@ -1159,8 +1292,596 @@ async def test_plan_semantic_query_num_predict_and_configured_timeout(monkeypatc
     )
 
     assert len(client.calls) == 2
-    assert client.calls[0][1]["options"]["num_predict"] == 768
-    assert client.calls[1][1]["options"]["num_predict"] == 768
+    # Intended behavior change (PLANNER_OUTPUT_BUDGET_AND_STRUCTURE_REPAIR):
+    # num_predict raised from 768 to 1536 so multi-attribute/table bilingual plans
+    # do not truncate mid-JSON on local 9B models.
+    assert client.calls[0][1]["options"]["num_predict"] == 1536
+    assert client.calls[1][1]["options"]["num_predict"] == 1536
     # Planning and its bounded repair honor the configured budget, without a 30s cap.
     assert captured_timeouts == [45.0]
 
+
+def test_anchored_deictic_document_ids_bilingual_positive_and_boundaries():
+    """DEICTIC_WITH_ANCHORED_IDENTITY_OVERCLARIFICATION: >= 2 verified cues resolve uniquely; boundaries clarify."""
+    from app.services.title_identity import SourceTitleIdentity, anchored_deictic_document_ids
+
+    def _doc(doc_id: str, name: str, *titles: str, run_id: str = "run-1", active_run: str = "run-1"):
+        return AuthorizedDocument(
+            id=doc_id,
+            name=name,
+            status="ready",
+            active_ingestion_run_id=active_run,
+            title_identities=tuple(
+                SourceTitleIdentity(
+                    title=t,
+                    identity_kind="source_title",
+                    page_number=1,
+                    source_block_ids=("pymupdf:p1:b0:l0",),
+                    ingestion_run_id=run_id,
+                )
+                for t in titles
+            ),
+        )
+
+    th_target = _doc(
+        "doc-th-1",
+        "upload-grid-supp.pdf",
+        "ข้อมูลชี้แจงเพิ่มเติมสำหรับนักวิเคราะห์ กฟผ. ประจำปี 2568",
+    )
+    th_other = _doc("doc-th-2", "upload-hr.pdf", "คู่มือสวัสดิการพนักงาน ประจำปี 2568")
+    en_target = _doc(
+        "doc-en-1",
+        "upload-meridian.pdf",
+        "Supplemental Engineering Review for Northwind Transit 2025",
+    )
+    en_twin = _doc(
+        "doc-en-2",
+        "upload-meridian-2024.pdf",
+        "Supplemental Engineering Review for Northwind Transit 2024",
+    )
+    stale_cat = _doc(
+        "doc-stale",
+        "upload-cat.pdf",
+        "Catalyst Handbook for CAT Telemetry",
+        run_id="run-old",
+        active_run="run-current",
+    )
+    corpus = (th_target, th_other, en_target, en_twin, stale_cat)
+
+    assert anchored_deictic_document_ids(
+        "ข้อมูลชี้แจงเพิ่มเติมในเอกสารนี้จัดทำขึ้นสำหรับเอกสารหลักฉบับใดของ กฟผ.",
+        corpus,
+    ) == ("doc-th-1",)
+    assert anchored_deictic_document_ids(
+        "What defect threshold does the Engineering Review in this document report for Northwind 2025?",
+        corpus,
+    ) == ("doc-en-1",)
+    assert anchored_deictic_document_ids("เอกสารนี้เกี่ยวกับอะไร", corpus) == ()
+    assert anchored_deictic_document_ids("ข้อมูลชี้แจงเพิ่มเติมในเอกสารนี้พูดถึงเรื่องใด", corpus) == ()
+    assert anchored_deictic_document_ids(
+        "What does the Engineering Review in this document state for Northwind?",
+        corpus,
+    ) == ()
+    assert anchored_deictic_document_ids(
+        "Check the location and handbook in this file for Telemetry.",
+        corpus,
+    ) == ()
+
+
+@pytest.mark.asyncio
+async def test_e2e_anchored_deictic_resolves_through_mock_transport_and_orchestrator(monkeypatch) -> None:
+    """Production plan_semantic_query + build_semantic_query_plan clears false clarify for anchored deictic."""
+    import httpx
+    from app.services import semantic_query_planner as module
+    from app.services.title_identity import SourceTitleIdentity
+
+    doc_target = AuthorizedDocument(
+        id="doc-grid",
+        name="synthetic-appendix-2025.pdf",
+        status="ready",
+        active_ingestion_run_id="run-1",
+        title_identities=(
+            SourceTitleIdentity(
+                title="รายละเอียดประกอบงบการเงินสาหรับผู้ถือหุ้น รฟท. 2568",
+                identity_kind="source_title",
+                page_number=1,
+                source_block_ids=("pymupdf:p1:b0:l0",),
+                ingestion_run_id="run-1",
+            ),
+        ),
+    )
+    doc_other = AuthorizedDocument(
+        id="doc-safety",
+        name="safety-manual.pdf",
+        status="ready",
+        active_ingestion_run_id="run-1",
+        title_identities=(
+            SourceTitleIdentity(
+                title="คู่มือความปลอดภัยประจำท่าเรือ 2568",
+                identity_kind="source_title",
+                page_number=1,
+                source_block_ids=("pymupdf:p1:b0:l0",),
+                ingestion_run_id="run-1",
+            ),
+        ),
+    )
+    docs = (doc_target, doc_other)
+
+    def _planner_payload(ref_kind: str, ref_text: str | None) -> dict:
+        return _planner_wire_payload(
+            authorized_documents=docs,
+            intent="clarify",
+            operation="extract",
+            answer_shape="scalar",
+            cardinality="one",
+            evidence_domains=["document_content"],
+            document_ids=[],
+            clarification_reason="multiple_documents",
+            document_reference={"kind": ref_kind, "text": ref_text},
+        )
+
+    captured_requests: list[dict] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        captured_requests.append(body)
+        return httpx.Response(200, json={"message": {"content": json.dumps(_planner_payload("deictic", None))}})
+
+    client_class = httpx.AsyncClient
+    transport = httpx.MockTransport(respond)
+    monkeypatch.setattr(module, "get_settings", lambda: _planner_settings(timeout=30.0))
+    monkeypatch.setattr(module.httpx, "AsyncClient", lambda **kwargs: client_class(transport=transport, **kwargs))
+
+    anchored_query = "รายละเอียดประกอบงบการเงินในเอกสารนี้จัดทำสำหรับ รฟท. ในหมวดใด"
+    plan = await build_semantic_query_plan(
+        anchored_query,
+        organization_id="org-1",
+        bot_id="bot-1",
+        authorized_documents=docs,
+    )
+    assert len(captured_requests) == 1
+    assert captured_requests[0]["options"]["temperature"] == 0.0
+    assert isinstance(captured_requests[0]["format"], dict)
+    assert plan.direct_answer is None
+    assert plan.clarification_reason is None
+    assert [d.id for d in plan.resolved_documents] == ["doc-grid"]
+
+    # Pure metadata domain or bare deictic across multi-doc corpus must still clarify.
+    metadata_only = reconcile_document_selection(
+        _decision(
+            intent="clarify",
+            evidence_domains=("document_metadata",),
+            clarification_reason="multiple_documents",
+            document_reference_kind="deictic",
+        ),
+        user_query=anchored_query,
+        authorized_documents=docs,
+    )
+    assert metadata_only.intent == "clarify"
+    assert metadata_only.clarification_reason == "multiple_documents"
+    assert metadata_only.document_ids == ()
+
+    bare_plan = await build_semantic_query_plan(
+        "เอกสารนี้เกี่ยวกับอะไร",
+        organization_id="org-1",
+        bot_id="bot-1",
+        authorized_documents=docs,
+        semantic_plan_fn=AsyncMock(return_value=parse_semantic_decision(
+            _planner_payload("deictic", None),
+            user_query="เอกสารนี้เกี่ยวกับอะไร",
+            authorized_documents=docs,
+        )),
+    )
+    assert bare_plan.direct_answer is not None
+    assert bare_plan.clarification_reason == "multiple_documents"
+
+    # When planner labels an anchored org token as named, deictic+anchor still resolves cleanly.
+    named_anchored = reconcile_document_selection(
+        parse_semantic_decision(
+            _planner_payload("named", "รฟท."),
+            user_query=anchored_query,
+            authorized_documents=docs,
+        ),
+        user_query=anchored_query,
+        authorized_documents=docs,
+    )
+    assert named_anchored.intent != "clarify"
+    assert named_anchored.document_ids == ("doc-grid",)
+
+
+def test_anchored_deictic_stopword_version_and_planner_mislabel_guards() -> None:
+    from app.services.title_identity import (
+        SourceTitleIdentity,
+        TITLE_IDENTITY_VERSION,
+        _title_anchor_cues,
+        anchored_deictic_document_ids,
+    )
+
+    # Closed-class stopwords, era markers, and generic document-furniture nouns must never leak as anchor cues.
+    cues = _title_anchor_cues("รายงานประจำปี พ.ศ. 2568 SECTIONสำหรับคู่มือ TABLE OF REPORT เอกสาร")
+    assert all(
+        cue not in {"พ.ศ.", "OF", "SECTION", "TABLE", "REPORT", "รายงานประจำปี", "คู่มือ", "เอกสาร"}
+        for _, cue in cues
+    )
+    assert ("year", "2568") in cues
+
+    cues_connector = _title_anchor_cues("ข้อกำหนดเพื่อสำหรับโครงการ ACME ตารางสรุป")
+    assert ("latin_acr", "ACME") in cues_connector
+    assert all(cue not in {"ตาราง", "สรุป", "สำหรับ", "เพื่อ"} for _, cue in cues_connector)
+
+    # Weak single-word + year cues (without a strong entity/acronym/phrase cue) or shared corpus cues must NOT anchor.
+    doc_weak = AuthorizedDocument(
+        id="doc-weak",
+        name="weak-a.pdf",
+        status="ready",
+        active_ingestion_run_id="run-1",
+        title_identities=(
+            SourceTitleIdentity(
+                title="Annual Bulletin Digest 2568",
+                identity_kind="source_title",
+                page_number=1,
+                source_block_ids=("pymupdf:p1:b0:l0",),
+                ingestion_run_id="run-1",
+            ),
+        ),
+    )
+    doc_shared_b = AuthorizedDocument(
+        id="doc-shared-b",
+        name="weak-b.pdf",
+        status="ready",
+        active_ingestion_run_id="run-1",
+        title_identities=(
+            SourceTitleIdentity(
+                title="Bulletin Digest Overview 2568",
+                identity_kind="source_title",
+                page_number=1,
+                source_block_ids=("pymupdf:p1:b0:l0",),
+                ingestion_run_id="run-1",
+            ),
+        ),
+    )
+    assert anchored_deictic_document_ids("What does the digest in 2568 report?", (doc_weak,)) == ()
+    assert anchored_deictic_document_ids("What does the Bulletin Digest in 2568 report?", (doc_weak, doc_shared_b)) == ()
+
+    doc_era_only = AuthorizedDocument(
+        id="doc-era",
+        name="annual-a.pdf",
+        status="ready",
+        active_ingestion_run_id="run-1",
+        title_identities=(
+            SourceTitleIdentity(
+                title="รายงานประจำปี พ.ศ. 2568 เทศบาลเมืองกาญจน์",
+                identity_kind="source_title",
+                page_number=1,
+                source_block_ids=("pymupdf:p1:b0:l0",),
+                ingestion_run_id="run-1",
+            ),
+        ),
+    )
+    doc_other_era = AuthorizedDocument(
+        id="doc-other-era",
+        name="annual-b.pdf",
+        status="ready",
+        active_ingestion_run_id="run-1",
+        title_identities=(
+            SourceTitleIdentity(
+                title="รายงานประจำปี พ.ศ. 2567 เทศบาลเมืองตาก",
+                identity_kind="source_title",
+                page_number=1,
+                source_block_ids=("pymupdf:p1:b0:l0",),
+                ingestion_run_id="run-1",
+            ),
+        ),
+    )
+    # Year + 'พ.ศ.' is only 1 genuine cue; must NOT resolve via anchored_deictic_document_ids.
+    assert anchored_deictic_document_ids("ในเอกสารนี้ พ.ศ. 2568 มีตัวเลขอะไรบ้าง", (doc_era_only, doc_other_era)) == ()
+
+    # Stale extractor_version or furniture identities must be ignored.
+    stale_doc = AuthorizedDocument(
+        id="doc-stale",
+        name="stale.pdf",
+        status="ready",
+        active_ingestion_run_id="run-1",
+        title_identities=(
+            SourceTitleIdentity(
+                title="คู่มือปฏิบัติการโรงกลั่น สาขาภาคเหนือ",
+                identity_kind="source_title",
+                page_number=1,
+                source_block_ids=("pymupdf:p1:b0:l0",),
+                ingestion_run_id="run-1",
+                extractor_version="stale-v0",
+            ),
+            SourceTitleIdentity(
+                title="หน้า 1",
+                identity_kind="source_title",
+                page_number=1,
+                source_block_ids=("pymupdf:p1:b1:l0",),
+                ingestion_run_id="run-1",
+                extractor_version=TITLE_IDENTITY_VERSION,
+            ),
+        ),
+    )
+    assert anchored_deictic_document_ids("ในเอกสารนี้ คู่มือปฏิบัติการโรงกลั่น สาขาภาคเหนือ ว่าอย่างไร", (stale_doc, doc_other_era)) == ()
+
+    # Planner returning kind="named", text="เอกสารนี้" + clarification_reason="ambiguous_request" must resolve cleanly.
+    doc_target = AuthorizedDocument(
+        id="doc-north",
+        name="north.pdf",
+        status="ready",
+        active_ingestion_run_id="run-1",
+        title_identities=(
+            SourceTitleIdentity(
+                title="คู่มือปฏิบัติการโรงกลั่น สาขาภาคเหนือ",
+                identity_kind="source_title",
+                page_number=1,
+                source_block_ids=("pymupdf:p1:b0:l0",),
+                ingestion_run_id="run-1",
+            ),
+        ),
+    )
+    query_anchored = "ในเอกสารนี้ คู่มือปฏิบัติการโรงกลั่น สาขาภาคเหนือ มีขั้นตอนใด"
+    dec_ambig = _decision(
+        intent="clarify",
+        evidence_domains=("document_content",),
+        cardinality="one",
+        document_reference_kind="named",
+        document_reference_text="เอกสารนี้",
+        clarification_reason="ambiguous_request",
+    )
+    rec = reconcile_document_selection(
+        dec_ambig,
+        user_query=query_anchored,
+        authorized_documents=(doc_target, doc_other_era),
+    )
+    assert rec.intent == "fact_qa"
+    assert rec.document_ids == ("doc-north",)
+    assert rec.document_reference_kind == "deictic"
+    assert rec.document_reference_text is None
+    assert rec.clarification_reason is None
+
+    # Unresolved multi-doc with mislabeled named='เอกสารนี้' clears document_reference_text on clarify.
+    rec_unres = reconcile_document_selection(
+        dec_ambig,
+        user_query="ในเอกสารนี้มีอะไรบ้าง",
+        authorized_documents=(doc_target, doc_other_era),
+    )
+    assert rec_unres.intent == "clarify"
+    assert rec_unres.document_reference_kind == "deictic"
+    assert rec_unres.document_reference_text is None
+    assert rec_unres.clarification_reason == "multiple_documents"
+
+    # Phrase vs single-word corpus dominance: doc matching "northwind transit" + "2025" strictly
+    # dominates doc matching only "transit" + "2025".
+    doc_nw_transit = AuthorizedDocument(
+        id="doc-nw-transit",
+        name="northwind-transit.pdf",
+        status="ready",
+        active_ingestion_run_id="run-1",
+        title_identities=(
+            SourceTitleIdentity(
+                title="Northwind Transit Guide 2025",
+                identity_kind="source_title",
+                page_number=1,
+                source_block_ids=("pymupdf:p1:b0:l0",),
+                ingestion_run_id="run-1",
+            ),
+        ),
+    )
+    doc_transit_only = AuthorizedDocument(
+        id="doc-transit-only",
+        name="transit-manual.pdf",
+        status="ready",
+        active_ingestion_run_id="run-1",
+        title_identities=(
+            SourceTitleIdentity(
+                title="Transit Manual 2025",
+                identity_kind="source_title",
+                page_number=1,
+                source_block_ids=("pymupdf:p1:b0:l0",),
+                ingestion_run_id="run-1",
+            ),
+        ),
+    )
+    assert (
+        anchored_deictic_document_ids(
+            "In this document, Northwind Transit from 2025, what is the fee?",
+            (doc_nw_transit, doc_transit_only),
+        )
+        == ("doc-nw-transit",)
+    )
+    assert (
+        anchored_deictic_document_ids(
+            "In this document, Transit from 2025, what is the fee?",
+            (doc_nw_transit, doc_transit_only),
+        )
+        == ()
+    )
+
+    # Generic file-format tokens ("PDF", etc.) must not act as strong acronym anchors.
+    doc_pdf_generic = AuthorizedDocument(
+        id="doc-pdf-generic",
+        name="manual.pdf",
+        status="ready",
+        active_ingestion_run_id="run-1",
+        title_identities=(
+            SourceTitleIdentity(
+                title="Manual PDF 2025",
+                identity_kind="source_title",
+                page_number=1,
+                source_block_ids=("pymupdf:p1:b0:l0",),
+                ingestion_run_id="run-1",
+            ),
+        ),
+    )
+    assert anchored_deictic_document_ids("Summarize this PDF from 2025", (doc_pdf_generic,)) == ()
+
+    # Thai connector "เพื่อ(?!น)" must not split "เพื่อนร่วมงาน", and multi-connector tokens split cleanly.
+    cues_friend = _title_anchor_cues("คู่มือ เพื่อนร่วมงาน")
+    assert ("thai_phrase", "เพื่อนร่วมงาน") in cues_friend
+    assert all("นร่วมงาน" != cue for _, cue in cues_friend)
+    cues_friend_attached = _title_anchor_cues("คู่มือเพื่อนร่วมงาน")
+    assert ("thai_phrase", "คู่มือเพื่อนร่วมงาน") in cues_friend_attached
+    cues_multi_conn = _title_anchor_cues("ข้อกำหนดสำหรับผู้สมัครเพื่อการรับรอง 2025")
+    assert ("thai_phrase", "ข้อกำหนด") in cues_multi_conn
+    assert ("thai_phrase", "ผู้สมัคร") in cues_multi_conn
+    assert ("thai_phrase", "การรับรอง") in cues_multi_conn
+    assert ("year", "2025") in cues_multi_conn
+    assert all("สำหรับ" not in cue and "เพื่อ" not in cue for _, cue in cues_multi_conn)
+
+
+@pytest.mark.asyncio
+async def test_planner_structure_repair_recovers_truncated_json_and_format_errors(monkeypatch) -> None:
+    """PLANNER_OUTPUT_BUDGET_AND_STRUCTURE_REPAIR: Harbor & Orchard synthetic recovery via httpx.MockTransport."""
+    import httpx
+    from app.services import semantic_query_planner as module
+
+    harbor_doc = AuthorizedDocument(
+        id="doc-harbor-grid",
+        name="Harbor_Operations_2025.pdf",
+        status="ready",
+        active_ingestion_run_id="run-harbor-1",
+    )
+    orchard_doc = AuthorizedDocument(
+        id="doc-orchard-audit",
+        name="Orchard_Safety_Manual.pdf",
+        status="ready",
+        active_ingestion_run_id="run-orchard-1",
+    )
+
+    # Synthetic Example 1 (Harbor): truncated JSON on call 1 -> bounded structure repair recovers.
+    harbor_valid = _planner_wire_payload(
+        authorized_documents=(harbor_doc,),
+        document_ids=[harbor_doc.id],
+        standalone_query="List Harbor berth voltage, fee, and shift limits.",
+        retrieval_query="Harbor berth voltage fee shift limits",
+        document_reference={"kind": "topical", "text": None},
+    )
+    harbor_responses = [
+        '{"intent": "fact_qa", "operation": "list", "requested_fields": [{"key": "voltage"',
+        json.dumps(harbor_valid),
+    ]
+    harbor_requests: list[dict] = []
+
+    def harbor_handler(request: httpx.Request) -> httpx.Response:
+        harbor_requests.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, json={"message": {"content": harbor_responses.pop(0)}})
+
+    real_async_client = httpx.AsyncClient
+    monkeypatch.setattr(module, "get_settings", lambda: _planner_settings(timeout=45.0))
+    monkeypatch.setattr(
+        module.httpx,
+        "AsyncClient",
+        lambda **kw: real_async_client(transport=httpx.MockTransport(harbor_handler), **kw),
+    )
+
+    decision_harbor = await plan_semantic_query(
+        user_query="List Harbor berth voltage, fee, and shift limits.",
+        previous_query=None,
+        authorized_documents=(harbor_doc,),
+    )
+    assert len(harbor_requests) == 2
+    assert harbor_requests[0]["options"]["num_predict"] == 1536
+    assert harbor_requests[1]["options"]["num_predict"] == 1536
+    assert "invalid_json" in harbor_requests[1]["messages"][-1]["content"]
+    assert decision_harbor.planner_retry["reason"] == "semantic_planner_structure_repair"
+    assert decision_harbor.planner_retry["recovered"] is True
+
+    # Synthetic Example 2 (Orchard): unexpected_document_reference_text on topical ref -> repaired once.
+    orchard_bad_ref = _planner_wire_payload(
+        authorized_documents=(orchard_doc,),
+        document_ids=[orchard_doc.id],
+        standalone_query="Compare Orchard irrigation and drainage schedules.",
+        retrieval_query="Orchard irrigation drainage schedules",
+        document_reference={"kind": "topical", "text": "Orchard Safety Manual"},
+    )
+    orchard_good = _planner_wire_payload(
+        authorized_documents=(orchard_doc,),
+        document_ids=[orchard_doc.id],
+        standalone_query="Compare Orchard irrigation and drainage schedules.",
+        retrieval_query="Orchard irrigation drainage schedules",
+        document_reference={"kind": "topical", "text": None},
+    )
+    orchard_responses = [json.dumps(orchard_bad_ref), json.dumps(orchard_good)]
+    orchard_requests: list[dict] = []
+
+    def orchard_handler(request: httpx.Request) -> httpx.Response:
+        orchard_requests.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, json={"message": {"content": orchard_responses.pop(0)}})
+
+    monkeypatch.setattr(
+        module.httpx,
+        "AsyncClient",
+        lambda **kw: real_async_client(transport=httpx.MockTransport(orchard_handler), **kw),
+    )
+    decision_orchard = await plan_semantic_query(
+        user_query="Compare Orchard irrigation and drainage schedules.",
+        previous_query=None,
+        authorized_documents=(orchard_doc,),
+    )
+    assert len(orchard_requests) == 2
+    assert "unexpected_document_reference_text" in orchard_requests[1]["messages"][-1]["content"]
+    assert decision_orchard.planner_retry["reason"] == "semantic_planner_structure_repair"
+    assert decision_orchard.planner_retry["recovered"] is True
+
+
+@pytest.mark.asyncio
+async def test_planner_structure_repair_blocks_handle_tampering_and_never_retries_unauthorized_handles(monkeypatch) -> None:
+    """Security boundary: unauthorized handles fail immediately with 0 retries; structure repair cannot alter handles."""
+    import httpx
+    from app.services import semantic_query_planner as module
+
+    doc_a = AuthorizedDocument(id="doc-harbor-a", name="HarborA.pdf", status="ready", active_ingestion_run_id="run-1")
+    doc_b = AuthorizedDocument(id="doc-orchard-b", name="OrchardB.pdf", status="ready", active_ingestion_run_id="run-1")
+    real_async_client = httpx.AsyncClient
+    monkeypatch.setattr(module, "get_settings", lambda: _planner_settings(timeout=45.0))
+
+    # Adversarial 1: unauthorized_document_handle must NEVER trigger a repair retry.
+    unauth_payload = _planner_wire_payload(authorized_documents=(doc_a,), document_ids=[doc_a.id])
+    unauth_payload["document_handles"] = ["d99:forgedhandle"]
+    unauth_calls = 0
+
+    def unauth_handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal unauth_calls
+        unauth_calls += 1
+        return httpx.Response(200, json={"message": {"content": json.dumps(unauth_payload)}})
+
+    monkeypatch.setattr(
+        module.httpx,
+        "AsyncClient",
+        lambda **kw: real_async_client(transport=httpx.MockTransport(unauth_handler), **kw),
+    )
+    with pytest.raises(SemanticPlannerError, match="unauthorized_document_handle"):
+        await plan_semantic_query(
+            user_query="What is HarborA's inspection cadence?",
+            previous_query=None,
+            authorized_documents=(doc_a,),
+        )
+    assert unauth_calls == 1
+
+    # Adversarial 2: structure repair changing document_handles must fail closed.
+    bad_ref = _planner_wire_payload(
+        authorized_documents=(doc_a, doc_b),
+        document_ids=[doc_a.id],
+        document_reference={"kind": "topical", "text": "HarborA"},
+    )
+    tampered = _planner_wire_payload(
+        authorized_documents=(doc_a, doc_b),
+        document_ids=[doc_a.id, doc_b.id],
+        document_reference={"kind": "topical", "text": None},
+    )
+    tamper_responses = [json.dumps(bad_ref), json.dumps(tampered)]
+
+    def tamper_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"message": {"content": tamper_responses.pop(0)}})
+
+    monkeypatch.setattr(
+        module.httpx,
+        "AsyncClient",
+        lambda **kw: real_async_client(transport=httpx.MockTransport(tamper_handler), **kw),
+    )
+    with pytest.raises(SemanticPlannerError, match="structure_repair_changed_document_handles"):
+        await plan_semantic_query(
+            user_query="What is HarborA's inspection cadence?",
+            previous_query=None,
+            authorized_documents=(doc_a, doc_b),
+        )

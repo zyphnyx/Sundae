@@ -12,6 +12,7 @@ import time
 from dataclasses import dataclass, field, replace
 from typing import Any, Awaitable, Callable, Mapping
 
+from app.core.config import get_settings
 from app.services.answer_acceptance import (
     AnswerAcceptance,
     AnswerAcceptanceStatus,
@@ -249,7 +250,10 @@ def _proven_structure_failure(
         proofs = (planned.rag_result.retrieval_trace or {}).get('ownership_proofs_by_parent_id', {})
         documents = {document.id: document for document in planned.plan.resolved_documents}
         if not parents or not all(
-            (proof := proofs.get(parent.id, {})).get('accepted') is True
+            (proof := (
+                proofs.get(getattr(parent, "structural_slice_id", None) or "")
+                or proofs.get(parent.id, {})
+            )).get('accepted') is True
             and proof.get('document_owned') is True
             and proof.get('parent_id') == parent.id
             and proof.get('document_id') == parent.document_id
@@ -872,6 +876,16 @@ async def finalize_response_for_path(
                 acceptance=acceptance, rejection_reason=acceptance.failure_reason,
             )
         delivered = result.substantive_answer if result.substantive_answer is not None else result.answer
+        if get_settings().rag_lean_prose_synthesis and delivered:
+            from app.services.verified_prose_renderer import render_verified_prose
+
+            target_lang = getattr(getattr(planned.plan, "answer_spec", None), "response_language", None)
+            delivered = await render_verified_prose(
+                planned.plan.standalone_query,
+                delivered,
+                response_language=target_lang,
+                trace=generation_trace,
+            )
         notices: list[SystemNotice] = []
         if result.limitation_notice:
             notices.append(SystemNotice("partial_answer_limitation", result.limitation_notice))
@@ -907,6 +921,7 @@ async def finalize_response_for_path(
         )
         if structural_failure is not None:
             message, reason = structural_failure
+            generation_trace["lean_underlying_rejection_reason"] = result.rejection_reason
             message = answer_message("structure_incomplete" if reason == StructuralReasonCode.STRUCTURE_BOUNDARY_INCOMPLETE.value else "structure_generation", planned.plan.standalone_query)
             return FinalizedGeneratedAnswer(answer=message, parent_chunks=(),
                 strategy=GroundedAnswerStrategy.STRUCTURE_STATUS, rejection_reason=reason)

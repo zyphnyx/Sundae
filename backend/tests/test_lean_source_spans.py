@@ -171,3 +171,67 @@ def test_table_prefix_cannot_inherit_later_role(prefix, note):
     # A mixed row stays atomic and unowned; a role-led row remains supported.
     role_led = f"[Table row synthetic.r2]\nApprover: {note}\n[/Table row synthetic.r2]"
     assert quote_owned_by_role(note, role_led, "approver")
+
+
+def test_thai_statutory_clause_lead_and_wrapped_tail_survive_pdf_blank_lines():
+    """PDF_MID_SENTENCE_STATUTORY_SPAN_SPLIT: single-line clause leads and short statutory refs stay joined."""
+    statute = (
+        "มาตรา ๑๔ ให้มีคณะกรรมการตรวจท่าเรือคณะหนึ่งซึ่งประธานแต่งตั้ง\n\n"
+        "จำนวนห้าคนทำหน้าที่ตรวจสอบความปลอดภัยตามมาตรา ๑๒\n\n"
+        "ให้คณะกรรมการเลือกประธานหนึ่งคน\n\n"
+        "กรรมการไม่มีสิทธิรับรองใบอนุญาต\n\n"
+        "ตามมาตรา ๑๒"
+    )
+    catalog = catalog_source_spans([_parent(statute)])
+    recovered = [statute[item["start"] : item["end"]] for item in catalog]
+    assert len(recovered) == 3
+    assert "มาตรา ๑๔" in recovered[0] and "จำนวนห้าคน" in recovered[0]
+    assert recovered[1] == "ให้คณะกรรมการเลือกประธานหนึ่งคน"
+    assert "กรรมการไม่มีสิทธิรับรองใบอนุญาต" in recovered[2] and recovered[2].endswith("ตามมาตรา ๑๒")
+
+
+def test_english_statutory_clause_lead_with_lowercase_continuation_stays_joined():
+    statute = (
+        "Article 18 The harbor master shall inspect each berth\n\n"
+        "within fourteen days of berthing.\n\n"
+        "Article 19 Separate record rule."
+    )
+    catalog = catalog_source_spans([_parent(statute)])
+    recovered = [statute[item["start"] : item["end"]] for item in catalog]
+    assert len(recovered) == 2
+    assert "Article 18" in recovered[0] and "within fourteen days of berthing." in recovered[0]
+    assert recovered[1] == "Article 19 Separate record rule."
+
+
+@pytest.mark.parametrize("text", [
+    "Section 5.3 Calibration\n\nWe calibrated all valves.",
+    "มาตรา ๑๔\n\nให้มีคณะกรรมการตรวจท่าเรือ",
+    "มาตรา ๑๔ ให้ตั้งคณะกรรมการท่าเรือตามประกาศนี้\n\nในกรณีที่ตำแหน่งว่างลงให้แต่งตั้งใหม่",
+])
+def test_standalone_headings_and_new_paragraph_openers_stay_separate_spans(text):
+    catalog = catalog_source_spans([_parent(text)])
+    assert len(catalog) == 2
+
+
+@pytest.mark.asyncio
+async def test_statutory_mid_sentence_span_merge_unblocks_combined_claim_number_e2e():
+    import json
+    from app.services import lean_answer as lean
+    from tests.test_lean_answer import planned
+    from tests.test_lean_unit_citations import unit_review
+
+    statute = (
+        "มาตรา ๑๔ ให้มีคณะกรรมการตรวจท่าเรือคณะหนึ่งซึ่งประธานแต่งตั้ง\n\n"
+        "จำนวนห้าคนทำหน้าที่ตรวจสอบความปลอดภัยตามมาตรา ๑๒"
+    )
+    claim = "จำนวนสมาชิกของคณะกรรมการตาม มาตรา ๑๔ คือ 5 คน"
+    raw = json.dumps({
+        "status": "answered",
+        "missing_fields": [],
+        "claims": [{"text": claim, "spans": ["s1.b1"], "entities": []}],
+    }, ensure_ascii=False)
+    reviewer = unit_review(True)
+    result = await lean.finalize_lean_response(raw, planned(statute), review_fn=reviewer)
+    assert result.answer and claim in result.answer
+    assert result.rejection_reason is None
+    reviewer.assert_awaited_once()

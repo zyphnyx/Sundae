@@ -81,3 +81,86 @@ def test_reconstructed_collection_cannot_bypass_completeness(poison):
         assert all(word in final.answer for word in ("camera", "tripod", "torch"))
     else:
         assert not final.parent_chunks
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source,query,partial_claims,full_claims,recover_complete", [
+    (
+        "(1) Register permit\n\n(2) Inspect valve\n\n(3) Seal container\n\n(4) Archive manifest",
+        "List all required harbor compliance steps.",
+        [{"text": "(1) Register permit", "spans": ["s1.b1"], "entities": []},
+         {"text": "(2) Inspect valve", "spans": ["s1.b2"], "entities": []}],
+        [{"text": "(1) Register permit", "spans": ["s1.b1"], "entities": []},
+         {"text": "(2) Inspect valve", "spans": ["s1.b2"], "entities": []},
+         {"text": "(3) Seal container", "spans": ["s1.b3"], "entities": []},
+         {"text": "(4) Archive manifest", "spans": ["s1.b4"], "entities": []}],
+        True,
+    ),
+    (
+        "(1) ลงทะเบียนอุปกรณ์\n\n(2) ตรวจสอบวาล์ว\n\n(3) ปิดผนึกภาชนะ\n\n(4) บันทึกรายการ",
+        "มีขั้นตอนปฏิบัติทั้งหมดอะไรบ้าง?",
+        [{"text": "(1) ลงทะเบียนอุปกรณ์", "spans": ["s1.b1"], "entities": []},
+         {"text": "(2) ตรวจสอบวาล์ว", "spans": ["s1.b2"], "entities": []}],
+        [{"text": "(1) ลงทะเบียนอุปกรณ์", "spans": ["s1.b1"], "entities": []},
+         {"text": "(2) ตรวจสอบวาล์ว", "spans": ["s1.b2"], "entities": []},
+         {"text": "(3) ปิดผนึกภาชนะ", "spans": ["s1.b3"], "entities": []},
+         {"text": "(4) บันทึกรายการ", "spans": ["s1.b4"], "entities": []}],
+        True,
+    ),
+    (
+        "(1) Register permit\n\n(2) Inspect valve\n\n(3) Seal container\n\n(4) Archive manifest",
+        "List all required harbor compliance steps.",
+        [{"text": "(1) Register permit", "spans": ["s1.b1"], "entities": []},
+         {"text": "(2) Inspect valve", "spans": ["s1.b2"], "entities": []}],
+        [{"text": "(1) Register permit", "spans": ["s1.b1"], "entities": []},
+         {"text": "(2) Inspect valve", "spans": ["s1.b2"], "entities": []},
+         {"text": "(3) Seal container", "spans": ["s1.b3"], "entities": []}],
+        False,
+    ),
+])
+async def test_uncovered_collection_items_trigger_bounded_generation_retry_without_weakening_partial_gate(
+    monkeypatch, source, query, partial_claims, full_claims, recover_complete,
+):
+    """UNCOVERED_COLLECTION_ITEMS_GENERATION_RETRY: omit siblings retry once; gate still vetoes partial leftovers."""
+    import json
+    from app.services import lean_answer as lean
+    from app.services.answer_spec import AnswerShape, AnswerSpecification, RequestedField
+    from tests.test_lean_answer import planned as lean_planned
+    from tests.test_lean_generation_retry import _mock_generation_transport
+
+    p = lean_planned(source, query=query)
+    p = replace(p, plan=replace(p.plan, answer_spec=AnswerSpecification(
+        AnswerShape.RECORDS,
+        operation="extract",
+        cardinality="many",
+        requested_fields=(RequestedField("items", "Required items", True),),
+    )))
+    n = len(full_claims)
+    review_reply = {
+        "supported": [True] * n,
+        "absence_claims": [],
+        "collection_complete": True,
+        "field_support": {"items": list(range(1, n + 1))},
+        "entity_mentions": [[] for _ in range(n)],
+    }
+    calls = _mock_generation_transport(monkeypatch, [
+        {"message": {"content": json.dumps({"claims": partial_claims, "status": "answered", "missing_fields": []}, ensure_ascii=False)}, "done_reason": "stop"},
+        {"message": {"content": json.dumps({"claims": full_claims, "status": "answered", "missing_fields": []}, ensure_ascii=False)}, "done_reason": "stop"},
+        {"message": {"content": json.dumps(review_reply)}, "done_reason": "stop"},
+    ])
+    trace = {}
+    raw = await lean.generate_lean_response(p, trace=trace)
+    assert len(calls) == 2
+    assert trace["lean_generation_retry"] == {"attempted": True, "reason": "uncovered_collection_items"}
+    retry_msg = calls[1]["messages"][-1]["content"]
+    assert "s1.b3" in retry_msg and "s1.b4" in retry_msg
+
+    result = await lean.finalize_lean_response(raw, p, trace=trace)
+    assert len(calls) == 3
+    assert result.answer
+    if recover_complete:
+        assert result.scope_complete is True and result.partial is False
+    else:
+        assert result.partial is True and result.scope_complete is False
+        assert trace["lean_scope_completeness"]["uncovered_enumerated_items"] is True
+

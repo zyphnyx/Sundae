@@ -145,3 +145,77 @@ async def test_bounded_reference_retry_also_returns_server_resolved_span(monkeyp
     assert result["evidence"][0]["quote"] == quote
     assert result["claims"] == [{"text": quote, "evidence": [1]}]
     assert len(requests) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source,query,bad_claim,good_claim,expect_retry,expected_answered", [
+    (
+        "Annual fiscal allocation covers park maintenance budgets.\n\nMaritime harbor berth safety inspection schedule applies to cargo vessels.",
+        "Which safety schedule applies to cargo vessels?",
+        {"text": "Maritime harbor berth safety inspection schedule applies to cargo vessels.", "spans": ["s1.b1"], "entities": []},
+        {"text": "Maritime harbor berth safety inspection schedule applies to cargo vessels.", "spans": ["s1.b2"], "entities": []},
+        True,
+        True,
+    ),
+    (
+        "นโยบายงบประมาณประจำปีมุ่งเน้นด้านโครงสร้างพื้นฐานถนนหลัก\n\nมาตรการเฉพาะทางเพื่อส่งเสริมการเข้าถึงแหล่งทุนของสหกรณ์เกษตรกรในชนบท",
+        "มีมาตรการใดช่วยสหกรณ์เกษตรกร?",
+        {"text": "มาตรการเฉพาะทางเพื่อส่งเสริมการเข้าถึงแหล่งทุนของสหกรณ์เกษตรกรในชนบท", "spans": ["s1.b1"], "entities": []},
+        {"text": "มาตรการเฉพาะทางเพื่อส่งเสริมการเข้าถึงแหล่งทุนของสหกรณ์เกษตรกรในชนบท", "spans": ["s1.b2"], "entities": []},
+        True,
+        True,
+    ),
+    (
+        "นโยบายงบประมาณประจำปีมุ่งเน้นด้านโครงสร้างพื้นฐานถนนหลัก\n\nมาตรการเฉพาะทางเพื่อส่งเสริมการเข้าถึงแหล่งทุนของสหกรณ์เกษตรกรในชนบท",
+        "How does this measure support rural agricultural cooperatives?",
+        {"text": "Targeted measures promote funding access for rural agricultural cooperatives.", "spans": ["s1.b1"], "entities": []},
+        None,
+        False,
+        False,
+    ),
+    (
+        "Annual fiscal allocation covers park maintenance budgets.\n\nMaritime harbor berth safety inspection schedule applies to cargo vessels.",
+        "What does the aviation tariff schedule specify?",
+        {"text": "Aviation runway tariff surcharge schedule governs regional cargo flights.", "spans": ["s1.b1"], "entities": []},
+        None,
+        False,
+        False,
+    ),
+])
+async def test_wrong_same_source_sibling_span_triggers_bounded_generation_retry_with_exact_hint(
+    monkeypatch, source, query, bad_claim, good_claim, expect_retry, expected_answered,
+):
+    """SAME_SOURCE_WRONG_SIBLING_SPAN_CITATION: retry hints exact sibling span while cross-lingual/unbacked stay untouched."""
+    from app.services.answer_outcome import AnswerOutcome
+    from app.services.grounded_answer import finalize_response_for_path
+
+    p = planned(source, query=query)
+    replies = [
+        {"message": {"content": json.dumps({"claims": [bad_claim], "status": "answered", "missing_fields": []}, ensure_ascii=False)}, "done_reason": "stop"},
+    ]
+    if expect_retry:
+        replies.append({"message": {"content": json.dumps({"claims": [good_claim], "status": "answered", "missing_fields": []}, ensure_ascii=False)}, "done_reason": "stop"})
+    replies.append({
+        "message": {"content": json.dumps({"supported": [expected_answered], "absence_claims": [], "entity_mentions": [[]]}, ensure_ascii=False)},
+        "done_reason": "stop",
+    })
+    calls = _mock_generation_transport(monkeypatch, replies)
+    trace = {}
+    raw = await lean.generate_lean_response(p, trace=trace)
+    if expect_retry:
+        assert len(calls) == 2
+        assert trace["lean_generation_retry"] == {"attempted": True, "reason": "wrong_sibling_span"}
+        retry_msg = calls[1]["messages"][-1]["content"]
+        assert "s1.b1" in retry_msg and "s1.b2" in retry_msg
+    else:
+        assert len(calls) == 1
+        assert "lean_generation_retry" not in trace
+
+    result = await finalize_response_for_path(raw, p, generation_trace=trace)
+    expected_total = 3 if expect_retry else 2
+    assert len(calls) == expected_total
+    if expected_answered:
+        assert result.outcome is AnswerOutcome.ANSWERED
+    else:
+        assert result.outcome is AnswerOutcome.INSUFFICIENT_EVIDENCE
+

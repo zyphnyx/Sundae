@@ -225,3 +225,83 @@ def test_repeated_punctuation_scaling_remains_bounded():
         runtimes.append(perf_counter() - started)
 
     assert max(runtimes) < 1.0
+
+
+def test_thai_pdf_pua_glyphs_normalize_in_ocr_and_quote_key():
+    """THAI_PDF_PUA_GLYPHS: legacy U+F700..U+F71A glyphs normalize across text_normalization and quote_key."""
+    from app.services.lean_verification import quote_key
+    from app.utils.text_normalization import normalize_known_ocr_artifacts, normalize_thai_pdf_pua
+
+    # Legacy Thai PDF glyph variants: U+F70A (\u0e48), U+F70B (\u0e49), U+F710 (\u0e31), U+F711 (\u0e4d),
+    # U+F700 (\u0e10), U+F70F (\u0e0d), U+F718 (\u0e38), U+F701 (\u0e34)
+    pua_sample_1 = "แผนปฏ\uf701บัต\uf701การคร\uf710\uf70bงท\uf702\uf70a ๑ ส\uf711าหร\uf710บเจ\uf70bาหน\uf70bาท\uf702\uf70a"
+    assert normalize_thai_pdf_pua(pua_sample_1) == "แผนปฏิบัติการครั้งที่ ๑ ส\u0e4dาหรับเจ้าหน้าที่"
+    assert normalize_known_ocr_artifacts(pua_sample_1) == "แผนปฏิบัติการครั้งที่ ๑ สำหรับเจ้าหน้าที่"
+    assert quote_key(pua_sample_1) == quote_key("แผนปฏิบัติการครั้งที่ 1 สำหรับเจ้าหน้าที่")
+
+    pua_sample_2 = "\uf700านข\uf70bอม\uf719ลส\uf718ขภาพของบ\uf718คคล และส\uf710\uf70fญาฉบับท\uf702\uf70a ๒ (PUA + English)"
+    assert normalize_known_ocr_artifacts(pua_sample_2) == "ฐานข้อมูลสุขภาพของบุคคล และสัญญาฉบับที่ ๒ (PUA + English)"
+    assert quote_key(pua_sample_2) == quote_key("ฐานข้อมูลสุขภาพของบุคคล และสัญญาฉบับที่ 2 (PUA + English)")
+
+
+@pytest.mark.asyncio
+async def test_e2e_pua_source_emits_ocr_normalized_quote_and_passes_finalize(monkeypatch):
+    """Production finalize_lean_response sends PUA-repaired ocr_normalized_quote to reviewer via MockTransport."""
+    import json
+    import httpx
+    from app.services import lean_answer as lean
+    from tests.test_lean_answer import planned
+    from tests.test_lean_unit_citations import unit_draft
+
+    pua_source = "รายงานประจำปี ศ\uf719นย์วิจัยคร\uf710\uf70bงท\uf702\uf70a ๑ ส\uf711าหร\uf710บการตรวจ\uf70aอน"
+    p = planned(pua_source, query="รายงานประจำปีศูนย์วิจัยจัดทำครั้งที่เท่าใด?")
+    claim_ok = "รายงานประจำปี ศูนย์วิจัยจัดทำครั้งที่ 1"
+    draft_json = unit_draft(claim_ok, [], address="s1.b1")
+    captured_requests: list[dict] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        captured_requests.append(body)
+        return httpx.Response(200, json={"message": {"content": json.dumps({
+            "supported": [True], "absence_claims": [],
+            "query_satisfied": True,
+            "scope_complete": True,
+            "entities_complete": [True],
+            "entity_mentions": [[]],
+        })}})
+
+    client_class = httpx.AsyncClient
+    transport = httpx.MockTransport(respond)
+    monkeypatch.setattr(lean.httpx, "AsyncClient", lambda **kwargs: client_class(transport=transport, **kwargs))
+
+    result = await lean.finalize_lean_response(draft_json, p)
+    assert result.answer is not None
+    assert claim_ok in result.answer
+    assert len(captured_requests) == 1
+    payload = json.loads(captured_requests[0]["messages"][-1]["content"])
+    ev = payload["draft"]["evidence"][0]
+    assert "ocr_normalized_quote" in ev
+    assert "\uf70a" not in ev["ocr_normalized_quote"]
+    assert "ครั้งที่" in ev["ocr_normalized_quote"]
+    assert "สำหรับ" in ev["ocr_normalized_quote"]
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("กำหนด", "กำหนด"),
+        ("ก\u0e4d\u0e32หนด", "กำหนด"),
+        ("น\u0e4d\u0e49\u0e32", "น้ำ"),
+        ("น\u0e49\u0e4d\u0e32", "น้ำ"),
+        ("เเบบฟอร์ม", "แบบฟอร์ม"),
+        ("ก\u0e48\u0e34ง", "กิ\u0e48ง"),
+        ("ส\u200b\u0e33หร\u00adับ", "สำหรับ"),
+        ("ส\uf711าหร\uf710บ", "สำหรับ"),
+    ],
+)
+def test_normalize_thai_nfkc_preserves_canonical_sara_am_ae_and_mark_order(raw: str, expected: str):
+    """THAI_UNICODE_NFKC: NFKC normalization must preserve canonical sara-am, sara-ae, combining order, and strip zero-width chars."""
+    from app.utils.text_normalization import normalize_thai_nfkc
+
+    assert normalize_thai_nfkc(raw) == expected
+

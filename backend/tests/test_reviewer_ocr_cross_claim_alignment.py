@@ -46,6 +46,7 @@ async def test_raw_span_and_normalized_reading_reach_actual_review_wire(monkeypa
     claim='Device '+canonical+' opens at noon.'
     p=planned(source)
     calls=_mock_generation_transport(monkeypatch,[{'message':{'content':json.dumps({
+        "absence_claims": [],
         'supported':[True],'entity_mentions':[[canonical]]})}}])
     trace={}
     result=await lean.finalize_lean_response(response(claim,[canonical]),p,trace=trace)
@@ -55,7 +56,7 @@ async def test_raw_span_and_normalized_reading_reach_actual_review_wire(monkeypa
     assert evidence['quote']==source and evidence['ocr_normalized_quote']==claim
     assert request['request']['sources'][0] == {
         'source': 1, 'document_name': None, 'chunk_index': 0}
-    bound=request['claim_evidence'][0]['evidence'][0]
+    bound=request['draft']['evidence'][request['claim_evidence'][0]['evidence'][0] - 1]
     assert bound['quote']==source and bound['ocr_normalized_quote']==claim
     assert p.rag_result.parent_chunks[0].text==source
     generator_view=json.loads(lean._user_payload(p,p.rag_result.parent_chunks,unit_ids=True))['sources'][0]['units'][0]
@@ -92,6 +93,7 @@ async def test_actual_asserted_entity_cannot_borrow_another_claims_citation():
 @pytest.mark.asyncio
 async def test_canonical_reading_never_overrides_semantic_veto(monkeypatch):
     calls=_mock_generation_transport(monkeypatch,[{'message':{'content':json.dumps({
+        "absence_claims": [],
         'supported':[False],'entity_mentions':[['SXTs']]})}}])
     result=await lean.finalize_lean_response(response('SXTs is approved.',['SXTs']),planned('รXTร is proposed.'))
     assert result.answer is None and result.rejection_reason=='lean_claim_unsupported'

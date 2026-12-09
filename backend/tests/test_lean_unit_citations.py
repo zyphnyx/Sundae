@@ -24,7 +24,7 @@ def unit_draft(text, entities, *, source=1, address='s1.b1', status='answered'):
         'status':status,'missing_fields':[]},ensure_ascii=False)
 
 def unit_review(*supported, entities_complete=None, complete=True):
-    payload={'supported':list(supported),'query_satisfied':True,'scope_complete':complete,
+    payload={"absence_claims": [], 'supported':list(supported),'query_satisfied':True,'scope_complete':complete,
         'entities_complete':list(supported) if entities_complete is None else entities_complete}
     return AsyncMock(return_value=SimpleNamespace(**payload,model_dump=lambda:payload))
 
@@ -126,7 +126,7 @@ async def test_not_found_sanitization_retains_no_unit_facts():
 @pytest.mark.asyncio
 async def test_real_review_schema_requests_coverage_and_keeps_private_unit_mapping(monkeypatch):
     source,claim,entities=EXAMPLES[0];p=planned(source)
-    verdict={'supported':[True],'entity_mentions':[['Nora']],'query_satisfied':True,'scope_complete':True}
+    verdict={"absence_claims": [], 'supported':[True],'entity_mentions':[['Nora']],'query_satisfied':True,'scope_complete':True}
     calls=_mock_generation_transport(monkeypatch,[{'message':{'content':json.dumps(verdict)}}])
     result=await lean.finalize_lean_response(unit_draft(claim,entities),p)
     assert result.answer
@@ -145,6 +145,21 @@ async def test_unit_number_in_uncited_parent_cannot_be_borrowed_from_question():
     result=await lean.finalize_lean_response(unit_draft('Nora has 9 permits.',['Nora']),
         planned(source,query='Does Nora have 9 permits?'),review_fn=review)
     assert result.answer is None and result.rejection_reason=='lean_unsupported_number'
+    review.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('source,claim', [
+    ('Iris has 4 keys.\n\nThe depot stored 8 keys.', 'Iris has 8 keys.'),
+    ('Owen has 5 crates.\n\nThe warehouse listed 12 crates.', 'Owen has 12 crates.'),
+])
+async def test_unrelated_sibling_number_cannot_support_claim(source, claim):
+    review = unit_review(True)
+    trace = {}
+    result = await lean.finalize_lean_response(unit_draft(claim, []), planned(source),
+                                               review_fn=review, trace=trace)
+    assert result.answer is None and result.rejection_reason == 'lean_unsupported_number'
+    assert not trace.get('lean_sibling_heading_links')
     review.assert_not_awaited()
 
 @pytest.mark.asyncio
@@ -309,6 +324,253 @@ def test_is_entity_in_text_mixed_script_and_short_thai_guards():
     assert _is_entity_in_text('นายกร', 'นายกรัฐมนตรีแถลงข่าว') is False
     assert _is_entity_in_text('คุณสม', 'คุณสม ได้รับเลือก') is True
     assert _is_entity_in_text('นายกร', 'นายกร ได้รับเลือก') is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'source,claim',
+    [
+        (
+            'Workshop agar plate count must remain below < 1.0 x 103 CFU/g after incubation.',
+            'Workshop agar plate count must remain below 1.0 x 10^3 CFU/g after incubation.',
+        ),
+        (
+            'ค่าการนำไฟฟ้าของสารละลายมาตรฐานอยู่ที่ 2.5 x 10-4 S/cm ตามประกาศห้องปฏิบัติการ',
+            'ค่าการนำไฟฟ้าของสารละลายมาตรฐานอยู่ที่ 2.5 x 10^-4 S/cm',
+        ),
+    ],
+)
+async def test_scientific_notation_flattened_exponent_is_grounded(source, claim):
+    """Careted scientific notation in a claim is grounded against PDF-flattened 10E exponents."""
+    review = unit_review(True)
+    result = await lean.finalize_lean_response(
+        unit_draft(claim, []),
+        planned(source),
+        review_fn=review,
+    )
+    assert result.answer is not None and claim in result.answer
+    assert result.rejection_reason is None
+    review.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_scientific_notation_mismatched_exponent_still_rejected():
+    """Flattened 103 must never authorize a fabricated exponent like 10^5."""
+    review = unit_review(True)
+    result = await lean.finalize_lean_response(
+        unit_draft('Workshop agar plate count must remain below 1.0 x 10^5 CFU/g.', []),
+        planned('Workshop agar plate count must remain below < 1.0 x 103 CFU/g.'),
+        review_fn=review,
+    )
+    assert result.answer is None
+    assert result.rejection_reason == 'lean_unsupported_number'
+    review.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'parent_text,query,claim,entity',
+    [
+        (
+            'Central Seed Depot Storage Rules\n\nDepot Building: maximum load is 12 pallets.',
+            'What is the maximum load of the Central Depot Building?',
+            'Central Depot Building has a maximum load of 12 pallets.',
+            'Central Depot Building',
+        ),
+        (
+            'หลักเกณฑ์คลังวัสดุกลาง\n\nอาคารคลังเก็บเมล็ดพันธุ์: รองรับน้ำหนักได้สูงสุด 12 ตัน',
+            'อาคารคลังวัสดุกลางรองรับน้ำหนักได้สูงสุดเท่าใด?',
+            'อาคารคลังวัสดุกลางรองรับน้ำหนักได้สูงสุด 12 ตัน',
+            'อาคารคลังวัสดุกลาง',
+        ),
+    ],
+)
+async def test_split_query_echoed_compound_noun_supported_across_quote_and_parent(
+    parent_text, query, claim, entity,
+):
+    """Query-echoed compound phrases whose constituent terms span row quote + parent header pass."""
+    p = planned(parent_text, query=query)
+    raw = json.dumps({
+        'status': 'answered',
+        'missing_fields': [],
+        'claims': [{'text': claim, 'spans': ['s1.b2'], 'entities': [entity]}],
+    }, ensure_ascii=False)
+    review = unit_review(True)
+    result = await lean.finalize_lean_response(raw, p, review_fn=review)
+    assert result.answer is not None and claim in result.answer
+    assert result.rejection_reason is None
+    review.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_entity_audit_accepts_thai_common_noun_with_ocr_tone_mark_omission(monkeypatch):
+    """Post-review audit accepts a reviewer-extracted Thai noun missing a tone mark/space in OCR."""
+    import httpx
+
+    source = 'การตรวจสอบข้อมูลชีวมิติต้องบันทึกผลภายใน 24 ชั่วโมง โดยขอมูลชีวมิติของผู้ปฏิบัติงานจะถูกเข้ารหัส'
+    claim = 'ระบบบันทึกข้อมูลชีวมิติของผู้ปฏิบัติงานภายใน 24 ชั่วโมง'
+    p = planned(source, query='ระบบบันทึกผลภายในกี่ชั่วโมง?')
+    raw = unit_draft(claim, [])
+    real_async_client = httpx.AsyncClient
+    transport = httpx.MockTransport(lambda _req: httpx.Response(200, json={'message': {'content': json.dumps({
+        "absence_claims": [],
+        'supported': [True],
+        'entities_complete': [True],
+        'entity_mentions': [['ข้อมูลชีวมิติ']],
+        'auxiliary_claims': [],
+        'auxiliary_drops': [],
+    }, ensure_ascii=False)}}))
+    monkeypatch.setattr(lean.httpx, 'AsyncClient', lambda **kwargs: real_async_client(transport=transport, **kwargs))
+    trace: dict = {}
+    result = await lean.finalize_lean_response(raw, p, trace=trace)
+    assert result.answer is not None and claim in result.answer
+    assert trace['lean_entity_audit'][0]['unsupported'] == []
+
+
+@pytest.mark.asyncio
+async def test_entity_audit_accepts_gapped_thai_compound_noun_with_layout_noise(monkeypatch):
+    """Post-review audit accepts a reviewer-extracted compound noun split by OCR layout noise."""
+    import httpx
+
+    # Parent header + table cell have layout/column noise inserted between compound morphemes
+    source = 'ตารางอัตราสิ้นเปลือง [Col 1] น้ำมัน | เกรด B | ดีเซล ใช้ไม่เกิน 18 ลิตรต่อชั่วโมง'
+    claim = 'อัตราสิ้นเปลืองน้ำมันดีเซลไม่เกิน 18 ลิตรต่อชั่วโมง'
+    p = planned(source, query='อัตราสิ้นเปลืองสูงสุดกี่ลิตรต่อชั่วโมง?')
+    raw = unit_draft(claim, [])
+    real_async_client = httpx.AsyncClient
+    transport = httpx.MockTransport(lambda _req: httpx.Response(200, json={'message': {'content': json.dumps({
+        "absence_claims": [],
+        'supported': [True],
+        'entities_complete': [True],
+        'entity_mentions': [['น้ำมันดีเซล']],
+        'auxiliary_claims': [],
+        'auxiliary_drops': [],
+    }, ensure_ascii=False)}}))
+    monkeypatch.setattr(lean.httpx, 'AsyncClient', lambda **kwargs: real_async_client(transport=transport, **kwargs))
+    trace: dict = {}
+    result = await lean.finalize_lean_response(raw, p, trace=trace)
+    assert result.answer is not None and claim in result.answer
+    assert trace['lean_entity_audit'][0]['unsupported'] == []
+
+
+@pytest.mark.asyncio
+async def test_single_newmm_token_query_echoed_thai_compound_supported_across_row_and_parent(monkeypatch):
+    """Unspaced single-newmm-token Thai compound echoed from query resolves across row + parent."""
+    import httpx
+    from app.utils.text_normalization import semantic_terms
+
+    assert semantic_terms('พิพิธภัณฑ์สัตว์น้ำ') == ('พิพิธภัณฑ์สัตว์น้ำ',)
+    source = (
+        'ระเบียบการเข้าชมพิพิธภัณฑ์ประจำจังหวัด (ฉบับปรับปรุงใหม่ สำหรับงานตรวจนับประจำปีและบันทึกบัญชีวัสดุ)\n\n'
+        'หมายเหตุทั่วไปสำหรับผู้ติดต่อประสานงานและเจ้าหน้าที่ประจำจุดลงทะเบียนด้านหน้าอาคารหลัก\n\n'
+        'โซนจัดแสดงสัตว์น้ำ เปิดให้เข้าชมตั้งแต่เวลา 09.00 น.'
+    )
+    claim = 'พิพิธภัณฑ์สัตว์น้ำเปิดให้เข้าชมตั้งแต่เวลา 09.00 น.'
+    raw = json.dumps({
+        'status': 'answered',
+        'missing_fields': [],
+        'claims': [{'text': claim, 'spans': ['s1.b3'], 'entities': ['พิพิธภัณฑ์สัตว์น้ำ']}],
+    }, ensure_ascii=False)
+
+    captured_requests: list[tuple[str, dict]] = []
+    real_async_client = httpx.AsyncClient
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body_json = json.loads(req.content.decode('utf-8'))
+        captured_requests.append((req.method, body_json))
+        return httpx.Response(200, json={'message': {'content': json.dumps({
+            "absence_claims": [],
+            'supported': [True],
+            'entities_complete': [True],
+            'entity_mentions': [['พิพิธภัณฑ์สัตว์น้ำ']],
+            'auxiliary_claims': [],
+            'auxiliary_drops': [],
+        }, ensure_ascii=False)}})
+
+    monkeypatch.setattr(lean.httpx, 'AsyncClient', lambda **kwargs: real_async_client(transport=httpx.MockTransport(handler), **kwargs))
+
+    p = planned(source, query='พิพิธภัณฑ์สัตว์น้ำเปิดให้เข้าชมเวลาใด?')
+    trace: dict = {}
+    result = await lean.finalize_lean_response(raw, p, trace=trace)
+    assert result.answer is not None and claim in result.answer
+    assert result.rejection_reason is None
+    assert len(captured_requests) == 1
+    method, req_body = captured_requests[0]
+    assert method == 'POST'
+    assert isinstance(req_body.get('format'), dict) and req_body['format'].get('type') == 'object'
+    assert req_body['options']['temperature'] == 0.0
+    assert 'พิพิธภัณฑ์สัตว์น้ำ' in trace['lean_entity_audit'][0].get('question_echo_mentions', [])
+    assert trace['lean_entity_audit'][0]['unsupported'] == []
+
+    # Negative control: when the compound is NOT echoed from the query, it remains ungrounded.
+    p_non_echo = planned(source, query='เวลาเปิดให้เข้าชมคือเวลาใด?')
+    captured_requests.clear()
+    neg_result = await lean.finalize_lean_response(raw, p_non_echo)
+    assert neg_result.answer is None
+    assert neg_result.rejection_reason == 'lean_unsupported_entity'
+    assert captured_requests == []
+
+
+@pytest.mark.asyncio
+async def test_single_newmm_token_query_echoed_thai_compound_supported_across_same_doc_chunks(monkeypatch):
+    """Single-token query-echoed Thai compound resolves when head noun is in cited row and modifier in same-doc chunk."""
+    from dataclasses import replace
+    import httpx
+    from app.utils.text_normalization import semantic_terms
+
+    assert semantic_terms('พิพิธภัณฑ์สัตว์น้ำ') == ('พิพิธภัณฑ์สัตว์น้ำ',)
+    chunk_header = 'ระเบียบการเข้าชมพิพิธภัณฑ์ประจำจังหวัด (ฉบับปรับปรุงสำหรับตรวจนับวัสดุ)'
+    chunk_row = '[Table row p1.t1.r1]\nโซนจัดแสดงสัตว์น้ำ | เปิดให้เข้าชมตั้งแต่เวลา 09.00 น.\n[/Table row p1.t1.r1]'
+    claim = 'พิพิธภัณฑ์สัตว์น้ำเปิดให้เข้าชมตั้งแต่เวลา 09.00 น.'
+    raw = json.dumps({
+        'status': 'answered',
+        'missing_fields': [],
+        'claims': [{'text': claim, 'spans': ['s2.b1'], 'entities': ['พิพิธภัณฑ์สัตว์น้ำ']}],
+    }, ensure_ascii=False)
+
+    captured_requests: list[tuple[str, dict]] = []
+    real_async_client = httpx.AsyncClient
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body_json = json.loads(req.content.decode('utf-8'))
+        captured_requests.append((req.method, body_json))
+        return httpx.Response(200, json={'message': {'content': json.dumps({
+            "absence_claims": [],
+            'supported': [True],
+            'entities_complete': [True],
+            'entity_mentions': [['พิพิธภัณฑ์สัตว์น้ำ']],
+            'auxiliary_claims': [],
+            'auxiliary_drops': [],
+        }, ensure_ascii=False)}})
+
+    monkeypatch.setattr(lean.httpx, 'AsyncClient', lambda **kwargs: real_async_client(transport=httpx.MockTransport(handler), **kwargs))
+
+    p_same_doc = planned(chunk_header, chunk_row, query='พิพิธภัณฑ์สัตว์น้ำเปิดให้เข้าชมเวลาใด?')
+    shared_parents = [replace(pc, document_id='aquarium_doc', chunk_index=i) for i, pc in enumerate(p_same_doc.rag_result.parent_chunks)]
+    p_same_doc = replace(p_same_doc, rag_result=replace(p_same_doc.rag_result, parent_chunks=shared_parents))
+    trace: dict = {}
+    result = await lean.finalize_lean_response(raw, p_same_doc, trace=trace)
+    assert result.answer is not None and claim in result.answer
+    assert result.rejection_reason is None
+    assert len(captured_requests) == 1
+    assert captured_requests[0][0] == 'POST'
+    assert captured_requests[0][1]['options']['temperature'] == 0.0
+    assert 'พิพิธภัณฑ์สัตว์น้ำ' in trace['lean_entity_audit'][0].get('question_echo_mentions', [])
+    assert trace['lean_entity_audit'][0]['unsupported'] == []
+
+    # Cross-document negative control: different document_id must NOT cross-pollinate compound parts.
+    diff_parents = [
+        replace(shared_parents[0], document_id='other_doc'),
+        replace(shared_parents[1], document_id='aquarium_doc'),
+    ]
+    p_diff_doc = replace(p_same_doc, rag_result=replace(p_same_doc.rag_result, parent_chunks=diff_parents))
+    captured_requests.clear()
+    neg_result = await lean.finalize_lean_response(raw, p_diff_doc)
+    assert neg_result.answer is None
+    assert neg_result.rejection_reason == 'lean_unsupported_entity'
+    assert captured_requests == []
+
+
 
 
 

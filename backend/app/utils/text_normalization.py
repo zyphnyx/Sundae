@@ -121,6 +121,74 @@ def _bounded_edit_distance(left: str, right: str, *, limit: int) -> int:
     return previous[-1]
 
 
+_THAI_PDF_PUA_MAP = str.maketrans({
+    "\uf700": "\u0e10",
+    "\uf701": "\u0e34",
+    "\uf702": "\u0e35",
+    "\uf703": "\u0e36",
+    "\uf704": "\u0e37",
+    "\uf705": "\u0e48",
+    "\uf706": "\u0e49",
+    "\uf707": "\u0e4a",
+    "\uf708": "\u0e4b",
+    "\uf709": "\u0e4c",
+    "\uf70a": "\u0e48",
+    "\uf70b": "\u0e49",
+    "\uf70c": "\u0e4a",
+    "\uf70d": "\u0e4b",
+    "\uf70e": "\u0e4c",
+    "\uf70f": "\u0e0d",
+    "\uf710": "\u0e31",
+    "\uf711": "\u0e4d",
+    "\uf712": "\u0e47",
+    "\uf713": "\u0e48",
+    "\uf714": "\u0e49",
+    "\uf715": "\u0e4a",
+    "\uf716": "\u0e4b",
+    "\uf717": "\u0e4c",
+    "\uf718": "\u0e38",
+    "\uf719": "\u0e39",
+    "\uf71a": "\u0e3a",
+})
+
+
+_THAI_SARA_AM_TONE_RE = re.compile(r"([\u0e48-\u0e4b])\u0e4d\u0e32|\u0e4d([\u0e48-\u0e4b])\u0e32")
+
+
+def normalize_thai_pdf_pua(text: str) -> str:
+    """Translate legacy Thai PDF Private Use Area glyphs (U+F700..U+F71A) to standard Unicode Thai."""
+    return text.translate(_THAI_PDF_PUA_MAP) if text else text
+
+
+def normalize_thai_sara_am(text: str) -> str:
+    """Recombine decomposed Thai Sara Am sequences while preserving tone marks before U+0E33."""
+    if not text or "\u0e4d" not in text:
+        return text
+    normalized = _THAI_SARA_AM_TONE_RE.sub(lambda m: (m.group(1) or m.group(2)) + "\u0e33", text)
+    return normalized.replace("\u0e4d\u0e32", "\u0e33")
+
+
+def normalize_thai_pua_and_sara_am(text: str) -> str:
+    """Translate Thai PDF PUA glyphs and recombine decomposed Thai Sara Am sequences."""
+    return normalize_thai_sara_am(normalize_thai_pdf_pua(text)) if text else text
+
+
+_INVISIBLE_THAI_LAYOUT_RE = re.compile(r"[\u200b-\u200d\u2060\ufeff\u00ad]")
+_THAI_SWAPPED_MARK_ORDER_RE = re.compile(r"([\u0e48-\u0e4c])([\u0e31\u0e34-\u0e3a])")
+
+
+def normalize_thai_nfkc(text: str) -> str:
+    """NFKC-normalize text while keeping canonical Thai sara-am, sara-ae, and mark order."""
+    if not text:
+        return ""
+    normalized = normalize_thai_pdf_pua(text)
+    normalized = unicodedata.normalize("NFKC", normalized)
+    normalized = _INVISIBLE_THAI_LAYOUT_RE.sub("", normalized)
+    normalized = normalized.replace("เเ", "แ")
+    normalized = _THAI_SWAPPED_MARK_ORDER_RE.sub(r"\2\1", normalized)
+    return normalize_thai_sara_am(normalized)
+
+
 def normalize_known_ocr_artifacts(text: str) -> str:
     """Repair bounded OCR artifacts with unambiguous local evidence.
 
@@ -137,9 +205,11 @@ def normalize_known_ocr_artifacts(text: str) -> str:
     # may insert them inside identifiers (for example ``POL\u00adARCH\u00ad2026``),
     # so remove them before the bounded OCR/token checks below.  Ordinary
     # hyphens remain untouched and continue to carry identifier meaning.
-    normalized = text.replace("\u00ad", "")
+    normalized = normalize_thai_pdf_pua(text).replace("\u00ad", "")
     normalized = re.sub(r"(?<=[\u0E00-\u0E7F])[\u0100-\u024F\ufffd]+", "", normalized)
     normalized = re.sub(r"([\u0E31\u0E34-\u0E3A\u0E47-\u0E4E])\1+", r"\1", normalized)
+
+    normalized = normalize_thai_sara_am(normalized)
 
     def replace_mixed_token(match: re.Match[str]) -> str:
         token = match.group(0)

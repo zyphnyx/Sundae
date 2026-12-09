@@ -17,11 +17,10 @@ from typing import Any, Awaitable, Callable, Mapping, Sequence
 import httpx
 
 from app.core.config import get_settings
+from app.services.answer_spec import supported_response_language
 from app.services.title_identity import (
-    TITLE_IDENTITY_VERSION,
     SourceTitleIdentity,
-    is_page_furniture_title,
-    is_title_preamble,
+    active_title_identities,
     literal_reference_in_query,
     normalize_title_identity,
 )
@@ -29,8 +28,9 @@ from app.services.title_identity import (
 
 SEMANTIC_PLAN_VERSION = "semantic-v1"
 MAX_PLANNER_TEXT = 1200
-MAX_REQUESTED_FIELDS = 8
+MAX_REQUESTED_FIELDS = 12
 MAX_CONSTRAINTS = 12
+PLANNER_NUM_PREDICT = 1536
 _DEICTIC_REFERENCE_RE = re.compile(
     r"\b(?:this|the\s+attached|attached)\s+(?:document|file|pdf|deck)\b"
     r"|\b(?:this\s+one|here)\b"
@@ -46,6 +46,52 @@ _REPAIRABLE_CONSTRAINT_ERRORS = {
     "incomplete_qualifiers_constraint",
     "incomplete_relations_constraint",
 }
+_REPAIRABLE_STRUCTURE_ERRORS = {
+    "invalid_json",
+    "unexpected_document_reference_text",
+    "comparison_terms_required",
+    "invalid_requested_fields",
+}
+_NON_REPAIRABLE_SECURITY_OR_INVENTORY_ERRORS = frozenset({
+    "unauthorized_document_handle",
+    "unauthorized_document_id",
+    "unauthorized_selected_document_id",
+    "conflicting_document_addresses",
+    "missing_document_handles",
+    "invalid_document_handles",
+    "invalid_document_ids",
+    "invalid_authorized_document_inventory",
+    "invalid_selected_document_ids",
+    "structure_repair_changed_document_handles",
+    "constraint_repair_changed_existing_data",
+    "planner_unavailable",
+})
+_REPAIRABLE_SCHEMA_VALIDATION_ERRORS = frozenset({
+    "planner_output_not_object",
+    "missing_document_reference",
+    "invalid_document_reference",
+    "invalid_requested_field",
+    "invalid_scope",
+    "invalid_cardinality",
+    "invalid_filters",
+    "invalid_comparison_terms",
+    "invalid_confidence",
+    "missing_evidence_domains",
+    "invalid_evidence_domain",
+    "invalid_qualifiers",
+    "invalid_relations",
+    "invalid_qualifiers_item",
+    "invalid_relations_item",
+})
+
+
+def _is_repairable_structure_error(error_code: str) -> bool:
+    """Return True for recoverable LLM schema/format validation errors only."""
+    if error_code in _NON_REPAIRABLE_SECURITY_OR_INVENTORY_ERRORS:
+        return False
+    if error_code in (_REPAIRABLE_STRUCTURE_ERRORS | _REPAIRABLE_SCHEMA_VALIDATION_ERRORS):
+        return True
+    return error_code.startswith(("missing_", "oversized_", "invalid_"))
 
 
 class SemanticPlannerError(RuntimeError):
@@ -70,11 +116,7 @@ class AuthorizedDocument:
 
     @property
     def active_title_identities(self) -> tuple[SourceTitleIdentity, ...]:
-        return tuple(item for item in self.title_identities
-                     if self.active_ingestion_run_id and item.ingestion_run_id == self.active_ingestion_run_id
-                     and item.extractor_version == TITLE_IDENTITY_VERSION
-                     and not is_page_furniture_title(item.title)
-                     and not is_title_preamble(item.title))
+        return active_title_identities(self)
 
     def prompt_dict(self) -> dict[str, Any]:
         return {
@@ -133,6 +175,7 @@ class SemanticDecision:
     document_reference_kind: str = "unspecified"
     document_reference_text: str | None = None
     planner_retry: Mapping[str, Any] | None = None
+    response_language: str | None = None
 
 SemanticPlanFn = Callable[..., Awaitable[SemanticDecision]]
 
@@ -153,7 +196,11 @@ Required JSON keys:
 intent, operation, answer_shape, cardinality, evidence_domains,
 retrieval_query, standalone_query, subject, requested_fields, scope,
 qualifiers, relations, filters, document_handles, clarification_reason,
-comparison_terms, allow_partial, confidence, document_reference.
+comparison_terms, allow_partial, confidence, document_reference, response_language.
+
+Set response_language to the language explicitly requested for the answer, otherwise
+the language of the user's question. Use "th" or "en"; use "und" if uncertain or
+another language is requested. Names, quoted titles and source language do not set it.
 
 requested_fields items: {"key":"...","description":"...","required":true}
 qualifiers/relations items:
@@ -192,7 +239,7 @@ is a condition, not part of subject. If the user asks for "A or B" as one
 value, list both candidate properties but do not invent a third property.
 
 Rules:
-- Preserve every requested condition, exclusion, comparison side and output.
+- Preserve every requested condition, exclusion, comparison side and output. Only add a separate required conditions field (prefer key "applicable_conditions", with answer_shape="record" covering the core value/rule PLUS all applicability conditions, operating limits, qualifying thresholds, and exceptions or fallback limits) when the request explicitly asks for BOTH a value/rule AND its conditions or exceptions (for example "X and under what conditions does it apply", "X และใช้ภายใต้เงื่อนไขใดบ้าง", or "X และทำได้ภายใต้เงื่อนไขใดบ้าง"). Whether using a separate conditions field OR a combined value-and-conditions/criteria field, write its description explicitly stating that it covers all applicability conditions, operating limits, qualifying thresholds, and exceptions or fallback rules when conditions are not met. For Thai queries asking "X และใช้/ทำได้ภายใต้เงื่อนไขใดบ้าง", use "applicable_conditions" with description "เงื่อนไขการนำไปใช้ ข้อจำกัด ข้อยกเว้น และเกณฑ์ลดทอนหรือค่าสำรองเมื่อไม่เข้าเงื่อนไข" (never restrict the description only to "ที่ทำได้" or "ที่ทำให้ได้ค่าดังกล่าว"). When a question asks broadly for criteria, requirements, rules, standards, or guidelines ("criteria", "requirements", "rules", "guidelines", "หลักเกณฑ์", "ข้อกำหนด", "เกณฑ์", "แนวทาง") without separately requesting conditions, do NOT invent a separate required "applicable_conditions" field (an unconditional source rule has no conditions); instead use ONE comprehensive required field whose description covers the requested rule or criteria together with any applicability conditions, qualifying thresholds, or exceptions or fallback rules when conditions are not met stated in the source; keep narrow single-value questions (such as "What is the standard X?") single-field and focused solely on the requested value.
 - Classify intent by the requested scope, independently of the operation.
   Explaining, summarizing, showing or retrieving the content of a specific
   article, clause, section or chapter uses section_lookup. Preserve the exact
@@ -235,7 +282,11 @@ Rules:
 - A request for one fact or value, including a date, period, amount, deadline,
   status or requirement, uses intent=fact_qa, operation=extract and
   answer_shape=scalar. Do not classify it as document_overview merely because
-  the answer must be found inside a document.
+  the answer must be found inside a document. Questions asking what criteria,
+  rules, regulations, or requirements apply to a specific subject or facility
+  (such as "ข้อกำหนด...มีอะไรบ้าง" or "What are the ... rules for ...?") are
+  scoped factual extractions (intent=fact_qa, operation=extract), never
+  document_overview.
 - Copy document_handles exactly from the supplied inventory's handle values.
   Never output document_ids or invent a handle. selected_document_handles is
   trusted server selection context for deictic requests, not a written title.
@@ -245,7 +296,10 @@ Rules:
   scope.document. Do not put a content topic or generic document type there.
 - If one ready document exists, a singular phrase such as 'this document' may
   resolve to it. If several could match and the user did not identify one,
-  use intent=clarify and clarification_reason=multiple_documents.
+  use intent=clarify and clarification_reason=multiple_documents. However, if a
+  deictic phrase ('this document' / 'เอกสารนี้') appears together with explicit
+  title/organization cues that uniquely identify one document in documents,
+  target that document instead of clarifying.
 - Do not rewrite an unresolved singular document reference into "list all".
   Preserve the ambiguity and clarify when several documents could match.
 - A broad application 'what do I need?' request must clarify category; a clear
@@ -276,7 +330,7 @@ Rules:
 - If the selected document is not ready and content is requested, include
   document_metadata so the application can report its real status.
 - retrieval_query is a concise content-search query, not an answer.
-- allow_partial is false unless the user explicitly asks for a partial answer.
+- allow_partial is true for open-ended, multi-field, or multi-item factual extraction and summary requests (operation in {extract, summarize, explain, analyze}) where delivering verified available fields with an explicit limitation notice is preferable to refusing the entire answer; set allow_partial to false for strict exhaustive (cardinality="all"), exact-count (cardinality="exact:N"), compare, count, calculate, locate, or verbatim quotation requests.
 """
 
 
@@ -320,47 +374,133 @@ def _validate_constraint_repair(
     repaired: Mapping[str, Any],
     *,
     label: str,
+    repairable_labels: tuple[str, ...] | None = None,
 ) -> None:
     """Allow blanks to be filled without changing the original decision."""
 
+    labels_to_check = tuple(dict.fromkeys((label, *(repairable_labels or ()))))
     for key in original.keys() | repaired.keys():
-        if key != label and repaired.get(key) != original.get(key):
-            raise SemanticPlannerError("constraint_repair_changed_existing_data")
-
-    original_items = original.get(label)
-    repaired_items = repaired.get(label)
-    if not isinstance(original_items, list) or not isinstance(repaired_items, list):
-        raise SemanticPlannerError(f"invalid_{label}")
+        if key in labels_to_check:
+            continue
+        orig_val = original.get(key)
+        rep_val = repaired.get(key)
+        if rep_val == orig_val:
+            continue
+        if (
+            key == "confidence"
+            and isinstance(orig_val, (int, float))
+            and isinstance(rep_val, (int, float))
+            and not isinstance(orig_val, bool)
+            and not isinstance(rep_val, bool)
+        ):
+            continue
+        if (
+            key == "reason"
+            and (orig_val is None or isinstance(orig_val, str))
+            and (rep_val is None or isinstance(rep_val, str))
+        ):
+            continue
+        if (
+            key == "requested_fields"
+            and isinstance(orig_val, list)
+            and isinstance(rep_val, list)
+            and len(orig_val) == len(rep_val)
+            and all(isinstance(o, Mapping) and isinstance(r, Mapping) for o, r in zip(orig_val, rep_val))
+            and all(
+                _normalized_optional_text(o.get("key")) == _normalized_optional_text(r.get("key"))
+                and bool(o.get("required", True)) is bool(r.get("required", True))
+                for o, r in zip(orig_val, rep_val)
+            )
+        ):
+            continue
+        if (
+            key == "retrieval_query"
+            and isinstance(orig_val, str)
+            and isinstance(rep_val, str)
+        ):
+            continue
+        if (
+            key == "standalone_query"
+            and isinstance(orig_val, str)
+            and isinstance(rep_val, str)
+            and _normalized_optional_text(rep_val) == _normalized_optional_text(orig_val)
+        ):
+            continue
+        raise SemanticPlannerError("constraint_repair_changed_existing_data")
 
     def meaningful(item: Mapping[str, Any]) -> bool:
         return bool(item.get("excluded", False)) or any(
             _normalized_optional_text(item.get(name)) for name in ("kind", "key", "value", "description")
         )
 
-    if not all(isinstance(item, Mapping) for item in [*original_items, *repaired_items]):
-        raise SemanticPlannerError(f"invalid_{label}_item")
-    original_items = [item for item in original_items if meaningful(item)]
-    repaired_items = [item for item in repaired_items if meaningful(item)]
-    if len(original_items) != len(repaired_items):
-        raise SemanticPlannerError("constraint_repair_changed_existing_data")
+    def _anchored_fields(item: Mapping[str, Any]) -> tuple[bool, dict[str, str]]:
+        # Empty-value non-excluded stubs may be refined (or dropped) during repair;
+        # populated constraints and exclusions stay strictly anchored.
+        if not bool(item.get("excluded", False)) and not _normalized_optional_text(item.get("value")):
+            return (False, {})
+        # Incomplete items (missing kind, key, or value) may refine or promote
+        # description into structured constraint fields during repair.
+        incomplete = not all(
+            _normalized_optional_text(item.get(name)) for name in ("kind", "key", "value")
+        )
+        anchored_keys = ("kind", "key", "value") if incomplete else ("kind", "key", "value", "description")
+        return (
+            bool(item.get("excluded", False)),
+            {
+                name: normalized
+                for name in anchored_keys
+                if (normalized := _normalized_optional_text(item.get(name)))
+            },
+        )
 
-    for original_item, candidate in zip(original_items, repaired_items):
-        if not isinstance(original_item, Mapping):
-            raise SemanticPlannerError(f"invalid_{label}_item")
-        anchored = {
-            name: normalized
-            for name in ("kind", "key", "value", "description")
-            if (normalized := _normalized_optional_text(original_item.get(name)))
-        }
-        excluded = bool(original_item.get("excluded", False))
-        if not (
-            bool(candidate.get("excluded", False)) is excluded
+    def _matches_anchored(orig: Mapping[str, Any], cand: Mapping[str, Any]) -> bool:
+        excluded, anchored = _anchored_fields(orig)
+        return (
+            bool(cand.get("excluded", False)) is excluded
             and all(
-                _normalized_optional_text(candidate.get(name)) == value
+                _normalized_optional_text(cand.get(name)) == value
                 for name, value in anchored.items()
             )
-        ):
+        )
+
+    def _validate_label_items(target_label: str) -> None:
+        original_items = original.get(target_label)
+        repaired_items = repaired.get(target_label)
+        if not isinstance(original_items, list) or not isinstance(repaired_items, list):
+            raise SemanticPlannerError(f"invalid_{target_label}")
+        if not all(isinstance(item, Mapping) for item in [*original_items, *repaired_items]):
+            raise SemanticPlannerError(f"invalid_{target_label}_item")
+        orig_clean = [item for item in original_items if meaningful(item)]
+        rep_clean = [item for item in repaired_items if meaningful(item)]
+
+        if len(orig_clean) == len(rep_clean):
+            for original_item, candidate in zip(orig_clean, rep_clean):
+                if not _matches_anchored(original_item, candidate):
+                    raise SemanticPlannerError("constraint_repair_changed_existing_data")
+            return
+
+        if len(rep_clean) > len(orig_clean):
             raise SemanticPlannerError("constraint_repair_changed_existing_data")
+
+        # Allow omitting ONLY a non-excluded empty-value stub hallucinated from
+        # scratch; every exclusion and every populated value must stay intact.
+        cand_idx = 0
+        for original_item in orig_clean:
+            if cand_idx < len(rep_clean) and _matches_anchored(original_item, rep_clean[cand_idx]):
+                cand_idx += 1
+                continue
+            is_droppable_stub = (
+                not bool(original_item.get("excluded", False))
+                and not _normalized_optional_text(original_item.get("value"))
+            )
+            if not is_droppable_stub:
+                raise SemanticPlannerError("constraint_repair_changed_existing_data")
+        if cand_idx != len(rep_clean):
+            raise SemanticPlannerError("constraint_repair_changed_existing_data")
+
+    for target_label in labels_to_check:
+        if target_label == label or original.get(target_label) != repaired.get(target_label):
+            _validate_label_items(target_label)
 
 
 def _has_deictic_reference_in_query(query: str) -> bool:
@@ -405,6 +545,7 @@ def _planner_schema(handles: Mapping[str, str]) -> dict[str, Any]:
         "operation": {"enum": ["extract", "explain", "summarize", "compare", "list", "show"]},
         "answer_shape": {"enum": ["scalar", "record", "records", "summary", "comparison"]},
         "cardinality": {"enum": ["one", "many"]},
+        "response_language": {"enum": ["th", "en", "und"]},
         "evidence_domains": {"type": "array", "minItems": 1,
             "items": {"enum": ["document_content", "document_metadata"]}},
         "retrieval_query": text, "standalone_query": text, "subject": optional_text,
@@ -457,32 +598,126 @@ def _is_internal_structure_reference(
     return not bool(matching_document_ids(user_query, authorized_documents, reference_text=value))
 
 
+def _is_deictic_only_reference(value: str | None) -> bool:
+    if not value or not _has_deictic_reference_in_query(value):
+        return False
+    from app.services.title_identity import _ANCHOR_STOPWORDS, _anchor_norm, _title_anchor_cues
+    stripped = _DEICTIC_REFERENCE_RE.sub(" ", value)
+    if _title_anchor_cues(stripped):
+        return False
+    tokens = [tok.strip(".-_").casefold() for tok in _anchor_norm(stripped).split() if tok.strip(".-_")]
+    return all(tok in _ANCHOR_STOPWORDS for tok in tokens)
+
+
 def reconcile_document_selection(decision: SemanticDecision, *, user_query: str,
         authorized_documents: Sequence[AuthorizedDocument], selected_document_ids: Sequence[str] = ()) -> SemanticDecision:
     """Apply the same request-anchor policy across intents and direct callers."""
     selected = validate_selected_document_ids(selected_document_ids, authorized_documents)
     if not set(decision.document_ids).issubset({document.id for document in authorized_documents}):
         raise SemanticPlannerError('unauthorized_document_id')
+    # Failure class: PLANNER_EVIDENCE_DOMAIN_VARIATION. Intent defines the
+    # requested work; a contradictory domain must not silently remove content
+    # acquisition or turn an inventory request into a content search. Retain
+    # metadata on content requests for document readiness/status reporting.
+    if decision.intent == "document_metadata":
+        decision = replace(decision, evidence_domains=("document_metadata",))
+    elif decision.intent in {
+        "fact_qa", "document_overview", "document_outline", "section_lookup", "comparison",
+    } and "document_content" not in decision.evidence_domains:
+        decision = replace(decision, evidence_domains=(*decision.evidence_domains, "document_content"))
     named_scope = any(key.casefold() in {'document', 'document_name', 'file', 'file_name'}
         and literal_reference_in_query(value, user_query)
         and not _is_internal_structure_reference(value, user_query=user_query, authorized_documents=authorized_documents)
         for key, value in decision.scope.items())
-    named = (decision.document_reference_kind == 'named' and decision.document_reference_text
-             and literal_reference_in_query(decision.document_reference_text, user_query)
-             and not _is_internal_structure_reference(decision.document_reference_text, user_query=user_query, authorized_documents=authorized_documents))
-    if named or named_scope:
+    ref_text = decision.document_reference_text
+    pure_deictic_named = decision.document_reference_kind == 'named' and _is_deictic_only_reference(ref_text)
+    named = (decision.document_reference_kind == 'named' and ref_text
+             and not pure_deictic_named
+             and literal_reference_in_query(ref_text, user_query)
+             and not _is_internal_structure_reference(ref_text, user_query=user_query, authorized_documents=authorized_documents))
+    if named_scope:
         return decision
     deictic = _has_deictic_reference_in_query(user_query) and (
         'document_content' in decision.evidence_domains or decision.cardinality == 'one')
+    anchored: tuple[str, ...] = ()
+    if not selected and deictic and 'document_content' in decision.evidence_domains:
+        from app.services.title_identity import matching_document_ids
+        already_matched_named = (
+            named and bool(matching_document_ids(user_query, authorized_documents, reference_text=ref_text))
+        )
+        if not already_matched_named:
+            from app.services.query_orchestrator import _is_unresolved_deictic_reference
+            if not _is_unresolved_deictic_reference(user_query):
+                from app.services.title_identity import (
+                    _anchor_norm, _cue_matches_query, _fold_sara_am, _title_anchor_cues,
+                    anchored_deictic_document_ids,
+                )
+                anchored = anchored_deictic_document_ids(user_query, authorized_documents)
+                if named and len(anchored) == 1:
+                    ref_docs = [doc for doc in authorized_documents if doc.id == anchored[0]]
+                    ref_norm = _anchor_norm(ref_text or "")
+                    ref_cf = ref_norm.casefold()
+                    ref_fold = _fold_sara_am(ref_cf)
+                    ref_doc = ref_docs[0] if ref_docs else None
+                    identities = active_title_identities(ref_doc) if ref_doc is not None else ()
+                    doc_cues = {
+                        cue
+                        for ident in (identities or ())
+                        for cue in _title_anchor_cues(ident.title)
+                    }
+                    if not ref_norm or not any(
+                        _cue_matches_query(k, c, ref_norm, ref_cf, ref_fold) for k, c in doc_cues
+                    ):
+                        anchored = ()
+    if named and len(anchored) != 1:
+        return decision
     clean_scope = {key: value for key, value in decision.scope.items()
                    if key.casefold() not in {'document', 'document_name', 'file', 'file_name'}}
     if deictic:
-        targets = selected or (tuple(document.id for document in authorized_documents)
-                               if len(authorized_documents) == 1 else ())
+        targets = selected or anchored or (
+            tuple(document.id for document in authorized_documents)
+            if len(authorized_documents) == 1 else ()
+        )
         if len(targets) == 1:
-            return replace(decision, document_ids=targets, scope=clean_scope, document_reference_kind='deictic')
-        return replace(decision, intent='clarify', document_ids=(), scope=clean_scope,
-                       document_reference_kind='deictic', clarification_reason='multiple_documents')
+            if anchored and not selected:
+                resolved_intent = decision.intent
+                resolved_reason = decision.clarification_reason
+                if resolved_intent == 'clarify' and resolved_reason in {
+                    None, 'multiple_documents', 'document_not_found', 'document_reference_unproven', 'ambiguous_request',
+                }:
+                    resolved_intent = 'document_overview' if decision.answer_shape == 'summary' else 'fact_qa'
+                    resolved_reason = None
+                return replace(
+                    decision,
+                    intent=resolved_intent,
+                    clarification_reason=resolved_reason,
+                    document_ids=targets,
+                    scope=clean_scope,
+                    document_reference_kind='deictic',
+                    document_reference_text=(
+                        None if decision.document_reference_kind == 'named' else decision.document_reference_text
+                    ),
+                )
+            return replace(
+                decision,
+                document_ids=targets,
+                scope=clean_scope,
+                document_reference_kind='deictic',
+                document_reference_text=(
+                    None if decision.document_reference_kind == 'named' else decision.document_reference_text
+                ),
+            )
+        return replace(
+            decision,
+            intent='clarify',
+            document_ids=(),
+            scope=clean_scope,
+            document_reference_kind='deictic',
+            document_reference_text=(
+                None if decision.document_reference_kind == 'named' else decision.document_reference_text
+            ),
+            clarification_reason='multiple_documents',
+        )
     was_deictic = decision.document_reference_kind == 'deictic'
     if was_deictic:
         decision = replace(decision, document_reference_kind='none')
@@ -776,6 +1011,7 @@ def parse_semantic_decision(
         confidence=confidence,
         document_reference_kind=reference_kind,
         document_reference_text=reference_text,
+        response_language=supported_response_language(payload.get("response_language")),
     )
     return reconcile_document_selection(decision, user_query=user_query, authorized_documents=authorized_documents,
                                         selected_document_ids=selected_document_ids)
@@ -826,7 +1062,11 @@ async def plan_semantic_query(
         "format": _planner_schema(handles),
         "options": {
             "temperature": 0,
-            "num_predict": 768,
+            "seed": 42,
+            "top_k": 1,
+            "top_p": 1.0,
+            "presence_penalty": 0.0,
+            "num_predict": PLANNER_NUM_PREDICT,
             "num_ctx": int(getattr(settings, "ollama_num_ctx", 8192)),
         },
         "keep_alive": "4h",
@@ -841,10 +1081,11 @@ async def plan_semantic_query(
                 response = await client.post(f"{settings.ollama_base_url}/api/chat", json=payload)
                 response.raise_for_status()
                 content = response.json().get("message", {}).get("content", "")
-                parsed = _parse_json_object(content)
-                if "document_reference" not in parsed or parsed["document_reference"] is None:
-                    raise SemanticPlannerError("missing_document_reference")
+                parsed = None
                 try:
+                    parsed = _parse_json_object(content)
+                    if "document_reference" not in parsed or parsed["document_reference"] is None:
+                        raise SemanticPlannerError("missing_document_reference")
                     return parse_semantic_decision(
                         parsed,
                         user_query=user_query,
@@ -855,32 +1096,61 @@ async def plan_semantic_query(
                 except SemanticPlannerError as exc:
                     original_error_code = str(exc)
                     rejected("original", content, original_error_code)
-                    if str(exc) not in _REPAIRABLE_CONSTRAINT_ERRORS:
+                    if (
+                        original_error_code not in _REPAIRABLE_CONSTRAINT_ERRORS
+                        and not _is_repairable_structure_error(original_error_code)
+                    ):
                         raise
-                    repair_error = str(exc)
+                    repair_error = original_error_code
 
+                is_constraint_repair = repair_error in _REPAIRABLE_CONSTRAINT_ERRORS
+                repair_instruction = (
+                    (
+                        "Repair the full JSON object and return JSON only. "
+                        f"Validation error: {repair_error}. Complete the partially "
+                        "populated qualifier or relation without dropping "
+                        "conditions, exclusions, zero values, or changing "
+                        "document_handles. Keep all other fields identical to your "
+                        "previous JSON; if a non-excluded qualifier or relation has "
+                        "no value in the user query, omit that blank item instead "
+                        "of leaving empty fields. Do not add facts or document access."
+                    )
+                    if is_constraint_repair
+                    else (
+                        "Repair the full JSON object and return compact valid JSON only. "
+                        f"Validation error: {repair_error}. Keep field and constraint "
+                        f"descriptions concise, emit at most {MAX_REQUESTED_FIELDS} "
+                        "requested_fields, set document_reference.text to null unless "
+                        "document_reference.kind is 'named' with a literal document name "
+                        "from the user query (if the user query does not literally name "
+                        "a document, set document_reference.kind to 'topical' for "
+                        "overviews/summaries or 'none' with text set to null), include "
+                        "2 to 3 comparison_terms whenever intent is 'comparison' "
+                        "(at most 3, and [] for non-comparison), "
+                        "and never add facts or change document_handles."
+                    )
+                )
+                repair_reason = (
+                    "semantic_planner_constraint_repair"
+                    if is_constraint_repair
+                    else "semantic_planner_structure_repair"
+                )
                 repair_payload = {
                     **payload,
                     "options": {
                         **payload.get("options", {}),
-                        "num_predict": 768,
+                        "num_predict": PLANNER_NUM_PREDICT,
                     },
                     "messages": [
                         *payload["messages"],
                         {"role": "assistant", "content": content},
                         {
                             "role": "user",
-                            "content": (
-                                "Repair the full JSON object and return JSON only. "
-                                f"Validation error: {repair_error}. Complete the partially "
-                                "populated qualifier or relation without dropping "
-                                "conditions, exclusions, zero values, or changing "
-                                "document_handles. Do not add facts or document access."
-                            ),
+                            "content": repair_instruction,
                         },
                     ],
                 }
-                planner_retry = {"attempts": 1, "reason": "semantic_planner_constraint_repair",
+                planner_retry = {"attempts": 1, "reason": repair_reason,
                     "recovered": False, "recovered_attempts": 0, "final_error_code": None}
                 response = await client.post(
                     f"{settings.ollama_base_url}/api/chat",
@@ -891,17 +1161,133 @@ async def plan_semantic_query(
                 repaired = _parse_json_object(repaired_content)
                 if "document_reference" not in repaired or repaired["document_reference"] is None:
                     raise SemanticPlannerError("missing_document_reference")
-                repair_label = repair_error.removeprefix("incomplete_").removesuffix(
-                    "_constraint"
-                )
-                _validate_constraint_repair(parsed, repaired, label=repair_label)
-                decision = parse_semantic_decision(
-                    repaired,
-                    user_query=user_query,
-                    authorized_documents=authorized_documents,
-                    selected_document_ids=selected_document_ids,
-                    require_handles=True,
-                )
+                if is_constraint_repair:
+                    repair_label = repair_error.removeprefix("incomplete_").removesuffix(
+                        "_constraint"
+                    )
+                    repairable = ("qualifiers", "relations")
+                    _validate_constraint_repair(
+                        parsed,
+                        repaired,
+                        label=repair_label,
+                        repairable_labels=repairable,
+                    )
+                    repaired = {
+                        **parsed,
+                        **{k: repaired[k] for k in repairable if k in repaired},
+                    }
+                elif isinstance(parsed, Mapping) and "document_handles" in parsed:
+                    if (
+                        "document_ids" in repaired
+                        or repaired.get("document_handles") != parsed.get("document_handles")
+                    ):
+                        raise SemanticPlannerError("structure_repair_changed_document_handles")
+                try:
+                    decision = parse_semantic_decision(
+                        repaired,
+                        user_query=user_query,
+                        authorized_documents=authorized_documents,
+                        selected_document_ids=selected_document_ids,
+                        require_handles=True,
+                    )
+                except SemanticPlannerError as post_exc:
+                    if (
+                        not is_constraint_repair
+                        and str(post_exc) == "missing_document_reference_text"
+                        and isinstance(repaired.get("document_reference"), Mapping)
+                        and str(repaired["document_reference"].get("kind") or "").strip().casefold() == "named"
+                        and not _normalized_optional_text(repaired["document_reference"].get("text"))
+                    ):
+                        cleaned_repaired = dict(repaired)
+                        raw_intent = _normalized_optional_text(cleaned_repaired.get("intent")).casefold()
+                        raw_op = _normalized_optional_text(cleaned_repaired.get("operation")).casefold()
+                        fallback_kind = (
+                            "topical"
+                            if raw_intent in {"document_overview", "document_outline"}
+                            or raw_op == "summarize"
+                            else "none"
+                        )
+                        cleaned_repaired["document_reference"] = {
+                            "kind": fallback_kind,
+                            "text": None,
+                        }
+                        if "document_handles" in cleaned_repaired:
+                            cleaned_repaired["document_handles"] = []
+                        decision = parse_semantic_decision(
+                            cleaned_repaired,
+                            user_query=user_query,
+                            authorized_documents=authorized_documents,
+                            selected_document_ids=selected_document_ids,
+                            require_handles=True,
+                        )
+                    elif (
+                        not is_constraint_repair
+                        and str(post_exc) == "invalid_comparison_terms"
+                        and isinstance(repaired.get("comparison_terms"), list)
+                        and len(repaired["comparison_terms"]) > 3
+                        and all(
+                            isinstance(term, str) and bool(_normalized_optional_text(term))
+                            for term in repaired["comparison_terms"]
+                        )
+                    ):
+                        cleaned_repaired = dict(repaired)
+                        raw_intent = _normalized_optional_text(cleaned_repaired.get("intent")).casefold()
+                        if raw_intent == "comparison":
+                            seen_terms: set[str] = set()
+                            deduped_terms: list[str] = []
+                            for term in cleaned_repaired["comparison_terms"]:
+                                norm_term = _normalized_optional_text(term)
+                                key_term = norm_term.casefold()
+                                if key_term not in seen_terms:
+                                    seen_terms.add(key_term)
+                                    deduped_terms.append(norm_term)
+                                if len(deduped_terms) == 3:
+                                    break
+                            if len(deduped_terms) < 2:
+                                raise
+                            cleaned_repaired["comparison_terms"] = deduped_terms
+                        else:
+                            cleaned_repaired["comparison_terms"] = []
+                        decision = parse_semantic_decision(
+                            cleaned_repaired,
+                            user_query=user_query,
+                            authorized_documents=authorized_documents,
+                            selected_document_ids=selected_document_ids,
+                            require_handles=True,
+                        )
+                    elif is_constraint_repair and str(post_exc) in _REPAIRABLE_CONSTRAINT_ERRORS:
+                        cleaned_repaired = dict(repaired)
+                        for constraint_label in ("qualifiers", "relations"):
+                            items = cleaned_repaired.get(constraint_label)
+                            if isinstance(items, list):
+                                cleaned_items: list[Any] = []
+                                for item in items:
+                                    if isinstance(item, Mapping) and not bool(
+                                        item.get("excluded", False)
+                                    ):
+                                        norm_value = _normalized_optional_text(item.get("value"))
+                                        if not norm_value:
+                                            continue
+                                        if constraint_label == "qualifiers":
+                                            norm_kind = _normalized_optional_text(item.get("kind"))
+                                            norm_key = _normalized_optional_text(item.get("key"))
+                                            if not norm_kind or not norm_key:
+                                                item = {
+                                                    **item,
+                                                    "kind": norm_kind or "qualifier",
+                                                    "key": norm_key or (norm_kind or "condition"),
+                                                }
+                                    cleaned_items.append(item)
+                                cleaned_repaired[constraint_label] = cleaned_items
+                        decision = parse_semantic_decision(
+                            cleaned_repaired,
+                            user_query=user_query,
+                            authorized_documents=authorized_documents,
+                            selected_document_ids=selected_document_ids,
+                            require_handles=True,
+                        )
+                    else:
+                        raise
                 return replace(decision, planner_retry={**planner_retry,
                     "recovered": True, "recovered_attempts": 1})
     except SemanticPlannerError as exc:
@@ -910,7 +1296,7 @@ async def plan_semantic_query(
         rejected("repair", repaired_content, str(exc))
         if planner_retry is not None:
             exc.planner_retry = {**planner_retry,
-                "final_error_code": "semantic_planner_constraint_repair_failed"}
+                "final_error_code": f"{planner_retry['reason']}_failed"}
         raise
     except Exception as exc:
         if original_error_code is None:

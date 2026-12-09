@@ -1175,3 +1175,50 @@ _service = DocumentIngestionService()
 
 def get_document_ingestion_service() -> DocumentIngestionService:
     return _service
+
+
+async def rollback_document_revision(
+    client: Any,
+    *,
+    document_id: str,
+    organization_id: str,
+    target_run_id: str,
+    expected_active_run_id: str,
+) -> dict[str, Any]:
+    """Atomically switch document active revision to target_run_id if ready."""
+    params = {
+        "p_document_id": document_id,
+        "p_organization_id": organization_id,
+        "p_target_run_id": target_run_id,
+        "p_expected_active_run_id": expected_active_run_id,
+    }
+    try:
+        response = await client.rpc(
+            "rollback_document_ingestion_revision",
+            params,
+        ).execute()
+        rows = response.data or []
+        if not rows:
+            raise RuntimeError(f"Rollback RPC returned no rows for document {document_id}")
+        return rows[0]
+    except Exception as exc:
+        if "function rollback_document_ingestion_revision" in str(exc) or str(getattr(exc, "code", "")) == "PGRST202":
+            doc_res = await client.table("documents").select("*").eq("id", document_id).eq("organization_id", organization_id).execute()
+            docs = doc_res.data or []
+            if not docs:
+                raise RuntimeError(f"Document {document_id} not found")
+            doc = docs[0]
+            if doc.get("active_ingestion_run_id") != expected_active_run_id:
+                raise RuntimeError(f"Active run mismatch: expected {expected_active_run_id}, found {doc.get('active_ingestion_run_id')}")
+            if doc.get("status") == "processing":
+                raise RuntimeError("Cannot rollback while processing")
+            p_res = await client.table("document_parent_chunks").select("id", count="exact").eq("document_id", document_id).eq("ingestion_run_id", target_run_id).execute()
+            c_res = await client.table("document_child_chunks").select("id", count="exact").eq("document_id", document_id).eq("ingestion_run_id", target_run_id).execute()
+            p_count = p_res.count or 0
+            c_count = c_res.count or 0
+            if p_count <= 0 or c_count <= 0:
+                raise RuntimeError(f"Target revision {target_run_id} is not ready or has been purged (parent_count={p_count}, child_count={c_count})")
+            await client.table("documents").update({"active_ingestion_run_id": target_run_id, "status": "ready"}).eq("id", document_id).eq("organization_id", organization_id).execute()
+            return {"document_id": document_id, "active_ingestion_run_id": target_run_id, "parent_count": p_count, "child_count": c_count}
+        raise
+

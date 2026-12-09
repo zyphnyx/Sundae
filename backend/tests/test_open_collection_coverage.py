@@ -103,7 +103,7 @@ async def test_explicit_partial_veto_survives_positive_coverage(status, scope):
 async def test_wire_review_requests_independent_collection_coverage(monkeypatch, complete):
     source, claims = EXAMPLES[0]
     p, raw = setup(source, claims, collection=True, allow_partial=False)
-    payload = {'supported': [True, True], 'entity_mentions': [[], []],
+    payload = {'absence_claims': [], 'supported': [True, True], 'entity_mentions': [[], []],
                'field_support': {'inspection': [1, 2]}, 'auxiliary_claims': [],
                'auxiliary_drops': [], 'collection_complete': complete}
     calls = _mock_generation_transport(monkeypatch, [{'message': {'content': json.dumps(payload)}}])
@@ -119,7 +119,7 @@ async def test_wire_review_requests_independent_collection_coverage(monkeypatch,
 async def test_wire_collection_review_missing_coverage_fails_closed(monkeypatch):
     source, claims = EXAMPLES[0]
     p, raw = setup(source, claims, collection=True, allow_partial=False)
-    payload = {'supported': [True, True], 'entity_mentions': [[], []],
+    payload = {'absence_claims': [], 'supported': [True, True], 'entity_mentions': [[], []],
                'field_support': {'inspection': [1, 2]}}
     _mock_generation_transport(monkeypatch, [{'message': {'content': json.dumps(payload)}}])
     result = await lean.finalize_lean_response(raw, p)

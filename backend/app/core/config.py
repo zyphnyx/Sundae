@@ -213,12 +213,13 @@ class Settings(BaseSettings):
         le=100,
         description="Stable organization/bot percentage admitted to the lean answer path.",
     )
-    rag_lean_max_claims: int = Field(default=12, ge=1, le=20)
+    rag_lean_max_claims: int = Field(default=24, ge=1, le=24)
     rag_lean_output_tokens: int = Field(default=2048, ge=256, le=4096)
     rag_lean_timeout_seconds: float = Field(default=120.0, ge=10.0, le=900.0)
     rag_lean_semantic_review: bool = True
+    rag_lean_prose_synthesis: bool = False
     reviewer_model: str | None = None
-    rag_lean_top_k: int = Field(default=5, ge=1, le=20)
+    rag_lean_top_k: int = Field(default=9, ge=1, le=20)
     rag_lean_min_rerank_score: float = Field(default=0.0, ge=0.0, le=1.0)
 
     # ── Chunking (Parent-Child) ──────────────────────────────────
@@ -464,7 +465,7 @@ class Settings(BaseSettings):
     )
 
     # ── Vector Search ────────────────────────────────────────────
-    vector_search_top_k: int = 20
+    vector_search_top_k: int = 24
     retrieval_mode: str = Field(
         default="hybrid",
         description="Retrieval mode for RAG: 'hybrid' or 'dense'",

@@ -307,3 +307,113 @@ class TestSingletons:
         reset_services()
         s2 = get_embedding_service(model_name="model-b")
         assert s1 is not s2
+
+
+@pytest.mark.asyncio
+@patch("sentence_transformers.CrossEncoder")
+@patch("sentence_transformers.SentenceTransformer")
+async def test_persistent_worker_loads_each_mock_model_once_and_records_inference(embed_cls, rerank_cls):
+    from evaluation.generate_answers_real40 import _LatencyRecorder
+    embed_model = MagicMock()
+    embed_model.device = "cpu"
+    embed_model.encode.return_value = _fake_embeddings(1)
+    embed_model.get_sentence_embedding_dimension.return_value = EMBED_DIM
+    embed_cls.return_value = embed_model
+    rerank_model = MagicMock()
+    rerank_model.device = "cpu"
+    rerank_model.tokenizer.side_effect = lambda pairs, **_: {"input_ids": [[0] for _ in pairs]}
+    rerank_model.predict.return_value = np.array([0.9])
+    rerank_cls.return_value = rerank_model
+    embedding = get_embedding_service(model_name="synthetic-embedding")
+    reranker = get_reranker_service(model_name="synthetic-reranker", score_threshold=0.0)
+    events = []
+    with _LatencyRecorder() as recorder:
+        for query in ("synthetic station", "สถานีตัวอย่าง"):
+            recorder.begin_case()
+            assert len(await embedding.embed_query(query)) == EMBED_DIM
+            assert len(await reranker.rerank(query, ["synthetic evidence"])) == 1
+            events.extend(recorder.finish_case()["events"])
+    assert embed_cls.call_count == rerank_cls.call_count == 1
+    for kind in ("embedding", "reranker"):
+        loads = [e for e in events if e["name"] == f"{kind}.model_load"]
+        assert [e["cache"] for e in loads] == ["miss", "hit"]
+        assert len([e for e in events if e["name"] == f"{kind}.inference"]) == 2
+
+
+@pytest.mark.asyncio
+@patch("sentence_transformers.CrossEncoder")
+async def test_pilot_out_of_memory_cannot_be_swallowed_as_reranker_fallback(rerank_cls):
+    from evaluation.generate_answers_real40 import _LatencyRecorder, PilotOutOfMemory
+    model = MagicMock()
+    model.predict.side_effect = MemoryError("synthetic out of memory")
+    rerank_cls.return_value = model
+    service = get_reranker_service(model_name="synthetic-reranker")
+    with _LatencyRecorder() as recorder:
+        recorder.begin_case()
+        with pytest.raises(PilotOutOfMemory):
+            await service.rerank("synthetic query", ["synthetic evidence"])
+        events = recorder.finish_case()["events"]
+    assert any(e["name"] == "reranker.inference" and e["status"] == "failed" for e in events)
+
+
+@pytest.mark.parametrize("query,prefix", [
+    ("When are garden tools inspected?", "Garden maintenance record"),
+    ("ตรวจเครื่องมือของโรงฝึกงานเมื่อใด", "รายการตรวจเครื่องมือโรงฝึกงาน"),
+])
+def test_cpu_length_batches_preserve_all_candidates_scores_and_stable_ranking(query, prefix):
+    """Synthetic inputs outside evaluation data: retain duplicates and late indices."""
+    passages = [prefix + (" detail" * ((i * 7) % 11)) for i in range(19)]
+    # Identical passages must remain distinct candidates, not be deduplicated.
+    passages[17] = passages[2]
+    expected_pairs = [[query, text] for text in passages]
+    score_by_text = {text: (len(text) % 3) / 4 + 0.25 for text in passages}
+    model = MagicMock()
+    model.device = "cpu"
+    model.tokenizer.side_effect = lambda pairs, **_: {"input_ids": [[0] * len(p[1]) for p in pairs]}
+    model.predict.side_effect = lambda pairs, **_: np.array([score_by_text[p[1]] for p in pairs])
+    service = RerankerService(score_threshold=0.0)
+    service._model = model
+
+    ranked = service.rerank_sync(query, passages)
+    order = sorted(range(len(passages)), key=lambda i: (len(passages[i]), i))
+    model.predict.assert_called_once_with([expected_pairs[i] for i in order], batch_size=8, show_progress_bar=False)
+    model.tokenizer.assert_called_once_with(expected_pairs, padding=False, truncation=True)
+    expected_order = sorted(range(len(passages)), key=lambda i: -score_by_text[passages[i]])
+    assert [r.original_index for r in ranked] == expected_order
+    assert sorted(r.original_index for r in ranked) == list(range(19))
+    assert all(r.text == passages[r.original_index] and r.score == score_by_text[r.text] for r in ranked)
+    # Threshold and top-k apply after restoring original indices, preserving ties.
+    limited = service.rerank_sync(query, passages, top_k=4, score_threshold=0.5)
+    assert [r.original_index for r in limited] == [i for i in expected_order if score_by_text[passages[i]] >= 0.5][:4]
+
+
+def test_cpu_length_batching_keeps_each_document_revision_call_independent():
+    model = MagicMock()
+    model.device = "cpu"
+    model.tokenizer.side_effect = lambda pairs, **_: {"input_ids": [[0] * len(p[1]) for p in pairs]}
+    model.predict.side_effect = lambda pairs, **_: np.array([0.75] * len(pairs))
+    service = RerankerService(score_threshold=0.0)
+    service._model = model
+    scopes = [["Orchard document revision one: shared notice", "Orchard document revision one: short"],
+              ["Workshop document revision two: shared notice", "Workshop document revision two: short"]]
+    for passages in scopes:
+        result = service.rerank_sync("maintenance schedule", passages)
+        assert [(r.original_index, r.text) for r in result] == list(enumerate(passages))
+    assert model.predict.call_count == 2
+    for call, passages in zip(model.predict.call_args_list, scopes):
+        assert sorted(p[1] for p in call.args[0]) == sorted(passages)
+        assert all(p[0] == "maintenance schedule" for p in call.args[0])
+
+
+@pytest.mark.parametrize("bad_stage", ["tokenizer", "scores"])
+def test_cpu_length_batching_fails_closed_on_missing_candidates(bad_stage):
+    model = MagicMock()
+    model.device = "cpu"
+    model.tokenizer.return_value = {"input_ids": [[1]] if bad_stage == "tokenizer" else [[1], [1, 2]]}
+    model.predict.return_value = np.array([0.75])
+    service = RerankerService()
+    service._model = model
+    with pytest.raises(RuntimeError, match="count mismatch"):
+        service.rerank_sync("synthetic inspection", ["short note", "longer inspection note"])
+    if bad_stage == "tokenizer":
+        model.predict.assert_not_called()

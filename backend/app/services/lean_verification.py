@@ -10,21 +10,27 @@ from __future__ import annotations
 import re
 import unicodedata
 from copy import deepcopy
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from typing import Annotated, Any, Literal, Mapping, Sequence
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
 from app.services.lean_source_spans import CAUSAL_CONNECTOR, catalog_source_spans, incomplete_fragment_reason, starts_new_plain_block, has_incomplete_enumeration_tail
-from app.services.refusal_utils import has_negative_proposition, is_bare_denial, is_pure_refusal, negative_proposition_fragments, scope_tail_is_query_owned
+from app.services.refusal_utils import has_evidence_absence_cue, has_explicit_negation, has_negative_proposition, is_bare_denial, is_pure_refusal, negative_proposition_fragments, scope_tail_is_query_owned
 from app.services.vector_search import RetrievedParentChunk
 from app.utils.text_normalization import (
+    _LATIN_IDENTIFIER_ALIAS_RE,
+    _LOWERCASE_IDENTIFIER_STOPWORDS,
+    _compact_digits,
     extract_normalized_identifiers,
     normalize_known_ocr_artifacts,
+    normalize_thai_pdf_pua,
+    normalize_thai_sara_am,
 )
 
 
 EVIDENCE_CAPACITY = 64
+CLAIM_CAPACITY = 24
 
 
 class LeanQuote(BaseModel):
@@ -47,19 +53,40 @@ class LeanClaim(BaseModel):
     evidence: list[Annotated[int, Field(ge=1, le=EVIDENCE_CAPACITY)]] = Field(min_length=1, max_length=EVIDENCE_CAPACITY)
     derivation: CountDerivation | None = None
     entities: list[Annotated[str, Field(min_length=1, max_length=160)]] = Field(default_factory=list, max_length=32)
+    _auto_linked_evidence: set[int] = PrivateAttr(default_factory=set)
+    _requires_semantic_review: bool = PrivateAttr(default=False)
+
+
+def copy_claim_preserving_private(
+    claim: LeanClaim,
+    *,
+    update: Mapping[str, Any] | None = None,
+    extra_auto_linked: Sequence[int] | set[int] = (),
+    requires_semantic_review: bool | None = None,
+) -> LeanClaim:
+    """Clone a LeanClaim with updates while preserving auto-linked evidence and review markers."""
+    copied = claim.model_copy(update=dict(update) if update else None)
+    copied._auto_linked_evidence = set(getattr(claim, "_auto_linked_evidence", ())) | set(extra_auto_linked)
+    copied._requires_semantic_review = bool(getattr(claim, "_requires_semantic_review", False)) or bool(requires_semantic_review)
+    return copied
 
 
 class LeanDraft(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     evidence: list[LeanQuote] = Field(default_factory=list, max_length=EVIDENCE_CAPACITY)
-    claims: list[LeanClaim] = Field(max_length=20)
+    claims: list[LeanClaim] = Field(max_length=CLAIM_CAPACITY)
     status: Literal["answered", "partial", "not_found"]
-    missing_fields: list[str] = Field(max_length=20)
+    missing_fields: list[str] = Field(max_length=CLAIM_CAPACITY)
 
 
 class SupportReview(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
-    supported: list[bool] = Field(max_length=20)
+    supported: list[bool] = Field(max_length=CLAIM_CAPACITY)
+    # An absence never supplies a factual field. Only absence indices also
+    # listed in auxiliary_claims describe wholly unrequested information.
+    # The default supports historical in-process reviewers; live wire responses
+    # must provide this list, including [] when every claim is substantive.
+    absence_claims: list[Annotated[int, Field(ge=1, le=CLAIM_CAPACITY)]] = Field(default_factory=list, max_length=CLAIM_CAPACITY)
     # Historical in-process reviewers may still provide these conservative
     # vetoes. The model-facing schema excludes them; new reviews leave them None.
     query_satisfied: bool | None = None
@@ -67,20 +94,25 @@ class SupportReview(BaseModel):
     # Disposition describes the requested information, not the polarity of a
     # supported fact. The default keeps existing in-process reviewers compatible.
     status: Literal["answered", "partial", "not_found"] | None = None
-    entities_complete: list[bool] | None = Field(default=None, max_length=20)
+    entities_complete: list[bool] | None = Field(default=None, max_length=CLAIM_CAPACITY)
     # Model-facing audit: enumerate concrete names, including names omitted by
     # the generator. The server checks each against the claim and evidence.
-    entity_mentions: list[Annotated[list[Annotated[str, Field(min_length=1, max_length=160)]], Field(max_length=32)]] | None = Field(default=None, max_length=20)
+    entity_mentions: list[Annotated[list[Annotated[str, Field(min_length=1, max_length=160)]], Field(max_length=32)]] | None = Field(default=None, max_length=CLAIM_CAPACITY)
     # Orthogonal collection coverage, not claim support or field presence.
     # None denotes an older review that never assessed list completeness.
     collection_complete: bool | None = None
-    items_supported: list[list[bool]] | None = Field(default=None, max_length=20)
+    items_supported: list[list[bool]] | None = Field(default=None, max_length=CLAIM_CAPACITY)
     # One-based claim references let the server recompute required-field
     # coverage after pruning without asking the reviewer a second time.
-    field_support: dict[str, list[Annotated[int, Field(ge=1, le=20)]]] | None = None
+    field_support: dict[str, list[Annotated[int, Field(ge=1, le=CLAIM_CAPACITY)]]] | None = None
+    # Optional per-ordinal mapping (e.g. {"1": [1], "2": [2]}) proving
+    # distinct translated non-numeric items cover each source item.
+    enumerated_item_support: dict[str, list[Annotated[int, Field(ge=1, le=CLAIM_CAPACITY)]]] | None = None
     # Explicit scope findings; these never rehabilitate a rejected fact.
-    auxiliary_claims: list[Annotated[int, Field(ge=1, le=20)]] = Field(default_factory=list, max_length=20)
-    auxiliary_drops: list[Annotated[int, Field(ge=1, le=20)]] = Field(default_factory=list, max_length=20)
+    auxiliary_claims: list[Annotated[int, Field(ge=1, le=CLAIM_CAPACITY)]] = Field(default_factory=list, max_length=CLAIM_CAPACITY)
+    auxiliary_drops: list[Annotated[int, Field(ge=1, le=CLAIM_CAPACITY)]] = Field(default_factory=list, max_length=CLAIM_CAPACITY)
+    # Indices into excluded_claims, a separate address space from absence_claims.
+    absence_drops: list[Annotated[int, Field(ge=1, le=CLAIM_CAPACITY)]] = Field(default_factory=list, max_length=CLAIM_CAPACITY)
 
 
 def verify_field_support(
@@ -224,7 +256,7 @@ def normalize_span_payload(payload: dict, spans: Sequence[Mapping[str, Any]]) ->
 
 
 _THAI_DIGITS = str.maketrans("๐๑๒๓๔๕๖๗๘๙", "0123456789")
-_NUMBER = re.compile(r"(?<![0-9])[-+]?\d+(?:,\d{3})*(?:\.\d+)?(?![0-9])")
+_NUMBER = re.compile(r"(?<![0-9])[-+]?\d+(?:,\d{3})*(?:\.\d+)?(?:[eE][-+]?\d+)?(?![0-9])")
 _CITATION_WITH_SPACE = re.compile(r"\s*\[\d+\]")
 _ZERO_WIDTH = re.compile(r"[​-‍⁠﻿]")
 
@@ -233,6 +265,11 @@ _QUOTE_AND_DASH = str.maketrans({
     "‘": "'", "’": "'", "‚": "'", "‛": "'",
     "–": "-", "—": "-", "−": "-", "‐": "-",
 })
+_SUPERSCRIPT_DIGITS = str.maketrans("⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻", "0123456789+-")
+_DIGIT_TO_SUPERSCRIPT = str.maketrans("0123456789+-", "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻")
+_SCI_POWER_OF_TEN_RE = re.compile(
+    r"(?<![0-9.])(?:10\s*(?:(?:\^|\*\*)\s*([+-]?\d{1,3})|([⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]{1,3}))|1[eE]([+-]?\d{1,3}))(?![0-9]|\.\d)"
+)
 _THOUSANDS_GROUP = re.compile(r"(?<![\d,.])\d{1,3}(?:,\d{3})+(?![\d,])")
 _THAI_NUMBER_WORD = re.compile(
     r"(?:ศูนย์|หนึ่ง|เอ็ด|สอง|ยี่|สาม|สี่|ห้า|หก|เจ็ด|แปด|เก้า|สิบ|ร้อย|พัน|หมื่น|แสน|ล้าน)+"
@@ -250,7 +287,14 @@ _ENGLISH_NUMBER_WORDS = {
 _TABLE_LOCATOR = re.compile(r"\[/?Table\b[^\]]*\]\s*", re.IGNORECASE)
 _ELLIPSIS = re.compile(r"\s*(?:…|\.{3,})\s*")
 _QUOTATION_REQUEST = re.compile(
-    r"\b(?:quote|quotation|verbatim|transcribe)\b|คัด(?:ข้อความ|ลอก)|ข้อความตามต้นฉบับ",
+    r"\b(?:verbatim|transcribe|word[- ]for[- ]word|exact\s+wording)\b"
+    r"|(?<!\bprice\s)(?<!\bcost\s)(?<!\bvendor\s)(?<!\bsupplier\s)(?<!\bsales\s)"
+    r"(?<!\bpurchase\s)(?<!\bprocurement\s)(?<!\binsurance\s)(?<!\brate\s)(?<!\bfee\s)"
+    r"(?<!\bservice\s)(?<!\bbudget\s)(?<!\brepair\s)(?<!\bshipping\s)(?<!\bfreight\s)"
+    r"(?<!\bfor\s)(?<!\brfq\s)(?<!\bcommercial\s)(?<!\bbid\s)(?<!\bcontractor\s)"
+    r"\b(?:quote|quotation)s?\b"
+    r"(?!\s+(?:validity|valid|period|number|no\.?|id|amount|price|total|form|request|comparison|approval|submission|process|document|template|expiry|expiration)\b)"
+    r"|คัด(?:ข้อความ|ลอก)|ข้อความตามต้นฉบับ",
     re.IGNORECASE,
 )
 _COUNT_REQUEST = re.compile(
@@ -339,7 +383,8 @@ def english_word_numbers(text: str) -> set[str]:
 
 
 def numbers(text: str) -> set[str]:
-    text = text.translate(_THAI_DIGITS)
+    text = normalize_thai_pdf_pua(text or "").translate(_THAI_DIGITS)
+    text = re.sub(r"[\u2010\u2011\u2013\u2014]", "-", text)
     for identifier in extract_normalized_identifiers(text):
         parts = re.fullmatch(r"([A-Z]{2,10}|[\u0e00-\u0e7f]{1,10}\.)(\d{2,8})", identifier)
         if not parts:
@@ -350,33 +395,132 @@ def numbers(text: str) -> set[str]:
             + r"[\s.\-_/–—]*" + r"\s*".join(re.escape(digit) for digit in digits)
             + r"(?![A-Za-z0-9])"
         )
-        text = re.sub(pattern, " ", text, flags=re.IGNORECASE)
-    return {
-        str(Decimal(match.group().replace(",", "")).normalize())
-        for match in _NUMBER.finditer(text)
-    }
+        text = re.sub(pattern, "#ID#", text, flags=re.IGNORECASE)
+    found = set()
+    for match in _NUMBER.finditer(text):
+        token = match.group().replace(",", "")
+        if token.startswith("-"):
+            prev_char = text[match.start() - 1 : match.start()] if match.start() > 0 else ""
+            preceding_id = match.start() >= 4 and text[match.start() - 4 : match.start()] == "#ID#"
+            if preceding_id or (prev_char and prev_char.isalpha()):
+                token = token[1:]
+        # Keep extreme exponents as literal tokens rather than expanding them or
+        # allowing Decimal's context limits to turn a malformed value into an error.
+        exponent = re.search(r"[eE]([+-]?\d+)$", token)
+        exponent_digits = exponent.group(1).lstrip('+-').lstrip('0') if exponent else ''
+        if exponent and (len(exponent_digits) > 4 or len(exponent.group(1)) > 100):
+            found.add(token.casefold())
+            continue
+        value = Decimal(token)
+        with localcontext() as context:
+            context.prec = max(context.prec, len(value.as_tuple().digits))
+            found.add(str(value.normalize()))
+    return found
 
 
-def quote_key(text: str) -> str:
+_SUPERSCRIPT_POWER_EXPLICIT_RE = re.compile(
+    r"(?<![A-Za-z0-9])([A-Za-z]{1,3})\s*(?:(?:\^|\*\*)\s*([-+]?\d)\b|([⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹])(?![⁰¹²³⁴⁵⁶⁷⁸⁹]))"
+)
+_SUPERSCRIPT_POWER_FLAT_RE = re.compile(
+    r"(?<![A-Za-z0-9])([A-Za-z]{1,3})\s{0,2}([1-9]|-[1-9])(?![0-9.])"
+)
+_CROSS_LINGUAL_EXCLUSION_EVIDENCE_RE = re.compile(
+    r"เว้นแต่|ปราศจาก|\b(?:exempt(?:ed|ion)?|except(?:\s+(?:where|when|if|for))?|unless|unable|prohibit(?:ed|ion)?|forbid(?:den)?)\b",
+    re.IGNORECASE,
+)
+
+
+def _flattened_superscript_identifiers_and_numbers(
+    claim_text: str,
+    source_text: str,
+) -> tuple[set[str], set[str], bool]:
+    """Admit exact (base, exponent) pairs when PDF extraction flattens variable/unit superscripts.
+
+    Also flag explicit Unicode/caret superscript mismatches (e.g., claiming m³ against m2).
+    """
+    def _scan(raw: str) -> tuple[set[tuple[str, str]], set[tuple[str, str]]]:
+        norm = normalize_thai_pdf_pua(raw or "").translate(_THAI_DIGITS).translate(_QUOTE_AND_DASH)
+        explicit: set[tuple[str, str]] = set()
+        for m in _SUPERSCRIPT_POWER_EXPLICIT_RE.finditer(norm):
+            base = m.group(1)
+            exp_raw = m.group(2) if m.group(2) is not None else (m.group(3) or "").translate(_SUPERSCRIPT_DIGITS)
+            if base and exp_raw:
+                try:
+                    explicit.add((base.casefold(), str(int(exp_raw))))
+                except ValueError:
+                    continue
+        all_forms: set[tuple[str, str]] = set(explicit)
+        for m in _SUPERSCRIPT_POWER_FLAT_RE.finditer(norm):
+            base, exp_raw = m.group(1), m.group(2)
+            if base and exp_raw:
+                try:
+                    all_forms.add((base.casefold(), str(int(exp_raw))))
+                except ValueError:
+                    continue
+        return explicit, all_forms
+
+    c_explicit, c_all = _scan(claim_text)
+    s_explicit, s_all = _scan(source_text)
+    has_unmatched_explicit = bool(c_explicit - s_all)
+    if not (c_explicit or s_explicit):
+        return set(), set(), False
+    # Require explicit superscript syntax on at least one side and exact (base, exp) agreement.
+    matched_pairs = (c_explicit & s_all) | (s_explicit & c_all)
+    if not matched_pairs:
+        return set(), set(), has_unmatched_explicit
+    admitted_ids: set[str] = set()
+    admitted_nums: set[str] = set()
+    for base_cf, exp_str in matched_pairs:
+        exp_val = int(exp_str)
+        if exp_val >= 1:
+            admitted_ids.add(f"{base_cf.upper()}{exp_str}")
+        admitted_nums.add(str(Decimal(exp_val).normalize()))
+    return admitted_ids, admitted_nums, has_unmatched_explicit
+
+
+def _flattened_scientific_notation_numbers(claim_text: str, evidence_text: str) -> set[str]:
+    """Ground 10^E or 10**E tokens when PDF text extraction flattened the superscript (e.g. 10E)."""
+    claim_norm = normalize_thai_pdf_pua(claim_text or "").translate(_THAI_DIGITS).translate(_QUOTE_AND_DASH)
+    if not _SCI_POWER_OF_TEN_RE.search(claim_norm):
+        return set()
+    ev_norm = normalize_thai_pdf_pua(evidence_text or "").translate(_THAI_DIGITS).translate(_QUOTE_AND_DASH)
+    recovered: set[str] = set()
+    for match in _SCI_POWER_OF_TEN_RE.finditer(claim_norm):
+        exp_raw = match.group(1) or (match.group(2) or "").translate(_SUPERSCRIPT_DIGITS) or match.group(3)
+        if not exp_raw:
+            continue
+        exp_int = int(exp_raw)
+        exp_clean = exp_raw.lstrip("+")
+        exp_super = exp_clean.translate(_DIGIT_TO_SUPERSCRIPT)
+        if (
+            re.search(rf"(?<![0-9.])10(?:\^|\*\*)?\s*{re.escape(exp_clean)}(?![0-9]|\.\d)", ev_norm)
+            or f"10{exp_super}" in ev_norm
+        ):
+            recovered |= numbers(f"10 {exp_int}") | numbers(str(abs(exp_int)))
+            if abs(exp_int) <= 30:
+                recovered |= numbers(f"1e{exp_int}")
+    return recovered
+
+
+def quote_key(text: str, *, preserve_thai_spaces: bool = False) -> str:
     """Normalize presentation differences without removing factual content."""
-    value = unicodedata.normalize("NFC", text or "")
+    value = unicodedata.normalize("NFC", normalize_thai_pdf_pua(text or ""))
     value = _TABLE_LOCATOR.sub("", value)
     value = _ZERO_WIDTH.sub(" ", value)
-    value = re.sub(r'([\u0e48-\u0e4b])\u0e4d\u0e32', r'\g<1>ำ', value)
-    value = re.sub(r'\u0e4d([\u0e48-\u0e4b])\u0e32', r'\g<1>ำ', value)
     value = re.sub(r"(?<=[\u0e00-\u0e7f])[\u0100-\u024f\ufffd]+", "", value)
     value = re.sub(r"([\u0e31\u0e34-\u0e3a\u0e47-\u0e4e])\1+", r"\1", value)
-    value = value.replace("เเ", "แ").replace("ํา", "ำ").replace("ไม่มีมี", "ไม่มี")
+    value = normalize_thai_sara_am(value.replace("เเ", "แ").replace("ไม่มีมี", "ไม่มี"))
     value = value.translate(_THAI_DIGITS).translate(_QUOTE_AND_DASH)
     value = _THOUSANDS_GROUP.sub(lambda match: match.group().replace(",", ""), value)
     value = " ".join(value.split())
-    value = re.sub(r"(?<=[\u0e01-\u0e4e]) (?=[\u0e01-\u0e4e])", "", value)
+    if not preserve_thai_spaces:
+        value = re.sub(r"(?<=[\u0e01-\u0e4e]) (?=[\u0e01-\u0e4e])", "", value)
     return value.casefold()
 
 
-def quote_match_key(text: str) -> str:
+def quote_match_key(text: str, *, preserve_thai_spaces: bool = False) -> str:
     """Ignore quotation/sentence wrappers, never a factual character."""
-    value = quote_key(text).strip(" \"'“”‘’")
+    value = quote_key(text, preserve_thai_spaces=preserve_thai_spaces).strip(" \"'“”‘’")
     if value.endswith(".") and not value.endswith(".."):
         value = value[:-1].rstrip()
     return value
@@ -440,9 +584,7 @@ _PUNCT_OR_SPACE_RE = re.compile(r"[_\-/–—\.,:;|]+")
 def _normalize_entity_phrase(value: str, *, casefold: bool = True) -> str:
     val = unicodedata.normalize("NFKC", normalize_known_ocr_artifacts(str(value or "")))
     val = _ZERO_WIDTH.sub(" ", val)
-    val = re.sub(r'([\u0e48-\u0e4b])\u0e4d\u0e32', r'\g<1>ำ', val)
-    val = re.sub(r'\u0e4d([\u0e48-\u0e4b])\u0e32', r'\g<1>ำ', val)
-    val = val.replace("เเ", "แ").replace("ํา", "ำ")
+    val = normalize_thai_sara_am(val.replace("เเ", "แ"))
     val = val.translate(_THAI_DIGITS).translate(_QUOTE_AND_DASH)
     val = val.replace("|", " ")
     val = _THAI_SPACE_RE.sub("", val)
@@ -491,6 +633,11 @@ def _ocr_glyph_entity_in_source(entity: str, source: str) -> bool:
         for match in re.finditer(pattern, text):
             candidate = match.group()
             if ('\u0e01\u0e33\u0e23' in candidate
+                    and sum(a != b for a, b in zip(phrase, candidate)) <= 3
+                    and not any(
+                        a != b and idx + 1 < len(phrase) and phrase[idx + 1] == '\u0e30'
+                        for idx, (a, b) in enumerate(zip(phrase, candidate))
+                    )
                     and all(a == b or (a == '\u0e32' and b == '\u0e33') for a, b in zip(phrase, candidate))
                     and _has_word_boundaries(match.start(), match.end(), phrase, text)):
                 return True
@@ -563,6 +710,10 @@ def _is_entity_in_text(entity: str, source: str) -> bool:
     s_nohyphen = norm_s.replace("-", "")
     if len(p_nohyphen) >= 3 and _phrase_in_source(p_nohyphen, s_nohyphen):
         return True
+    p_nounderscore = norm_e.replace("_", "")
+    s_nounderscore = norm_s.replace("_", "")
+    if len(p_nounderscore) >= 3 and _phrase_in_source(p_nounderscore, s_nounderscore):
+        return True
     if len(core_e) >= 3 and core_e != norm_e:
         if _phrase_in_source(core_e, norm_s):
             return True
@@ -572,7 +723,44 @@ def _is_entity_in_text(entity: str, source: str) -> bool:
         core_nodots = core_e.replace(".", "")
         if core_nodots and _phrase_in_source(core_nodots, s_nodots):
             return True
-    return _ocr_glyph_entity_in_source(entity, source)
+    if _ocr_glyph_entity_in_source(entity, source):
+        return True
+    return _is_thai_ocr_relaxed_entity_in_text(entity, source, allow_gapped_compound=False)
+
+
+def _is_thai_ocr_relaxed_entity_in_text(
+    entity: str, source_text: str, *, allow_gapped_compound: bool = False,
+) -> bool:
+    """Match Thai phrases under OCR tone-mark omission or layout segmentation noise."""
+    norm_e = _normalize_entity_phrase(entity)
+    norm_s = _normalize_entity_phrase(source_text)
+    if not norm_e or not norm_s:
+        return False
+    core_e = _ENTITY_SUFFIX_RE.sub("", _ENTITY_PREFIX_RE.sub("", norm_e)).strip()
+    if re.search(r"[\u0e00-\u0e7f]", core_e or norm_e) and 0 < len(core_e) < 3:
+        return False
+    toneless_e = re.sub(r"[\u0e48-\u0e4c]", "", norm_e)
+    toneless_s = re.sub(r"[\u0e48-\u0e4c]", "", norm_s)
+    compact_e = re.sub(r"\s+", "", toneless_e)
+    compact_s = re.sub(r"\s+", "", toneless_s)
+    if not re.search(r"[\u0e01-\u0e3a\u0e40-\u0e47]", compact_e):
+        return False
+    if len(compact_e) >= 5 and (toneless_e in toneless_s or compact_e in compact_s):
+        return True
+    if allow_gapped_compound and len(compact_e) >= 6 and re.fullmatch(r"[\u0e01-\u0e4f]+", compact_e):
+        for k in range(3, len(compact_e) - 2):
+            left, right = compact_e[:k], compact_e[k:]
+            if left[-1] in "\u0e40\u0e41\u0e42\u0e43\u0e44":
+                continue
+            if re.match(r"[\u0e31\u0e33\u0e34-\u0e3a\u0e47-\u0e4e]", right):
+                continue
+            if re.search(
+                re.escape(left) + r".{1,45}?" + re.escape(right),
+                toneless_s,
+                flags=re.DOTALL,
+            ):
+                return True
+    return False
 
 
 def normalize_acronym_ocr_glyphs(value: str) -> str:
@@ -610,11 +798,116 @@ def is_entity_supported_by_quotes(entity: str, quotes: Sequence[str]) -> bool:
                         r'(?P<target>[A-Za-z\u0e00-\u0e7f].+)', canonical)
     if match:
         variants.add(match['head'] + match['target'])
-    targets = list(quotes)
-    if len(quotes) > 1:
-        targets.append(" ".join(quotes))
-    return any(_is_entity_in_text(variant, normalize_acronym_ocr_glyphs(target))
-               for target in targets for variant in variants)
+    if any(_is_entity_in_text(variant, normalize_acronym_ocr_glyphs(target))
+           for target in quotes for variant in variants):
+        return True
+    if len(quotes) > 1 and not re.search(r"[A-Za-z]", canonical):
+        return _is_entity_in_text(canonical, normalize_acronym_ocr_glyphs(" ".join(quotes)))
+    return False
+
+
+_CROSS_LINGUAL_MEASUREMENT_UNITS: frozenset[str] = frozenset({
+    "ton", "tons", "tonne", "tonnes", "kg", "kilogram", "kilograms", "g", "gram", "grams",
+    "mg", "lb", "lbs", "liter", "liters", "litre", "litres", "l", "ml", "m", "meter", "meters",
+    "metre", "metres", "cm", "centimeter", "centimeters", "mm", "millimeter", "millimeters",
+    "km", "kilometer", "kilometers", "bar", "bars", "psi", "pa", "kpa", "mpa", "kw", "w", "mw",
+    "watt", "watts", "kilowatt", "kilowatts", "v", "vdc", "vac", "volt", "volts", "amp", "amps",
+    "ampere", "amperes", "hz", "khz", "mhz", "db", "dba", "hour", "hours", "hr", "hrs",
+    "minute", "minutes", "min", "mins", "second", "seconds", "sec", "secs", "day", "days",
+    "week", "weeks", "month", "months", "year", "years", "degree", "degrees", "celsius",
+    "fahrenheit", "c", "f", "percent", "percentage", "ppm", "ntu", "rpm", "knot", "knots",
+    "ohm", "ohms", "megaohm", "megaohms", "mohm", "kbps", "mbps", "baht", "thb", "usd", "eur",
+    "per", "of", "at", "to", "and",
+    "ตัน", "กิโลกรัม", "กรัม", "มิลลิกรัม", "ลิตร", "มิลลิลิตร", "เมตร", "เซนติเมตร", "ซม",
+    "มิลลิเมตร", "มม", "กิโลเมตร", "บาร์", "โวลต์", "วัตต์", "กิโลวัตต์", "แอมป์", "เดซิเบล",
+    "ชั่วโมง", "นาที", "วินาที", "วัน", "สัปดาห์", "เดือน", "ปี", "องศา", "เซลเซียส",
+    "องศาเซลเซียส", "ฟาเรนไฮต์", "บาท", "ดอลลาร์", "นอต", "เปอร์เซ็นต์", "เมกะโอห์ม",
+    "โอห์ม", "รอบ", "ต่อ",
+})
+
+
+def is_cross_lingual_measurement_scalar(
+    entity: str,
+    quotes: Sequence[str],
+    cited_text: str = "",
+    *,
+    allowed_numbers: set[str] | None = None,
+) -> bool:
+    """Verify translated numeric scalar+unit mentions across Thai/English evidence."""
+    ent_nums = numbers(entity) | thai_word_numbers(entity) | english_word_numbers(entity)
+    if not ent_nums:
+        return False
+    evidence_text = cited_text or " ".join(q for q in quotes if q)
+    if not evidence_text:
+        return False
+    if bool(re.search(r"[\u0e00-\u0e7f]", entity)) == bool(re.search(r"[\u0e00-\u0e7f]", evidence_text)):
+        return False
+    ev_nums = (
+        allowed_numbers
+        if allowed_numbers is not None
+        else (numbers(evidence_text) | thai_word_numbers(evidence_text) | english_word_numbers(evidence_text))
+    )
+    if not ent_nums.issubset(ev_nums):
+        return False
+    words = re.sub(r"[\d,.\-+%/°()]+", " ", (entity or "").casefold()).split()
+    return bool(words) and all(word in _CROSS_LINGUAL_MEASUREMENT_UNITS for word in words)
+
+
+def is_split_query_compound_supported(
+    entity: str,
+    quotes: Sequence[str],
+    parent_texts: Sequence[str],
+) -> bool:
+    """Support query-echoed compounds whose parts span cited quotes and parent context."""
+    from app.utils.text_normalization import semantic_terms
+
+    words = [w for w in semantic_terms(entity) if len(w) >= 2]
+    if (
+        len(words) >= 2
+        and any(any(_is_entity_in_text(w, q) for q in quotes) for w in words)
+        and all(
+            any(_is_entity_in_text(w, q) for q in quotes)
+            or any(_is_entity_in_text(w, pt) for pt in parent_texts)
+            for w in words
+        )
+    ):
+        return True
+    compact_e = re.sub(r"\s+", "", _normalize_entity_phrase(entity))
+    if len(compact_e) >= 6 and re.fullmatch(r"[\u0e01-\u0e4f]+", compact_e):
+        for k in range(3, len(compact_e) - 2):
+            left, right = compact_e[:k], compact_e[k:]
+            if left[-1] in "\u0e40\u0e41\u0e42\u0e43\u0e44":
+                continue
+            if re.match(r"[\u0e30-\u0e3a\u0e45-\u0e4e]", right):
+                continue
+            left_in_q = any(_is_entity_in_text(left, q) for q in quotes)
+            right_in_q = any(_is_entity_in_text(right, q) for q in quotes)
+            if not (left_in_q or right_in_q):
+                continue
+            left_ok = left_in_q or any(_is_entity_in_text(left, pt) for pt in parent_texts)
+            right_ok = right_in_q or any(_is_entity_in_text(right, pt) for pt in parent_texts)
+            if left_ok and right_ok:
+                return True
+    return False
+
+
+def same_document_parent_texts(
+    parents: Sequence[RetrievedParentChunk],
+    cited_sources: Sequence[int],
+) -> list[str]:
+    """Return unique parent texts belonging to any document cited by 1-based *cited_sources*."""
+    cited_parents = [parents[src - 1] for src in cited_sources if 1 <= src <= len(parents)]
+    cited_doc_ids = {
+        getattr(p, "document_id", None)
+        for p in cited_parents
+        if getattr(p, "document_id", None)
+    }
+    selected = [
+        p.text for p in parents
+        if (getattr(p, "document_id", None) and getattr(p, "document_id", None) in cited_doc_ids)
+        or p in cited_parents
+    ]
+    return list(dict.fromkeys(selected))
 
 
 def is_span_address_mention(value: str) -> bool:
@@ -624,20 +917,164 @@ def is_span_address_mention(value: str) -> bool:
 _GENERIC_NOUN_ENTITY_RE = re.compile(
     r"^(?:การประชุม|การสัมมนา|การจัดทำ|การดำเนินงาน|รายงาน|เอกสาร|หนังสือ|ประกาศ|ระเบียบ|ข้อบังคับ|นโยบาย|มาตรการ|โครงการ|แผนงาน|ข้อมูล|ผลการดำเนินงาน|อัตราดอกเบี้ย|"
     r"เมทาดาตา|ชุดข้อมูล|ชุดข้อมูลภาครัฐ|ชุดข้อมูลของหน่วยงาน|บัญชีข้อมูล|บัญชีข้อมูลภาครัฐ|รายการข้อมูล|ฐานข้อมูล|ฐานข้อมูลกลาง|รายละเอียดเกี่ยวกับข้อมูล|แนวทางการจัดทำเมทาดาตา|หน่วยงาน|องค์กร|ประเทศ|ทรัพยากร|ระบบ|ระบบสารสนเทศ|ระบบจัดการทะเบียนบัญชีข้อมูลภาครัฐ|ข้อมูลภาครัฐ|ธรรมาภิบาลข้อมูล|ภาคเอกชน|ประชาชน|เจ้าของข้อมูลส่วนบุคคล|สิทธิในฐานะเจ้าของข้อมูลส่วนบุคคล|"
+    r"ตาราง|ตารางสรุป|แบบฟอร์ม|เอกสารแนบ|ภาคผนวก|หัวข้อ|หมวดหมู่|รายละเอียด|คำอธิบาย|สรุป|หมายเหตุ|เงื่อนไข|ข้อกำหนด|คุณลักษณะ|องค์ประกอบ|โครงสร้าง|กระบวนการ|วิธีการ|แนวปฏิบัติ|มาตรฐาน|ตัวชี้วัด|เป้าหมาย|วัตถุประสงค์|ประโยชน์|ผลกระทบ|ปัญหา|อุปสรรค|ความเสี่ยง|ความท้าทาย|สภาพคล่อง|ความสามารถ|การเข้าถึง|กิจกรรม|การประเมิน|การตรวจสอบ|การควบคุม|การบริหาร|การจัดการ|การพัฒนา|การให้บริการ|การเชื่อมโยง|การบูรณาการ|การเปิดเผย|การเผยแพร่|"
     r"meeting|conference|report|document|policy|measure|regulation|guideline|procedure|session|metadata|data|dataset|catalog|database|resource|agency|organization|country|"
-    r"addition|subtraction|multiplication|division|operation|calculation|parameter|layer|sublayer|sub-layer|connection|normalization|function|equation|formula)s?$",
+    r"เกณฑ์|แนวทาง|ระดับ|หมวด|ขั้นตอน|หลักเกณฑ์|"
+    r"addition|subtraction|multiplication|division|operation|calculation|parameter|layer|sublayer|sub-layer|connection|normalization|function|equation|formula|criterion|criteria|stage|threshold|"
+    r"temperature|pressure|voltage|current|power|capacity|duration|frequency|อุณหภูมิ|แรงดัน|แรงดันไฟฟ้า|กำลังไฟฟ้า|ความจุ|ระยะเวลา|"
+    r"table|form|annex|appendix|section|category|detail|description|summary|note|condition|requirement|specification|component|structure|process|method|practice|standard|indicator|target|objective|benefit|impact|issue|obstacle|risk|challenge|liquidity|capability|accessibility|access|assessment|audit|control|management|development|service|integration|disclosure|publication|"
+    r"องศาเซลเซียส|องศาฟาเรนไฮต์|องศา|ชั่วโมง|นาที|วินาที|วัน|สัปดาห์|เดือน|ปี|บาร์|กิโลวัตต์|เมกะวัตต์|วัตต์|แอมแปร์|โวลต์|เฮิรตซ์|เปอร์เซ็นต์|"
+    r"degrees?(?:\s+(?:celsius|fahrenheit|kelvin))?|celsius|fahrenheit|kelvin|hour|minute|second|day|week|month|year|kilowatt|megawatt|watt|ampere|volt|hertz|percent|percentage)s?$",
+    re.IGNORECASE,
+)
+
+_GENERIC_NOMINAL_PHRASE_TH_RE = re.compile(
+    r"^(?:(?:ความท้าทาย|ความเสี่ยง|ความสามารถ|สภาพคล่อง|การบริหารจัดการ|การดำเนินงาน|การพัฒนา|การให้บริการ|การจัดทำ|การเชื่อมโยง|การเปิดเผย|ข้อจำกัด|ปัญหา|อุปสรรค|แนวทาง|หลักเกณฑ์|มาตรการ|เงื่อนไข|ข้อกำหนด|รายละเอียด|ข้อมูล)(?:ด้าน|ใน|ของ|ในการ|เกี่ยวกับ|สำหรับ|เพื่อ|ทาง)|(?:การเข้าถึง|กิจกรรม)(?:ด้าน|ใน|ของ|ในการ|เกี่ยวกับ|สำหรับ|เพื่อ|ทาง)?)[\u0e00-\u0e7f\s]{2,60}$"
+)
+
+_GENERIC_NOMINAL_PHRASE_EN_RE = re.compile(
+    r"^(?:challenges?|risks?|liquidity|accessibility|access|capability|capabilities|limitations?|issues?|obstacles?|guidelines?|criteria|measures?|conditions?|requirements?|details?)\s+"
+    r"(?:in|of|to|for|with|on|regarding)\s+[a-z][a-z\s-]{2,60}$"
+)
+_GENERIC_NUMERIC_TAIL_UNIT_RE = re.compile(
+    r"\b(?:degrees?(?:\s+(?:celsius|fahrenheit|kelvin))?|celsius|fahrenheit|kelvin)\b",
     re.IGNORECASE,
 )
 
 
 def is_generic_noun_entity(value: str) -> bool:
     """Identify ordinary common nouns or general categories that are not proper entities."""
-    cleaned = re.sub(r"\s*\([^()]+\)\s*$", "", (value or "").strip()).strip()
+    raw = (value or "").strip()
+    if not raw or not re.search(r"[A-Za-z0-9\u0e00-\u0e7f]", raw):
+        return True
+    cleaned = re.sub(r"\s*\([^()]+\)\s*$", "", raw).strip()
     if _GENERIC_NOUN_ENTITY_RE.fullmatch(cleaned):
         return True
     norm_digits = cleaned.translate(_THAI_DIGITS)
-    if re.match(r"^(?:(?:ปี|พ\.?\s*ศ\.?)\s*)?[-+]?\d+(?:,\d{3})*(?:\.\d+)?(?:\s+|$)", norm_digits):
-        if not re.search(r"[A-Z]{2,}|[A-Z][a-z]+", cleaned):
+    if re.match(r"^(?:(?:ปี|พ\.?\s*ศ\.?)\s*)?[-+]?\d+(?:,\d{3})*(?:\.\d+)?(?:\s+|%|$)", norm_digits):
+        without_units = _GENERIC_NUMERIC_TAIL_UNIT_RE.sub("", cleaned)
+        if not re.search(r"[A-Z]{2,}|[A-Z][a-z]+", without_units):
+            return True
+    if not re.search(r"[A-Z0-9\u0e50-\u0e59]", raw):
+        if not re.search(r"(?:บริษัท|สมาคม|มูลนิธิ|กระทรวง|กรม|สำนักงาน|ธนาคาร|มหาวิทยาลัย|คณะกรรมการ|กองทุน|องค์การ|สถาบัน)", raw):
+            if _GENERIC_NOMINAL_PHRASE_TH_RE.fullmatch(raw) or _GENERIC_NOMINAL_PHRASE_EN_RE.fullmatch(raw):
+                return True
+    return False
+
+
+_GENERIC_WRAPPER_ADJECTIVES = frozenset({
+    "key", "main", "core", "primary", "major", "essential", "important",
+    "critical", "principal", "central", "basic", "underlying", "associated",
+    "relevant", "related", "designated", "supporting", "applicable", "various",
+    "สำคัญ", "หลัก", "กลาง", "พื้นฐาน", "จำเป็น", "เกี่ยวข้อง", "ย่อย",
+    "ทั้งหมด", "ต่าง", "ต่างๆ", "เฉพาะ", "เพิ่มเติม", "ดังกล่าว",
+})
+_GENERIC_WRAPPER_NOUNS = frozenset({
+    "system", "systems", "project", "projects", "program", "programs",
+    "programme", "programmes", "measure", "measures", "policy", "policies",
+    "plan", "plans", "guideline", "guidelines", "procedure", "procedures",
+    "mechanism", "mechanisms", "process", "processes", "tool", "tools",
+    "component", "components", "part", "parts", "element", "elements",
+    "factor", "factors", "activity", "activities", "initiative", "initiatives",
+    "document", "documents", "report", "reports", "data", "dataset", "datasets",
+    "database", "databases", "agency", "agencies", "unit", "units",
+    "work", "service", "services",
+    "ระบบ", "ระบบงาน", "งาน", "งานหลัก", "ระบบสารสนเทศ", "โครงการ", "แผนงาน", "แผน",
+    "มาตรการ", "แนวทาง", "ขั้นตอน", "กระบวนการ", "กลไก", "เครื่องมือ",
+    "เกณฑ์", "หลักเกณฑ์", "นโยบาย", "รายการ", "ส่วน", "องค์ประกอบ", "ส่วนประกอบ",
+    "ปัจจัย", "กิจกรรม", "ข้อมูล", "ชุดข้อมูล", "บัญชีข้อมูล", "ฐานข้อมูล",
+    "เอกสาร", "รายงาน", "หน่วยงาน", "องค์กร", "บริการ",
+})
+_GENERIC_WRAPPER_HEAD_TOKENS = _GENERIC_WRAPPER_NOUNS | _GENERIC_WRAPPER_ADJECTIVES
+_EN_RELATIVE_WRAPPER_RE = re.compile(
+    r"^\s*(?P<head>.+?)\s+(?:that\s+(?:supports?|covers?|handles?|serves?|governs?|enables?|backs?)"
+    r"|which\s+(?:supports?|covers?|handles?|serves?|governs?|enables?|backs?)"
+    r"|supporting|covering|serving|governing|for\s+(?:supporting|implementing))\s+(?P<target>.+?)\s*$",
+    re.IGNORECASE,
+)
+_TH_RELATIVE_VERBS = frozenset({
+    "รองรับ", "สนับสนุน", "เกี่ยวข้อง", "ดำเนินการ", "ดูแล", "กำกับ", "ใช้", "บริการ", "ขับเคลื่อน",
+})
+_TH_TARGET_CLASSIFIER_PREFIX_RE = re.compile(
+    r"^(?:โครงการ|แผนงาน|ระบบงาน|ระบบสารสนเทศ|ระบบ|มาตรการ|แนวทาง|กิจกรรม|นโยบาย|หลักเกณฑ์|เกณฑ์)\s*"
+)
+_EN_TARGET_CLASSIFIER_PREFIX_RE = re.compile(
+    r"^(?:the\s+)?(?:project|program|programme|initiative|system|measure|policy|plan)\s+",
+    re.IGNORECASE,
+)
+
+
+def _split_generic_clause_wrapper(value: str) -> tuple[str, str] | None:
+    """Split `<generic category> <relative/purpose verb> <target>` wrappers."""
+    stripped = (value or "").strip()
+    if not stripped:
+        return None
+    match = _EN_RELATIVE_WRAPPER_RE.match(stripped)
+    if match:
+        head = re.sub(r"^(?:the|a|an)\s+", "", match.group("head").strip(), flags=re.IGNORECASE)
+        tokens = [tok.casefold() for tok in head.split() if tok]
+        if (tokens
+                and all(tok in _GENERIC_WRAPPER_HEAD_TOKENS for tok in tokens)
+                and any(tok in _GENERIC_WRAPPER_NOUNS for tok in tokens)):
+            return head, match.group("target").strip()
+    if re.search(r"[\u0e00-\u0e7f]", stripped):
+        from pythainlp.tokenize import word_tokenize
+
+        raw_tokens = word_tokenize(stripped, engine="newmm", keep_whitespace=True)
+        non_ws = [(idx, tok) for idx, tok in enumerate(raw_tokens) if tok.strip()]
+        for pos in range(1, len(non_ws) - 1):
+            link = non_ws[pos][1]
+            verb = non_ws[pos + 1][1]
+            if link not in {"ที่", "ซึ่ง", "อัน", "เพื่อ", "สำหรับ"} or verb not in _TH_RELATIVE_VERBS:
+                continue
+            head_tokens = [tok for _, tok in non_ws[:pos]]
+            if not (
+                head_tokens
+                and all(tok.casefold() in _GENERIC_WRAPPER_HEAD_TOKENS for tok in head_tokens)
+                and any(tok.casefold() in _GENERIC_WRAPPER_NOUNS for tok in head_tokens)
+            ):
+                continue
+            target_pos = pos + 2
+            if verb == "เกี่ยวข้อง" and target_pos < len(non_ws) and non_ws[target_pos][1] == "กับ":
+                target_pos += 1
+            elif verb == "ใช้" and target_pos < len(non_ws) and non_ws[target_pos][1] in _TH_RELATIVE_VERBS:
+                target_pos += 1
+            if target_pos >= len(non_ws):
+                continue
+            target = "".join(raw_tokens[non_ws[target_pos][0]:]).strip()
+            if target:
+                return "".join(head_tokens), target
+    return None
+
+
+def is_redundant_clause_wrapper_entity(mention: str, kept_mentions: Sequence[str]) -> bool:
+    """Identify a generic-head relative clause wrapping a name already kept separately.
+
+    Must never suppress standalone mentions, proper-noun heads, or wrapped targets
+    absent from the remaining kept entities.
+    """
+    split = _split_generic_clause_wrapper(mention)
+    if not split:
+        return False
+    _, target = split
+    mention_key = quote_match_key(mention)
+    candidate_targets = [
+        target,
+        _TH_TARGET_CLASSIFIER_PREFIX_RE.sub("", target).strip(),
+        _EN_TARGET_CLASSIFIER_PREFIX_RE.sub("", target).strip(),
+    ]
+    target_keys = {
+        quote_match_key(candidate)
+        for candidate in candidate_targets
+        if candidate and sum(c.isalpha() for c in quote_match_key(candidate)) >= 2
+    }
+    if not target_keys:
+        return False
+    for other in kept_mentions:
+        if not isinstance(other, str) or not other:
+            continue
+        other_key = quote_match_key(other)
+        if other_key != mention_key and len(other_key) < len(mention_key) and other_key in target_keys:
             return True
     return False
 
@@ -949,11 +1386,11 @@ def resolve_evidence_spans(
 _LEADING_LIST_ORDINAL = re.compile(r"^(?:\([0-9๐-๙]+\)|[0-9๐-๙]+[.)])\s*")
 _GOVERNING_NEGATIVE_PREFIX = re.compile(
     r"^(?:(?:ตาม)?\s*(?:มาตรา|ข้อ|หมวด|section|article)\s*[0-9๐-๙a-z]+(?:\s+วรรค\s*[0-9๐-๙a-z]+)?\s*(?:ของ|แห่ง)?\s*)?"
-    r"(?:(?:พระราชบัญญัติ|พ\.?\s*ร\.?\s*บ\.?|กฎหมาย|ระเบียบ|ประกาศ)[^,:]*?)?\s*"
+    r"(?:(?:พระราชบัญญัติ|พ\.?\s*ร\.?\s*บ\.?|กฎหมาย|ระเบียบ|ประกาศ|(?:the\s+)?(?:regulation|rule|policy|directive))[^,:]*?)?\s*"
     r"(?:ไม่ใช้บังคับแก่|ไม่บังคับแก่|ยกเว้นแก่|does\s+not\s+apply\s+to|shall\s+not\s+apply\s+to|is\s+not\s+applicable\s+to)\s*",
     re.IGNORECASE,
 )
-_THAI_SPACE_RE = re.compile(r"(?<=[\u0e00-\u0e7f])\s+(?=[\u0e00-\u0e7f])")
+_LITERAL_THAI_SPACE_RE = re.compile(r"(?<=[\u0e00-\u0e7f])\s+(?=[\u0e00-\u0e7f])")
 
 
 def _literal_list_item_key(value: str, *, source_unit: bool = False) -> str:
@@ -965,7 +1402,7 @@ def _literal_list_item_key(value: str, *, source_unit: bool = False) -> str:
     else:
         normalized = _LEADING_LIST_ORDINAL.sub("", normalized)
         normalized = _GOVERNING_NEGATIVE_PREFIX.sub("", normalized)
-    normalized = _THAI_SPACE_RE.sub("", normalized)
+    normalized = _LITERAL_THAI_SPACE_RE.sub("", normalized)
     return " ".join(normalized.split())
 
 
@@ -998,6 +1435,13 @@ def align_unique_literal_unit_citations(
     for claim_index, claim in enumerate(claims, 1):
         if claim.derivation is not None:
             continue
+        if not claim.evidence or any(
+            e not in resolved or not 1 <= e <= len(evidence)
+            or not evidence[e - 1]._unit_citation
+            or (evidence[e - 1].source, evidence[e - 1].span_id) not in span_by_identity
+            for e in claim.evidence
+        ):
+            continue
         claim_key = _literal_list_item_key(_CITATION_WITH_SPACE.sub("", claim.text).strip())
         if not claim_key:
             continue
@@ -1018,10 +1462,26 @@ def align_unique_literal_unit_citations(
                 item_indices.append(e)
         if already_cites_target:
             continue
+        # Multiple explicitly cited list items may represent a combined claim.
+        if len(item_indices) > 1:
+            continue
+        # A single cited item identifies the source being repaired. Other
+        # explicitly cited sources (for example a governing heading) stay put.
+        # With no cited item, all links must identify one source and role.
+        scope_refs = item_indices or claim.evidence
+        cited_sources = {evidence[e - 1].source for e in scope_refs}
+        cited_roles = {span_by_identity[(evidence[e - 1].source, evidence[e - 1].span_id)].get('role')
+                       for e in scope_refs}
+        if len(cited_sources) != 1 or len(cited_roles) != 1:
+            continue
+        cited_source = next(iter(cited_sources))
+        cited_role = next(iter(cited_roles))
 
         matches: list[Mapping[str, Any]] = []
         for candidate in spans:
             cand_src = int(candidate["source"])
+            if cand_src != cited_source or candidate.get('role') != cited_role:
+                continue
             cand_text_src = sources.get(cand_src)
             if cand_text_src is None:
                 continue
@@ -1069,6 +1529,8 @@ def align_unique_literal_unit_citations(
         if len(claim.evidence) == 1:
             new_links = [target_index]
         else:
+            if not item_indices:
+                new_links.append(target_index)
             for e in claim.evidence:
                 if e in item_indices:
                     if target_index not in new_links:
@@ -1078,10 +1540,11 @@ def align_unique_literal_unit_citations(
             if target_index not in new_links:
                 new_links.append(target_index)
 
-        claims[claim_index - 1] = claim.model_copy(update={"evidence": new_links})
+        claims[claim_index - 1] = copy_claim_preserving_private(claim, update={"evidence": new_links})
         if trace is not None:
             trace.setdefault("_lean_private_citation_alignment", []).append({
                 "claim_index": claim_index,
+                "original_span_id": evidence[(item_indices[0] if item_indices else claim.evidence[0]) - 1].span_id,
                 "resolved_span_id": target_span_id,
                 "method": "unique_exact_list_item_same_source_role",
             })
@@ -1161,6 +1624,50 @@ def _local_negative_header_for_item(unit: dict, spans: list[dict], parent_text: 
     return None
 
 
+_TABLE_ROW_ID_RE = re.compile(
+    r"\[Table row\s+(?P<table_id>[A-Za-z0-9_.-]+?)\.r\d+\]",
+    re.IGNORECASE,
+)
+
+
+def _table_header_span_for_row(
+    source: int,
+    quote_text: str,
+    spans: list[dict],
+    parents: Sequence[RetrievedParentChunk],
+) -> tuple[dict, str] | None:
+    """Return the exact [Table header <table_id>] span governing a cited [Table row <table_id>.rN].
+
+    Never binds another data row or a different table ID; only the matching
+    header span in the same parent or its immediately preceding active parent.
+    """
+    match = _TABLE_ROW_ID_RE.search(quote_text or "")
+    if match is None or not 1 <= source <= len(parents):
+        return None
+    table_id = match.group("table_id").strip()
+    header_tag = f"[Table header {table_id}]".casefold()
+    anchor_parent = parents[source - 1]
+    candidate_sources = [source]
+    if anchor_parent.document_id and anchor_parent.ingestion_run_id and (anchor_parent.chunk_index or 0) > 0:
+        for idx, parent in enumerate(parents, 1):
+            if (
+                idx != source
+                and parent.document_id == anchor_parent.document_id
+                and parent.ingestion_run_id == anchor_parent.ingestion_run_id
+                and parent.chunk_index == anchor_parent.chunk_index - 1
+            ):
+                candidate_sources.append(idx)
+    for src in candidate_sources:
+        parent_text = parents[src - 1].text
+        for span in spans:
+            if span["source"] != src:
+                continue
+            span_text = parent_text[span["start"]:span["end"]]
+            if header_tag in span_text.casefold():
+                return span, span_text
+    return None
+
+
 def _pair_boundary_spans(draft: LeanDraft, valid: set[int], spans: list[dict],
                          parents: Sequence[RetrievedParentChunk], *, trace: dict | None) -> tuple[LeanDraft, set[int]]:
     """Acquire a missing physical half of a cited clause, never invent a quote.
@@ -1211,6 +1718,7 @@ def _pair_boundary_spans(draft: LeanDraft, valid: set[int], spans: list[dict],
     claims = []
     for ordinal, claim in enumerate(draft.claims, 1):
         links = list(claim.evidence)
+        added_auto_refs: set[int] = set()
         claim_terms = set(semantic_terms(claim.text)) if pairs else set()
         for head, head_text, tail, tail_text in pairs:
             if (head['source'] == tail['source']
@@ -1253,6 +1761,36 @@ def _pair_boundary_spans(draft: LeanDraft, valid: set[int], spans: list[dict],
                 trace.setdefault('_lean_private_boundary_span_pairs', []).append({
                     'claim_index': ordinal, 'spans': [head['span_id'], tail['span_id']],
                     'reason': 'adjacent_active_clause_with_two_sided_overlap'})
+        for link in list(links):
+            quote = evidence[link - 1]
+            if not quote._unit_citation:
+                continue
+            header_pair = _table_header_span_for_row(quote.source, quote.quote, spans, parents)
+            if not header_pair:
+                continue
+            header_span, header_text = header_pair
+            index = next(
+                (
+                    i for i, q in enumerate(evidence, 1)
+                    if i in valid and q.span_id == header_span["span_id"] and q.source == header_span["source"]
+                ),
+                None,
+            )
+            if index is None and len(evidence) < EVIDENCE_CAPACITY:
+                q = LeanQuote(source=header_span["source"], span_id=header_span["span_id"], quote=header_text)
+                q._unit_citation = True
+                evidence.append(q)
+                index = len(evidence)
+                valid.add(index)
+            if index is not None and index not in links:
+                links.append(index)
+                added_auto_refs.add(index)
+                if trace is not None:
+                    trace.setdefault("lean_table_header_bindings", []).append({
+                        "claim_index": ordinal,
+                        "header_span": header_span["span_id"],
+                        "row_span": quote.span_id,
+                    })
         if has_negative_proposition(claim.text):
             for link in list(links):
                 quote = evidence[link - 1]
@@ -1272,15 +1810,19 @@ def _pair_boundary_spans(draft: LeanDraft, valid: set[int], spans: list[dict],
                     valid.add(index)
                 if index is not None and index not in links:
                     links.append(index)
+                    added_auto_refs.add(index)
                     if trace is not None:
                         trace.setdefault('lean_negative_header_bindings', []).append({
                             'claim_index': ordinal, 'header_span': header['span_id'], 'item_span': unit['span_id']})
-        claims.append(claim.model_copy(update={'evidence': links}))
+        claims.append(copy_claim_preserving_private(
+            claim, update={'evidence': links}, extra_auto_linked=added_auto_refs,
+        ))
     return draft.model_copy(update={'evidence': evidence, 'claims': claims}), valid
 
 
 def thai_word_numbers(text: str) -> set[str]:
-    if not _THAI_NUMBER_WORD.search(text or ""):
+    text = normalize_thai_pdf_pua(text or "")
+    if not _THAI_NUMBER_WORD.search(text):
         return set()
     from pythainlp.tokenize import word_tokenize
     from pythainlp.util import thaiword_to_num
@@ -1325,25 +1867,38 @@ _COLLABORATION_EVIDENCE = re.compile(
 )
 
 
-def _causal_clauses_supported(text: str, quotes: Sequence[str]) -> bool:
-    """Necessary lexical support for each cause, not a semantic verdict.
+_CROSS_LINGUAL_CAUSAL_EVIDENCE_RE = re.compile(
+    r"อันเนื่องจาก|เนื่องจาก|เพราะว่า|เพราะ|เหตุจาก|สาเหตุ|ส่งผลให้|ทำให้|จึง|ดังนั้น|เพื่อ|ผลจาก|"
+    r"\b(?:because(?:\s+of)?|since|due\s+to|therefore|thus|hence|consequently|"
+    r"as\s+a\s+result|results?\s+in|resulting\s+in|leads?\s+to|causes?|caused\s+by|"
+    r"so\s+that|in\s+order\s+to|reason)\b",
+    re.IGNORECASE,
+)
 
-    Match the explanation itself within one cited clause. Shared effect terms
-    or an unrelated causal marker elsewhere in a unit cannot supply it. The
-    reviewer must still verify causality, participants and scope after this gate.
-    """
+
+def _causal_clauses_support_status(text: str, quotes: Sequence[str]) -> tuple[bool, bool]:
+    """Necessary lexical support for each cause plus cross-lingual delegation status."""
     if not CAUSAL_CONNECTOR.search(text):
-        return True
+        return True, False
     if any(quote_key(text) in quote_key(quote) for quote in quotes):
-        return True
+        return True, False
     from app.utils.text_normalization import semantic_terms
 
-    function_words = {'the', 'a', 'an', 'of', 'is', 'are', 'was', 'were', 'to',
-                      'การ', 'ที่', 'เป็น', 'มี'}
+    function_words = {
+        'the', 'a', 'an', 'of', 'is', 'are', 'was', 'were', 'be', 'been', 'being',
+        'to', 'in', 'on', 'at', 'for', 'by', 'with', 'from', 'as', 'that', 'which',
+        'will', 'would', 'can', 'could', 'may', 'might', 'should', 'must', 'have', 'has', 'had',
+        'การ', 'ความ', 'ที่', 'ซึ่ง', 'เป็น', 'มี', 'จะ', 'ได้', 'ให้', 'ทำให้', 'เกิด', 'ทำให้เกิด',
+        'ดำเนินการ', 'อาจ', 'สามารถ', 'ต้อง', 'โดย', 'ใน', 'ของ', 'และ', 'หรือ', 'อย่าง', 'เช่น',
+    }
     terms = lambda value: set(semantic_terms(value)) - function_words
     # Keep distinct sentences/clauses separate rather than assembling a cause
     # from words scattered across the retrieved unit or unrelated parent text.
-    sentences = lambda value: re.split(r'[;\r\n]|(?<=[.!?。])\s+', value)
+    sentences = lambda value: re.split(
+        r'[;\r\n]|(?<=[.!?。])\s+|ในขณะที่|ขณะที่|อย่างไรก็ตาม|\b(?:whereas|while|however)\b',
+        value,
+        flags=re.IGNORECASE,
+    )
     support = []
     for quote in quotes:
         for sentence in sentences(quote):
@@ -1354,20 +1909,41 @@ def _causal_clauses_supported(text: str, quotes: Sequence[str]) -> bool:
                     support.append((terms(sentence[:marker.start()]), terms(sentence[marker.end():stop]), True))
             else:
                 support.append((set(), terms(sentence), False))
+    requires_semantic_review = False
     for sentence in sentences(text):
         connectors = list(CAUSAL_CONNECTOR.finditer(sentence))
         for i, marker in enumerate(connectors):
             stop = connectors[i + 1].start() if i + 1 < len(connectors) else len(sentence)
-            cause = terms(sentence[marker.end():stop])
+            cause_raw = sentence[marker.end():stop]
+            cause = terms(cause_raw)
             effect = terms(sentence[:marker.start()])
             explicit_for_effect = any(explicit and effect <= premise
                                       for premise, _, explicit in support)
-            if not cause or not any(cause <= explanation and (
+            if cause and any(cause <= explanation and (
                     bool((effect - cause) & premise) if explicit else
                     not explicit_for_effect and bool(cause - effect))
                     for premise, explanation, explicit in support):
-                return False
-    return True
+                continue
+            cause_thai = _has_thai_script(cause_raw)
+            opposite = [q for q in quotes if q and _has_thai_script(q) != cause_thai]
+            if cause and opposite and any(_CROSS_LINGUAL_CAUSAL_EVIDENCE_RE.search(q) for q in opposite):
+                cause_nums = _all_numeric_tokens(cause_raw)
+                opp_nums = {tok for q in opposite for tok in _all_numeric_tokens(q)}
+                if cause_nums <= opp_nums:
+                    requires_semantic_review = True
+                    continue
+            return False, False
+    return True, requires_semantic_review
+
+
+def _causal_clauses_supported(text: str, quotes: Sequence[str]) -> bool:
+    """Necessary lexical support for each cause, not a semantic verdict.
+
+    Match the explanation itself within one cited clause. Shared effect terms
+    or an unrelated causal marker elsewhere in a unit cannot supply it. The
+    reviewer must still verify causality, participants and scope after this gate.
+    """
+    return _causal_clauses_support_status(text, quotes)[0]
 
 
 def _governed_negative_fragment_supported(fragment: str, header: str, body: str) -> bool:
@@ -1397,6 +1973,808 @@ def _normalize_ordinal_token(token: str) -> str:
         return cleaned.lower()
 
 
+def _has_thai_script(text: str) -> bool:
+    return bool(re.search(r"[\u0e00-\u0e7f]", text or ""))
+
+
+EN_GENERIC_ENTITY_TERMS = frozenset({
+    "data", "personal", "sensitive", "biometric", "public", "private", "general",
+    "official", "national", "central", "local", "primary", "secondary", "annual",
+    "technical", "safety", "security", "inspection", "operational", "operating",
+    "regulatory", "statutory", "legal", "administrative", "financial", "medical",
+    "emergency", "mandatory", "minimum", "maximum", "standard", "internal", "external",
+    "competent", "designated", "authorized", "authorised", "relevant", "applicable",
+    "controller", "controllers", "processor", "processors", "officer", "officers",
+    "authority", "authorities", "committee", "committees", "commission", "council",
+    "board", "office", "agency", "agencies", "department", "ministry", "government",
+    "state", "organization", "organisation", "organizations", "organisations",
+    "institution", "institutions", "entity", "entities", "body", "unit", "division",
+    "bureau", "secretariat", "center", "centre", "fund", "bank", "court", "tribunal",
+    "operator", "operators", "provider", "providers", "recipient", "recipients",
+    "applicant", "applicants", "visitor", "visitors", "escort", "escorts", "staff",
+    "personnel", "employee", "employees", "employer", "employers", "worker", "workers",
+    "member", "members", "owner", "owners", "subject", "subjects", "party", "parties",
+    "individual", "individuals", "person", "persons", "user", "users", "customer", "customers",
+    "regulation", "regulations", "rule", "rules", "law", "laws", "act", "policy",
+    "policies", "guideline", "guidelines", "manual", "procedure", "procedures",
+    "system", "systems", "service", "services", "record", "records", "report", "reports",
+    "area", "areas", "zone", "zones", "facility", "facilities", "equipment",
+    "tour", "tours", "period", "schedule", "limit", "limits", "threshold", "fee", "fees",
+    "protection", "director", "directors", "executive", "audit", "risk", "governance",
+    "compliance", "disclosure", "management", "administration", "supervision",
+    "enforcement", "appeal", "expert", "advisory", "subcommittee", "secretary",
+    "chairman", "president", "commissioner", "auditor", "counsel", "representative",
+    "association", "foundation", "institute", "university", "hospital", "school",
+    "commercial", "industrial", "environmental", "finance", "financial", "justice",
+    "health", "education", "foreign", "affairs", "trade", "investment", "framework",
+    "structure", "mechanism", "method", "model", "code", "order", "decree",
+    "notification", "announcement", "directive", "circular", "charter", "statute",
+    "amendment", "schedule", "annex", "chapter", "section", "article", "clause",
+    "paragraph", "item", "part", "title", "company", "enterprise", "parent",
+    "subsidiary", "affiliate", "joint", "venture", "shareholder", "shareholders",
+    "right", "rights", "duty", "duties", "obligation", "obligations", "consent",
+    "exemption", "exemptions", "exception", "exceptions", "prohibition", "penalty",
+    "penalties", "liability", "notice", "application", "registration", "license",
+    "licence", "permit", "approval", "review", "verification", "certification",
+    "january", "february", "march", "april", "may", "june", "july", "august",
+    "september", "october", "november", "december",
+    "quarter", "fiscal", "calendar", "buddhist", "era", "phase", "stage", "tier",
+    "level", "category", "class", "criteria", "criterion", "requirement", "condition",
+    "provision", "measure", "plan", "strategy", "program", "programme", "project",
+    "operation", "process", "specification", "parameter", "formula", "equation",
+    "value", "unit", "range", "capacity", "total", "average", "rate", "ratio",
+    "percent", "percentage", "index", "day", "days", "week", "weeks", "month",
+    "months", "year", "years", "hour", "hours",
+    "of", "the", "a", "an", "for", "and", "or", "in", "on", "to", "by", "with", "under",
+})
+
+EN_INSTITUTIONAL_TO_THAI_CUES: dict[str, str] = {
+    "ministry": r"กระทรวง",
+    "department": r"กรม",
+    "bureau": r"สำนัก",
+    "office": r"สำนักงาน",
+    "commission": r"คณะกรรมการ",
+    "committee": r"คณะกรรมการ",
+    "board": r"คณะกรรมการ",
+    "council": r"สภา",
+    "court": r"ศาล",
+    "tribunal": r"ศาล",
+    "bank": r"ธนาคาร",
+    "university": r"มหาวิทยาลัย",
+    "hospital": r"โรงพยาบาล",
+    "institute": r"สถาบัน",
+    "association": r"สมาคม",
+    "foundation": r"มูลนิธิ",
+    "authority": r"(?:หน่วยงาน|องค์กร|สำนักงาน|การไฟฟ้า|การประปา|กรม|คณะกรรมการ)",
+    "agency": r"(?:หน่วยงาน|องค์กร|สำนักงาน|การไฟฟ้า|การประปา|กรม|คณะกรรมการ)",
+}
+
+
+def is_supported_cross_lingual_generic_english_entity(
+    entity: str, quote_texts: Sequence[str]
+) -> bool:
+    """Permit generic English descriptive/institutional nouns over Thai evidence when Thai institutional cues match."""
+    stripped = (entity or "").strip()
+    if (
+        not stripped
+        or not quote_texts
+        or not any(_has_thai_script(q) for q in quote_texts)
+        or _has_thai_script(stripped)
+        or re.search(r"[^A-Za-z\s'-]", stripped)
+    ):
+        return False
+    if re.search(r"\b[A-Z]{2,}\b", stripped) or re.search(
+        r"\b(?:corp|corporation|inc|incorporated|ltd|limited|llc|plc|gmbh|mr|mrs|ms|dr|prof)\b\.?",
+        stripped,
+        re.IGNORECASE,
+    ):
+        return False
+    tokens = [tok.casefold() for tok in re.findall(r"[A-Za-z]+", stripped)]
+    if not tokens or not all(tok in EN_GENERIC_ENTITY_TERMS for tok in tokens):
+        return False
+    for tok in tokens:
+        cue_pat = EN_INSTITUTIONAL_TO_THAI_CUES.get(tok)
+        if cue_pat and not any(re.search(cue_pat, q) for q in quote_texts):
+            return False
+    return True
+
+
+def _all_numeric_tokens(text: str) -> set[str]:
+    return numbers(text) | thai_word_numbers(text) | english_word_numbers(text)
+
+
+_NEGATIVE_CLAUSE_LINKS = frozenset({
+    "และ", "แต่", "เว้นแต่", "ซึ่ง", "โดย", "เพื่อ", "รวมถึง", "รวมทั้ง", "เมื่อ", "หาก", "ถ้า",
+})
+
+
+def _expand_be_ce_years(tokens: set[str]) -> set[str]:
+    expanded = set(tokens)
+    for tok in tokens:
+        if len(tok) == 4 and tok.isdigit():
+            year = int(tok)
+            if 2400 <= year <= 2700:
+                expanded.add(str(year - 543))
+            elif 1900 <= year <= 2200:
+                expanded.add(str(year + 543))
+    return expanded
+
+
+def _same_clause_negative_numbers(quotes: Sequence[str], *, target_is_thai: bool) -> set[str]:
+    nums: set[str] = set()
+    for quote in quotes:
+        for block in re.split(r"\n\s*\n|[;|]+", quote or ""):
+            normalized = " ".join(block.split())
+            for clause in re.split(r"(?<=[.!?])\s+|[:,()\[\]]", normalized):
+                if not clause.strip():
+                    continue
+                if _has_thai_script(clause):
+                    from pythainlp.tokenize import word_tokenize
+
+                    sub_clauses: list[str] = []
+                    start = 0
+                    offset = 0
+                    for token in word_tokenize(clause, engine="newmm", keep_whitespace=True):
+                        if token in _NEGATIVE_CLAUSE_LINKS and offset > start:
+                            sub_clauses.append(clause[start:offset])
+                            start = offset
+                        offset += len(token)
+                    sub_clauses.append(clause[start:])
+                else:
+                    sub_clauses = [clause]
+                for sub in sub_clauses:
+                    if bool(_has_thai_script(sub)) != target_is_thai and has_explicit_negation(sub):
+                        nums.update(_all_numeric_tokens(sub))
+    return _expand_be_ce_years(nums)
+
+
+def _cross_lingual_negative_supported(
+    proposition: str, negative_support: Sequence[str], quotes: Sequence[str] = (),
+) -> bool:
+    """Delegate translated negative propositions to semantic review only when cited text carries opposite-script negative polarity."""
+    prop_thai = _has_thai_script(proposition)
+    opposite = [sup for sup in negative_support if sup and _has_thai_script(sup) != prop_thai]
+    if not opposite:
+        return False
+    prop_nums = _all_numeric_tokens(proposition)
+    if not prop_nums:
+        return True
+    opposite_nums = _expand_be_ce_years({tok for sup in opposite for tok in _all_numeric_tokens(sup)})
+    if quotes:
+        opposite_nums.update(_same_clause_negative_numbers(quotes, target_is_thai=prop_thai))
+    return prop_nums <= opposite_nums and bool(prop_nums & opposite_nums)
+
+
+_EXCEPTION_POLARITY_RE = re.compile(
+    r"\b(?:unless|except(?:\s+(?:where|when|if))?|exempt(?:ed|ion)?\s+from)\b|เว้นแต่",
+    re.IGNORECASE,
+)
+_NEG_PARAPHRASE_STOPWORDS = frozenset({
+    "not", "no", "never", "neither", "nor", "without", "unless", "except", "exempt",
+    "the", "a", "an", "of", "in", "on", "at", "to", "for", "by", "with", "from", "as",
+    "is", "are", "was", "were", "be", "been", "being", "have", "has", "had", "having",
+    "do", "does", "did", "shall", "should", "must", "may", "might", "can", "could",
+    "will", "would", "if", "when", "where", "that", "which", "who", "this", "these",
+    "those", "it", "its", "such", "required", "applicable", "apply", "applies",
+    "ไม่", "มิได้", "ไม่ได้", "ไม่ต้อง", "ไม่สามารถ", "ไม่ควร", "ไม่อาจ", "ห้าม", "ยกเว้น", "เว้นแต่", "การ", "ความ", "ที่", "ซึ่ง", "อัน",
+    "เป็น", "คือ", "มี", "ได้", "จะ", "ต้อง", "ควร", "อาจ", "สามารถ", "ให้", "มา", "ไป",
+    "อยู่", "ไว้", "ด้วย", "โดย", "ใน", "ของ", "แก่", "ต่อ", "กับ", "และ", "หรือ", "แต่",
+    "หาก", "ถ้า", "เมื่อ", "กรณี", "กรณีที่", "ในกรณีที่", "เนื่องจาก", "เพราะ", "ว่า",
+    "นี้", "นั้น", "ดังกล่าว", "อย่าง", "เช่น", "ตาม", "เพื่อ", "สำหรับ", "ใช้", "มาใช้",
+    "ทำ", "ทำให้", "เกิด", "ทำให้เกิด", "ดำเนินการ", "ท่าน", "ของท่าน",
+})
+
+
+def _exception_polarity_fragments(text: str) -> tuple[str, ...]:
+    """Extract explicit exception clauses (`unless`, `except`, `เว้นแต่`) from normalized text."""
+    fragments: list[str] = []
+    for block in re.split(r"\n\s*\n|[;|]+", text or ""):
+        normalized = " ".join(block.split())
+        for clause in re.split(r"(?<=[.!?])\s+", normalized):
+            for match in _EXCEPTION_POLARITY_RE.finditer(clause):
+                fragments.append(clause[match.start():].strip())
+    return tuple(fragments)
+
+
+def _conditional_negated_clauses(raw_text: str) -> tuple[str, ...]:
+    """Extract subclauses where a conditional antecedent ends in a negative predicate."""
+    from app.services.refusal_utils import _NEGATION_MARKER_RE
+
+    units: list[str] = []
+    for block in re.split(r"\n\s*\n|[;|]+", unicodedata.normalize("NFKC", raw_text or "")):
+        normalized = " ".join(block.split())
+        for sentence in re.split(r"(?<=[.!?])\s+", normalized):
+            for sub in re.split(
+                r"\b(?:and|or|but|however)\b|และ|แต่|หรือ|อย่างไรก็ตาม",
+                sentence,
+                flags=re.IGNORECASE,
+            ):
+                candidate = sub.strip()
+                if not candidate or not _NEGATION_MARKER_RE.search(candidate):
+                    continue
+                match = re.search(
+                    r"(?:ในกรณีที่|กรณีที่|หาก|ถ้า|\bif\b|\bwhen\b|\bwhere\b).{2,140}?"
+                    r"(?:ไม่\s*(?:เพียงพอ|เหมาะสม|ได้|มี|ครบ|เกิน)|\bnot\s+[a-z]{3,})",
+                    candidate,
+                    re.IGNORECASE,
+                )
+                if match:
+                    units.append(match.group(0).strip())
+    return tuple(units)
+
+
+_THAI_BOUNDARY_AFFIX_STOPWORDS = (
+    "ใน", "ที่", "ของ", "จาก", "กับ", "โดย", "เมื่อ", "และ", "หรือ", "แต่",
+    "ได้", "จะ", "ว่า", "ให้", "ไว้", "อยู่", "มา", "ไป", "แก่", "ต่อ", "เพื่อ",
+)
+
+
+def _term_matches_support(term: str, sup_terms: set[str]) -> bool:
+    if term in sup_terms:
+        return True
+    if term.isascii() and len(term) >= 5:
+        return any(s.isascii() and len(s) >= 5 and s[:5] == term[:5] for s in sup_terms)
+    if _has_thai_script(term):
+        # Thai `newmm` tokenization can split a compound differently when an
+        # adjacent function word is attached (e.g. "นำทาง" + "ใน" -> "นำ", "ทางใน").
+        # Permit ONLY exact token match or prefix/suffix alignment against a Thai
+        # token already in `sup_terms`, optionally stripping one leading/trailing
+        # Thai function affix (never arbitrary middle substrings).
+        candidates = [term]
+        for affix in _THAI_BOUNDARY_AFFIX_STOPWORDS:
+            if term.endswith(affix) and len(term) - len(affix) >= 2:
+                candidates.append(term[:-len(affix)])
+            if term.startswith(affix) and len(term) - len(affix) >= 2:
+                candidates.append(term[len(affix):])
+        thai_sup = [s for s in sup_terms if _has_thai_script(s)]
+        for cand in candidates:
+            if cand in sup_terms:
+                return True
+            if len(cand) >= 2 and any(
+                len(s) > len(cand) and (s.startswith(cand) or s.endswith(cand))
+                for s in thai_sup
+            ):
+                return True
+    return False
+
+
+_UNIVERSAL_UNCONDITIONAL_NEGATION_RE = re.compile(
+    r"\b(?:never|in\s+all\s+cases|always\s+exempt|under\s+no\s+circumstances)\b|"
+    r"ไม่เคย|ในทุกกรณี|ทุกกรณี|โดยไม่มีข้อยกเว้น",
+    re.IGNORECASE,
+)
+
+
+def _same_script_negative_paraphrase_supported(
+    proposition: str,
+    claim_text: str,
+    negative_support: Sequence[str],
+    quotes: Sequence[str],
+) -> bool:
+    """Delegate same-script negative paraphrases to semantic review when bounded polarity fragments match."""
+    from app.utils.text_normalization import semantic_terms
+
+    prop_thai = _has_thai_script(proposition)
+    neg_only_support = [sup for sup in negative_support if sup and _has_thai_script(sup) == prop_thai]
+    support_pool = list(neg_only_support)
+    for quote in quotes:
+        support_pool.extend(
+            frag for frag in _exception_polarity_fragments(quote_key(quote))
+            if frag and _has_thai_script(frag) == prop_thai
+        )
+        support_pool.extend(
+            unit for unit in _conditional_negated_clauses(quote)
+            if unit and _has_thai_script(unit) == prop_thai
+        )
+    if not support_pool:
+        return False
+
+    prop_terms = {
+        t for t in semantic_terms(proposition)
+        if len(t) >= 2 and t not in _NEG_PARAPHRASE_STOPWORDS
+    }
+    if len(prop_terms) >= 2:
+        target_terms = prop_terms
+        target_nums = _all_numeric_tokens(proposition)
+    else:
+        claim_units = _conditional_negated_clauses(claim_text)
+        prop_compact = quote_key(proposition)
+        enclosing = next(
+            (unit for unit in claim_units if prop_compact in quote_key(unit) or quote_key(unit) in prop_compact),
+            None,
+        )
+        if enclosing is None:
+            qk_claim = quote_key(claim_text)
+            clauses = [s.strip() for s in re.split(r"[;\r\n]|(?<=[.!?])\s+", qk_claim) if s.strip()]
+            enclosing = next((s for s in clauses if prop_compact in s), qk_claim)
+        target_terms = {
+            t for t in semantic_terms(enclosing)
+            if len(t) >= 2 and t not in _NEG_PARAPHRASE_STOPWORDS
+        }
+        if len(target_terms) < 2:
+            return False
+        target_nums = _all_numeric_tokens(enclosing)
+
+    def _match_term(term: str, s_terms: set[str], s_nums: set[str]) -> bool:
+        if _term_matches_support(term, s_terms):
+            return True
+        if s_nums:
+            t_nums = _all_numeric_tokens(term)
+            if t_nums and t_nums <= s_nums:
+                return True
+        return False
+
+    for sup in support_pool:
+        sup_nums = _all_numeric_tokens(sup)
+        if not target_nums <= sup_nums:
+            continue
+        sup_terms = {
+            t for t in semantic_terms(sup)
+            if len(t) >= 2 and t not in _NEG_PARAPHRASE_STOPWORDS
+        }
+        matched = sum(1 for t in target_terms if _match_term(t, sup_terms, sup_nums))
+        if matched >= 2 and (matched / len(target_terms)) >= 0.75:
+            return True
+
+    claim_all_terms = {
+        t for t in semantic_terms(claim_text)
+        if len(t) >= 2 and t not in _NEG_PARAPHRASE_STOPWORDS
+    }
+    claim_all_nums = _all_numeric_tokens(claim_text)
+    # Branch A: Reordered explicit exception clauses (`except`/`unless`/`เว้นแต่`)
+    # where the claim fronts or paraphrases the exception while preserving its
+    # restrictive condition (universal unconditional claims remain blocked).
+    if not _UNIVERSAL_UNCONDITIONAL_NEGATION_RE.search(claim_text or ""):
+        for quote in quotes:
+            qk_quote = quote_key(quote)
+            for sent in re.split(r"\n\s*\n|[;|]+|(?<=[.!?])\s+", qk_quote):
+                sent = sent.strip()
+                if not sent or _has_thai_script(sent) != prop_thai:
+                    continue
+                exc_frags = _exception_polarity_fragments(sent)
+                if not exc_frags:
+                    continue
+                exc_terms = {
+                    t for frag in exc_frags
+                    for t in semantic_terms(frag)
+                    if len(t) >= 2 and t not in _NEG_PARAPHRASE_STOPWORDS
+                }
+                if not exc_terms or not any(_match_term(t, claim_all_terms, claim_all_nums) for t in exc_terms):
+                    continue
+                sent_nums = _all_numeric_tokens(sent)
+                if not target_nums <= sent_nums:
+                    continue
+                sent_terms = {
+                    t for t in semantic_terms(sent)
+                    if len(t) >= 2 and t not in _NEG_PARAPHRASE_STOPWORDS
+                }
+                matched_sent = sum(1 for t in target_terms if _match_term(t, sent_terms, sent_nums))
+                if matched_sent >= 2 and (matched_sent / len(target_terms)) >= 0.75:
+                    return True
+                if (
+                    len(target_terms) >= 1
+                    and matched_sent == len(target_terms)
+                    and sum(1 for t in claim_all_terms if _match_term(t, sent_terms, sent_nums)) >= 2
+                ):
+                    return True
+
+        if len(quotes) > 1:
+            joined_quotes = " ".join(quote_key(q) for q in quotes if q)
+            if (
+                joined_quotes
+                and _has_thai_script(joined_quotes) == prop_thai
+                and (
+                    _EXCEPTION_POLARITY_RE.search(joined_quotes)
+                    or re.search(r"ไม่ใช้บังคับ|\b(?:does|do|shall)\s+not\s+apply\b|\bexempt\b", joined_quotes, re.IGNORECASE)
+                )
+            ):
+                joined_nums = _all_numeric_tokens(joined_quotes)
+                if target_nums <= joined_nums:
+                    joined_terms = {
+                        t for t in semantic_terms(joined_quotes)
+                        if len(t) >= 2 and t not in _NEG_PARAPHRASE_STOPWORDS
+                    }
+                    exc_pool = _exception_polarity_fragments(joined_quotes)
+                    exc_terms_j = {
+                        t for frag in exc_pool
+                        for t in semantic_terms(frag)
+                        if len(t) >= 2 and t not in _NEG_PARAPHRASE_STOPWORDS
+                    }
+                    has_exc_overlap = (
+                        any(_match_term(t, claim_all_terms, claim_all_nums) for t in exc_terms_j)
+                        if exc_terms_j else True
+                    )
+                    if has_exc_overlap:
+                        matched_j = sum(1 for t in target_terms if _match_term(t, joined_terms, joined_nums))
+                        if matched_j >= 2 and (matched_j / len(target_terms)) >= 0.75:
+                            return True
+
+    # Branch B: Reordered negative clauses or multi-span table/header joins where
+    # the negative predicate appears inside one cited unit/sentence and the
+    # remaining target context is in the same sentence or paired cited unit.
+    if neg_only_support:
+        sup_pairs = []
+        for sup in neg_only_support:
+            s_terms = {
+                t for t in semantic_terms(sup)
+                if len(t) >= 2 and t not in _NEG_PARAPHRASE_STOPWORDS
+            }
+            s_nums = _all_numeric_tokens(sup)
+            if any(_match_term(t, s_terms, s_nums) for t in target_terms) and (
+                not target_nums or bool(target_nums & s_nums)
+            ):
+                sup_pairs.append(sup)
+        if sup_pairs:
+            quote_norm = " ".join(quote_key(q) for q in quotes)
+            scope_candidates = (
+                [quote_norm]
+                if len(quotes) > 1
+                else [
+                    s.strip()
+                    for s in re.split(r"\n\s*\n|[;|]+|(?<=[.!?])\s+", quote_key(quotes[0]))
+                    if s.strip()
+                ]
+            )
+            for scope_text in scope_candidates:
+                if len(quotes) == 1 and not any(
+                    quote_key(sup) in scope_text or all(t in scope_text for t in semantic_terms(sup) if len(t) >= 2)
+                    for sup in sup_pairs
+                ):
+                    continue
+                scope_nums = _all_numeric_tokens(scope_text)
+                if not target_nums <= scope_nums:
+                    continue
+                scope_terms = {
+                    t for t in semantic_terms(scope_text)
+                    if len(t) >= 2 and t not in _NEG_PARAPHRASE_STOPWORDS
+                }
+                matched_scope = sum(1 for t in target_terms if _match_term(t, scope_terms, scope_nums))
+                if matched_scope >= 2 and (matched_scope / len(target_terms)) >= 0.75:
+                    return True
+
+    return False
+
+
+_INLINE_LIST_ORDINAL_RE = re.compile(
+    r"(?:^|[\n:;]|(?<=\s))\s*(?:(\()(\d{1,2})\)|(\d{1,2})\s*([.)]))\s*(?=\S)"
+)
+_DOC_ID_PHRASE_RE = re.compile(
+    r"(?:(?:มาตรฐาน|ประกาศ|ระเบียบ|คำสั่ง|เอกสาร|คู่มือ|พระราชบัญญัติ|พ\.?\s*ร\.?\s*บ\.?|ฉบับ|เล่ม|ที่|เลขที่|"
+    r"standard|document|directive|policy|manual|regulation|order|act|file|code|doc|no\.?)\s*[:#\-]?\s*(\d{1,6}))"
+    r"|(?:([A-Za-z0-9\u0e00-\u0e7f._-]*\d{1,6}[A-Za-z0-9\u0e00-\u0e7f._-]*\.(?:pdf|docx?|txt|csv|xlsx?|md))\b)",
+    re.IGNORECASE,
+)
+_BULLET_COUNT_EN_RE = re.compile(
+    r"\b(\d+|two|three|four|five|six|seven|eight|nine|ten)\s+"
+    r"(?:items?|types?|categories|conditions?|requirements?|cases?|methods?|steps?|levels?|rules?|exceptions?|ways?|factors?|criteria|points?)\b",
+    re.IGNORECASE,
+)
+_BULLET_COUNT_TH_RE = re.compile(
+    r"(?:มี|จำนวน|ทั้งหมด|ทั้งสิ้น)?\s*(\d+|สอง|สาม|สี่|ห้า|หก|เจ็ด|แปด|เก้า|สิบ)\s*"
+    r"(?:ข้อ|ประการ|ประเภท|รายการ|กรณี|วิธี|ขั้นตอน|ระดับ|ด้าน|ส่วน|เงื่อนไข|หลักเกณฑ์|ข้อยกเว้น|ปัจจัย|เรื่อง)"
+)
+_BULLET_LINE_RE = re.compile(
+    r"^\s*(?:[-•●▪◦*]|\((?:[0-9๐-๙]{1,2}|[a-zA-Zก-ฮ])\)|[0-9๐-๙]{1,2}[.)]|(?:ข้อ|clause|item)\s*[0-9๐-๙]{1,2})\s*\S",
+    re.IGNORECASE,
+)
+
+
+def _strip_sequential_inline_list_ordinals(text: str) -> str:
+    """Strip formatting-only consecutive list prefixes (`1. ... 2. ...` or `(1) ... (2) ...`) when 1..k."""
+    norm = (text or "").translate(_THAI_DIGITS)
+    matches = []
+    for m in _INLINE_LIST_ORDINAL_RE.finditer(norm):
+        start_pos = m.start(2) if m.group(2) is not None else m.start(3)
+        if start_pos > 0 and norm[start_pos - 1] in "0123456789.":
+            continue
+        matches.append(m)
+    if len(matches) < 2:
+        return text
+    by_delim: dict[str, list[tuple[int, int, int]]] = {}
+    for m in matches:
+        if m.group(2) is not None:
+            by_delim.setdefault("()", []).append((m.start(1), m.end(), int(m.group(2))))
+        else:
+            by_delim.setdefault(m.group(4), []).append((m.start(3), m.end(), int(m.group(3))))
+    spans_to_strip: list[tuple[int, int]] = []
+    for group in by_delim.values():
+        nums = [val for _, _, val in group]
+        if len(nums) >= 2 and nums == list(range(1, len(nums) + 1)):
+            for s_pos, e_pos, _ in group:
+                spans_to_strip.append((s_pos, e_pos))
+    if not spans_to_strip:
+        return text
+    chars = list(norm)
+    for start, end in spans_to_strip:
+        for i in range(start, end):
+            chars[i] = " "
+    return "".join(chars)
+
+
+def _doc_identifier_digits(text: str) -> set[str]:
+    digits: set[str] = set()
+    norm = (text or "").translate(_THAI_DIGITS)
+    for m in _DOC_ID_PHRASE_RE.finditer(norm):
+        if m.group(1):
+            digits.add(str(Decimal(int(m.group(1))).normalize()))
+        elif m.group(2):
+            for d in re.findall(r"\d{1,6}", m.group(2)):
+                digits.add(str(Decimal(int(d)).normalize()))
+    return digits
+
+
+_SUB_ITEM_MARKER_RE = re.compile(
+    r"(?:\(\s*(?:[1-9]\d?|[a-zก-ฮ])\s*\)|(?:^|[\r\n;])\s*(?:[1-9]\d?[.)]|[-•▪●◦*])\s+)",
+    re.IGNORECASE,
+)
+
+
+def _has_ungrounded_same_script_items(
+    text: str,
+    quotes: Sequence[str],
+    *,
+    planned_question: str = "",
+) -> bool:
+    """Reject unit-cited same-script multi-item claims with ungrounded fabricated sub-items."""
+    if (
+        not text
+        or not quotes
+        or is_pure_refusal(text, query_text=planned_question)
+        or has_evidence_absence_cue(text)
+    ):
+        return False
+    markers = list(_SUB_ITEM_MARKER_RE.finditer(text))
+    if len(markers) < 2:
+        return False
+    source_text = "\n".join(q for q in quotes if q)
+    if not source_text or any(quote_key(text) in quote_key(q) for q in quotes if q):
+        return False
+    text_thai = _has_thai_script(text)
+    if any(_has_thai_script(q) != text_thai for q in quotes if q):
+        return False
+    from app.utils.text_normalization import semantic_terms
+
+    def _substantive_terms(value: str) -> list[str]:
+        result: list[str] = []
+        for t in semantic_terms(value):
+            if len(t) < 2 or t in _NEG_PARAPHRASE_STOPWORDS or t in _ENGLISH_NUMBER_WORDS:
+                continue
+            if re.fullmatch(r"[\d.,+\-/]+", t.translate(_THAI_DIGITS)):
+                continue
+            result.append(t)
+        return result
+
+    quote_terms = set(_substantive_terms(source_text))
+    if not quote_terms:
+        return False
+
+    for idx, marker in enumerate(markers):
+        stop = markers[idx + 1].start() if idx + 1 < len(markers) else len(text)
+        body = text[marker.end():stop].strip()
+        sub_terms = set(_substantive_terms(body))
+        if not sub_terms:
+            continue
+        matched = sum(1 for t in sub_terms if _term_matches_support(t, quote_terms))
+        if (len(sub_terms) >= 4 and (matched / len(sub_terms)) < 0.25) or (
+            len(sub_terms) >= 3 and matched == 0
+        ):
+            return True
+    return False
+
+
+_EXPLICIT_SECTION_HEADER_RE = re.compile(
+    r"^\s*(?:section|part|subsection|chapter|article|clause|หมวด(?:ที่)?|ส่วน(?:ที่)?)"
+    r"\s+(?:[A-Za-z]|\d+(?:\.\d+)*)\b",
+    re.IGNORECASE,
+)
+_SECTION_HYPHEN_CODE_RE = re.compile(
+    r"(?<![A-Za-z0-9])[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)+(?![A-Za-z0-9])"
+)
+_SECTION_ALNUM_CODE_RE = re.compile(
+    r"(?<![A-Za-z0-9])[A-Za-z]+\d+[A-Za-z0-9]*(?![A-Za-z0-9])"
+)
+
+
+def _extract_section_code_tokens(header_line: str) -> set[str]:
+    """Return normalized code/model tokens from an explicit section heading line."""
+    stripped = _EXPLICIT_SECTION_HEADER_RE.sub("", header_line or "", count=1).strip()
+    if not stripped:
+        return set()
+    tokens: set[str] = set()
+    for match in _SECTION_HYPHEN_CODE_RE.findall(stripped):
+        # Only treat hyphenated phrases containing at least one digit as distinct
+        # model/entity codes so shared prose terms like "frost-purge" stay ignored.
+        if any(ch.isdigit() for ch in match):
+            tokens.add(match.casefold())
+    for match in _SECTION_ALNUM_CODE_RE.findall(stripped):
+        tokens.add(match.casefold())
+    return tokens
+
+
+def _code_token_in_text(token: str, text: str) -> bool:
+    return bool(
+        re.search(
+            rf"(?<![A-Za-z0-9]){re.escape(token)}(?![A-Za-z0-9])",
+            text or "",
+            re.IGNORECASE,
+        )
+    )
+
+
+def _parse_parent_entity_sections(
+    parent_text: str,
+) -> list[dict[str, Any]]:
+    """Split a parent chunk into explicit sections with unique tokens and offsets."""
+    sections: list[dict[str, Any]] = []
+    cur_header: str | None = None
+    cur_header_start = 0
+    cur_header_end = 0
+    cur_body_lines: list[str] = []
+
+    pos = 0
+    for raw_line in (parent_text or "").splitlines(keepends=True):
+        line_no_nl = raw_line.rstrip("\r\n")
+        stripped = line_no_nl.strip()
+        leading_ws = len(line_no_nl) - len(line_no_nl.lstrip())
+        line_start = pos + leading_ws
+        line_end = pos + len(line_no_nl.rstrip())
+        pos += len(raw_line)
+        if not stripped:
+            if cur_header is not None and cur_body_lines:
+                cur_body_lines.append("")
+            continue
+        if len(stripped) <= 160 and _EXPLICIT_SECTION_HEADER_RE.match(stripped):
+            if cur_header is not None:
+                sections.append({
+                    "index": len(sections),
+                    "header": cur_header,
+                    "body": "\n".join(cur_body_lines).strip(),
+                    "tokens": _extract_section_code_tokens(cur_header),
+                    "header_start": cur_header_start,
+                    "header_end": cur_header_end,
+                    "section_end": line_start,
+                })
+            cur_header = stripped
+            cur_header_start = line_start
+            cur_header_end = line_end
+            cur_body_lines = []
+        elif cur_header is not None:
+            cur_body_lines.append(stripped)
+
+    if cur_header is not None:
+        sections.append({
+            "index": len(sections),
+            "header": cur_header,
+            "body": "\n".join(cur_body_lines).strip(),
+            "tokens": _extract_section_code_tokens(cur_header),
+            "header_start": cur_header_start,
+            "header_end": cur_header_end,
+            "section_end": len(parent_text or ""),
+        })
+
+    if len(sections) < 2:
+        return []
+
+    for idx, sec in enumerate(sections):
+        other_tokens = set().union(*(s["tokens"] for j, s in enumerate(sections) if j != idx))
+        sec["unique_tokens"] = sec["tokens"] - other_tokens
+
+    distinct_sections = [s for s in sections if s["unique_tokens"]]
+    if len(distinct_sections) < 2:
+        return []
+    return sections
+
+
+def _has_cross_section_entity_mismatch(
+    claim_text: str,
+    claim_evidence_indices: Sequence[int],
+    draft: LeanDraft,
+    parents: Sequence[RetrievedParentChunk],
+    planned_question: str,
+) -> bool:
+    """Reject claims attributing a sibling section's body evidence to a wrong entity.
+
+    Activates only when a cited parent defines >=2 explicit sections carrying
+    disjoint alphanumeric/hyphenated model codes. Uses exact span character offsets
+    when `quote.span_id` resolves in `catalog_source_spans(parents)`, falling back
+    to normalized substring matching only when `span_id` is absent.
+    """
+    sections_by_source: dict[int, list[dict[str, Any]]] = {}
+    needs_catalog = False
+    for index in claim_evidence_indices:
+        q_obj = draft.evidence[index - 1]
+        src = q_obj.source
+        if q_obj.span_id:
+            needs_catalog = True
+        if src not in sections_by_source and 1 <= src <= len(parents):
+            sections_by_source[src] = _parse_parent_entity_sections(parents[src - 1].text)
+
+    if not any(sections_by_source.values()):
+        return False
+
+    span_catalog: dict[tuple[int, str], dict[str, Any]] = {}
+    if needs_catalog:
+        for sp in catalog_source_spans(parents):
+            if sp.get("span_id"):
+                span_catalog[(int(sp["source"]), str(sp["span_id"]))] = sp
+
+    for src, sections in sections_by_source.items():
+        if not sections:
+            continue
+        parent_text = parents[src - 1].text or ""
+        query_targets = {
+            s["index"]
+            for s in sections
+            if s["unique_tokens"] and any(_code_token_in_text(tok, planned_question) for tok in s["unique_tokens"])
+        }
+        claim_targets = {
+            s["index"]
+            for s in sections
+            if s["unique_tokens"] and any(_code_token_in_text(tok, claim_text) for tok in s["unique_tokens"])
+        }
+        body_sections: set[int] = set()
+        cited_sections: set[int] = set()
+        for index in claim_evidence_indices:
+            quote = draft.evidence[index - 1]
+            if quote.source != src or not quote.quote:
+                continue
+            sp = span_catalog.get((src, str(quote.span_id))) if quote.span_id else None
+            if sp is not None:
+                sp_start, sp_end = int(sp["start"]), int(sp["end"])
+                for s in sections:
+                    if not s["unique_tokens"]:
+                        continue
+                    if sp_end <= s["header_start"] or sp_start >= s["section_end"]:
+                        continue
+                    body_slice = parent_text[max(sp_start, s["header_end"]):min(sp_end, s["section_end"])].strip()
+                    hdr_slice = parent_text[max(sp_start, s["header_start"]):min(sp_end, s["header_end"])].strip()
+                    if body_slice:
+                        body_sections.add(s["index"])
+                        cited_sections.add(s["index"])
+                    elif hdr_slice:
+                        cited_sections.add(s["index"])
+                continue
+
+            q_key = quote_match_key(quote.quote)
+            if not q_key:
+                continue
+            for s in sections:
+                if not s["unique_tokens"]:
+                    continue
+                body_key = quote_match_key(s["body"]) if s["body"] else ""
+                hdr_key = quote_match_key(s["header"])
+                full_key = quote_match_key(f"{s['header']} {s['body']}")
+                in_body = bool(body_key) and (q_key in body_key or (len(full_key) >= len(q_key) and q_key in full_key and q_key != hdr_key))
+                in_hdr = bool(hdr_key) and (q_key in hdr_key or hdr_key in q_key)
+                if in_body:
+                    body_sections.add(s["index"])
+                    cited_sections.add(s["index"])
+                elif in_hdr:
+                    cited_sections.add(s["index"])
+
+        if not body_sections and not cited_sections:
+            continue
+
+        # Rule A1: Stitching across multiple disjoint-entity sections in one claim.
+        if len(cited_sections) >= 2 and body_sections:
+            is_valid_comparison = (
+                cited_sections <= query_targets
+                and cited_sections <= claim_targets
+            )
+            if not is_valid_comparison:
+                return True
+
+        # Rule A2: Body quote belongs to section(s) H1, but claim names sibling entity H2 not in body_sections.
+        if body_sections and claim_targets and not (claim_targets & body_sections):
+            return True
+
+        # Rule B: Question targets section(s) T in this parent, yet claim body comes exclusively from outside T.
+        if body_sections and query_targets and not (body_sections & query_targets):
+            return True
+
+    return False
+
+
 def check_claim(
     claim: LeanClaim,
     draft: LeanDraft,
@@ -1404,6 +2782,7 @@ def check_claim(
     parents: list[RetrievedParentChunk] | tuple[RetrievedParentChunk, ...],
     question_numbers: set[str],
     planned_question: str = "",
+    verified_doc_titles_by_id: Mapping[str, Sequence[str]] | None = None,
 ) -> tuple[LeanClaim | None, str | None]:
     """Return a presentation-cleaned claim or its deterministic drop reason."""
     text = _CITATION_WITH_SPACE.sub("", claim.text).strip()
@@ -1420,23 +2799,37 @@ def check_claim(
     if not links:
         return None, "quote_not_in_source"
 
+    requires_semantic_review = False
     text_without_ordinal = _LEADING_LIST_ORDINAL.sub("", text).strip()
     num_check_text = (
         text_without_ordinal
         if claim.derivation is None
         and len(text_without_ordinal) >= 8
-        and not re.match(r"^(?:ข้อ|มาตรา|section|article|rule|clause|item)\b", text_without_ordinal, re.IGNORECASE)
+        and not re.match(r"^(?:ข้อ|มาตรา|section|article|rule|clause|item)\s*(?:ที่\s*)?[0-9๐-๙ivxlcdm]+\b", text_without_ordinal, re.IGNORECASE)
         else text
     )
+    if claim.derivation is None:
+        num_check_text = _strip_sequential_inline_list_ordinals(num_check_text)
     claim_nums = numbers(num_check_text) | thai_word_numbers(num_check_text) | english_word_numbers(num_check_text)
     quotes = [draft.evidence[index - 1].quote for index in links]
-    for first, second in zip(links, links[1:]):
+    auto_linked = getattr(claim, "_auto_linked_evidence", set())
+    authored_links = [index for index in links if index not in auto_linked]
+    for first, second in zip(authored_links, authored_links[1:]):
         left, right = draft.evidence[first - 1], draft.evidence[second - 1]
         if incomplete_fragment_reason(left.quote) and not _adjacent_fragment_spans(left, right, parents):
             return None, 'incomplete_fragment'
     source_text = "\n".join(quotes)
-    if unit_citation and not _causal_clauses_supported(text, quotes):
-        return None, 'unsupported_causal_clause'
+    if _has_cross_section_entity_mismatch(text, links, draft, parents, planned_question):
+        return None, "cross_section_entity_mismatch"
+    if unit_citation:
+        causal_ok, causal_needs_review = _causal_clauses_support_status(text, quotes)
+        if not causal_ok:
+            return None, 'unsupported_causal_clause'
+        requires_semantic_review = requires_semantic_review or causal_needs_review
+    if unit_citation and claim.derivation is None and _has_ungrounded_same_script_items(
+        text, quotes, planned_question=planned_question,
+    ):
+        return None, "unsupported_ungrounded_item"
     # Necessary relation evidence must be in the cited units, never borrowed
     # from names co-occurring in headers or elsewhere in the parent. A cue is
     # not sufficient: the reviewer still checks participants/action/scope.
@@ -1462,6 +2855,12 @@ def check_claim(
         | thai_word_numbers(cited_text)
         | english_word_numbers(cited_text)
     )
+    sci_evidence = source_text if unit_citation else f"{source_text}\n{cited_text}"
+    allowed_numbers |= _flattened_scientific_notation_numbers(num_check_text, sci_evidence)
+    sup_identifiers, sup_numbers, sup_mismatch = _flattened_superscript_identifiers_and_numbers(text, source_text)
+    if sup_mismatch:
+        return None, "unsupported_number"
+    allowed_numbers |= sup_numbers
     if not unit_citation:
         allowed_numbers |= question_numbers & cited_numbers
     # A requested calendar year is a context qualifier, not permission to
@@ -1479,13 +2878,13 @@ def check_claim(
             *list(_COORDINATED_QUESTION_YEAR.finditer(text.translate(_THAI_DIGITS))),
         )
     }
-    cited_doc_ids = {p.document_id for p in cited_parents if p.document_id}
+    cited_doc_ids = {getattr(p, "document_id", None) for p in cited_parents if getattr(p, "document_id", None)}
     cited_doc_years = {
         str(Decimal(int(y)).normalize())
         for p in parents
-        if (p.document_id and p.document_id in cited_doc_ids) or p in cited_parents
+        if (getattr(p, "document_id", None) and getattr(p, "document_id", None) in cited_doc_ids) or p in cited_parents
         for y in (
-            *re.findall(r"(?<!\d)\d{4}(?!\d)", (p.document_name or "").translate(_THAI_DIGITS)),
+            *re.findall(r"(?<!\d)\d{4}(?!\d)", (getattr(p, "document_name", None) or "").translate(_THAI_DIGITS)),
             *(match[1] for match in _QUESTION_YEAR.finditer(p.text.translate(_THAI_DIGITS))),
             *(match[1] for match in _COORDINATED_QUESTION_YEAR.finditer(p.text.translate(_THAI_DIGITS))),
         )
@@ -1546,7 +2945,7 @@ def check_claim(
         norm_sub = _normalize_ordinal_token(sub_raw)
         if norm_parent not in (allowed_numbers | cited_numbers):
             continue
-        if norm_sub not in question_numbers:
+        if norm_sub not in (question_numbers & cited_numbers):
             continue
         claim_sub_matches = {
             (
@@ -1571,6 +2970,71 @@ def check_claim(
         enum_count = str(Decimal(len(claim_enum_markers)).normalize())
         if enum_count in question_numbers or _COUNT_REQUEST.search(planned_question):
             allowed_numbers.add(enum_count)
+
+    _sub_heading_re = re.compile(r"^\s*(\d+)\.(\d+)(?!\.\d)\b")
+    sub_ordinals_by_major: dict[int, set[int]] = {}
+    for quote in quotes:
+        for line in str(quote or "").translate(_THAI_DIGITS).splitlines():
+            sub_match = _sub_heading_re.match(line)
+            if sub_match:
+                sub_ordinals_by_major.setdefault(int(sub_match.group(1)), set()).add(int(sub_match.group(2)))
+    norm_cited_digits = cited_text.translate(_THAI_DIGITS)
+    for major_num, sub_nums in sub_ordinals_by_major.items():
+        if len(sub_nums) >= 2 and sub_nums == set(range(1, len(sub_nums) + 1)):
+            next_sub = len(sub_nums) + 1
+            if not re.search(rf"(?m)^\s*{major_num}\.{next_sub}(?!\.\d)\b", norm_cited_digits):
+                allowed_numbers.add(str(Decimal(len(sub_nums)).normalize()))
+
+    # Query document-identifier digit (e.g. Standard 402 from Standard_402.pdf):
+    # permit ONLY when the same identifier appears in a document/filename phrase
+    # in the question, in the cited document's filename, and in a document/filename
+    # phrase in the claim (never as a standalone measurement or count).
+    q_doc_digits = _doc_identifier_digits(planned_question)
+    claim_doc_digits = _doc_identifier_digits(text)
+    if q_doc_digits & claim_doc_digits:
+        parent_name_digits = {
+            str(Decimal(int(d)).normalize())
+            for p in cited_parents
+            for d in re.findall(r"\d{1,6}", (getattr(p, "document_name", None) or "").translate(_THAI_DIGITS))
+        }
+        allowed_numbers |= (q_doc_digits & claim_doc_digits & parent_name_digits)
+
+    # Implicit bulleted-item enumeration count: permit the exact count k >= 2
+    # ONLY when the cited quote(s) contain k distinct bulleted/list items and the
+    # claim explicitly pairs that exact k with an enumeration category noun.
+    bullet_lines = [
+        line.strip()
+        for quote in quotes
+        for line in str(quote or "").splitlines()
+        if _BULLET_LINE_RE.match(line)
+    ]
+    item_count = (
+        len(bullet_lines)
+        if len(bullet_lines) >= 2
+        else (
+            len(quotes)
+            if len(quotes) >= 2
+            and all(not re.search(r"\[Table header\s+", q or "", re.IGNORECASE) for q in quotes)
+            else 0
+        )
+    )
+    if item_count >= 2:
+        stated_counts: set[int] = set()
+        th_map = {"สอง": 2, "สาม": 3, "สี่": 4, "ห้า": 5, "หก": 6, "เจ็ด": 7, "แปด": 8, "เก้า": 9, "สิบ": 10}
+        for m in _BULLET_COUNT_EN_RE.finditer(text):
+            raw_tok = m.group(1).casefold()
+            if raw_tok.isdigit():
+                stated_counts.add(int(raw_tok))
+            elif raw_tok in _ENGLISH_NUMBER_WORDS:
+                stated_counts.add(_ENGLISH_NUMBER_WORDS[raw_tok])
+        for m in _BULLET_COUNT_TH_RE.finditer(text.translate(_THAI_DIGITS)):
+            raw_tok = m.group(1)
+            if raw_tok.isdigit():
+                stated_counts.add(int(raw_tok))
+            elif raw_tok in th_map:
+                stated_counts.add(th_map[raw_tok])
+        if item_count in stated_counts:
+            allowed_numbers.add(str(Decimal(item_count).normalize()))
 
     if claim.derivation is not None:
         if not (
@@ -1606,11 +3070,114 @@ def check_claim(
             return None, 'unsupported_number'
         allowed_numbers.add(str(Decimal(len(items)).normalize()))
 
-    allowed_identifiers = extract_normalized_identifiers(source_text) | (
-        (set() if unit_citation else extract_normalized_identifiers(planned_question))
-        & extract_normalized_identifiers(cited_text)
+    cited_doc_name_identifiers: set[str] = set()
+    cited_doc_name_keys: set[str] = set()
+    for parent in cited_parents:
+        doc_name = (getattr(parent, "document_name", None) or "").strip()
+        if doc_name:
+            stem = doc_name.rsplit(".", 1)[0].strip() if "." in doc_name else ""
+            cited_doc_name_keys.add(quote_match_key(doc_name))
+            if len(stem) >= 3:
+                cited_doc_name_keys.add(quote_match_key(stem))
+            if is_quote_in_block(doc_name, text) or (
+                len(stem) >= 3 and is_quote_in_block(stem, text)
+            ):
+                cited_doc_name_identifiers |= extract_normalized_identifiers(doc_name)
+        if verified_doc_titles_by_id:
+            for raw_vtitle in verified_doc_titles_by_id.get(str(getattr(parent, "document_id", "") or ""), ()):
+                vtitle = (raw_vtitle or "").strip()
+                if len(vtitle) < 3:
+                    continue
+                cited_doc_name_keys.add(quote_match_key(vtitle))
+                if is_quote_in_block(vtitle, text):
+                    cited_doc_name_identifiers |= extract_normalized_identifiers(vtitle)
+    allowed_identifiers = (
+        extract_normalized_identifiers(source_text)
+        | sup_identifiers
+        | cited_doc_name_identifiers
+        | (
+            (set() if unit_citation else extract_normalized_identifiers(planned_question))
+            & extract_normalized_identifiers(cited_text)
+        )
     )
-    if not set(extract_normalized_identifiers(text)).issubset(allowed_identifiers):
+    claim_identifiers = set(extract_normalized_identifiers(text))
+    missing_identifiers = claim_identifiers - allowed_identifiers
+    if missing_identifiers:
+        raw_norm_text = normalize_known_ocr_artifacts(text).translate(_THAI_DIGITS).translate(_QUOTE_AND_DASH)
+        raw_norm_src = normalize_known_ocr_artifacts(source_text).translate(_THAI_DIGITS).translate(_QUOTE_AND_DASH)
+        for ident in missing_identifiers:
+            id_parts = re.fullmatch(r"([A-Z]{2,10})(\d{2,8})", ident)
+            if not id_parts:
+                continue
+            id_prefix, id_digits = id_parts.groups()
+            spaced_digits = r"\s*".join(re.escape(ch) for ch in id_digits)
+            punct_in_claim = re.search(
+                rf"(?<![A-Za-z0-9]){re.escape(id_prefix)}[.\-_/\u2013\u2014]+{spaced_digits}(?![A-Za-z0-9])",
+                raw_norm_text,
+                re.IGNORECASE,
+            )
+            space_in_source = re.search(
+                rf"(?<![A-Za-z0-9]){re.escape(id_prefix)}\s+{spaced_digits}(?![A-Za-z0-9])",
+                raw_norm_src,
+                re.IGNORECASE,
+            )
+            if punct_in_claim and space_in_source:
+                allowed_identifiers.add(ident)
+    raw_src_for_sep = normalize_known_ocr_artifacts(source_text).translate(_THAI_DIGITS).translate(_QUOTE_AND_DASH)
+    raw_text_for_sep = normalize_known_ocr_artifacts(text).translate(_THAI_DIGITS).translate(_QUOTE_AND_DASH)
+    cross_lingual_claim = bool(source_text and text) and (_has_thai_script(text) != _has_thai_script(source_text))
+    if cross_lingual_claim:
+        norm_src_digits = source_text.translate(_THAI_DIGITS)
+        norm_claim_digits = text.translate(_THAI_DIGITS)
+        source_years = {
+            int(match[1])
+            for match in (
+                *list(_QUESTION_YEAR.finditer(norm_src_digits)),
+                *list(_COORDINATED_QUESTION_YEAR.finditer(norm_src_digits)),
+            )
+        }
+        claim_year_ints = {
+            int(match[1])
+            for match in (
+                *list(_QUESTION_YEAR.finditer(norm_claim_digits)),
+                *list(_COORDINATED_QUESTION_YEAR.finditer(norm_claim_digits)),
+            )
+        }
+        src_bare_years = {int(y) for y in re.findall(r"(?<!\d)\d{4}(?!\d|\.\d)", norm_src_digits)}
+        claim_bare_years = {int(y) for y in re.findall(r"(?<!\d)\d{4}(?!\d|\.\d)", norm_claim_digits)}
+        for sy in (source_years | (src_bare_years if claim_year_ints else set())):
+            if 1900 <= sy <= 2100 and (sy + 543) in claim_year_ints:
+                allowed_numbers.add(str(sy + 543))
+            elif 2443 <= sy <= 2643 and (sy - 543) in (claim_year_ints | (claim_bare_years if sy in source_years else set())):
+                allowed_numbers.add(str(sy - 543))
+        english_ordinals = {
+            "first": "1", "second": "2", "third": "3", "fourth": "4",
+            "fifth": "5", "sixth": "6", "seventh": "7", "eighth": "8",
+            "ninth": "9", "tenth": "10", "eleventh": "11", "twelfth": "12",
+        }
+        if _has_thai_script(text) and not _has_thai_script(source_text):
+            src_lower = source_text.casefold()
+            claim_ord_matches = {
+                m.group(1)
+                for m in re.finditer(r"(?:ที่|ลำดับที่|ครั้งที่|ขั้นที่|ระดับที่|ระยะที่|ข้อที่|ส่วนที่|ชั้นที่|ปีที่)\s*(\d{1,2})\b", raw_text_for_sep)
+            }
+            for ord_word, ord_num in english_ordinals.items():
+                if ord_num in claim_ord_matches and re.search(rf"\b{ord_word}\b", src_lower):
+                    allowed_numbers.add(ord_num)
+    for sep_match in _LATIN_IDENTIFIER_ALIAS_RE.finditer(raw_src_for_sep):
+        sep = sep_match.group("separator")
+        if not re.search(r"[-–—/_]", sep):
+            continue
+        sep_prefix = sep_match.group("prefix")
+        if sep_prefix.upper() in _LOWERCASE_IDENTIFIER_STOPWORDS:
+            continue
+        if cross_lingual_claim or re.search(
+            rf"(?<![A-Za-z0-9]){re.escape(sep_prefix)}(?![A-Za-z0-9])",
+            raw_text_for_sep,
+            re.IGNORECASE,
+        ):
+            allowed_numbers.add(str(Decimal(_compact_digits(sep_match.group("digits"))).normalize()))
+    if not claim_identifiers.issubset(allowed_identifiers):
         return None, "unsupported_identifier"
     if not claim_nums.issubset(allowed_numbers):
         return None, "unsupported_number"
@@ -1618,11 +3185,13 @@ def check_claim(
         for entity in claim.entities:
             if not _is_entity_in_text(entity, text):
                 continue
-            if is_generic_noun_entity(entity):
+            ent_nums = numbers(entity) | thai_word_numbers(entity) | english_word_numbers(entity)
+            if is_generic_noun_entity(entity) and not ent_nums:
                 continue
             supported = (
                 is_entity_supported_by_quotes(entity, quotes)
                 or _is_entity_in_text(entity, cited_text)
+                or (bool(cited_doc_name_keys) and quote_match_key(entity) in cited_doc_name_keys)
             )
             if not supported:
                 ent_nums = numbers(entity) | thai_word_numbers(entity) | english_word_numbers(entity)
@@ -1635,7 +3204,49 @@ def check_claim(
                         any(_is_entity_in_text(word, quote) for quote in quotes)
                         or _is_entity_in_text(word, cited_text)
                         for word in words
+                    ) or is_cross_lingual_measurement_scalar(
+                        entity, quotes, cited_text, allowed_numbers=allowed_numbers,
                     )
+            if (
+                not supported
+                and planned_question
+                and _is_entity_in_text(entity, planned_question)
+                and is_split_query_compound_supported(
+                    entity,
+                    quotes,
+                    same_document_parent_texts(
+                        parents, [draft.evidence[index - 1].source for index in links],
+                    ),
+                )
+            ):
+                supported = True
+            if (
+                not supported
+                and cross_lingual_claim
+                and _has_thai_script(entity)
+                and quotes
+                and not any(_has_thai_script(q) for q in quotes)
+                and any(re.search(r"[A-Za-z]", q) for q in quotes)
+                and not re.search(r"[A-Za-z0-9\u0e50-\u0e59]", entity)
+                and not re.search(
+                    r"(?:บริษัท|ห้างหุ้นส่วน|บมจ\.|บจก\.|หจก\.|สมาคม|มูลนิธิ|กระทรวง|กรม|สำนักงาน|ธนาคาร|มหาวิทยาลัย|"
+                    r"คณะกรรมการ|สภา|ศาล|สหภาพ|กองทุน|องค์การ|สถาบัน|โรงเรียน|โรงพยาบาล|จังหวัด|อำเภอ|ตำบล|เทศบาล|"
+                    r"ประเทศ|ราชอาณาจักร|พระราชบัญญัติ|พระราชกำหนด|พระราชกฤษฎีกา|"
+                    r"พ\.ร\.บ\.|พ\.ร\.ก\.|พ\.ร\.ฎ\.|นาย|นาง|นางสาว|ดร\.|ศ\.|รศ\.|ผศ\.|พล\.|คุณ)",
+                    entity,
+                )
+                and len(entity.strip()) >= 4
+            ):
+                # Pure-Thai common-noun translation in draft entity list over
+                # English-only evidence; semantic review still verifies meaning.
+                supported = True
+            if (
+                not supported
+                and cross_lingual_claim
+                and is_supported_cross_lingual_generic_english_entity(entity, quotes)
+            ):
+                supported = True
+                requires_semantic_review = True
             if not supported:
                 return None, 'unsupported_entity'
     # Absence notices are disposition metadata; the shared refusal path and
@@ -1672,7 +3283,6 @@ def check_claim(
             tail = normalized_claim[match.start():]
             if is_quote_in_block(tail, parents[evidence.source - 1].text):
                 negative_support.extend(negative_proposition_fragments(tail))
-    question_all_negatives = list(negative_proposition_fragments(quote_key(planned_question or "")))
     question_paren_negatives = [
         frag
         for seg in re.findall(r"\([^()]+\)", planned_question or "")
@@ -1695,36 +3305,48 @@ def check_claim(
     } if negative_support else set()
     if (has_negative_proposition(text)
             and not is_pure_refusal(text, query_text=planned_question)
-            and not any(is_quote_in_block(text, quote) for quote in quotes)
-            and not all(
-                (any(_is_entity_in_text(proposition, supported)
-                     or _is_entity_in_text(proposition, re.sub(r"ที่(?:ได้|จะ)", "ที่", supported))
-                     for supported in negative_support)
-                 or any(_governed_negative_fragment_supported(proposition, header, body)
-                        for header, body in governed_support)
-                 or (proposition in claim_paren_negatives
-                     and any(scope_tail_is_query_owned(proposition, q_frag) for q_frag in question_paren_negatives))
-                 or (proposition in claim_cond_negatives
-                     and any(
-                         scope_tail_is_query_owned(proposition, q_frag)
-                         or _is_entity_in_text(re.sub(r"คำขอ", "", proposition), q_frag)
-                         for q_frag in question_cond_negatives
-                     ))
-                 or any(
-                     scope_tail_is_query_owned(proposition, q_frag)
-                     or proposition in q_frag
-                     or q_frag in proposition
-                     for q_frag in question_all_negatives
-                 ))
-                for proposition in negative_proposition_fragments(normalized_claim)
-            )):
-        return None, 'unsupported_negative_assertion'
-    return claim.model_copy(
+            and not any(is_quote_in_block(text, quote) for quote in quotes)):
+        for proposition in negative_proposition_fragments(normalized_claim):
+            if (any(_is_entity_in_text(proposition, supported)
+                    or _is_entity_in_text(proposition, re.sub(r"ที่(?:ได้|จะ)", "ที่", supported))
+                    for supported in negative_support)
+                or any(_governed_negative_fragment_supported(proposition, header, body)
+                       for header, body in governed_support)
+                or (proposition in claim_paren_negatives
+                    and any(scope_tail_is_query_owned(proposition, q_frag) for q_frag in question_paren_negatives))
+                or (proposition in claim_cond_negatives
+                    and any(
+                        scope_tail_is_query_owned(proposition, q_frag)
+                        or _is_entity_in_text(re.sub(r"คำขอ", "", proposition), q_frag)
+                        for q_frag in question_cond_negatives
+                    ))):
+                continue
+            if any(is_quote_in_block(proposition, quote) for quote in quotes):
+                requires_semantic_review = True
+                continue
+            if (_cross_lingual_negative_supported(proposition, negative_support, quotes)
+                    or _same_script_negative_paraphrase_supported(
+                        proposition, text, negative_support, quotes,
+                    )
+                    or (
+                        any(
+                            q and _has_thai_script(q) != _has_thai_script(text)
+                            and _CROSS_LINGUAL_EXCLUSION_EVIDENCE_RE.search(q)
+                            for q in quotes
+                        )
+                        and _all_numeric_tokens(proposition) <= allowed_numbers
+                    )):
+                requires_semantic_review = True
+                continue
+            return None, 'unsupported_negative_assertion'
+    return copy_claim_preserving_private(
+        claim,
         update={
             "text": text,
             "evidence": list(dict.fromkeys(links)),
             "derivation": claim.derivation,
-        }
+        },
+        requires_semantic_review=requires_semantic_review,
     ), None
 
 
@@ -1749,16 +3371,24 @@ def compact_review_draft(
         original_to_compact[original] = compact
     if len(evidence) > EVIDENCE_CAPACITY:
         raise ValueError("lean_evidence_limit")
+
+    def _remap_claim(claim: LeanClaim) -> LeanClaim:
+        copied = claim.model_copy(update={
+            "evidence": list(dict.fromkeys(
+                original_to_compact[index] for index in claim.evidence
+            )),
+        })
+        copied._auto_linked_evidence = {
+            original_to_compact[index]
+            for index in getattr(claim, "_auto_linked_evidence", ())
+            if index in original_to_compact
+        }
+        copied._requires_semantic_review = bool(getattr(claim, "_requires_semantic_review", False))
+        return copied
+
     return draft.model_copy(update={
         "evidence": evidence,
-        "claims": [
-            claim.model_copy(update={
-                "evidence": list(dict.fromkeys(
-                    original_to_compact[index] for index in claim.evidence
-                )),
-            })
-            for claim in claims
-        ],
+        "claims": [_remap_claim(claim) for claim in claims],
     })
 
 
@@ -1809,6 +3439,250 @@ def generation_reference_invariant(payload: Mapping[str, Any]) -> dict[str, Any]
         if isinstance(item, dict):
             item["evidence"] = "<references>"
     return value
+
+
+_INLINE_PAREN_ACRONYM_RE = re.compile(r"\(\s*([A-Za-z0-9][A-Za-z0-9_.-]{1,15})\s*\)")
+_ACRONYM_TITLE_CONNECTORS = frozenset({
+    "of", "for", "and", "or", "in", "on", "at", "to", "by", "with", "the", "from", "de", "la", "du", "van", "der",
+})
+_ACRONYM_SENTENCE_OPENERS = frozenset({
+    "The", "A", "An", "This", "That", "These", "Those", "When", "Where", "While",
+    "If", "Unless", "Only", "All", "Each", "Every", "Any", "Some", "No", "For",
+    "In", "On", "At", "By", "With", "From", "Under", "During", "After", "Before",
+})
+_ACRONYM_INITIALISM_SKIP = frozenset({
+    "of", "the", "for", "and", "or", "in", "on", "at", "to", "by", "with", "from", "a", "an",
+})
+
+
+def _extract_title_acronym_pairs(text: str) -> list[tuple[int, int, str, str]]:
+    """Locate `<capitalized or initialism phrase> (<ACR>)` candidates with character spans."""
+    pairs: list[tuple[int, int, str, str]] = []
+    src = text or ""
+    for match in _INLINE_PAREN_ACRONYM_RE.finditer(src):
+        acronym = match.group(1).strip()
+        if sum("A" <= ch <= "Z" for ch in acronym) < 2:
+            continue
+        prefix = src[:match.start()].rstrip()
+        tail_match = re.search(r"[A-Za-z0-9'’./-]+(?:\s+[A-Za-z0-9'’./-]+){0,8}$", prefix)
+        if not tail_match:
+            continue
+        token_spans = [
+            (tail_match.start() + tm.start(), tail_match.start() + tm.end(), tm.group(0))
+            for tm in re.finditer(r"[A-Za-z0-9'’./-]+", tail_match.group(0))
+        ]
+        tokens = [tok for _s, _e, tok in token_spans]
+        cap_indices: list[int] = []
+        idx = len(tokens) - 1
+        while idx >= 0:
+            tok = tokens[idx]
+            if tok and "A" <= tok[0] <= "Z":
+                cap_indices.append(idx)
+                idx -= 1
+                continue
+            if tok.lower() in _ACRONYM_TITLE_CONNECTORS and cap_indices:
+                probe = idx - 1
+                while probe >= 0 and tokens[probe].lower() in _ACRONYM_TITLE_CONNECTORS:
+                    probe -= 1
+                if probe >= 0 and tokens[probe] and "A" <= tokens[probe][0] <= "Z":
+                    for step in range(idx, probe - 1, -1):
+                        cap_indices.append(step)
+                    idx = probe - 1
+                    continue
+            break
+        cap_indices.reverse()
+        while len(cap_indices) > 1 and tokens[cap_indices[0]] in _ACRONYM_SENTENCE_OPENERS:
+            cap_indices.pop(0)
+        if len(cap_indices) >= 2 or (
+            len(cap_indices) == 1
+            and len(tokens[cap_indices[0]]) >= 3
+            and any(ch.islower() for ch in tokens[cap_indices[0]])
+            and acronym[0].lower() == tokens[cap_indices[0]][0].lower()
+        ):
+            start_off = token_spans[cap_indices[0]][0]
+            end_off = token_spans[cap_indices[-1]][1]
+            pairs.append((start_off, end_off, " ".join(tokens[i] for i in cap_indices), acronym))
+            continue
+        acr_letters = "".join(ch.lower() for ch in acronym if ch.isalpha())
+        if len(acr_letters) < 2:
+            continue
+        for size in range(min(len(tokens), 8), 1, -1):
+            window = tokens[-size:]
+            if any(not re.search(r"[A-Za-z]", w) for w in window):
+                continue
+            all_initials = "".join(w[0].lower() for w in window)
+            non_stop_initials = "".join(w[0].lower() for w in window if w.lower() not in _ACRONYM_INITIALISM_SKIP)
+            if all_initials == acr_letters or non_stop_initials == acr_letters:
+                pairs.append((token_spans[-size][0], token_spans[-1][1], " ".join(window), acronym))
+                break
+    return pairs
+
+
+def _inline_pair_in_sources(candidate: str, acronym: str, sources: Sequence[str], *, thai: bool) -> bool:
+    cand_key = quote_key(candidate)
+    acr_key = quote_key(acronym)
+    if not cand_key or not acr_key:
+        return False
+    prefix_bound = "" if thai else r"(?<![a-z0-9])"
+    pattern = re.compile(
+        prefix_bound
+        + re.escape(cand_key)
+        + r"\s*(?:\(\s*"
+        + re.escape(acr_key)
+        + r"\s*\)|[:\-–—]\s*"
+        + re.escape(acr_key)
+        + r"(?![a-z0-9]))"
+    )
+    return any(bool(pattern.search(quote_key(src))) for src in sources if src)
+
+
+_THAI_LEFT_BOUNDARY_CONNECTORS = (
+    "ใช้เฉพาะเมื่อ", "เฉพาะเมื่อ", "ในกรณีที่", "กรณีที่", "เกี่ยวกับ",
+    "สำหรับ", "เมื่อ", "หาก", "ถ้า", "โดย", "จาก", "ตาม", "ของ", "ใน",
+    "กับ", "แก่", "ต่อ", "ถึง", "ให้", "ใช้", "เป็น", "คือ", "และ", "หรือ", "ที่", "ซึ่ง",
+)
+_THAI_SOURCE_INTRODUCERS = (
+    "ใช้เฉพาะเมื่อ", "เฉพาะเมื่อ", "ในกรณีที่", "กรณีที่", "เนื่องจาก",
+    "สำหรับ", "เกี่ยวกับ", "เมื่อ", "หาก", "ถ้า", "โดยที่", "จาก", "ของ",
+    "โดย", "กับ", "ต่อ", "ถึง", "ตาม", "ใน", "คือ", "เป็น",
+)
+_THAI_SOURCE_INTRODUCER_RE = re.compile(
+    "(?:" + "|".join(re.escape(item) for item in _THAI_SOURCE_INTRODUCERS) + ")"
+)
+_THAI_ENTITY_HEAD_RE = re.compile(
+    r"ศูนย์|กรม|สำนัก|สำนักงาน|สถาบัน|กอง|ฝ่าย|แผนก|กระทรวง|คณะ|สมาคม|บริษัท|องค์กร|องค์การ|หน่วยงาน|โรงงาน|ธนาคาร|สถานี|มูลนิธิ|วิทยาลัย|มหาวิทยาลัย"
+)
+
+
+def _thai_pair_definitions_from_sources(acronym: str, sources: Sequence[str]) -> list[str]:
+    """Extract complete Thai names explicitly paired with `(ACR)` in cited sources."""
+    acr_key = quote_key(acronym)
+    if not acr_key:
+        return []
+    pair_re = re.compile(
+        r"([\u0e00-\u0e7f]+(?:\s+[\u0e00-\u0e7f]+)*)\s*(?:\(\s*"
+        + re.escape(acr_key)
+        + r"\s*\)|[:\-–—]\s*"
+        + re.escape(acr_key)
+        + r"(?![a-z0-9]))"
+    )
+    defs: list[str] = []
+    for src in sources:
+        if not src:
+            continue
+        for m in pair_re.finditer(quote_key(src, preserve_thai_spaces=True)):
+            parts = m.group(1).split()
+            for idx in range(len(parts)):
+                if idx > 0:
+                    preceding = parts[:idx]
+                    if any(_THAI_ENTITY_HEAD_RE.search(tok) for tok in preceding):
+                        continue
+                    if not (
+                        _THAI_ENTITY_HEAD_RE.search(parts[idx])
+                        or any(parts[idx - 1].endswith(intro) for intro in _THAI_SOURCE_INTRODUCERS)
+                    ):
+                        continue
+                compact_span = "".join(parts[idx:])
+                defs.append(compact_span)
+                for intro_m in _THAI_SOURCE_INTRODUCER_RE.finditer(compact_span):
+                    prefix_before_body = compact_span[:intro_m.end()]
+                    body = compact_span[intro_m.end():]
+                    if len(body) >= 4 and not _THAI_ENTITY_HEAD_RE.search(prefix_before_body):
+                        defs.append(body)
+    return list(dict.fromkeys(defs))
+
+
+def _matches_thai_source_def(claim_parts: Sequence[str], source_thai_defs: Sequence[str]) -> bool:
+    """Match normalized Thai acronym phrase spans symmetrically across spaced or joined tokens."""
+    if not claim_parts or not source_thai_defs:
+        return False
+    for idx in range(len(claim_parts)):
+        if idx > 0:
+            prev_tok = claim_parts[idx - 1]
+            if _THAI_ENTITY_HEAD_RE.search(prev_tok):
+                continue
+            if not (
+                _THAI_ENTITY_HEAD_RE.search(claim_parts[idx])
+                or any(prev_tok.endswith(conn) for conn in _THAI_LEFT_BOUNDARY_CONNECTORS)
+            ):
+                continue
+        cand_chunk = "".join(claim_parts[idx:])
+        for src_def in source_thai_defs:
+            if cand_chunk == src_def:
+                return True
+            if len(cand_chunk) > len(src_def) and cand_chunk.endswith(src_def):
+                leftover = cand_chunk[:-len(src_def)]
+                if (
+                    any(leftover.endswith(conn) for conn in _THAI_LEFT_BOUNDARY_CONNECTORS)
+                    and not _THAI_ENTITY_HEAD_RE.search(leftover)
+                ):
+                    return True
+    return False
+
+
+def find_unsupported_inline_acronym_expansions(
+    claim_text: str,
+    quote_texts: Sequence[str],
+    parent_texts: Sequence[str] = (),
+    *,
+    reviewed_supported: bool = False,
+) -> list[str]:
+    """Return unverified `phrase (ACR)` pairs whose expansion lacks cited `name + ACR` evidence."""
+    sources = list(dict.fromkeys([*(q for q in quote_texts if q), *(parent_texts if reviewed_supported else ())]))
+    text = claim_text or ""
+    unsupported: list[str] = []
+    source_defs_by_acr: dict[str, list[str]] = {}
+    for src in sources:
+        for _s, _e, name, acr in _extract_title_acronym_pairs(src):
+            source_defs_by_acr.setdefault(acr.casefold(), []).append(name)
+
+    covered_match_positions: set[int] = set()
+    for start_off, end_off, cand_phrase, acr in _extract_title_acronym_pairs(text):
+        for m in _INLINE_PAREN_ACRONYM_RE.finditer(text):
+            if m.start() >= end_off and m.group(1).strip() == acr and not text[end_off:m.start()].strip():
+                covered_match_positions.add(m.start())
+        if _inline_pair_in_sources(cand_phrase, acr, sources, thai=False):
+            continue
+        matched_from_cited_def = False
+        cand_words = cand_phrase.split()
+        lead_ctx = text[:start_off].rstrip()
+        at_sentence_start = start_off == 0 or lead_ctx.endswith((".", "!", "?", "\n"))
+        for def_name in source_defs_by_acr.get(acr.casefold(), ()):
+            def_words = def_name.split()
+            if len(cand_words) > len(def_words) and [w.casefold() for w in cand_words[-len(def_words):]] == [w.casefold() for w in def_words]:
+                prefix_words = cand_words[:-len(def_words)]
+                if (
+                    at_sentence_start
+                    and len(prefix_words) == 1
+                    and any(re.search(r"(?<![A-Za-z])" + re.escape(prefix_words[0].lower()) + r"(?![A-Za-z])", src) for src in sources)
+                    and _inline_pair_in_sources(def_name, acr, sources, thai=False)
+                ):
+                    matched_from_cited_def = True
+                    break
+        if not matched_from_cited_def:
+            unsupported.append(f"{cand_phrase} ({acr})")
+
+    for match in _INLINE_PAREN_ACRONYM_RE.finditer(text):
+        if match.start() in covered_match_positions:
+            continue
+        acr = match.group(1).strip()
+        if sum("A" <= ch <= "Z" for ch in acr) < 2:
+            continue
+        prefix = text[:match.start()].rstrip()
+        if not prefix or not ("\u0e00" <= prefix[-1] <= "\u0e7f"):
+            continue
+        thai_chunk_m = re.search(r"[\u0e00-\u0e7f]+(?:\s+[\u0e00-\u0e7f]+)*$", prefix)
+        if not thai_chunk_m:
+            continue
+        spaced_chunk = quote_key(thai_chunk_m.group(0), preserve_thai_spaces=True)
+        claim_parts = spaced_chunk.split()
+        if len("".join(claim_parts)) < 2:
+            continue
+        source_thai_defs = _thai_pair_definitions_from_sources(acr, sources)
+        if not _matches_thai_source_def(claim_parts, source_thai_defs):
+            unsupported.append(f"{thai_chunk_m.group(0)} ({acr})")
+
+    return list(dict.fromkeys(unsupported))
 
 
 def source_spans_for_payload(request_payload: Mapping[str, Any]) -> list[dict]:

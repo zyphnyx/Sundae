@@ -316,6 +316,233 @@ def test_dry_run_reports_requested_semantics_but_executes_nothing(runtime, capsy
     runtime.execute.assert_not_awaited()
 
 
+@pytest.mark.parametrize("question", ["When does the synthetic station open?", "สถานีตัวอย่างเปิดเวลาใด"])
+def test_latency_instrumentation_preserves_synthetic_case_output(runtime, question):
+    runtime.cases[0]["question"] = question
+    runtime.dataset.write_text(json.dumps(runtime.cases, ensure_ascii=False), encoding="utf-8")
+    ordinary = runtime.run()[0]
+    runtime.output.unlink()
+    instrumented = runtime.run(capture_latency=True)[0]
+    excluded = {"created_at", "latency_sec", "semantic_planning_seconds", "latency_diagnostics"}
+    assert {k: v for k, v in ordinary.items() if k not in excluded} == {
+        k: v for k, v in instrumented.items() if k not in excluded}
+    assert instrumented["latency_diagnostics"]["duration_semantics"] == "nested_non_additive"
+    assert json.loads(runtime.output.read_text(encoding="utf-8"))[0] == instrumented
+
+
+def test_guarded_persistent_cases_stop_on_second_failure_and_preserve_first(runtime):
+    runtime.cases[:] = [dict(runtime.cases[0], id=name, question=f"Question {name}")
+                        for name in ("one", "two", "three")]
+    runtime.dataset.write_text(json.dumps(runtime.cases), encoding="utf-8")
+    checks, writes, first_capture = [], [], []
+
+    async def guard(client, case):
+        checks.append(case["id"])
+        if case["id"] == "two":
+            first_capture.extend(json.loads(runtime.output.read_text(encoding="utf-8")))
+            raise RuntimeError("synthetic revision drift")
+
+    def written(case_id, seconds, outcome, completed):
+        writes.append((case_id, seconds, outcome, completed))
+
+    with pytest.raises(runner.PilotCaseError):
+        runtime.run(before_case=guard, on_capture_written=written,
+                    stop_on_error=True, capture_latency=True)
+    records = json.loads(runtime.output.read_text(encoding="utf-8"))
+    assert checks == ["one", "two"]
+    assert [row["id"] for row in records] == ["one", "two"]
+    assert records[0] == first_capture[0] and records[0]["completed"] is True
+    assert records[1]["outcome"] == "SYSTEM_ERROR" and records[1]["error_stage"] == "preflight"
+    assert runtime.build.await_count == runtime.execute.await_count == 1
+    assert [item[0] for item in writes] == ["one", "two"]
+    assert all(item[1] >= 0 for item in writes)
+    assert any(event["name"] == "case.preflight" and event["status"] == "failed"
+               for event in records[1]["latency_diagnostics"]["events"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("content", ["synthetic answer", "คำตอบตัวอย่าง"])
+async def test_latency_records_ollama_without_changing_wire_or_response(monkeypatch, content):
+    from app.services import lean_answer
+    requests = []
+
+    def respond(request):
+        requests.append(request.content)
+        return httpx.Response(200, json={"model": "synthetic-model", "done": True,
+            "message": {"content": content}, "total_duration": 12,
+            "prompt_eval_count": 2, "eval_count": 1})
+
+    original_init = httpx.AsyncClient.__init__
+    transport = httpx.MockTransport(respond)
+
+    def init(client, *args, **kwargs):
+        kwargs["transport"] = transport
+        original_init(client, *args, **kwargs)
+
+    monkeypatch.setattr(httpx.AsyncClient, "__init__", init)
+    monkeypatch.setattr(lean_answer, "get_settings", lambda: SimpleNamespace(
+        llm_model="synthetic-model", reviewer_model=None, ollama_num_ctx=8192,
+        ollama_base_url="http://not-used.invalid", rag_lean_timeout_seconds=12.0))
+    messages = [{"role": "user", "content": "private-synthetic-input"}]
+    plain = await lean_answer._chat_completion(messages, {}, output_tokens=256)
+    with runner._LatencyRecorder() as recorder:
+        recorder.begin_case()
+        observed = await lean_answer._chat_completion(messages, {}, output_tokens=256)
+        diagnostics = recorder.finish_case()
+    assert plain == observed and requests[0] == requests[1]
+    event = next(item for item in diagnostics["events"] if item["name"] == "ollama.chat")
+    assert event["engine_fields"]["total_duration"] == {"value": 12, "status": "measured"}
+    assert event["engine_fields"]["load_duration"] == {"value": None, "status": "unavailable"}
+    assert event["done"] is True and event["reported_model"] == "synthetic-model"
+    assert "private-synthetic-input" not in json.dumps(diagnostics)
+
+
+@pytest.mark.asyncio
+async def test_latency_records_timeout_without_response_metadata(monkeypatch):
+    from app.services import lean_answer
+    original_init = httpx.AsyncClient.__init__
+
+    def fail(request):
+        raise httpx.ReadTimeout("synthetic timeout", request=request)
+
+    def init(client, *args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(fail)
+        original_init(client, *args, **kwargs)
+
+    monkeypatch.setattr(httpx.AsyncClient, "__init__", init)
+    monkeypatch.setattr(lean_answer, "get_settings", lambda: SimpleNamespace(
+        llm_model="synthetic-model", reviewer_model=None, ollama_num_ctx=8192,
+        ollama_base_url="http://not-used.invalid", rag_lean_timeout_seconds=12.0))
+    streamed = []
+    with runner._LatencyRecorder(event_sink=streamed.append) as recorder:
+        recorder.begin_case()
+        with pytest.raises(httpx.ReadTimeout):
+            await lean_answer._chat_completion([{"role": "user", "content": "sample"}], {}, output_tokens=256)
+        diagnostics = recorder.finish_case()
+    event = next(item for item in diagnostics["events"] if item["name"] == "ollama.chat")
+    assert event["status"] == "failed" and event["http_status"] is None
+    assert all(field == {"value": None, "status": "unavailable"}
+               for field in event["engine_fields"].values())
+    assert any(item["name"] == "ollama.chat" and item["status"] == "started" for item in streamed)
+    assert any(item["name"] == "ollama.chat" and item["status"] == "failed" for item in streamed)
+
+
+@pytest.mark.asyncio
+async def test_pilot_stops_on_model_server_out_of_memory(monkeypatch):
+    from app.services import lean_answer
+    original_init = httpx.AsyncClient.__init__
+
+    def init(client, *args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(lambda _request: httpx.Response(
+            500, json={"error": "synthetic GPU out of memory"}))
+        original_init(client, *args, **kwargs)
+
+    monkeypatch.setattr(httpx.AsyncClient, "__init__", init)
+    monkeypatch.setattr(lean_answer, "get_settings", lambda: SimpleNamespace(
+        llm_model="synthetic-model", reviewer_model=None, ollama_num_ctx=8192,
+        ollama_base_url="http://not-used.invalid", rag_lean_timeout_seconds=12.0))
+    with runner._LatencyRecorder() as recorder:
+        recorder.begin_case()
+        with pytest.raises(runner.PilotOutOfMemory):
+            await lean_answer._chat_completion([{"role": "user", "content": "sample"}], {}, output_tokens=256)
+        event = next(e for e in recorder.finish_case()["events"] if e["name"] == "ollama.chat")
+    assert event["status"] == "failed" and event["http_status"] == 500
+
+
+@pytest.mark.asyncio
+async def test_planner_instrumentation_preserves_request_and_records_nested_phases(monkeypatch):
+    from app.services import query_orchestrator, semantic_query_planner
+    from tests.test_semantic_query_planner import READY_DOCUMENT, _planner_settings, _planner_wire_payload
+    question = "When is the synthetic station maintained?"
+    payload = _planner_wire_payload(standalone_query=question, document_ids=[])
+    requests = []
+
+    def respond(request):
+        requests.append(request.content)
+        return httpx.Response(200, json={"model": "synthetic-model", "done": True,
+            "message": {"content": json.dumps(payload)}, "load_duration": 42,
+            "prompt_eval_duration": 31, "eval_duration": 11, "total_duration": 99})
+
+    original_init = httpx.AsyncClient.__init__
+
+    def init(client, *args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(respond)
+        original_init(client, *args, **kwargs)
+
+    monkeypatch.setattr(httpx.AsyncClient, "__init__", init)
+    monkeypatch.setattr(semantic_query_planner, "get_settings", lambda: _planner_settings(timeout=12))
+
+    async def run():
+        return await query_orchestrator.build_semantic_query_plan(question, organization_id="synthetic-org",
+            bot_id="synthetic-bot", authorized_documents=(READY_DOCUMENT,))
+
+    plain = await run()
+    with runner._LatencyRecorder() as recorder:
+        recorder.begin_case()
+        observed = await run()
+        diagnostics = recorder.finish_case()
+    assert plain == observed and requests[0] == requests[1]
+    names = {item["name"] for item in diagnostics["events"]}
+    assert {"planner.total", "planner.model_and_validation", "planner.parse_json", "planner.validate", "ollama.chat",
+            "planner.selection_validation", "planner.selection_reconciliation", "planner.document_matching",
+            "planner.locator_plan"} <= names
+    event = next(item for item in diagnostics["events"] if item["name"] == "ollama.chat")
+    assert event["engine_fields"]["load_duration"]["value"] == 42
+    assert event["engine_duration_unit"] == "nanoseconds"
+    assert "planner.model_and_validation" in event["ancestors"]
+    assert "planner.total" in event["ancestors"]
+    assert diagnostics["intercepted_model_calls"]["planner"] == 1
+    assert diagnostics["intercepted_model_calls"]["total"] == 1
+
+
+def test_failed_incremental_telemetry_preserves_verdict_and_stops_batch(runtime):
+    runtime.cases[:] = [dict(runtime.cases[0], id=name, question=f"Question {name}")
+                        for name in ("one", "two")]
+    runtime.dataset.write_text(json.dumps(runtime.cases), encoding="utf-8")
+
+    async def guard(_client, _case):
+        return None
+
+    def broken_sink(_event):
+        raise OSError("synthetic disk error")
+
+    with pytest.raises(runner.PilotCaseError, match="timing capture"):
+        runtime.run(before_case=guard, on_timing_event=broken_sink,
+                    stop_on_error=True, capture_latency=True)
+    records = json.loads(runtime.output.read_text(encoding="utf-8"))
+    assert len(records) == 1 and records[0]["outcome"] == "ANSWERED"
+    assert records[0]["latency_diagnostics"]["incremental_capture_status"] == "failed"
+    assert runtime.build.await_count == runtime.execute.await_count == 1
+
+
+def test_persistent_cases_keep_independent_traces_and_one_client(runtime):
+    runtime.cases[:] = [dict(runtime.cases[0], id=name, question=question)
+                        for name, question in (("one", "Synthetic station one"),
+                                               ("two", "สถานีตัวอย่างสอง"))]
+    runtime.dataset.write_text(json.dumps(runtime.cases, ensure_ascii=False), encoding="utf-8")
+    original = runtime.execute.side_effect
+
+    async def execute(**kwargs):
+        result = await original(**kwargs)
+        result.generation_trace = {"case_marker": kwargs["user_query"]}
+        return result
+
+    runtime.execute.side_effect = execute
+
+    async def guard(_client, _case):
+        return None
+
+    results = runtime.run(before_case=guard, stop_on_error=True, capture_latency=True)
+    assert [r["id"] for r in results] == ["one", "two"]
+    assert results[0]["generation_trace"]["case_marker"] == "Synthetic station one"
+    assert results[1]["generation_trace"]["case_marker"] == "สถานีตัวอย่างสอง"
+    assert "Synthetic station one" not in json.dumps(results[1], ensure_ascii=False)
+    assert all(sum(e["name"] == "case.preflight" for e in row["latency_diagnostics"]["events"]) == 1
+               for row in results)
+    runtime.init.assert_awaited_once()
+    runtime.close.assert_awaited_once()
+
+
 def test_cli_dry_run_has_no_live_imports_or_artifact(runtime, capsys, monkeypatch):
     import builtins
     original_import = builtins.__import__

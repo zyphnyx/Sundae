@@ -104,11 +104,50 @@ async def test_fabricated_embedded_name_in_echo_still_fails_strict_audit(monkeyp
 @pytest.mark.parametrize('bad', ['echo', 'wrong_count', 'unknown_name'])
 async def test_entity_echo_repair_is_bounded_and_fails_closed(monkeypatch, bad):
     claim = 'The start date is 7 June 2031.'
-    mentions = [[claim]] if bad == 'echo' else [] if bad == 'wrong_count' else [['Invented Council']]
+    mentions = {'echo': [[claim]], 'wrong_count': [], 'unknown_name': [['Invented Council']]}[bad]
     calls = _mock_generation_transport(monkeypatch, [{'message': {'content': json.dumps({'entity_mentions': mentions})}}])
     result = await lean.finalize_lean_response(response(claim), planned('Inspection window: 7 June 2031.'),
         review_fn=AsyncMock(return_value=lean.SupportReview(supported=[True], entity_mentions=[[claim]])))
-    assert not result.answer and len(calls) == 1
+    assert len(calls) == 1
+    assert not result.answer and result.rejection_reason == 'lean_support_review_failed'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('main_echo', [False, True], ids=['outside-only', 'echo-only'])
+@pytest.mark.parametrize('source,claim', [
+    ('Cedar Logistics is responsible for inspections.', 'Juniper Logistics is responsible for inspections.'),
+    ('ผู้รับผิดชอบคือบริษัทใบชา', 'ผู้รับผิดชอบคือบริษัทแสงดาว'),
+])
+async def test_repeated_clause_echo_cannot_hide_fabricated_name(monkeypatch, source, claim, main_echo):
+    calls = _mock_generation_transport(monkeypatch, [
+        {'message': {'content': json.dumps({'entity_mentions': [[claim]]})}},
+    ])
+    trace = {}
+    review = lean.SupportReview(supported=[True], entity_mentions=[[claim if main_echo else 'OutsideDummy']])
+    result = await lean.finalize_lean_response(response(claim), planned(source), trace=trace,
+                                              review_fn=AsyncMock(return_value=review))
+    assert len(calls) == 1
+    assert result.answer is None and result.rejection_reason == 'lean_support_review_failed'
+    assert trace['lean_entity_mention_repair']['reason'] == 'invalid_entity_extraction'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('cite_echo', [True, False])
+async def test_repaired_echo_without_names_requires_its_own_citation(monkeypatch, cite_echo):
+    echo = 'The nursery is open every morning'
+    claim = echo + ' for visitors.'
+    evidence = [lean.LeanQuote(source=1, quote=echo), lean.LeanQuote(source=2, quote='Visitors may enter daily.')]
+    draft = lean.LeanDraft(status='answered', missing_fields=[], evidence=evidence, claims=[
+        lean.LeanClaim(text=claim, evidence=[1 if cite_echo else 2], entities=[])])
+    calls = _mock_generation_transport(monkeypatch, [
+        {'message': {'content': json.dumps({'entity_mentions': [[echo]]})}}])
+    if cite_echo:
+        clean, ignored = await lean._sanitize_entity_mentions(draft, [['OutsideDummy']])
+        assert clean == [[]] and echo in ignored[0]
+    else:
+        with pytest.raises(ValueError, match='^lean_review_malformed_response$'):
+            await lean._sanitize_entity_mentions(draft, [['OutsideDummy']])
+    assert len(calls) == 1
 
 
 @pytest.mark.asyncio

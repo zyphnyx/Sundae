@@ -201,7 +201,7 @@ async def test_generation_explicitly_requests_count_derivation(monkeypatch, sour
 @pytest.mark.asyncio
 @pytest.mark.parametrize("source,items,text,question", EXAMPLES)
 async def test_reviewer_format_requires_exact_item_flags_for_each_claim(monkeypatch, source, items, text, question):
-    response = {"supported": [True, True], "query_satisfied": True, "scope_complete": True,
+    response = {"absence_claims": [], "supported": [True, True], "query_satisfied": True, "scope_complete": True,
                 "status": "answered", "entity_mentions": [[], []],
                 "items_supported": [[True] * len(items), []], "field_support": {"total": [1], "items": [1, 2]}}
     calls = _mock_generation_transport(monkeypatch, [{"message": {"content": json.dumps(response)}}])
@@ -218,7 +218,7 @@ async def test_reviewer_format_requires_exact_item_flags_for_each_claim(monkeypa
 @pytest.mark.asyncio
 @pytest.mark.parametrize("source,items,text,question", EXAMPLES)
 async def test_count_review_preserves_source_annotations_and_independent_checks(monkeypatch, source, items, text, question):
-    response = {"supported": [True, True], "query_satisfied": True, "scope_complete": True,
+    response = {"absence_claims": [], "supported": [True, True], "query_satisfied": True, "scope_complete": True,
                 "status": "answered", "entity_mentions": [[], []],
                 "items_supported": [[True] * len(items), []], "field_support": {"total": [1], "items": [1, 2]}}
     calls = _mock_generation_transport(monkeypatch, [{"message": {"content": json.dumps(response)}}])

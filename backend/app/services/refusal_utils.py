@@ -7,17 +7,19 @@ across generation, routers, and answer finalization without circular imports.
 from __future__ import annotations
 
 import re
-import unicodedata
 from typing import Sequence
 
-from app.utils.text_normalization import extract_normalized_identifiers
+from app.utils.text_normalization import (
+    extract_normalized_identifiers,
+    normalize_thai_nfkc,
+)
 
 NO_EVIDENCE_MESSAGE = "ไม่พบข้อมูลในเอกสาร"
 
 # Linguistic polarity markers are a necessary check, never proof of the
 # proposition they negate. Subject, condition and exception remain review duties.
 _NEGATION_MARKER_RE = re.compile(
-    r"ไม่|มิได้|ห้าม|ยกเว้น|\b(?:no|not|never|neither|without|prohibited|forbidden)\b|"
+    r"ไม่|มิได้|มิให้|มิใช่|ห้าม|ยกเว้น|งดเว้น|\b(?:no|not|never|neither|without|prohibited|forbidden)\b|"
     r"\b\w+n['’]t\b", re.IGNORECASE,
 )
 _BARE_DENIAL_RE = re.compile(
@@ -28,7 +30,7 @@ _ABSENCE_COMMENTARY_RE = re.compile(
     r"(?=\b(?:but|however|and)\b|[.!?;\n]|$)|"
     r"\b(?:the\s+)?(?:supplied\s+)?documents?\s+(?:do|does)\s+not\s+"
     r"(?:state|mention|specify|provide)[^.!?;\n]*?(?=\b(?:but|however|and)\b|[.!?;\n]|$)|"
-    r"(?:ไม่มี|ไม่พบ)ข้อมูล[^.!?;\n]*?(?=แต่|อย่างไรก็ตาม|[.!?;\n]|$))", re.IGNORECASE,
+    r"(?:ไม่มี|ไม่พบ)ข้อมูล[^.!?;\n]*?(?=แต่|อย่างไรก็ตาม|และ(?=\s*(?:ไม่|ห้าม|มิได้))|[.!?;\n]|$))", re.IGNORECASE,
 )
 
 
@@ -147,12 +149,50 @@ _ENGLISH_DOCUMENT_ABSENCE_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Explicit epistemic gap / omission wording distinguishing a true evidence-absence
+# notice from a positive factual assertion or grounded world negation.
+_EVIDENCE_ABSENCE_CUE_RE = re.compile(
+    r"\b(?:unspecified|unstated|unmentioned|undisclosed|unrecorded|unavailable)\b|"
+    r"\bnot\s+(?:specified|stated|mentioned|found|provided|given|included|covered|"
+    r"documented|reported|indicated|listed|disclosed|available|addressed|described|"
+    r"confirmed|established|shown|recorded)\b|"
+    r"\bno\s+(?:information|data|details?|mention|record|evidence|rules?|provisions?|"
+    r"specifications?|guidance|reference|indication)\b|"
+    r"\bcannot\s+be\s+(?:determined|confirmed|established|verified|ascertained|found)\b|"
+    r"\b(?:does|do|did)\s+not\s+(?:state|mention|specify|provide|contain|include|address|"
+    r"cover|describe|indicate|list|disclose|record|show|report|give|establish)\b|"
+    r"\b(?:is|are|was|were|remains?)\s+(?:missing|absent|omitted|lacking|unknown|unclear|"
+    r"not\s+in\s+the\s+(?:document|source|text|material|excerpt|record))\b|"
+    r"\bomit(?:s|ted|ting)?\b|"
+    r"\blacks?\s+(?:any\s+)?(?:mention|information|details?|data|specification|reference)\b|"
+    r"ไม่พบ(?:ข้อมูล|รายละเอียด|หลักฐาน|ข้อกำหนด|เนื้อหา|ระบุ|ในเอกสาร|ในไฟล์|ในแหล่งข้อมูล)?|"
+    r"ไม่มี(?:ข้อมูล|การระบุ|ระบุ|การกล่าวถึง|รายละเอียด|หลักฐาน|ปรากฏ)|"
+    r"ไม่ปรากฏ(?:ข้อมูล|รายละเอียด|ในเอกสาร|ในเนื้อหา|ระบุ)?|"
+    r"ไม่ได้(?:ระบุ|กล่าวถึง|แจ้ง|ให้ข้อมูล)|"
+    r"(?:เอกสาร|แหล่งข้อมูล|ข้อความ|เนื้อหา)(?:ที่ให้มา)?\s*ไม่ได้(?:กำหนด|แสดง)|"
+    r"ไม่ได้กำหนดไว้ในเอกสาร|"
+    r"ไม่ระบุ|"
+    r"ขาดข้อมูล|"
+    r"ไม่ทราบ(?:ข้อมูล|รายละเอียด)?|"
+    r"ไม่สามารถ(?:ระบุ|ยืนยัน|สรุป|ตรวจสอบ)(?:ได้)?(?:จากเอกสาร|จากข้อมูล)?",
+    re.IGNORECASE,
+)
+
+
+def has_evidence_absence_cue(text: str) -> bool:
+    """Return True when text expresses an evidence-absence/omission notice rather than a substantive fact."""
+    if not text or not text.strip():
+        return False
+    if is_pure_refusal(text):
+        return True
+    normalized = normalize_refusal_presentation(text)
+    return bool(_EVIDENCE_ABSENCE_CUE_RE.search(normalized))
+
 
 def normalize_refusal_presentation(response: str) -> str:
     """Normalize only bounded presentation wrappers around one response."""
-    normalized = unicodedata.normalize("NFKC", response or "")
+    normalized = normalize_thai_nfkc(response or "")
     normalized = normalized.replace("\r\n", "\n").replace("\r", "\n")
-    normalized = unicodedata.normalize("NFC", normalized)
     normalized = " ".join(normalized.split())
     if normalized.startswith(("-", "•")):
         normalized = normalized[1:].lstrip()
@@ -228,7 +268,9 @@ def is_pure_refusal(
         return False
     # Check each displayed clause before whitespace normalization can erase its
     # boundary. A factual line after an absence line is not a pure refusal.
-    clauses = [part.strip() for part in re.split(r"\r?\n|\s+/\s+", response) if part.strip()]
+    clauses = [part.strip() for part in re.split(
+        r"\r?\n|\s+/\s+|และ(?=\s*(?:ไม่|ห้าม|มิได้))", response
+    ) if part.strip()]
     if len(clauses) > 1:
         return all(is_pure_refusal(part, citation_count=citation_count, query_text=query_text)
                    for part in clauses)

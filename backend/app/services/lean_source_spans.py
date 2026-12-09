@@ -24,7 +24,7 @@ NormalizeText = Callable[[str], str]
 # obvious missing complements; it is not a general sentence-completeness proof.
 _DANGLING_END = re.compile(
     r"(?:ที่ต้อง|ซึ่งต้อง|เพื่อ|โดยที่|ได้แก่|เช่น|อื่นที่|ทั้งที่|ส่วนที่|ผู้ที่|บุคคลที่|กรณีที่|และ|หรือ|รวมถึง|ตลอดจน|(?P<modifier>อย่าง)|"
-    r"\b(?:must|should|can|will|including|for|to|of|with|and|or|such as|in order to))"
+    r"\b(?:must|should|can|will|including|for|to|of|with|and|or|such as|in order to|has\s+(?:a|an|two|three|four|five)))"
     r"[\s.!?…]*$", re.IGNORECASE,
 )
 
@@ -202,6 +202,21 @@ _TABLE_ROW = re.compile(
 )
 _LINE = re.compile(r"[^\r\n]*(?:\r\n|\r|\n|$)")
 _ENUMERATED_ITEM = re.compile(r'^\s*(?:\(\d+\)|\([ก-ฮa-zA-Z]+\)|\d+(?:\.\d+)*[.)])\s+')
+_THAI_STATUTORY_BODY_LEAD = re.compile(
+    r'^\s*(?:มาตรา|ข้อ)\s+[0-9๐-๙]+(?:\.[0-9๐-๙]+)*\s+\S.{14,}$'
+)
+_EN_STATUTORY_BODY_LEAD = re.compile(
+    r'^\s*(?:Article|Section|Clause)\s+\d+(?:\.\d+)*\s+\S',
+    re.IGNORECASE,
+)
+_THAI_NEW_PARAGRAPH_OPENER = re.compile(
+    r'^\s*(?:ให้|ห้าม|ในกรณีที่|กรณีที่|หลักเกณฑ์|ทั้งนี้|การ(?:ดำเนินการ|จัดทำ|ประกาศ)|ผู้ใด)'
+)
+_WRAPPED_PREPOSITIONAL_TAIL = re.compile(
+    r'^\s*(?:ตาม(?:มาตรา|ข้อ|วรรค|อนุมาตรา|กฎหมาย|พระราชบัญญัติ|ระเบียบ|ประกาศ|ที่กำหนด)'
+    r'|(?:under|pursuant\s+to|in\s+accordance\s+with)\s+(?:Article|Section|Clause|paragraph)\b)',
+    re.IGNORECASE,
+)
 CAUSAL_CONNECTOR = re.compile(
     r'อันเนื่องจาก|เนื่องจาก|เพราะว่า|เพราะ|เหตุจาก|'
     r'\bbecause(?:\s+of)?\b|\bsince\b|\bdue\s+to\b', re.IGNORECASE,
@@ -339,10 +354,43 @@ def _plain_blocks(text: str, start: int, end: int) -> list[_SourceBlock]:
 
         if blank_pending and block_start is not None:
             current = text[block_start:block_end].strip()
-            single_item_line = (len(current.splitlines()) == 1 and _ENUMERATED_ITEM.match(current)
-                                and not re.search(r'[.!?。]$', current))
+            next_stripped = line.strip()
+            no_terminal_punct = not re.search(r'[.!?。:：]$', current)
+            single_line = len(current.splitlines()) == 1
+            single_item_line = (
+                single_line
+                and bool(_ENUMERATED_ITEM.match(current))
+                and not re.search(r'[.!?。]$', current)
+            )
+            single_statutory_lead = (
+                single_line and no_terminal_punct and (
+                    (bool(_THAI_STATUTORY_BODY_LEAD.match(current))
+                     and not _THAI_NEW_PARAGRAPH_OPENER.match(next_stripped))
+                    or (bool(_EN_STATUTORY_BODY_LEAD.match(current))
+                        and bool(re.match(r'^[a-z,;]', next_stripped)))
+                )
+            )
+            wrapped_statutory_tail = (
+                no_terminal_punct
+                and len(next_stripped) <= 80
+                and not re.search(r'[.!?。]\s+\S', next_stripped)
+                and bool(_WRAPPED_PREPOSITIONAL_TAIL.match(next_stripped))
+            )
+            wrapped_thai_clause_continuation = (
+                no_terminal_punct
+                and len(current) >= 45
+                and bool(re.search(r'[\u0e00-\u0e7f]', current))
+                and not re.match(r'^\s*(?:#{1,6}\s+|บทที่|หมวด|ส่วนที่|ภาคผนวก|ตารางที่|รูปที่)', current)
+                and bool(re.match(
+                    r'^(?:ซึ่ง|อัน(?:เป็น|เกิด|เนื่อง)|โดย(?:ที่|ไม่|การ|มี|ให้)|เพื่อ(?:ให้|การ|ประโยชน์)|'
+                    r'รวมทั้ง|รวมถึง|ตลอดจน|เว้นแต่|อันเป็น|ที่เป็น|ที่จะ|ที่ได้|ที่อาจ|จนกว่า|กล่าวคือ|ได้แก่)',
+                    next_stripped,
+                ))
+            )
             if not (block_role is None and not starts_new_plain_block(line)
-                    and (single_item_line or incomplete_fragment_reason(current))):
+                    and (single_item_line or single_statutory_lead or wrapped_statutory_tail
+                         or wrapped_thai_clause_continuation
+                         or incomplete_fragment_reason(current))):
                 flush()
         blank_pending = False
 

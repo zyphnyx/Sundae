@@ -107,6 +107,31 @@ async def test_unlinked_prohibition_cannot_support_negative_claim():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('affirmative,prohibition', [
+    ('The orchard shed has a copper roof.', 'Visitors must not open the seed chest.'),
+    ('ห้องเพาะกล้ามีผนังสีเหลือง', 'ห้ามเปิดตู้เมล็ดพันธุ์ขณะตรวจสภาพ'),
+])
+@pytest.mark.parametrize('explicit_citation', [False, True])
+async def test_later_negative_sibling_requires_its_own_citation(affirmative, prohibition, explicit_citation):
+    from tests.test_lean_unit_citations import unit_draft
+    trace = {}
+    review = unit_review(True)
+    result = await lean.finalize_lean_response(
+        unit_draft(prohibition, [], address='s1.b2' if explicit_citation else 's1.b1'),
+        planned(affirmative + '\n\n' + prohibition), review_fn=review, trace=trace)
+    if explicit_citation:
+        assert result.answer and prohibition in result.answer
+        review.assert_awaited_once()
+        assert review.await_args.args[1].evidence[0].span_id == 's1.b2'
+    else:
+        assert result.answer is None
+        assert result.rejection_reason == 'lean_unsupported_negative_assertion'
+        review.assert_not_awaited()
+        assert not any(link['span_id'] == 's1.b2'
+                       for link in trace.get('lean_sibling_heading_links', []))
+
+
+@pytest.mark.asyncio
 async def test_negation_marker_does_not_override_negative_subject_review():
     source = 'Do not smoke near the cabinet.'
     result = await lean.finalize_lean_response(response('Do not open the cabinet.'), planned(source),

@@ -314,3 +314,88 @@ def test_overview_display_uses_shared_canonical_heading_parser() -> None:
         "หมวดที่ 3 คณะกรรมการ"
     )
     assert canonical_structural_heading("โปรดดูหมวดที่ 3") is None
+
+
+@pytest.mark.parametrize(
+    ("source_text", "first_kind", "first_ord", "second_kind", "second_ord", "expected_first_tail", "second_heading"),
+    [
+        (
+            "Section 1 Harbor Basin Scope\n"
+            "Applies to feeder vessels, barges,\n"
+            "and tugboats inside the channel.\n"
+            "Section 2 Orchard Jetty Fees\n"
+            "Standard docking fee is 500 THB.",
+            "section",
+            "1",
+            "section",
+            "2",
+            "and tugboats inside the channel.",
+            "Section 2 Orchard Jetty Fees",
+        ),
+        (
+            "ข้อ 11 ขอบเขตการใช้ท่าเทียบเรือ\n"
+            "บังคับใช้กับเรือบรรทุก และ\n"
+            "เรือลากจูงในเขตท่าเรือทั้งหมด\n"
+            "ข้อ 12 อัตราค่าธรรมเนียม\n"
+            "อัตราค่าเทียบท่าคือ 500 บาท",
+            "article",
+            "11",
+            "article",
+            "12",
+            "เรือลากจูงในเขตท่าเรือทั้งหมด",
+            "ข้อ 12 อัตราค่าธรรมเนียม",
+        ),
+    ],
+)
+def test_comma_and_conjunction_lines_never_shift_subsequent_anchor_offsets(
+    source_text: str,
+    first_kind: str,
+    first_ord: str,
+    second_kind: str,
+    second_ord: str,
+    expected_first_tail: str,
+    second_heading: str,
+) -> None:
+    parent = _parent("p-comma", source_text, chunk_index=0)
+    index = build_document_structure_index([parent])
+    first_scope = _scope(index, first_kind, first_ord)
+    second_scope = _scope(index, second_kind, second_ord)
+
+    expected_split = source_text.index(second_heading)
+    assert first_scope.span.start_offset == 0
+    assert first_scope.span.end_offset == expected_split
+    assert expected_first_tail in first_scope.text
+    assert second_heading not in first_scope.text
+
+    assert second_scope.span.start_offset == expected_split
+    assert second_scope.text.startswith(second_heading)
+    assert expected_first_tail not in second_scope.text
+
+
+def test_dotted_ordinal_scope_retains_subsections_and_lower_lists_until_sibling() -> None:
+    text = (
+        "5.3 Harbor Telemetry\n"
+        "Calibration checks:\n"
+        "5.3.1 Sensor Drift Calibration\n"
+        "Measure zero offset hourly.\n"
+        "1. Record baseline temperature.\n"
+        "2. Verify barometer seal.\n"
+        "5.4 Archival Retention\n"
+        "Keep telemetry logs for 90 days.\n"
+        "6. Decommissioning\n"
+        "Purge sensor buffers before removal."
+    )
+    index = build_document_structure_index([_parent("p-ord", text, chunk_index=0)])
+    scope_53 = _scope(index, "ordinal", "5.3")
+    scope_54 = _scope(index, "ordinal", "5.4")
+
+    assert "5.3.1 Sensor Drift Calibration" in scope_53.text
+    assert "1. Record baseline temperature." in scope_53.text
+    assert "2. Verify barometer seal." in scope_53.text
+    assert "5.4 Archival Retention" not in scope_53.text
+    assert scope_53.next_boundary_anchor_id == scope_54.anchor.anchor_id
+
+    flat_text = "5. Refund Policy\nIssued within 14 days.\n6. Termination\nNotice is 30 days."
+    flat_index = build_document_structure_index([_parent("p-flat", flat_text, chunk_index=0)])
+    scope_5 = _scope(flat_index, "ordinal", "5")
+    assert "6. Termination" not in scope_5.text
