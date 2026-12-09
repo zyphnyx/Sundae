@@ -3080,7 +3080,8 @@ def _merge_split_support_reviews(
 
 async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str, Any] | None = None,
                            excluded_claims: tuple[tuple[str, str], ...] = (),
-                           _split_depth: int = 0) -> SupportReview:
+                           _split_depth: int = 0,
+                           allow_review_retry: bool = True) -> SupportReview:
     started = time.perf_counter()
     claim_count = len(draft.claims)
     unit_citations = any(quote._unit_citation for quote in draft.evidence)
@@ -3415,6 +3416,7 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
                 trace=trace,
                 excluded_claims=excluded_claims,
                 _split_depth=_split_depth + 1,
+                allow_review_retry=allow_review_retry,
             )
             right_rev = await review_lean_claims(
                 planned,
@@ -3422,6 +3424,7 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
                 trace=trace,
                 excluded_claims=(),
                 _split_depth=_split_depth + 1,
+                allow_review_retry=allow_review_retry,
             )
             return _merge_split_support_reviews(
                 left_rev,
@@ -3539,10 +3542,67 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
             aux = set(getattr(rev, 'auxiliary_claims', ()) or ())
             return sorted((aux & mapped) - absences)
 
+        def _review_structural_issue(rev: SupportReview) -> str | None:
+            issues: list[str] = []
+            if len(rev.supported) != claim_count:
+                issues.append(
+                    f"supported must have exact length {claim_count} (got {len(rev.supported)})"
+                )
+            if unit_citations and (rev.entity_mentions is None or len(rev.entity_mentions) != claim_count):
+                got_mentions = None if rev.entity_mentions is None else len(rev.entity_mentions)
+                issues.append(
+                    f"entity_mentions must have exact length {claim_count} (got {got_mentions})"
+                )
+            if rev.field_support is not None:
+                expected_fields = set(required_fields)
+                actual_fields = set(rev.field_support)
+                if actual_fields != expected_fields:
+                    issues.append(
+                        f"field_support keys must match requested required fields {sorted(expected_fields)} "
+                        f"(got {sorted(actual_fields)})"
+                    )
+                oob_field_indices = sorted(
+                    {
+                        index
+                        for indices in rev.field_support.values()
+                        for index in indices
+                        if type(index) is not int or not 1 <= index <= claim_count
+                    }
+                )
+                if oob_field_indices:
+                    issues.append(
+                        f"field_support claim indices must be integers in 1..{claim_count} "
+                        f"(invalid: {oob_field_indices})"
+                    )
+            oob_aux_indices = sorted(
+                {
+                    index
+                    for index in (getattr(rev, "auxiliary_claims", ()) or ())
+                    if type(index) is not int or not 1 <= index <= claim_count
+                }
+            )
+            if oob_aux_indices:
+                issues.append(
+                    f"auxiliary_claims indices must be integers in 1..{claim_count} "
+                    f"(invalid: {oob_aux_indices})"
+                )
+            if derived_counts:
+                verdicts = getattr(rev, "items_supported", None)
+                if verdicts is None or len(verdicts) != claim_count:
+                    got_verdicts = None if verdicts is None else len(verdicts)
+                    issues.append(
+                        f"items_supported must have exact length {claim_count} (got {got_verdicts})"
+                    )
+                elif any(len(flags) != expected for expected, flags in zip(item_counts, verdicts)):
+                    issues.append(
+                        f"items_supported row lengths must match expected per-claim item counts {list(item_counts)}"
+                    )
+            return "; ".join(issues) if issues else None
+
         try:
             parsed = _parse_review(raw)
             overlap = _field_aux_overlap(parsed)
-            if overlap:
+            if allow_review_retry and overlap:
                 recovered = False
                 retry_messages = [
                     *messages,
@@ -3576,6 +3636,44 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
                     trace["lean_review_retry"] = {
                         "reason": "auxiliary_field_support_overlap",
                         "overlap": overlap,
+                        "recovered": recovered,
+                    }
+            elif allow_review_retry and (structural_issue := _review_structural_issue(parsed)):
+                recovered = False
+                retry_messages = [
+                    *messages,
+                    {"role": "assistant", "content": raw},
+                    {
+                        "role": "user",
+                        "content": (
+                            f"Correction: your SupportReview JSON violates structural output constraints: {structural_issue}. "
+                            "Keep every claim verdict faithful to the cited evidence and fix ONLY the structure to satisfy "
+                            "the schema and claim count. Return the corrected SupportReview JSON."
+                        ),
+                    },
+                ]
+                if _prompt_fits(retry_messages, output_tokens):
+                    try:
+                        retry_raw = await _chat(
+                            retry_messages,
+                            schema,
+                            output_tokens=output_tokens,
+                            trace=trace,
+                            stage="review_schema_retry",
+                        )
+                        retried = _parse_review(retry_raw)
+                        if (
+                            not _field_aux_overlap(retried)
+                            and _review_structural_issue(retried) is None
+                        ):
+                            parsed = retried
+                            recovered = True
+                    except Exception:
+                        recovered = False
+                if trace is not None:
+                    trace["lean_review_retry"] = {
+                        "reason": "structural_contract_mismatch",
+                        "issue": structural_issue,
                         "recovered": recovered,
                     }
             # Wire-level aggregate fields are obsolete and never authoritative.
@@ -5147,6 +5245,7 @@ async def finalize_lean_response(
     *,
     trace: dict[str, Any] | None = None,
     review_fn: Callable[[Any, LeanDraft], Awaitable[SupportReview]] | None = None,
+    allow_review_retry: bool = True,
 ) -> LeanAnswerResult:
     _record_private_context(planned, trace)
     try:
@@ -5335,7 +5434,13 @@ async def finalize_lean_response(
             if review_fn is not None:
                 review = await review_fn(planned, reviewed)
             else:
-                review = await review_lean_claims(planned, reviewed, trace=trace, excluded_claims=tuple(dropped))
+                review = await review_lean_claims(
+                    planned,
+                    reviewed,
+                    trace=trace,
+                    excluded_claims=tuple(dropped),
+                    allow_review_retry=allow_review_retry,
+                )
         except (httpx.HTTPError, ValidationError, ValueError, KeyError, TypeError) as exc:
             code = (
                 str(exc)
