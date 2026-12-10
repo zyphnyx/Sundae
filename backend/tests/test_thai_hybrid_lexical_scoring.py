@@ -108,6 +108,7 @@ def test_migration_0007_sql_and_manifests_verified() -> None:
     )
     sql = sql_path.read_text(encoding="utf-8")
 
+    assert "DROP FUNCTION IF EXISTS public.match_child_chunks_hybrid_parent_aware_v2(" in sql
     assert "CREATE OR REPLACE FUNCTION match_child_chunks_hybrid_parent_aware_v2(" in sql
     assert "target_document_runs JSONB DEFAULT NULL" in sql
     assert "split_tokens AS (" in sql

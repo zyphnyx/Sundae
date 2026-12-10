@@ -4,6 +4,12 @@
 -- for unspaced Thai chunks where PostgreSQL 'simple' tsvector treats whole
 -- clauses as single tokens.
 
+-- Remove legacy 7-arg overload from 20261006_0005 if present so PostgREST
+-- never encounters PGRST203 overload ambiguity when calling with 7 params.
+DROP FUNCTION IF EXISTS public.match_child_chunks_hybrid_parent_aware_v2(
+    VECTOR(1024), TEXT, UUID, INTEGER, INTEGER, INTEGER, UUID
+);
+
 CREATE OR REPLACE FUNCTION match_child_chunks_hybrid_parent_aware_v2(
     query_embedding VECTOR(1024),
     query_text TEXT,
