@@ -2269,9 +2269,27 @@ async def generate_lean_response(
 
             if first.truncated:
                 retry_reason = "truncation"
+                concise_instruction = _CONCISE_REGENERATION_INSTRUCTION
+                if getattr(settings, "rag_lean_lite_mode", False):
+                    concise_instruction += (
+                        " Emit at most 6 brief claims directly answering the core question"
+                        " and omit secondary background so the JSON completes within the token budget."
+                    )
+                    claims_schema = retry_schema.get("properties", {}).get("claims")
+                    if isinstance(claims_schema, dict) and isinstance(claims_schema.get("maxItems"), int):
+                        retry_schema = {
+                            **retry_schema,
+                            "properties": {
+                                **retry_schema["properties"],
+                                "claims": {
+                                    **claims_schema,
+                                    "maxItems": min(claims_schema["maxItems"], 8),
+                                },
+                            },
+                        }
                 retry_messages = [
                     *base_messages,
-                    {"role": "user", "content": _CONCISE_REGENERATION_INSTRUCTION},
+                    {"role": "user", "content": concise_instruction},
                 ]
             else:
                 original_protocol = _check_generation_protocol(
@@ -2916,7 +2934,8 @@ def _review_schema(claim_count: int, *, unit_citations: bool = False,
                    derived_counts: bool = False, required_fields: tuple[str, ...] = (),
                    item_counts: tuple[int, ...] = (), excluded_count: int = 0,
                    collection: bool = False,
-                   enumerated_item_ids: tuple[str, ...] = ()) -> dict:
+                   enumerated_item_ids: tuple[str, ...] = (),
+                   lite_mode: bool = False) -> dict:
     schema = SupportReview.model_json_schema()
     for field in ('query_satisfied', 'scope_complete', 'status', 'entities_complete'):
         schema['properties'].pop(field, None)
@@ -2934,7 +2953,7 @@ def _review_schema(claim_count: int, *, unit_citations: bool = False,
         "items": {"type": "integer", "minimum": 1, "maximum": claim_count},
     }
     schema["required"].append("absence_claims")
-    if unit_citations:
+    if unit_citations and not lite_mode:
         schema['properties']['entity_mentions'] = {'type': 'array',
             'items': {'type': 'array', 'maxItems': 32,
                       'items': {'type': 'string', 'minLength': 1, 'maxLength': 160}},
@@ -2967,7 +2986,7 @@ def _review_schema(claim_count: int, *, unit_citations: bool = False,
         schema['required'].append('field_support')
     else:
         schema['properties'].pop('field_support', None)
-    if enumerated_item_ids:
+    if enumerated_item_ids and not lite_mode:
         schema['properties']['enumerated_item_support'] = {
             'type': 'object',
             'additionalProperties': False,
@@ -3049,7 +3068,7 @@ def _merge_split_support_reviews(
         }
 
     enumerated_item_support: dict[str, list[int]] | None = None
-    if enumerated_item_ids:
+    if enumerated_item_ids and not lite_mode:
         enumerated_item_support = {
             item_id: _offset_indices(
                 (left.enumerated_item_support or {}).get(item_id),
@@ -3076,6 +3095,41 @@ def _merge_split_support_reviews(
         auxiliary_drops=list(left.auxiliary_drops or ()),
         absence_drops=list(left.absence_drops or ()),
     )
+
+
+def _build_lite_review_prompt(
+    *,
+    claim_count: int,
+    unit_citations: bool,
+    required_fields: tuple[str, ...],
+    collection: bool,
+    excluded_claims: tuple[tuple[str, str], ...],
+    target_subject: str | None,
+    derived_counts: bool,
+    item_counts: tuple[int, ...],
+) -> str:
+    """Compact high-signal review prompt for 9B models in RAG_LEAN_LITE_MODE."""
+    prompt = (
+        _REVIEW_PROMPT
+        + f"\nReturn supported: exact array of {claim_count} booleans. Verify each claim independently using ONLY its bound cited evidence"
+        + (" IDs in claim_evidence." if unit_citations else ".")
+        + " Mark supported=false for any unsupported detail, entity conflation, or reversed relationship."
+        + "\nReturn absence_claims: 1-based indices of claims stating information is missing/not found in sources (NEVER list positive facts, numeric bounds like ไม่เกิน, or grounded negative rules)."
+    )
+    if required_fields:
+        prompt += (
+            "\nReturn field_support: map every required field key independently to 1-based indices of supported claims proving that property ([] if missing/unsupported)."
+            "\nReturn auxiliary_claims: supported claims that are unrequested background ([] if none). field_support and auxiliary_claims are strictly mutually exclusive."
+        )
+    if collection:
+        prompt += "\nReturn collection_complete: true if supported claims cover all enumerated/total requested items in cited sources, else false."
+    if excluded_claims:
+        prompt += "\nReturn absence_drops and auxiliary_drops: 1-based indices into excluded_claims ([] if none)."
+    if target_subject:
+        prompt += f'\nTarget subject: "{target_subject}". Mark claims about a different entity as supported=false.'
+    if derived_counts:
+        prompt += f"\nReturn items_supported with per-claim row lengths {json.dumps(item_counts)}."
+    return prompt
 
 
 async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str, Any] | None = None,
@@ -3125,16 +3179,17 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
             }
             for claim_index, claim in enumerate(draft.claims, 1)
         ]
+    lite_mode = bool(getattr(get_settings(), "rag_lean_lite_mode", False))
     xlingual_items = (
         _xlingual_enumerated_item_catalog(
             draft,
             planned.rag_result.parent_chunks,
             catalog_source_spans(planned.rag_result.parent_chunks),
         )
-        if collection and unit_citations
+        if collection and unit_citations and not lite_mode
         else []
     )
-    enumerated_item_ids = tuple(item["item_id"] for item in xlingual_items)
+    enumerated_item_ids = () if lite_mode else tuple(item["item_id"] for item in xlingual_items)
     review_payload = {
         "request": request,
         "draft": draft_view,
@@ -3322,6 +3377,17 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
                    'to an array of 1-based claim indices from draft.claims that faithfully translate and '
                    'establish THAT exact item\'s distinct meaning and facts. Map an omitted or unsupported '
                    'item to []. Never map two paraphrases of the same source item onto two different item_ids.')
+    if lite_mode:
+        prompt = _build_lite_review_prompt(
+            claim_count=claim_count,
+            unit_citations=unit_citations,
+            required_fields=required_fields,
+            collection=collection,
+            excluded_claims=excluded_claims,
+            target_subject=target_subject,
+            derived_counts=derived_counts,
+            item_counts=item_counts,
+        )
     messages = [
         {"role": "system", "content": prompt},
         {"role": "user", "content": content},
@@ -3353,7 +3419,7 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
     extra_tokens += (estimate_tokens(json.dumps({key: list(range(1, claim_count + 1))
                           for key in required_fields})) if required_fields else 0)
     extra_tokens += 16 if collection else 0
-    if enumerated_item_ids:
+    if enumerated_item_ids and not lite_mode:
         extra_tokens += estimate_tokens(json.dumps({item_id: [1] for item_id in enumerated_item_ids}))
     if derived_counts:
         extra_tokens += estimate_tokens(json.dumps([[False] * count for count in item_counts]))
@@ -3470,6 +3536,7 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
         required_fields=required_fields, item_counts=item_counts,
         excluded_count=len(excluded_claims), collection=collection,
         enumerated_item_ids=enumerated_item_ids,
+        lite_mode=lite_mode,
     )
     try:
         try:
@@ -3516,11 +3583,11 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
                     or len(set(candidate.absence_claims)) != len(candidate.absence_claims)
                     or any(index > claim_count for index in candidate.absence_claims)):
                 raise ValueError('lean_review_malformed_response')
-            if unit_citations and candidate.entity_mentions is None:
+            if unit_citations and not lite_mode and candidate.entity_mentions is None:
                 raise ValueError('lean_review_malformed_response')
             if collection and candidate.collection_complete is None:
                 raise ValueError('lean_review_malformed_response')
-            if enumerated_item_ids:
+            if enumerated_item_ids and not lite_mode:
                 if (
                     candidate.enumerated_item_support is None
                     or set(candidate.enumerated_item_support.keys()) != set(enumerated_item_ids)
@@ -3548,7 +3615,7 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
                 issues.append(
                     f"supported must have exact length {claim_count} (got {len(rev.supported)})"
                 )
-            if unit_citations and (rev.entity_mentions is None or len(rev.entity_mentions) != claim_count):
+            if unit_citations and not lite_mode and (rev.entity_mentions is None or len(rev.entity_mentions) != claim_count):
                 got_mentions = None if rev.entity_mentions is None else len(rev.entity_mentions)
                 issues.append(
                     f"entity_mentions must have exact length {claim_count} (got {got_mentions})"
@@ -3600,7 +3667,49 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
             return "; ".join(issues) if issues else None
 
         try:
-            parsed = _parse_review(raw)
+            try:
+                parsed = _parse_review(raw)
+            except (ValidationError, ValueError) as parse_exc:
+                if not (lite_mode and allow_review_retry):
+                    raise
+                recovered = False
+                retry_messages = [
+                    *messages,
+                    {"role": "assistant", "content": raw},
+                    {
+                        "role": "user",
+                        "content": (
+                            "Correction: your SupportReview JSON failed schema validation. "
+                            f"Return strictly valid JSON matching the schema with exact length {claim_count} for supported."
+                        ),
+                    },
+                ]
+                parsed = None
+                if _prompt_fits(retry_messages, output_tokens):
+                    try:
+                        retry_raw = await _chat(
+                            retry_messages,
+                            schema,
+                            output_tokens=output_tokens,
+                            trace=trace,
+                            stage="review_schema_retry",
+                        )
+                        retried = _parse_review(retry_raw)
+                        if (
+                            not _field_aux_overlap(retried)
+                            and _review_structural_issue(retried) is None
+                        ):
+                            parsed = retried
+                            recovered = True
+                    except Exception:
+                        recovered = False
+                if trace is not None:
+                    trace["lean_review_retry"] = {
+                        "reason": "parse_validation_failure",
+                        "recovered": recovered,
+                    }
+                if parsed is None:
+                    raise ValueError("lean_review_malformed_response") from parse_exc
             overlap = _field_aux_overlap(parsed)
             if allow_review_retry and overlap:
                 recovered = False
@@ -5489,13 +5598,14 @@ async def finalize_lean_response(
                 or any(type(index) is not int or not 1 <= index <= len(dropped) for index in auxiliary_drops | absence_drops)
                 or (auxiliary_claims.intersection(mapped_fields) - absence_claims)):
             return LeanAnswerResult(None, rejection_reason='lean_review_malformed_response')
+        lite_mode = bool(getattr(get_settings(), "rag_lean_lite_mode", False))
         derived_counts = any(claim.derivation is not None for claim in kept)
         if (field_support is not None and (
             set(field_support) != set(required_fields) or any(
                 type(index) is not int or not 1 <= index <= len(kept)
                 for indices in field_support.values() for index in indices
             ))) or len(review.supported) != len(kept) or (unit_citations and (
-            (entity_mentions is None and (entity_coverage is None or len(entity_coverage) != len(kept)))
+            (entity_mentions is None and not lite_mode and (entity_coverage is None or len(entity_coverage) != len(kept)))
             or (entity_mentions is not None and len(entity_mentions) != len(kept)))) or (derived_counts and (
             item_verdicts is None or len(item_verdicts) != len(kept) or any(
                 len(flags) != (len(claim.derivation.items) if claim.derivation else 0)
@@ -5599,7 +5709,7 @@ async def finalize_lean_response(
             )
             return quote_texts, parent_texts, same_doc_parents
 
-        if unit_citations and entity_mentions is not None:
+        if not lite_mode and unit_citations and entity_mentions is not None:
             try:
                 entity_mentions, ignored_mentions = await _sanitize_entity_mentions(
                     reviewed, entity_mentions, trace=trace, supported=factual_support,
@@ -5806,7 +5916,7 @@ async def finalize_lean_response(
             for claim_index, claim in enumerate(kept)
         ]
         verdicts = [ok and inline_expansion_coverage[index]
-                    and (entity_coverage[index] if unit_citations else True)
+                    and (entity_coverage[index] if (unit_citations and entity_coverage is not None) else True)
                     and (all(item_verdicts[index]) if derived_counts else True)
                     for index, ok in enumerate(factual_support)]
         retained_indices = {index for index, ok in enumerate(verdicts, 1) if ok}
@@ -6051,6 +6161,17 @@ async def finalize_lean_response(
         and verified_query_satisfied
         and retained_fields_complete
     )
+    if (
+        not deliver_retained_partial
+        and getattr(get_settings(), "rag_lean_lite_mode", False)
+        and semantic_reviewed
+        and kept
+        and not required_count
+        and not _QUOTATION_REQUEST.search(planned.plan.standalone_query)
+        and any(factual_support)
+        and not (requested_absences and len(kept) <= len(requested_absences))
+    ):
+        deliver_retained_partial = True
     if partial and strict_scope and not deliver_retained_partial:
         return LeanAnswerResult(None, rejection_reason="lean_required_scope_incomplete", dropped=tuple(dropped))
 

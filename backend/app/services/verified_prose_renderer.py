@@ -361,7 +361,11 @@ async def render_verified_prose(
                 candidate,
                 response_language=response_language,
             )
-            if not ok and reason in _RETRYABLE_PROSE_REASONS:
+            if (
+                not ok
+                and reason in _RETRYABLE_PROSE_REASONS
+                and not getattr(settings, "rag_lean_lite_mode", False)
+            ):
                 retried = True
                 initial_reason = reason
                 retry_payload = {

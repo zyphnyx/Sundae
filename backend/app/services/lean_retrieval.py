@@ -1400,18 +1400,33 @@ def _prune_low_score_tail_chunks(
         if trace is not None:
             trace["lean_tail_noise_pruned_count"] = 0
         return selected_list
-    tail_floor = min(0.08, max_score * 0.10)
-    min_keep = max(4, len(required_slots) + 2)
-    if not is_comparison and max_score >= 0.70:
-        dominant_doc_ids = {
-            parent.document_id
-            for parent, score in zip(selected_list, numeric_scores)
-            if parent.document_id and score >= max_score * 0.75
-        }
-        cross_doc_floor = max(tail_floor, min(0.25, max_score * 0.25))
+    lite_mode = bool(getattr(get_settings(), "rag_lean_lite_mode", False))
+    if lite_mode and not is_comparison and len(required_slots) <= 2 and max_score >= 0.45:
+        tail_floor = min(0.25, max_score * 0.25)
+        min_keep = max(3, len(required_slots) + 1)
+        if max_score >= 0.70:
+            dominant_doc_ids = {
+                parent.document_id
+                for parent, score in zip(selected_list, numeric_scores)
+                if parent.document_id and score >= max_score * 0.75
+            }
+            cross_doc_floor = max(tail_floor, min(0.40, max_score * 0.40))
+        else:
+            dominant_doc_ids = set()
+            cross_doc_floor = tail_floor
     else:
-        dominant_doc_ids = set()
-        cross_doc_floor = tail_floor
+        tail_floor = min(0.08, max_score * 0.10)
+        min_keep = max(4, len(required_slots) + 2)
+        if not is_comparison and max_score >= 0.70:
+            dominant_doc_ids = {
+                parent.document_id
+                for parent, score in zip(selected_list, numeric_scores)
+                if parent.document_id and score >= max_score * 0.75
+            }
+            cross_doc_floor = max(tail_floor, min(0.25, max_score * 0.25))
+        else:
+            dominant_doc_ids = set()
+            cross_doc_floor = tail_floor
     slot_carriers: dict[str, list[tuple[str, str]]] = {}
     required_slot_ids = {getattr(slot, "slot_id", None) for slot in required_slots} - {None}
     for parent in selected_list:
@@ -2892,6 +2907,13 @@ async def plan_lean_retrieval(
         if (len(required_slots) >= 3 and rerank_top_k >= settings.rag_lean_top_k and settings.rag_lean_top_k >= 7)
         else max(1, rerank_top_k)
     )
+    if (
+        getattr(settings, "rag_lean_lite_mode", False)
+        and not is_comparison
+        and len(required_slots) <= 2
+        and getattr(getattr(plan, "answer_spec", None), "cardinality", "").casefold() != "all"
+    ):
+        selection_limit = min(selection_limit, 6)
     selected = _select_with_required_slot_coverage(
         parents=parents,
         ranked=ranked,
