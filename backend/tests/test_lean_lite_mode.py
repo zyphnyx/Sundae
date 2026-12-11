@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -15,17 +17,23 @@ from app.services import lean_retrieval as lr
 from app.services import verified_prose_renderer as prose
 from app.services.answer_spec import AnswerShape, AnswerSpecification, RequestedField
 from app.services.evidence_slots import EvidenceSlot, EvidenceSlotPlan, SlotRequirement
+from app.services.lean_verification import SupportReview
+from app.services.query_orchestrator import build_query_plan, plan_and_retrieve
+from app.services.query_transformer import TransformedQuery
+from app.services.semantic_query_planner import AuthorizedDocument
 from app.services.vector_search import RetrievedParentChunk
+from app.utils.query_intent import QueryIntent
 from tests.test_lean_answer import planned
 from tests.test_lean_unit_citations import unit_draft
 
 
-def _enable_lite_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+def _enable_lite_mode(monkeypatch: pytest.MonkeyPatch, **updates: object) -> None:
+    base = app_config.get_settings()
     monkeypatch.setenv("RAG_LEAN_LITE_MODE", "true")
     monkeypatch.setattr(
         app_config,
         "_settings",
-        app_config.get_settings().model_copy(update={"rag_lean_lite_mode": True}),
+        base.model_copy(update={"rag_lean_lite_mode": True, **updates}),
     )
 
 
@@ -341,3 +349,166 @@ async def test_lite_mode_prose_renderer_skips_zero_yield_retry(
     assert trace["lean_prose_synthesis"]["status"] == "fallback"
     assert trace["lean_prose_synthesis"]["reason"] == "dropped_number"
     assert "retried" not in trace["lean_prose_synthesis"]
+
+
+@pytest.mark.asyncio
+async def test_lite_mode_plan_lean_retrieval_non_comparison_caps_selection_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _enable_lite_mode(
+        monkeypatch,
+        rag_lean_top_k=9,
+        rag_lean_min_rerank_score=0.4,
+        vector_search_top_k=24,
+    )
+    query = "What is the HarborGrid station inspection voltage?"
+    pool = [
+        RetrievedParentChunk(
+            id=f"hg-{i}",
+            document_id="doc-harbor",
+            document_name="HarborGrid.pdf",
+            ingestion_run_id="active",
+            chunk_index=i,
+            text=f"HarborGrid station inspection note {i}: nominal voltage is 480V.",
+        )
+        for i in range(9)
+    ]
+
+    async def rerank_chunks(*, passages, top_k, **kwargs):
+        return [
+            SimpleNamespace(original_index=i, score=0.95 - (i * 0.02))
+            for i in range(min(top_k, len(passages)))
+        ]
+
+    monkeypatch.setattr(lr, "search_parent_chunks_hybrid", AsyncMock(return_value=pool))
+    monkeypatch.setattr(lr, "get_reranker_service", lambda: SimpleNamespace(rerank=AsyncMock(side_effect=rerank_chunks)))
+    plan = replace(
+        build_query_plan(query),
+        evidence_slot_plan=EvidenceSlotPlan(),
+        answer_spec=SimpleNamespace(cardinality=None),
+        resolved_documents=(AuthorizedDocument(id="doc-harbor", name="HarborGrid.pdf", status="ready", active_ingestion_run_id="active"),),
+    )
+    transformed = TransformedQuery(
+        original_query=query,
+        canonical_query=query,
+        lexical_query=query,
+        keywords=[],
+        used_llm=False,
+        transform_reason="synthetic_lite_selection_cap",
+    )
+    res = await plan_and_retrieve(
+        user_query=query,
+        query_plan=plan,
+        organization_id="org-test",
+        bot_id="bot-test",
+        answer_path="lean",
+        embedding_service_factory=lambda: SimpleNamespace(embed_query=AsyncMock(return_value=[0.1])),
+        retrieval_top_k=12,
+        rerank_top_k=9,
+        transform_fn=AsyncMock(return_value=transformed),
+    )
+    assert res.rag_result.parent_chunks
+    assert len(res.rag_result.parent_chunks) <= 6
+
+
+@pytest.mark.asyncio
+async def test_lite_mode_plan_lean_retrieval_comparison_preserves_higher_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _enable_lite_mode(
+        monkeypatch,
+        rag_lean_top_k=9,
+        rag_lean_min_rerank_score=0.4,
+        vector_search_top_k=24,
+    )
+    query = "Compare Cold-Room B-2 and Cold-Room B-3 cooling targets."
+    pool = [
+        RetrievedParentChunk(
+            id=f"cr-{i}",
+            document_id="doc-coldroom",
+            document_name="ColdRoomSpecs.pdf",
+            ingestion_run_id="active",
+            chunk_index=i,
+            text=f"Cold-Room B-{(i % 2) + 2} section {i}: holds 4 C chilled air.",
+        )
+        for i in range(8)
+    ]
+
+    async def rerank_chunks(*, passages, top_k, **kwargs):
+        return [
+            SimpleNamespace(original_index=i, score=0.95 - (i * 0.02))
+            for i in range(min(top_k, len(passages)))
+        ]
+
+    monkeypatch.setattr(lr, "search_parent_chunks_hybrid", AsyncMock(return_value=pool))
+    monkeypatch.setattr(lr, "get_reranker_service", lambda: SimpleNamespace(rerank=AsyncMock(side_effect=rerank_chunks)))
+    base_plan = build_query_plan(query)
+    plan = replace(
+        base_plan,
+        effective_classification=replace(
+            base_plan.effective_classification,
+            intent=QueryIntent.COMPARISON,
+            comparison_terms=("Cold-Room B-2", "Cold-Room B-3"),
+        ),
+        evidence_slot_plan=EvidenceSlotPlan(),
+        resolved_documents=(AuthorizedDocument(id="doc-coldroom", name="ColdRoomSpecs.pdf", status="ready", active_ingestion_run_id="active"),),
+    )
+    transformed = TransformedQuery(
+        original_query=query,
+        canonical_query=query,
+        lexical_query=query,
+        keywords=[],
+        used_llm=False,
+        transform_reason="synthetic_lite_comparison",
+    )
+    res = await plan_and_retrieve(
+        user_query=query,
+        query_plan=plan,
+        organization_id="org-test",
+        bot_id="bot-test",
+        answer_path="lean",
+        embedding_service_factory=lambda: SimpleNamespace(embed_query=AsyncMock(return_value=[0.1])),
+        retrieval_top_k=12,
+        rerank_top_k=9,
+        transform_fn=AsyncMock(return_value=transformed),
+    )
+    assert len(res.rag_result.parent_chunks) > 6
+
+
+def test_lite_mode_merge_split_support_reviews_handles_lite_mode_flag() -> None:
+    left = SupportReview(
+        supported=[True],
+        absence_claims=[],
+        field_support={"items": [1]},
+        enumerated_item_support={"item_1": [1]},
+        auxiliary_claims=[],
+    )
+    right = SupportReview(
+        supported=[True],
+        absence_claims=[],
+        field_support={"items": [1]},
+        enumerated_item_support={"item_1": [1]},
+        auxiliary_claims=[],
+    )
+    merged_lite = lean._merge_split_support_reviews(
+        left,
+        right,
+        left_claim_count=1,
+        required_fields=("items",),
+        collection=True,
+        enumerated_item_ids=("item_1",),
+        lite_mode=True,
+    )
+    assert merged_lite.enumerated_item_support is None
+    assert merged_lite.field_support == {"items": [1, 2]}
+
+    merged_full = lean._merge_split_support_reviews(
+        left,
+        right,
+        left_claim_count=1,
+        required_fields=("items",),
+        collection=True,
+        enumerated_item_ids=("item_1",),
+        lite_mode=False,
+    )
+    assert merged_full.enumerated_item_support == {"item_1": [1, 2]}

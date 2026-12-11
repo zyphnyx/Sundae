@@ -2907,11 +2907,15 @@ async def plan_lean_retrieval(
         if (len(required_slots) >= 3 and rerank_top_k >= settings.rag_lean_top_k and settings.rag_lean_top_k >= 7)
         else max(1, rerank_top_k)
     )
+    is_comparison = (
+        plan.effective_intent is QueryIntent.COMPARISON
+        or bool(getattr(plan, "comparison_terms", ()))
+    )
     if (
         getattr(settings, "rag_lean_lite_mode", False)
         and not is_comparison
         and len(required_slots) <= 2
-        and getattr(getattr(plan, "answer_spec", None), "cardinality", "").casefold() != "all"
+        and str(getattr(getattr(plan, "answer_spec", None), "cardinality", None) or "").casefold() != "all"
     ):
         selection_limit = min(selection_limit, 6)
     selected = _select_with_required_slot_coverage(
@@ -2960,10 +2964,7 @@ async def plan_lean_retrieval(
         required_slots=required_slots,
         overview=overview,
         is_toc_query=is_toc_query,
-        is_comparison=(
-            plan.effective_intent is QueryIntent.COMPARISON
-            or bool(getattr(plan, "comparison_terms", ()))
-        ),
+        is_comparison=is_comparison,
         trace=trace,
     )
     selected = await _include_boundary_continuations(selected, available=parents, plan=plan,

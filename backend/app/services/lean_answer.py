@@ -3045,6 +3045,7 @@ def _merge_split_support_reviews(
     required_fields: Sequence[str],
     collection: bool,
     enumerated_item_ids: Sequence[str],
+    lite_mode: bool = False,
 ) -> SupportReview:
     """Losslessly merge adjacent SupportReview halves with offset claim indices."""
     def _offset_indices(left_vals: Sequence[int] | None, right_vals: Sequence[int] | None) -> list[int]:
@@ -3499,6 +3500,7 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
                 required_fields=required_fields,
                 collection=collection,
                 enumerated_item_ids=enumerated_item_ids,
+                lite_mode=lite_mode,
             )
         if trace is not None:
             trace.setdefault("lean_budget", []).append({
