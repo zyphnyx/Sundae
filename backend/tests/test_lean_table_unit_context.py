@@ -68,7 +68,7 @@ async def test_uncited_unit_heading_cannot_supply_scale_number(example):
 ])
 def test_generation_selects_table_prompt_for_column_formatted_tables(table):
     prompt = lean._generation_prompt(planned(table))
-    assert prompt == lean._TABLE_GENERATION_PROMPT
+    assert prompt.startswith(lean._TABLE_GENERATION_PROMPT)
     assert 'measurement unit or scaling factor' in prompt
 
 

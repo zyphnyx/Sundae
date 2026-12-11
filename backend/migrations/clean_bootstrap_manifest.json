@@ -75,6 +75,14 @@
       "sources": [
         "20261106_0006_revision_retention_and_rollback.sql"
       ]
+    },
+    {
+      "version": "20261209_0007",
+      "name": "thai_aware_hybrid_lexical_scoring",
+      "checksum_sha256": "45314a75c826bcca50a710401920198e40ab55a5cabbc87fa6866ba801119410",
+      "sources": [
+        "20261209_0007_thai_aware_hybrid_lexical_scoring.sql"
+      ]
     }
   ],
   "fingerprint": {

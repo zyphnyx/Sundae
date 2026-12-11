@@ -1641,7 +1641,12 @@ class DiagnosticHarness:
         with self.scoped_endpoint():
             try:
                 # Execute authentic production finalizer pipeline without monkeypatching lean._chat
-                finalizer_res = await lean.finalize_lean_response(raw_answer, planned_obj, trace=trace)
+                finalizer_res = await lean.finalize_lean_response(
+                    raw_answer,
+                    planned_obj,
+                    trace=trace,
+                    allow_review_retry=False,
+                )
             except PreflightError:
                 raise
             except RuntimeError as re:

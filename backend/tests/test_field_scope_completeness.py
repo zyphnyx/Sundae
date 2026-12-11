@@ -22,9 +22,10 @@ def setup(source, claims, *, collection=False, status='answered', allow_partial=
     return p, raw
 
 
-def review(flags, indices):
+def review(flags, indices, *, collection_complete=None):
     return AsyncMock(return_value=lean.SupportReview(supported=flags,
-        entity_mentions=[[] for _ in flags], field_support={'inspection': indices}))
+        entity_mentions=[[] for _ in flags], field_support={'inspection': indices},
+        collection_complete=collection_complete))
 
 
 @pytest.mark.asyncio
@@ -83,7 +84,7 @@ async def test_strict_incomplete_collection_fails_closed():
     # An exhaustive request is strict; an open-ended plural request may now
     # deliver its verified subset with an explicit limitation.
     p = replace(p, plan=replace(p.plan, answer_spec=replace(p.plan.answer_spec, cardinality='all')))
-    result = await lean.finalize_lean_response(raw, p, review_fn=review([True], [1]))
+    result = await lean.finalize_lean_response(raw, p, review_fn=review([True], [1], collection_complete=False))
     assert result.answer is None and result.rejection_reason == 'lean_required_scope_incomplete'
 
 

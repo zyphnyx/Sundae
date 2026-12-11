@@ -77,7 +77,8 @@ async def test_non_summary_generation_keeps_existing_prompt(monkeypatch, shape):
         "claims": [{"text": source, "evidence": [1], "entities": []}]})
     calls = _mock_generation_transport(monkeypatch, [{"message": {"content": payload}}])
     assert await lean.generate_lean_response(p)
-    assert calls[0]["messages"][0]["content"] == lean._GENERATION_PROMPT
+    assert calls[0]["messages"][0]["content"] == lean._generation_prompt(p)
+    assert calls[0]["messages"][0]["content"].startswith(lean._GENERATION_PROMPT)
     assert next(iter(calls[0]["format"]["properties"])) == "claims"
 
 

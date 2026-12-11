@@ -22,6 +22,7 @@ async def test_explicit_same_proposition_survives(source, claim):
     ('Freight handlers must not smoke. Opening sealed crates is permitted.',
      'Freight handlers must not open sealed crates.'),
     ('ห้ามสูบบุหรี่ในเรือนเพาะชำ สามารถนำเครื่องมือออกได้', 'ห้ามนำเครื่องมือออกจากเรือนเพาะชำ'),
+    ('ห้ามจอดรถในลานโหลดสินค้า สามารถวางลังไม้ชั่วคราวได้', 'ห้ามวางลังไม้ในลานโหลดสินค้า'),
     ('Freight handlers must not open sealed crates. Visitors may enter the depot.',
      'Visitors must not enter the depot.'),
 ])

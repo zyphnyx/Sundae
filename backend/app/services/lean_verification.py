@@ -16,7 +16,17 @@ from typing import Annotated, Any, Literal, Mapping, Sequence
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
 from app.services.lean_source_spans import CAUSAL_CONNECTOR, catalog_source_spans, incomplete_fragment_reason, starts_new_plain_block, has_incomplete_enumeration_tail
-from app.services.refusal_utils import has_evidence_absence_cue, has_explicit_negation, has_negative_proposition, is_bare_denial, is_pure_refusal, negative_proposition_fragments, scope_tail_is_query_owned
+from app.services.refusal_utils import (
+    _THAI_INDEPENDENT_CLAUSE_STARTERS,
+    _THAI_PRE_CLAUSE_CONTINUERS,
+    has_evidence_absence_cue,
+    has_explicit_negation,
+    has_negative_proposition,
+    is_bare_denial,
+    is_pure_refusal,
+    negative_proposition_fragments,
+    scope_tail_is_query_owned,
+)
 from app.services.vector_search import RetrievedParentChunk
 from app.utils.text_normalization import (
     _LATIN_IDENTIFIER_ALIAS_RE,
@@ -2245,6 +2255,50 @@ _UNIVERSAL_UNCONDITIONAL_NEGATION_RE = re.compile(
 )
 
 
+def _split_same_script_clauses(text: str) -> list[str]:
+    """Split text on punctuation and independent Thai whitespace clause starters."""
+    parts: list[str] = []
+    for raw_seg in re.split(r"\n\s*\n|[;|]+|(?<=[.!?])\s+", text or ""):
+        seg = raw_seg.strip()
+        if not seg:
+            continue
+        if not _has_thai_script(seg):
+            parts.append(seg)
+            continue
+        from pythainlp.tokenize import word_tokenize
+
+        offset = 0
+        split_offsets: list[int] = []
+        saw_ws = False
+        prev_non_ws = ""
+        for token in word_tokenize(seg, engine="newmm", keep_whitespace=True):
+            if token.isspace():
+                saw_ws = True
+            else:
+                if (
+                    saw_ws
+                    and token in _THAI_INDEPENDENT_CLAUSE_STARTERS
+                    and prev_non_ws not in _THAI_PRE_CLAUSE_CONTINUERS
+                ):
+                    split_offsets.append(offset)
+                prev_non_ws = token
+                saw_ws = False
+            offset += len(token)
+        if not split_offsets:
+            parts.append(seg)
+            continue
+        start = 0
+        for cut in split_offsets:
+            sub = seg[start:cut].strip()
+            if sub:
+                parts.append(sub)
+            start = cut
+        tail = seg[start:].strip()
+        if tail:
+            parts.append(tail)
+    return parts
+
+
 def _same_script_negative_paraphrase_supported(
     proposition: str,
     claim_text: str,
@@ -2409,15 +2463,15 @@ def _same_script_negative_paraphrase_supported(
             scope_candidates = (
                 [quote_norm]
                 if len(quotes) > 1
-                else [
-                    s.strip()
-                    for s in re.split(r"\n\s*\n|[;|]+|(?<=[.!?])\s+", quote_key(quotes[0]))
-                    if s.strip()
-                ]
+                else _split_same_script_clauses(
+                    quote_key(quotes[0], preserve_thai_spaces=True)
+                )
             )
             for scope_text in scope_candidates:
+                qk_scope_text = quote_key(scope_text)
                 if len(quotes) == 1 and not any(
-                    quote_key(sup) in scope_text or all(t in scope_text for t in semantic_terms(sup) if len(t) >= 2)
+                    quote_key(sup) in qk_scope_text
+                    or all(t in qk_scope_text for t in semantic_terms(sup) if len(t) >= 2)
                     for sup in sup_pairs
                 ):
                     continue
@@ -3224,6 +3278,7 @@ def check_claim(
                 not supported
                 and cross_lingual_claim
                 and _has_thai_script(entity)
+                and not has_evidence_absence_cue(text)
                 and quotes
                 and not any(_has_thai_script(q) for q in quotes)
                 and any(re.search(r"[A-Za-z]", q) for q in quotes)
@@ -3258,10 +3313,20 @@ def check_claim(
     # Permit only a verbatim continuation starting AT the cited quote, never
     # polarity borrowed from arbitrary surrounding parent text. This does not
     # supply numbers, identifiers or entities or bypass semantic relation review.
-    negative_support = [fragment for quote in quotes
-                        for fragment in negative_proposition_fragments(quote_key(quote))]
+    negative_support = [
+        quote_key(fragment)
+        for quote in quotes
+        for fragment in negative_proposition_fragments(
+            quote_key(quote, preserve_thai_spaces=True)
+        )
+    ]
     if len(quotes) > 1:
-        negative_support.extend(negative_proposition_fragments(quote_key(" ".join(quotes))))
+        negative_support.extend(
+            quote_key(fragment)
+            for fragment in negative_proposition_fragments(
+                quote_key(" ".join(quotes), preserve_thai_spaces=True)
+            )
+        )
     governed_support = []
     if unit_citation:
         catalog = catalog_source_spans(parents)

@@ -18,6 +18,7 @@ def test_legacy_manifest_audit_preserves_checksum_anomaly() -> None:
         "20261005_0004",
         "20261006_0005",
         "20261106_0006",
+        "20261209_0007",
     ]
     assert manifest.migrations[0].name == "p3_baseline"
     assert manifest.migrations[0].integrity_status == "VERIFIED"
@@ -31,7 +32,7 @@ def test_legacy_manifest_audit_preserves_checksum_anomaly() -> None:
     assert manifest.integrity_status == "HISTORICAL_INTEGRITY_UNRESOLVED"
     assert manifest.migrations[-1].integrity_status == "VERIFIED"
     assert manifest.migrations[-1].sources == (
-        migrate.DEFAULT_MANIFEST.parent / "20261106_0006_revision_retention_and_rollback.sql",
+        migrate.DEFAULT_MANIFEST.parent / "20261209_0007_thai_aware_hybrid_lexical_scoring.sql",
     )
     assert manifest.fingerprint["storage_buckets"] == {
         "documents": False,
@@ -62,6 +63,7 @@ def test_clean_bootstrap_manifest_verifies_as_a_separate_lineage() -> None:
         "20261005_0004",
         "20261006_0005",
         "20261106_0006",
+        "20261209_0007",
     ]
     assert manifest.migrations[0].name == "clean_bootstrap_v2"
     assert manifest.migrations[0].actual_checksum_sha256 == (

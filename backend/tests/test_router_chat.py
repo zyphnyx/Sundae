@@ -61,6 +61,14 @@ def setup_dependency_overrides():
 @pytest.fixture(autouse=True)
 def use_legacy_plan_fixture_for_router_unit_tests(monkeypatch):
     """These tests isolate delivery; semantic planning has its own suite."""
+    import app.core.config as app_config
+
+    monkeypatch.setenv("RAG_ANSWER_PATH", "legacy")
+    monkeypatch.setattr(
+        app_config,
+        "_settings",
+        app_config.get_settings().model_copy(update={"rag_answer_path": "legacy"}),
+    )
 
     async def planner(**kwargs):
         return build_query_plan(

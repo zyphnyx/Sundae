@@ -68,7 +68,7 @@ async def test_non_count_records_do_not_expose_count_derivation(
     assert not lean._count_derivation_allowed(_fact_plan(source, question, fields))
     claim_schema = calls[0]["format"]["$defs"]["LeanClaim"]
     assert "derivation" not in claim_schema["properties"]
-    assert calls[0]["messages"][0]["content"] == lean._GENERATION_PROMPT
+    assert calls[0]["messages"][0]["content"].startswith(lean._GENERATION_PROMPT)
     assert '"derivation":{"operation":"count"' not in calls[0]["messages"][0]["content"]
 
 

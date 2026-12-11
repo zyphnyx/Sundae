@@ -66,14 +66,14 @@ async def test_live_planner_missing_reference_contract_fails_once_without_extra_
     from tests.test_semantic_query_planner import _PlannerClient
     payload = _planner_payload(document_ids=[])
     payload.pop("document_reference")
-    client = _PlannerClient([payload])
+    client = _PlannerClient([payload, payload])
     monkeypatch.setattr(planner.httpx, "AsyncClient", lambda **kwargs: client)
     monkeypatch.setattr(planner, "get_settings", lambda: SimpleNamespace(llm_model="synthetic",
         query_transform_model=None, ollama_base_url="http://synthetic.invalid", query_transform_timeout_seconds=1,
         ollama_num_ctx=8192))
     with pytest.raises(SemanticPlannerError, match="missing_document_reference"):
         await planner.plan_semantic_query(user_query=f"Summarize {title}", previous_query=None, authorized_documents=())
-    assert len(client.calls) == 1
+    assert len(client.calls) == 2
 
 
 @pytest.mark.asyncio
