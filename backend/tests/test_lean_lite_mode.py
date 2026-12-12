@@ -640,3 +640,207 @@ async def test_default_planner_uses_full_prompt_when_lite_mode_disabled(
     assert captured[0]["messages"][0]["content"] == sqp._PROMPT
     assert captured[0]["options"]["num_predict"] == sqp.PLANNER_NUM_PREDICT
     assert decision.document_ids == ("uuid-harbor-1",)
+
+
+@pytest.mark.asyncio
+async def test_lite_mode_global_rerank_caps_non_comparison_pool_preserving_slot_carriers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _enable_lite_mode(
+        monkeypatch,
+        rag_lean_top_k=9,
+        rag_lean_min_rerank_score=0.4,
+        vector_search_top_k=24,
+    )
+    slot = EvidenceSlot(
+        slot_id="slot-volt",
+        subject="HarborGrid",
+        property="inspection voltage",
+        request_text="inspection voltage",
+        retrieval_query="HarborGrid inspection voltage",
+        requirement=SlotRequirement.REQUIRED,
+        ordinal=0,
+    )
+    pool = [
+        RetrievedParentChunk(
+            id=f"hg-{i}",
+            document_id="doc-harbor",
+            document_name="HarborGrid.pdf",
+            ingestion_run_id="active",
+            chunk_index=i,
+            text=(
+                "HarborGrid voltage inspection carrier spec: 480V busbar."
+                if i == 21
+                else f"HarborGrid general maintenance paragraph {i}."
+            ),
+            evidence_slot_ids=("slot-volt",) if i == 21 else (),
+        )
+        for i in range(24)
+    ]
+    rerank_calls: list[list[str]] = []
+
+    async def rerank_chunks(*, passages, top_k, **kwargs):
+        rerank_calls.append(list(passages))
+        return [
+            SimpleNamespace(original_index=idx, score=0.95 if "480V" in p else 0.70 - idx * 0.01)
+            for idx, p in enumerate(passages[:top_k])
+        ]
+
+    monkeypatch.setattr(lr, "search_parent_chunks_hybrid", AsyncMock(return_value=pool))
+    monkeypatch.setattr(lr, "fetch_document_overview_chunks", AsyncMock(return_value=[]))
+    monkeypatch.setattr(lr, "get_reranker_service", lambda: SimpleNamespace(rerank=AsyncMock(side_effect=rerank_chunks)))
+
+    query = "What is the HarborGrid station inspection voltage?"
+    base_plan = build_query_plan(query)
+    plan = replace(
+        base_plan,
+        evidence_slot_plan=EvidenceSlotPlan(slots=(slot,), max_subqueries=1),
+        answer_spec=SimpleNamespace(cardinality="one"),
+        resolved_documents=(
+            AuthorizedDocument(
+                id="doc-harbor",
+                name="HarborGrid.pdf",
+                status="ready",
+                active_ingestion_run_id="active",
+            ),
+        ),
+    )
+    transformed = TransformedQuery(
+        original_query=query,
+        canonical_query=query,
+        lexical_query=query,
+        keywords=[],
+        used_llm=False,
+        transform_reason="synthetic_global_rerank_cap",
+    )
+    res = await plan_and_retrieve(
+        user_query=query,
+        query_plan=plan,
+        organization_id="org-test",
+        bot_id="bot-test",
+        answer_path="lean",
+        embedding_service_factory=lambda: SimpleNamespace(embed_query=AsyncMock(return_value=[0.1])),
+        retrieval_top_k=24,
+        rerank_top_k=9,
+        transform_fn=AsyncMock(return_value=transformed),
+    )
+    assert res.rag_result.parent_chunks
+    global_passages = rerank_calls[-1]
+    assert len(global_passages) <= lr._LITE_MAX_GLOBAL_RERANK_POOL
+    assert any("480V" in p for p in global_passages)
+    assert res.rag_result.retrieval_trace["lean_lite_rerank_pool_capped_from"] == 24
+
+    # Comparison query with 24 chunks must NOT be capped
+    rerank_calls.clear()
+    comp_query = "Compare Cold-Room B-2 and Cold-Room B-3 thermal limits."
+    comp_base = build_query_plan(comp_query)
+    comp_plan = replace(
+        comp_base,
+        effective_classification=replace(
+            comp_base.effective_classification,
+            intent=QueryIntent.COMPARISON,
+            comparison_terms=("Cold-Room B-2", "Cold-Room B-3"),
+        ),
+        evidence_slot_plan=EvidenceSlotPlan(),
+        resolved_documents=(
+            AuthorizedDocument(
+                id="doc-harbor",
+                name="HarborGrid.pdf",
+                status="ready",
+                active_ingestion_run_id="active",
+            ),
+        ),
+    )
+    comp_res = await plan_and_retrieve(
+        user_query=comp_query,
+        query_plan=comp_plan,
+        organization_id="org-test",
+        bot_id="bot-test",
+        answer_path="lean",
+        embedding_service_factory=lambda: SimpleNamespace(embed_query=AsyncMock(return_value=[0.1])),
+        retrieval_top_k=24,
+        rerank_top_k=9,
+        transform_fn=AsyncMock(return_value=replace(transformed, original_query=comp_query, canonical_query=comp_query, lexical_query=comp_query)),
+    )
+    assert len(rerank_calls[-1]) == 24
+    assert "lean_lite_rerank_pool_capped_from" not in comp_res.rag_result.retrieval_trace
+
+
+@pytest.mark.asyncio
+async def test_lite_mode_slot_rerank_pool_capped_at_8(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pool = [
+        RetrievedParentChunk(
+            id=f"cr-{i}",
+            document_id="doc-coldroom",
+            document_name="ColdRoomSpecs.pdf",
+            ingestion_run_id="active",
+            chunk_index=i,
+            text=f"ห้องเย็น B-2 ส่วนที่ {i}: ควบคุมอุณหภูมิ 4 องศาเซลเซียส",
+        )
+        for i in range(14)
+    ]
+    slot = EvidenceSlot(
+        slot_id="slot-cr",
+        subject="Cold-Room B-2",
+        property="target temperature",
+        request_text="target temperature",
+        retrieval_query="Cold-Room B-2 target temperature",
+        requirement=SlotRequirement.REQUIRED,
+        ordinal=0,
+    )
+    query = "ห้องเย็น B-2 ตั้งอุณหภูมิไว้เท่าใด"
+    plan = replace(
+        build_query_plan(query),
+        evidence_slot_plan=EvidenceSlotPlan(slots=(slot,), max_subqueries=1),
+        resolved_documents=(
+            AuthorizedDocument(
+                id="doc-coldroom",
+                name="ColdRoomSpecs.pdf",
+                status="ready",
+                active_ingestion_run_id="active",
+            ),
+        ),
+    )
+    seen_lengths: list[int] = []
+
+    async def rerank_chunks(*, passages, top_k, **kwargs):
+        seen_lengths.append(len(passages))
+        return [SimpleNamespace(original_index=i, score=0.9 - i * 0.01) for i in range(min(top_k, len(passages)))]
+
+    monkeypatch.setattr(lr, "fetch_document_overview_chunks", AsyncMock(return_value=pool))
+    monkeypatch.setattr(lr, "get_reranker_service", lambda: SimpleNamespace(rerank=AsyncMock(side_effect=rerank_chunks)))
+
+    # Lite mode -> capped at 8
+    _enable_lite_mode(monkeypatch)
+    trace_lite: dict = {"candidate_decisions": []}
+    await lr._retrieve_missing_slots(
+        plan=plan,
+        parents=[],
+        owned_document_ids={"doc-coldroom"},
+        organization_id="org-test",
+        bot_id="bot-test",
+        supabase=None,
+        authorized_document_ids=("doc-coldroom",),
+        trace=trace_lite,
+        proof_context={},
+    )
+    assert seen_lengths[-1] == 8
+
+    # Full mode -> default 12
+    base = app_config.get_settings()
+    monkeypatch.setattr(app_config, "_settings", base.model_copy(update={"rag_lean_lite_mode": False}))
+    trace_full: dict = {"candidate_decisions": []}
+    await lr._retrieve_missing_slots(
+        plan=plan,
+        parents=[],
+        owned_document_ids={"doc-coldroom"},
+        organization_id="org-test",
+        bot_id="bot-test",
+        supabase=None,
+        authorized_document_ids=("doc-coldroom",),
+        trace=trace_full,
+        proof_context={},
+    )
+    assert seen_lengths[-1] == 12
