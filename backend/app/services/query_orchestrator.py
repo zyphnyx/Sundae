@@ -120,6 +120,8 @@ from app.services.title_identity import (
     _is_generic_doc_term,
     _period_for_title_mention,
     _period_surface,
+    _phrase_in_query,
+    _split_parenthesized_reference,
     TITLE_IDENTITY_VERSION,
     SourceTitleIdentity,
     active_title_identities,
@@ -1603,6 +1605,15 @@ _WRAPPED_REF_TRAIL_LOCATOR_RE = re.compile(
     r"section|article|clause|chapter|rule|table|page|appendix)\s*[0-9๐-๙ivxlcdm]+.*$",
     re.IGNORECASE,
 )
+_PAREN_STRUCTURAL_LOCATOR_RE = re.compile(
+    r"^(?:มาตรา|ข้อ(?:บังคับ)?|หมวด|ส่วน(?:ที่)?|ตาราง|หน้า|ภาคผนวก|บท(?:ที่)?|"
+    r"section|article|clause|chapter|part|table|page|appendix|rule)\b",
+    re.IGNORECASE,
+)
+_FICTIONAL_DOC_MARKER_RE = re.compile(
+    r"\b(?:fictional|nonexistent|missing|unknown|imaginary|fake|bogus)\b",
+    re.IGNORECASE,
+)
 
 
 def _strip_wrapped_document_reference(reference_text: str) -> str:
@@ -1685,6 +1696,47 @@ def _recover_query_unique_document_identity(
     if stripped_ref and stripped_ref != eff_clean:
         if matching_document_ids(user_query, (cand_doc,), reference_text=stripped_ref) == (str(cand_doc.id),):
             return query_only_matches, stripped_ref
+    paren_split = _split_parenthesized_reference(eff_clean)
+    if paren_split is not None:
+        outer_raw, inner_raw = paren_split
+        inner_clean = inner_raw.strip(" '\"“”‘’")
+        outer_cand = _strip_wrapped_document_reference(outer_raw) or outer_raw.strip(" '\"“”‘’")
+        if (
+            inner_clean
+            and outer_cand
+            and not _KNOWN_FILE_EXT_RE.search(inner_clean)
+            and not _FICTIONAL_DOC_MARKER_RE.search(inner_clean)
+        ):
+            inner_base = split_title_period(inner_clean)[0]
+            inner_key = normalize_title_identity(inner_base) if inner_base else ""
+            inner_conflicts_other = bool(
+                inner_key
+                and any(
+                    str(getattr(other, "id", "")) != str(cand_doc.id)
+                    and any(
+                        (surf_base := split_title_period(surf)[0])
+                        and normalize_title_identity(surf_base) == inner_key
+                        for surf in (
+                            *filename_identity_surfaces(str(getattr(other, "name", "") or "")),
+                            *(str(getattr(i, "title", "") or "") for i in active_title_identities(other)),
+                        )
+                    )
+                    for other in documents
+                )
+            )
+            if (
+                not inner_conflicts_other
+                and matching_document_ids(user_query, (cand_doc,), reference_text=outer_cand) == (str(cand_doc.id),)
+            ):
+                cand_file_surfaces = filename_identity_surfaces(str(getattr(cand_doc, "name", "") or ""))
+                exact_filename_in_query = bool(
+                    cand_file_surfaces
+                    and _FILENAME_EXT_RE.search(cand_file_surfaces[0])
+                    and _phrase_in_query(cand_file_surfaces[0], user_query, require_distinctive=False)
+                )
+                is_structural_inner = bool(_PAREN_STRUCTURAL_LOCATOR_RE.match(inner_clean))
+                if exact_filename_in_query or is_structural_inner:
+                    return query_only_matches, outer_cand
     if not literal_reference_in_query(effective_reference_text, user_query):
         return query_only_matches, None
     return (), effective_reference_text
@@ -1698,10 +1750,6 @@ _CROSS_SCRIPT_DOC_CLASSES: tuple[tuple[str, str, str], ...] = (
     ("regulation", r"\b(?:regulations?|rules?|charters?|bylaws?)\b", r"ระเบียบ|ข้อบังคับ"),
     ("notification", r"\b(?:notifications?|announcements?|orders?|directives?)\b", r"ประกาศ|คำสั่ง"),
     ("policy", r"\bpolic(?:y|ies)\b", r"นโยบาย"),
-)
-_FICTIONAL_DOC_MARKER_RE = re.compile(
-    r"\b(?:fictional|nonexistent|missing|unknown|imaginary|fake|bogus)\b",
-    re.IGNORECASE,
 )
 
 
