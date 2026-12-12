@@ -14,6 +14,7 @@ import app.core.config as app_config
 from app.core.config import Settings
 from app.services import lean_answer as lean
 from app.services import lean_retrieval as lr
+from app.services import semantic_query_planner as sqp
 from app.services import verified_prose_renderer as prose
 from app.services.answer_spec import AnswerShape, AnswerSpecification, RequestedField
 from app.services.evidence_slots import EvidenceSlot, EvidenceSlotPlan, SlotRequirement
@@ -512,3 +513,130 @@ def test_lite_mode_merge_split_support_reviews_handles_lite_mode_flag() -> None:
         lite_mode=False,
     )
     assert merged_full.enumerated_item_support == {"item_1": [1, 2]}
+
+
+def _synthetic_planner_response(query: str, language: str, handle: str) -> dict:
+    return {
+        "intent": "fact_qa",
+        "operation": "extract",
+        "answer_shape": "scalar",
+        "cardinality": "one",
+        "evidence_domains": ["document_content"],
+        "retrieval_query": query,
+        "standalone_query": query,
+        "subject": "HarborGrid" if language == "en" else "ห้องเย็น B-2",
+        "requested_fields": [
+            {
+                "key": "voltage" if language == "en" else "อุณหภูมิ",
+                "description": "inspection voltage" if language == "en" else "อุณหภูมิเป้าหมาย",
+                "required": True,
+            }
+        ],
+        "scope": {},
+        "qualifiers": [],
+        "relations": [],
+        "filters": [],
+        "document_handles": [handle],
+        "clarification_reason": None,
+        "comparison_terms": [],
+        "allow_partial": True,
+        "confidence": 0.95,
+        "document_reference": {"kind": "none", "text": None},
+        "response_language": language,
+    }
+
+
+@pytest.mark.asyncio
+async def test_lite_mode_planner_uses_compact_prompt_and_preserves_schema_contract(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _enable_lite_mode(monkeypatch)
+    assert len(sqp._LITE_PLANNER_PROMPT) < 5000
+    assert len(sqp._LITE_PLANNER_PROMPT) < len(sqp._PROMPT) * 0.45
+
+    docs = (
+        AuthorizedDocument(
+            id="uuid-harbor-1",
+            name="HarborGrid.pdf",
+            status="ready",
+            active_ingestion_run_id="run-1",
+        ),
+    )
+    handle = next(iter(sqp.authorized_document_handles(docs)))
+    captured: list[dict] = []
+    real_client = httpx.AsyncClient
+
+    for query, lang in (
+        ("What is the HarborGrid station inspection voltage?", "en"),
+        ("ห้องเย็น B-2 ตั้งอุณหภูมิเก็บรักษาไว้ที่กี่องศา", "th"),
+    ):
+        captured.clear()
+
+        def respond(request: httpx.Request, q: str = query, lng: str = lang, h: str = handle) -> httpx.Response:
+            body = json.loads(request.content)
+            captured.append(body)
+            return httpx.Response(200, json={"message": {"content": json.dumps(_synthetic_planner_response(q, lng, h))}})
+
+        monkeypatch.setattr(
+            sqp.httpx,
+            "AsyncClient",
+            lambda **kwargs: real_client(transport=httpx.MockTransport(respond), **kwargs),
+        )
+        decision = await sqp.plan_semantic_query(
+            user_query=query,
+            previous_query=None,
+            authorized_documents=docs,
+        )
+        assert len(captured) == 1
+        req = captured[0]
+        assert req["messages"][0]["content"] == sqp._LITE_PLANNER_PROMPT
+        assert req["options"]["num_predict"] == sqp.PLANNER_LITE_NUM_PREDICT
+        assert req["think"] is False
+        assert req["options"]["temperature"] == 0
+        assert decision.response_language == lang
+        assert decision.document_ids == ("uuid-harbor-1",)
+
+
+@pytest.mark.asyncio
+async def test_default_planner_uses_full_prompt_when_lite_mode_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    base = app_config.get_settings()
+    monkeypatch.setenv("RAG_LEAN_LITE_MODE", "false")
+    monkeypatch.setattr(
+        app_config,
+        "_settings",
+        base.model_copy(update={"rag_lean_lite_mode": False}),
+    )
+    docs = (
+        AuthorizedDocument(
+            id="uuid-harbor-1",
+            name="HarborGrid.pdf",
+            status="ready",
+            active_ingestion_run_id="run-1",
+        ),
+    )
+    handle = next(iter(sqp.authorized_document_handles(docs)))
+    captured: list[dict] = []
+    real_client = httpx.AsyncClient
+    query = "What is the HarborGrid station inspection voltage?"
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        captured.append(body)
+        return httpx.Response(200, json={"message": {"content": json.dumps(_synthetic_planner_response(query, "en", handle))}})
+
+    monkeypatch.setattr(
+        sqp.httpx,
+        "AsyncClient",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(respond), **kwargs),
+    )
+    decision = await sqp.plan_semantic_query(
+        user_query=query,
+        previous_query=None,
+        authorized_documents=docs,
+    )
+    assert len(captured) == 1
+    assert captured[0]["messages"][0]["content"] == sqp._PROMPT
+    assert captured[0]["options"]["num_predict"] == sqp.PLANNER_NUM_PREDICT
+    assert decision.document_ids == ("uuid-harbor-1",)
