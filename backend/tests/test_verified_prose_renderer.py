@@ -886,8 +886,23 @@ async def test_render_verified_prose_forwards_source_documents_and_field_groups(
     )
 
     assert len(captured) == 1
+    sys_msg = captured[0][1]["messages"][0]["content"]
     user_msg = captured[0][1]["messages"][1]["content"]
+    assert "6. For multi-document comparisons" in sys_msg
     assert "Source documents:\n[1] harborgrid-charter.pdf\n[2] greenhouse-code.pdf" in user_msg
     assert "Claim grouping (organize sections by these labels):\n- Similarities: claims 1\n- Differences: claims 2" in user_msg
     assert "### Similarities" in out and "### Differences" in out
     assert trace["lean_prose_synthesis"]["status"] == "applied"
+
+    # Standard non-comparison calls preserve the lean 5-rule prompt without comparison rules 6-10
+    std_captured = _mock_prose_http(
+        monkeypatch,
+        lambda _req, _body: httpx.Response(200, json={"message": {"content": "Valve checks happen daily [1]."}}),
+    )
+    await prose.render_verified_prose(
+        "When do valve checks happen?",
+        "- Valve checks happen daily [1].",
+        response_language="en",
+        trace={},
+    )
+    assert "6. For multi-document comparisons" not in std_captured[0][1]["messages"][0]["content"]

@@ -523,7 +523,8 @@ async def test_comparison_generation_prompt_and_negative_retry_include_positive_
     """COMPARISON_NEGATIVE_DIFFERENCE_AND_CLAIM_EXPLOSION: prompt, negative retry & lite cap work E2E."""
     from tests.test_lean_answer import planned as _planned
 
-    source = "HarborGrid Charter requires valve checks at 08:00. Greenhouse Code requires valve checks at 10:00."
+    doc_a = "HarborGrid Charter requires valve checks at 08:00."
+    doc_b = "Greenhouse Code requires valve checks at 10:00."
     comp_spec = AnswerSpecification(
         AnswerShape.COMPARISON,
         operation="compare",
@@ -535,12 +536,14 @@ async def test_comparison_generation_prompt_and_negative_retry_include_positive_
     )
     scalar_spec = AnswerSpecification(AnswerShape.SCALAR, operation="extract", cardinality="one")
 
-    base_p = _planned(source, query="Compare HarborGrid Charter and Greenhouse Code.")
+    base_p = _planned(doc_a, doc_b, query="Compare HarborGrid Charter and Greenhouse Code.")
     comp_p = replace(base_p, plan=replace(base_p.plan, answer_spec=comp_spec))
+    single_comp_p = replace(_planned(doc_a, query="Compare internal valve schedules."), plan=replace(base_p.plan, answer_spec=comp_spec))
     scalar_p = replace(base_p, plan=replace(base_p.plan, answer_spec=scalar_spec))
 
     assert "positive contrasting points" in lean._base_generation_prompt(comp_p)
     assert "4-8 focused claims total" in lean._base_generation_prompt(comp_p)
+    assert "positive contrasting points" not in lean._base_generation_prompt(single_comp_p)
     assert "positive contrasting points" not in lean._base_generation_prompt(scalar_p)
 
     first_bad = {
@@ -603,7 +606,8 @@ async def test_comparison_skips_uncovered_collection_retry_while_list_still_retr
     from tests.test_lean_answer import planned as _planned
 
     source = "(1) Item Alpha rule\n\n(2) Item Beta rule\n\n(3) Item Gamma rule\n\n(4) Item Delta rule"
-    base_p = _planned(source, query="Compare HarborGrid and Greenhouse items.")
+    base_single = _planned(source, query="List items.")
+    base_multi = _planned(source, "Greenhouse Code item overview.", query="Compare HarborGrid and Greenhouse items.")
     partial_draft = {
         "status": "answered",
         "missing_fields": [],
@@ -638,8 +642,8 @@ async def test_comparison_skips_uncovered_collection_retry_while_list_still_retr
         cardinality="many",
         requested_fields=(RequestedField("items", "Required items", required=True),),
     )
-    comp_p = replace(base_p, plan=replace(base_p.plan, answer_spec=comp_spec))
-    list_p = replace(base_p, plan=replace(base_p.plan, answer_spec=list_spec))
+    comp_p = replace(base_multi, plan=replace(base_multi.plan, answer_spec=comp_spec))
+    list_p = replace(base_single, plan=replace(base_single.plan, answer_spec=list_spec))
 
     captured: list[dict] = []
     queued: list[dict] = [partial_draft]
@@ -786,9 +790,53 @@ async def test_multi_doc_comparison_drops_both_docs_claim_backed_by_single_docum
         lambda **kwargs: real_client(transport=httpx.MockTransport(dispatch_single), **kwargs),
     )
     res_single = await lean.finalize_lean_response(single_draft_json, single_p, trace={})
-    assert "For multi-document comparisons:" in captured[0]["messages"][0]["content"]
+    assert "For multi-document comparisons:" not in captured[0]["messages"][0]["content"]
     assert res_single.answer is not None
     assert "Both policies in this charter require annual audits." in res_single.answer
+
+    # Verify full-mode review DOES include multi-doc comparison guidance when >=2 docs exist
+    full_multi_review = {
+        "absence_claims": [],
+        "supported": [True, False, True],
+        "field_support": {"similarities": [1], "differences": [3]},
+        "collection_complete": True,
+        "entity_mentions": [[], [], ["Greenhouse Code"]],
+        "auxiliary_claims": [],
+    }
+    captured.clear()
+
+    def dispatch_full_multi(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content))
+        return httpx.Response(200, json={"message": {"content": json.dumps(full_multi_review)}})
+
+    monkeypatch.setattr(
+        lean.httpx,
+        "AsyncClient",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(dispatch_full_multi), **kwargs),
+    )
+    res_full_multi = await lean.finalize_lean_response(draft_json, p, trace={})
+    assert "For multi-document comparisons:" in captured[0]["messages"][0]["content"]
+    assert res_full_multi.answer is not None
+
+    # Verify single-doc comparison does NOT clamp initial claims schema maxItems to 8
+    monkeypatch.setenv("RAG_LEAN_LITE_MODE", "true")
+    monkeypatch.setattr(app_config, "_settings", base.model_copy(update={"rag_lean_lite_mode": True}))
+    single_gen_captured: list[dict] = []
+
+    def dispatch_single_gen(request: httpx.Request) -> httpx.Response:
+        single_gen_captured.append(json.loads(request.content))
+        return httpx.Response(200, json={"message": {"content": json.dumps({
+            "status": "answered", "missing_fields": [],
+            "claims": [{"text": "HarborGrid Charter requires annual audits.", "spans": ["s1.b1"], "entities": ["HarborGrid Charter"]}],
+        })}})
+
+    monkeypatch.setattr(
+        lean.httpx,
+        "AsyncClient",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(dispatch_single_gen), **kwargs),
+    )
+    await lean.generate_lean_response(single_p, trace={})
+    assert single_gen_captured[0]["format"]["properties"]["claims"]["maxItems"] > 8
 
 
 @pytest.mark.asyncio

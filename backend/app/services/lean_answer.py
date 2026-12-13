@@ -564,6 +564,14 @@ def _is_comparison_spec(spec: Any) -> bool:
     )
 
 
+def _is_multi_doc_comparison(planned: Any) -> bool:
+    """Return True when the request is a comparison spanning >=2 distinct documents."""
+    spec = getattr(getattr(planned, "plan", None), "answer_spec", None)
+    parents = getattr(getattr(planned, "rag_result", None), "parent_chunks", ())
+    distinct_docs = {p.document_id for p in parents if getattr(p, "document_id", None)}
+    return _is_comparison_spec(spec) and len(distinct_docs) >= 2
+
+
 def _base_generation_prompt(planned: Any) -> str:
     """Keep output shape independent from the requested source scope."""
     spec = planned.plan.answer_spec
@@ -589,7 +597,7 @@ def _base_generation_prompt(planned: Any) -> str:
     )
     if is_entity_overview:
         prompt += _ENTITY_OVERVIEW_GUIDANCE
-    if _is_comparison_spec(spec):
+    if _is_multi_doc_comparison(planned):
         prompt += _COMPARISON_GENERATION_GUIDANCE
     language = _RESPONSE_LANGUAGE_NAMES.get(getattr(spec, "response_language", None))
     if language:
@@ -1637,8 +1645,7 @@ def _unsupported_negative_retry_instruction(
         if passing_claims_exist
         else ""
     )
-    spec = getattr(planned.plan, "answer_spec", None)
-    is_comparison = _is_comparison_spec(spec)
+    is_comparison = _is_multi_doc_comparison(planned)
     comparison_note = (
         " (5) For comparisons, rewrite differences ONLY as positive contrasting facts explicitly stated in each source "
         "(e.g. 'Source A specifies X, whereas Source B specifies Y') without omission phrases, and group related sub-items "
@@ -1970,7 +1977,7 @@ def _uncovered_collection_retry_instruction(
 ) -> str | None:
     """Retry once when an answered collection draft omits siblings in an evidenced list."""
     spec = getattr(planned.plan, "answer_spec", None)
-    if draft.status != "answered" or not _is_collection_spec(spec) or _is_comparison_spec(spec):
+    if draft.status != "answered" or not _is_collection_spec(spec) or _is_multi_doc_comparison(planned):
         return None
     resolved = _resolve_generation_guard_draft(draft, planned, spans)
     if resolved is None:
@@ -2361,7 +2368,7 @@ async def generate_lean_response(
     )
     if (
         getattr(settings, "rag_lean_lite_mode", False)
-        and _is_comparison_spec(getattr(planned.plan, "answer_spec", None))
+        and _is_multi_doc_comparison(planned)
     ):
         schema = _cap_schema_max_claims(schema, 8)
 
@@ -2717,11 +2724,10 @@ async def generate_lean_response(
 
             if active_payload is None:
                 assert retry_reason is not None
-                retry_spec = getattr(planned.plan, "answer_spec", None)
                 if (
                     retry_reason == "unsupported_negative_claim"
                     and getattr(settings, "rag_lean_lite_mode", False)
-                    and _is_comparison_spec(retry_spec)
+                    and _is_multi_doc_comparison(planned)
                 ):
                     retry_schema = _cap_schema_max_claims(retry_schema, 10)
                 if trace is not None:
@@ -2919,7 +2925,7 @@ async def generate_lean_response(
                 if (
                     retry_reason != "uncovered_collection_items"
                     and _is_collection_spec(spec_obj)
-                    and not _is_comparison_spec(spec_obj)
+                    and not _is_multi_doc_comparison(planned)
                 ):
                     resolved_curr = _resolve_generation_guard_draft(active_draft, planned, spans)
                     if resolved_curr is not None:
@@ -3536,7 +3542,7 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
                    'testing notices never supply required fields. A notice can supply a field '
                    'only when the request explicitly asks for that notice itself. '
                    'Field references never override a failed entity, item, subject or condition check.')
-        if _is_comparison_spec(spec):
+        if _is_multi_doc_comparison(planned):
             prompt += _COMPARISON_REVIEW_GUIDANCE
     if unit_citations:
         prompt += ('\nFor each supported and field_support verdict, use ONLY the evidence IDs listed in '
@@ -3610,7 +3616,7 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
             target_subject=target_subject,
             derived_counts=derived_counts,
             item_counts=item_counts,
-            is_comparison=_is_comparison_spec(spec),
+            is_comparison=_is_multi_doc_comparison(planned),
         )
     messages = [
         {"role": "system", "content": prompt},
@@ -6484,7 +6490,7 @@ async def finalize_lean_response(
         if limitation_notice:
             trace["lean_limitation_notice"] = limitation_notice
     field_groups: tuple[tuple[str, tuple[int, ...]], ...] = ()
-    if semantic_reviewed and field_support is not None and required_fields and _is_comparison_spec(spec):
+    if semantic_reviewed and field_support is not None and required_fields and _is_multi_doc_comparison(planned):
         grouped: list[tuple[str, tuple[int, ...]]] = []
         for key in required_fields:
             mapped_rev = set(field_support.get(key) or ())

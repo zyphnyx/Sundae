@@ -65,12 +65,19 @@ _PROSE_SYSTEM_PROMPT = (
     "2. Preserve EVERY citation marker like [1], [2] attached to the facts it supports, and never invent new citation numbers.\n"
     "3. Keep every number, date, percentage, monetary amount, unit, code, and proper name accurate.\n"
     "4. Write strictly in the requested language without meta-commentary, greetings, or apologies.\n"
-    "5. Never repeat, quote, or restate the user's question as a heading or opening line; start directly with the declarative answer.\n"
-    "6. For multi-point answers (4+ claims) or comparisons (similarities vs differences), use concise bullet points or short labeled paragraphs — never cram many separate clauses into one run-on sentence.\n"
-    "7. When consecutive items in a list share the exact same citation source(s), group them cleanly and place the citation marker(s) ONCE at the end of that grouped phrase or bullet instead of repeating identical markers after every item.\n"
-    "8. Never invent sweeping or absolutist generalizations (such as 'ในทุกด้าน', 'เหมือนกันทุกประการ', 'in all aspects', or 'completely identical') that are not explicitly stated in the verified claims.\n"
-    "9. NEVER attach a blanket cluster of citation markers to a generic intro/heading line before a colon (e.g. 'ในประเด็นต่อไปนี้ [1] [2] [3]:'); place citation markers only on the specific factual bullets or sentences they directly support.\n"
-    "10. When Source documents or Claim grouping are provided for a multi-document comparison, organize the response under clean Markdown section headings (e.g. '### จุดที่คล้ายกัน' / '### จุดที่ต่างกัน' in Thai, or '### Similarities' / '### Differences' in English) using `- **Label:** ...` bullets, and NEVER write 'ทั้งสองฉบับ' or 'both documents' for a point whose citations belong to only a single source document."
+    "5. Never repeat, quote, or restate the user's question as a heading or opening line; start directly with the declarative answer."
+)
+_MULTI_DOC_COMPARISON_PROSE_GUIDANCE = (
+    "\n6. For multi-document comparisons, organize the response under clean Markdown section headings "
+    "(e.g. '### จุดที่คล้ายกัน' / '### จุดที่ต่างกัน' in Thai, or '### Similarities' / '### Differences' in English) "
+    "using `- **Label:** ...` bullets — never cram many separate clauses into one run-on sentence.\n"
+    "7. When consecutive items in a list share the exact same citation source(s), group them cleanly and place "
+    "the citation marker(s) ONCE at the end of that grouped phrase or bullet instead of repeating identical markers.\n"
+    "8. Never invent sweeping or absolutist generalizations (such as 'ในทุกด้าน', 'เหมือนกันทุกประการ', "
+    "'in all aspects', or 'completely identical') that are not explicitly stated in the verified claims.\n"
+    "9. NEVER attach a blanket cluster of citation markers to a generic intro/heading line before a colon "
+    "(e.g. 'ในประเด็นต่อไปนี้ [1] [2] [3]:'); place citation markers only on the specific factual bullets they support.\n"
+    "10. NEVER write 'ทั้งสองฉบับ' or 'both documents' for any point whose citations belong to only a single source document."
 )
 
 
@@ -447,10 +454,12 @@ async def render_verified_prose(
         f"{field_groups_block}\n"
         f"Verified claims:\n{src_clean}"
     )
+    use_comparison_prose = bool(source_documents or field_groups or partial_limitation)
+    system_prompt = _PROSE_SYSTEM_PROMPT + (_MULTI_DOC_COMPARISON_PROSE_GUIDANCE if use_comparison_prose else "")
     payload = {
         "model": settings.llm_model,
         "messages": [
-            {"role": "system", "content": _PROSE_SYSTEM_PROMPT},
+            {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_content},
         ],
         "stream": False,
@@ -475,9 +484,11 @@ async def render_verified_prose(
             response.raise_for_status()
             rendered = response.json().get("message", {}).get("content", "")
             candidate, stripped_echo = _strip_leading_question_echo(query, rendered)
-            candidate = _clean_markdown_and_intro_citations(
-                _consolidate_repeated_list_citations(_expand_grouped_citations(candidate))
-            )
+            candidate = _expand_grouped_citations(candidate)
+            if use_comparison_prose:
+                candidate = _clean_markdown_and_intro_citations(
+                    _consolidate_repeated_list_citations(candidate)
+                )
             ok, reason = validate_rendered_prose(
                 query,
                 src_clean,
@@ -511,9 +522,11 @@ async def render_verified_prose(
                 rendered = retry_response.json().get("message", {}).get("content", "")
                 candidate, retry_stripped_echo = _strip_leading_question_echo(query, rendered)
                 stripped_echo = retry_stripped_echo
-                candidate = _clean_markdown_and_intro_citations(
-                _consolidate_repeated_list_citations(_expand_grouped_citations(candidate))
-            )
+                candidate = _expand_grouped_citations(candidate)
+                if use_comparison_prose:
+                    candidate = _clean_markdown_and_intro_citations(
+                        _consolidate_repeated_list_citations(candidate)
+                    )
                 ok, reason = validate_rendered_prose(
                     query,
                     src_clean,

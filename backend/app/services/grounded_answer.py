@@ -879,23 +879,34 @@ async def finalize_response_for_path(
         if get_settings().rag_lean_prose_synthesis and delivered:
             from app.services.verified_prose_renderer import render_verified_prose
 
-            target_lang = getattr(getattr(planned.plan, "answer_spec", None), "response_language", None)
+            spec = getattr(planned.plan, "answer_spec", None)
+            target_lang = getattr(spec, "response_language", None)
+            distinct_doc_ids = {
+                parent.document_id
+                for parent in result.parents
+                if getattr(parent, "document_id", None)
+            }
+            is_multi_doc_comp = bool(
+                spec
+                and (spec.answer_shape.value == "comparison" or str(spec.operation or "").casefold() == "compare")
+                and len(distinct_doc_ids) >= 2
+            )
             source_doc_labels = (
                 tuple(
                     f"[{idx}] {parent.document_name}"
                     for idx, parent in enumerate(result.parents, 1)
                     if parent.document_name
                 )
-                if len({parent.document_name for parent in result.parents if parent.document_name}) >= 2
+                if is_multi_doc_comp and len({parent.document_name for parent in result.parents if parent.document_name}) >= 2
                 else None
             )
             delivered = await render_verified_prose(
                 planned.plan.standalone_query,
                 delivered,
                 response_language=target_lang,
-                partial_limitation=result.limitation_notice,
-                source_documents=source_doc_labels,
-                field_groups=result.field_groups or None,
+                partial_limitation=(result.limitation_notice if is_multi_doc_comp else None),
+                source_documents=(source_doc_labels if is_multi_doc_comp else None),
+                field_groups=(result.field_groups if is_multi_doc_comp else None),
                 trace=generation_trace,
             )
         notices: list[SystemNotice] = []
