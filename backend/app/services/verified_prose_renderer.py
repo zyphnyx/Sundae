@@ -5,7 +5,7 @@ from decimal import Decimal, InvalidOperation
 from difflib import SequenceMatcher
 import re
 import time
-from typing import Any
+from typing import Any, Sequence
 
 import httpx
 
@@ -68,7 +68,9 @@ _PROSE_SYSTEM_PROMPT = (
     "5. Never repeat, quote, or restate the user's question as a heading or opening line; start directly with the declarative answer.\n"
     "6. For multi-point answers (4+ claims) or comparisons (similarities vs differences), use concise bullet points or short labeled paragraphs — never cram many separate clauses into one run-on sentence.\n"
     "7. When consecutive items in a list share the exact same citation source(s), group them cleanly and place the citation marker(s) ONCE at the end of that grouped phrase or bullet instead of repeating identical markers after every item.\n"
-    "8. Never invent sweeping or absolutist generalizations (such as 'ในทุกด้าน', 'เหมือนกันทุกประการ', 'in all aspects', or 'completely identical') that are not explicitly stated in the verified claims."
+    "8. Never invent sweeping or absolutist generalizations (such as 'ในทุกด้าน', 'เหมือนกันทุกประการ', 'in all aspects', or 'completely identical') that are not explicitly stated in the verified claims.\n"
+    "9. NEVER attach a blanket cluster of citation markers to a generic intro/heading line before a colon (e.g. 'ในประเด็นต่อไปนี้ [1] [2] [3]:'); place citation markers only on the specific factual bullets or sentences they directly support.\n"
+    "10. When Source documents or Claim grouping are provided for a multi-document comparison, organize the response under clean Markdown section headings (e.g. '### จุดที่คล้ายกัน' / '### จุดที่ต่างกัน' in Thai, or '### Similarities' / '### Differences' in English) using `- **Label:** ...` bullets, and NEVER write 'ทั้งสองฉบับ' or 'both documents' for a point whose citations belong to only a single source document."
 )
 
 
@@ -163,6 +165,29 @@ def _consolidate_repeated_list_citations(text: str) -> str:
         rebuilt = re.sub(r"\s+([,;、])", r"\1", rebuilt)
         out_lines.append(rebuilt)
     return "\n".join(out_lines)
+
+
+def _clean_markdown_and_intro_citations(text: str) -> str:
+    """Normalize bullet markers and strip redundant citation dumps on intro lead-in lines."""
+    normalized_lines = [
+        re.sub(r"^([ \t]*)\*\s+", r"\1- ", line)
+        for line in (text or "").splitlines()
+    ]
+    cleaned_lines: list[str] = []
+    for idx, line in enumerate(normalized_lines):
+        m = re.search(r"(\s*(?:\[\d+\](?:\s*\[\d+\])+))\s*([:：])\s*$", line)
+        if m:
+            cluster_nums = set(_CITATION_RE.findall(m.group(1)))
+            other_nums = {
+                c
+                for other_idx, other_line in enumerate(normalized_lines)
+                if other_idx != idx
+                for c in _CITATION_RE.findall(other_line)
+            }
+            if cluster_nums and cluster_nums.issubset(other_nums):
+                line = line[: m.start()] + m.group(2)
+        cleaned_lines.append(line)
+    return "\n".join(cleaned_lines)
 
 
 def _normalize_number_token(token: str) -> str:
@@ -365,6 +390,8 @@ async def render_verified_prose(
     *,
     response_language: str | None = None,
     partial_limitation: str | None = None,
+    source_documents: Sequence[str] | None = None,
+    field_groups: Sequence[tuple[str, Sequence[int]]] | None = None,
     trace: dict[str, Any] | None = None,
 ) -> str:
     """Synthesize cohesive prose from verified claims, falling back safely on any violation."""
@@ -395,11 +422,29 @@ async def render_verified_prose(
         if partial_limitation and partial_limitation.strip()
         else ""
     )
+    source_docs_block = (
+        "Source documents:\n" + "\n".join(source_documents) + "\n"
+        if source_documents
+        else ""
+    )
+    field_groups_block = (
+        "Claim grouping (organize sections by these labels):\n"
+        + "\n".join(
+            f"- {label}: claims {', '.join(str(idx) for idx in indices)}"
+            for label, indices in field_groups
+            if indices
+        )
+        + "\n"
+        if field_groups
+        else ""
+    )
     user_content = (
         f"Question: {query.strip()}\n"
         f"Requested language: {lang_label}\n"
         f"{cite_line}"
-        f"{limitation_line}\n"
+        f"{limitation_line}"
+        f"{source_docs_block}"
+        f"{field_groups_block}\n"
         f"Verified claims:\n{src_clean}"
     )
     payload = {
@@ -430,7 +475,9 @@ async def render_verified_prose(
             response.raise_for_status()
             rendered = response.json().get("message", {}).get("content", "")
             candidate, stripped_echo = _strip_leading_question_echo(query, rendered)
-            candidate = _consolidate_repeated_list_citations(_expand_grouped_citations(candidate))
+            candidate = _clean_markdown_and_intro_citations(
+                _consolidate_repeated_list_citations(_expand_grouped_citations(candidate))
+            )
             ok, reason = validate_rendered_prose(
                 query,
                 src_clean,
@@ -464,7 +511,9 @@ async def render_verified_prose(
                 rendered = retry_response.json().get("message", {}).get("content", "")
                 candidate, retry_stripped_echo = _strip_leading_question_echo(query, rendered)
                 stripped_echo = retry_stripped_echo
-                candidate = _consolidate_repeated_list_citations(_expand_grouped_citations(candidate))
+                candidate = _clean_markdown_and_intro_citations(
+                _consolidate_repeated_list_citations(_expand_grouped_citations(candidate))
+            )
                 ok, reason = validate_rendered_prose(
                     query,
                     src_clean,

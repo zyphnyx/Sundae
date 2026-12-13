@@ -880,11 +880,22 @@ async def finalize_response_for_path(
             from app.services.verified_prose_renderer import render_verified_prose
 
             target_lang = getattr(getattr(planned.plan, "answer_spec", None), "response_language", None)
+            source_doc_labels = (
+                tuple(
+                    f"[{idx}] {parent.document_name}"
+                    for idx, parent in enumerate(result.parents, 1)
+                    if parent.document_name
+                )
+                if len({parent.document_name for parent in result.parents if parent.document_name}) >= 2
+                else None
+            )
             delivered = await render_verified_prose(
                 planned.plan.standalone_query,
                 delivered,
                 response_language=target_lang,
                 partial_limitation=result.limitation_notice,
+                source_documents=source_doc_labels,
+                field_groups=result.field_groups or None,
                 trace=generation_trace,
             )
         notices: list[SystemNotice] = []

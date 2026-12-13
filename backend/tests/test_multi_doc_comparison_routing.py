@@ -671,3 +671,236 @@ async def test_comparison_skips_uncovered_collection_retry_while_list_still_retr
     assert list_trace["lean_retry"]["reason"] == "uncovered_collection_items"
     retry_msg = captured[1]["messages"][-1]["content"]
     assert "s1.b3" in retry_msg and "s1.b4" in retry_msg
+
+
+@pytest.mark.asyncio
+async def test_multi_doc_comparison_drops_both_docs_claim_backed_by_single_document(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """E2E multi-doc comparison guard drops false 'both documents' claim backed by 1 doc and computes field_groups."""
+    from tests.test_lean_answer import planned as _planned
+
+    doc_a_text = "HarborGrid Charter requires annual audits and maintains Harbor Desk ext 101."
+    doc_b_text = "Greenhouse Code requires annual audits and specifies Hotline 555 for escalation."
+    query = "Compare HarborGrid Charter and Greenhouse Code audit and escalation rules."
+    comp_spec = AnswerSpecification(
+        AnswerShape.COMPARISON,
+        operation="compare",
+        cardinality="many",
+        requested_fields=(
+            RequestedField("similarities", "จุดที่คล้ายกัน", required=True),
+            RequestedField("differences", "จุดที่ต่างกัน", required=True),
+        ),
+    )
+    base_p = _planned(doc_a_text, doc_b_text, query=query)
+    parents = [
+        replace(base_p.rag_result.parent_chunks[0], document_id="doc-a", document_name="harborgrid-charter.pdf"),
+        replace(base_p.rag_result.parent_chunks[1], document_id="doc-b", document_name="greenhouse-code.pdf"),
+    ]
+    p = replace(
+        base_p,
+        plan=replace(base_p.plan, answer_spec=comp_spec),
+        rag_result=replace(base_p.rag_result, parent_chunks=parents),
+    )
+
+    draft_json = json.dumps(
+        {
+            "status": "answered",
+            "missing_fields": [],
+            "evidence": [
+                {"source": 1, "quote": doc_a_text},
+                {"source": 2, "quote": doc_b_text},
+            ],
+            "claims": [
+                {"text": "Both documents require annual audits.", "evidence": [1, 2], "entities": []},
+                {"text": "Both documents specify Hotline 555.", "evidence": [2], "entities": []},
+                {"text": "Greenhouse Code specifies Hotline 555 for escalation.", "evidence": [2], "entities": ["Greenhouse Code"]},
+            ],
+        }
+    )
+
+    review_reply = {
+        "absence_claims": [],
+        "supported": [True, True, True],
+        "field_support": {"similarities": [1], "differences": [2, 3]},
+        "collection_complete": True,
+        "auxiliary_claims": [],
+    }
+    captured: list[dict] = []
+
+    def dispatch(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content))
+        return httpx.Response(200, json={"message": {"content": json.dumps(review_reply)}})
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        lean.httpx,
+        "AsyncClient",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(dispatch), **kwargs),
+    )
+    base = app_config.get_settings()
+    monkeypatch.setenv("RAG_LEAN_LITE_MODE", "true")
+    monkeypatch.setattr(app_config, "_settings", base.model_copy(update={"rag_lean_lite_mode": True}))
+
+    trace: dict = {}
+    res = await lean.finalize_lean_response(draft_json, p, trace=trace)
+    assert len(captured) == 1
+    assert captured[0]["options"]["temperature"] == 0.0
+    assert "For multi-document comparisons:" in captured[0]["messages"][0]["content"]
+    assert res.answer is not None
+    assert "Both documents require annual audits." in res.answer
+    assert "Greenhouse Code specifies Hotline 555" in res.answer
+    assert "Both documents specify Hotline 555." not in res.answer
+    assert ("Both documents specify Hotline 555.", "comparison_both_docs_single_source") in res.dropped
+    assert res.field_groups == (("จุดที่คล้ายกัน", (1,)), ("จุดที่ต่างกัน", (2,)))
+
+    # Also verify full-mode review includes comparison review prompt AND single-doc comparison isn't dropped
+    single_p = replace(_planned(doc_a_text, query=query), plan=replace(base_p.plan, answer_spec=comp_spec))
+    single_draft_json = json.dumps(
+        {
+            "status": "answered",
+            "missing_fields": [],
+            "evidence": [{"source": 1, "quote": doc_a_text}],
+            "claims": [{"text": "Both policies in this charter require annual audits.", "evidence": [1], "entities": []}],
+        }
+    )
+    single_review = {
+        "absence_claims": [],
+        "supported": [True],
+        "field_support": {"similarities": [1], "differences": [1]},
+        "collection_complete": True,
+        "entity_mentions": [[]],
+        "auxiliary_claims": [],
+    }
+    captured.clear()
+    monkeypatch.setenv("RAG_LEAN_LITE_MODE", "false")
+    monkeypatch.setattr(app_config, "_settings", base.model_copy(update={"rag_lean_lite_mode": False}))
+
+    def dispatch_single(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content))
+        return httpx.Response(200, json={"message": {"content": json.dumps(single_review)}})
+
+    monkeypatch.setattr(
+        lean.httpx,
+        "AsyncClient",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(dispatch_single), **kwargs),
+    )
+    res_single = await lean.finalize_lean_response(single_draft_json, single_p, trace={})
+    assert "For multi-document comparisons:" in captured[0]["messages"][0]["content"]
+    assert res_single.answer is not None
+    assert "Both policies in this charter require annual audits." in res_single.answer
+
+
+@pytest.mark.asyncio
+async def test_multi_doc_comparison_part_c_fills_missing_differences_when_initial_draft_only_has_similarities(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Part C completion fills contrasting differences when initial multi-doc comparison emits only similarities."""
+    from tests.test_lean_answer import planned as _planned
+
+    doc_a_text = "HarborGrid Charter requires annual audits and sets thermal cap at 4 C."
+    doc_b_text = "Greenhouse Code requires annual audits and specifies Hotline 555 for escalation."
+    query = "Compare HarborGrid Charter and Greenhouse Code."
+    comp_spec = AnswerSpecification(
+        AnswerShape.COMPARISON,
+        operation="compare",
+        cardinality="many",
+        requested_fields=(
+            RequestedField("similarities", "similarities", required=True),
+            RequestedField("differences", "differences", required=True),
+        ),
+    )
+    base_p = _planned(doc_a_text, doc_b_text, query=query)
+    parents = [
+        replace(base_p.rag_result.parent_chunks[0], document_id="doc-a", document_name="harborgrid-charter.pdf"),
+        replace(base_p.rag_result.parent_chunks[1], document_id="doc-b", document_name="greenhouse-code.pdf"),
+    ]
+    p = replace(
+        base_p,
+        plan=replace(base_p.plan, answer_spec=comp_spec),
+        rag_result=replace(base_p.rag_result, parent_chunks=parents),
+    )
+
+    sim_claim = {"text": "Both documents require annual audits.", "spans": ["s1.b1", "s2.b1"], "entities": []}
+    diff_claim = {
+        "text": "HarborGrid Charter sets thermal cap at 4 C, whereas Greenhouse Code specifies Hotline 555 for escalation.",
+        "spans": ["s1.b1", "s2.b1"],
+        "entities": ["HarborGrid Charter", "Greenhouse Code"],
+    }
+
+    captured: list[dict] = []
+    queued: list[dict] = [
+        {"status": "answered", "missing_fields": [], "claims": [sim_claim]},
+        {"status": "answered", "missing_fields": [], "claims": [diff_claim]},
+    ]
+
+    def dispatch(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content))
+        reply = queued.pop(0)
+        return httpx.Response(200, json={"message": {"content": json.dumps(reply)}})
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        lean.httpx,
+        "AsyncClient",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(dispatch), **kwargs),
+    )
+    base = app_config.get_settings()
+    monkeypatch.setenv("RAG_LEAN_LITE_MODE", "true")
+    monkeypatch.setattr(app_config, "_settings", base.model_copy(update={"rag_lean_lite_mode": True}))
+
+    # Case A: similarity lock-in triggers Part C difference fill
+    trace_a: dict = {}
+    raw_a = await lean.generate_lean_response(p, trace=trace_a)
+    assert len(captured) == 2
+    assert captured[0]["format"]["properties"]["claims"]["maxItems"] <= 8
+    diff_prompt = captured[1]["messages"][-1]["content"]
+    assert "positive difference/contrast" in diff_prompt
+    assert "both documents" in diff_prompt and "ไม่ได้ระบุ" in diff_prompt
+    assert captured[1]["format"]["properties"]["claims"]["maxItems"] <= 5
+    assert trace_a["lean_completion_pass"]["added_claims"] == 1
+    assert "Both documents require annual audits." in raw_a
+    assert "Hotline 555" in raw_a
+
+    # Case B: initial draft already contains a contrasting difference -> no Part C call
+    captured.clear()
+    queued.clear()
+    queued.append({"status": "answered", "missing_fields": [], "claims": [sim_claim, diff_claim]})
+    trace_b: dict = {}
+    raw_b = await lean.generate_lean_response(p, trace=trace_b)
+    assert len(captured) == 1
+    assert "lean_completion_pass" not in trace_b
+    assert "Hotline 555" in raw_b
+
+    # Case C: Part C emits omission-tail -> triggers positive-only retry recovering single-doc difference claims
+    omission_diff = {
+        "text": "HarborGrid Charter sets thermal cap at 4 C, whereas Greenhouse Code does not mention thermal limits.",
+        "spans": ["s1.b1"],
+        "entities": ["HarborGrid Charter", "Greenhouse Code"],
+    }
+    pos_diff_a = {
+        "text": "HarborGrid Charter sets thermal cap at 4 C.",
+        "spans": ["s1.b1"],
+        "entities": ["HarborGrid Charter"],
+    }
+    pos_diff_b = {
+        "text": "Greenhouse Code specifies Hotline 555 for escalation.",
+        "spans": ["s2.b1"],
+        "entities": ["Greenhouse Code"],
+    }
+    captured.clear()
+    queued.clear()
+    queued.extend([
+        {"status": "answered", "missing_fields": [], "claims": [sim_claim]},
+        {"status": "answered", "missing_fields": [], "claims": [omission_diff]},
+        {"status": "answered", "missing_fields": [], "claims": [pos_diff_a, pos_diff_b]},
+    ])
+    trace_c: dict = {}
+    raw_c = await lean.generate_lean_response(p, trace=trace_c)
+    assert len(captured) == 3
+    assert trace_c["lean_completion_pass"]["retried_positive_only"] is True
+    assert trace_c["lean_completion_pass"]["added_claims"] == 2
+    assert "Both documents require annual audits." in raw_c
+    assert "HarborGrid Charter sets thermal cap at 4 C." in raw_c
+    assert "Greenhouse Code specifies Hotline 555 for escalation." in raw_c
+    assert "does not mention" not in raw_c

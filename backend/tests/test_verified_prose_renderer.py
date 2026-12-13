@@ -824,3 +824,70 @@ async def test_render_verified_prose_forwards_partial_limitation_and_cleans_cita
     assert limitation in req_body["messages"][1]["content"]
     assert out == "ทั้งสองฉบับกำหนดมาตรการตรวจวาล์ว, การตรวจแรงดัน, และการบันทึกผล [1] [2] ไว้ชัดเจน"
     assert trace["lean_prose_synthesis"]["status"] == "applied"
+
+
+def test_clean_markdown_and_intro_citations_strips_redundant_intro_cluster_and_normalizes_bullets() -> None:
+    raw = (
+        "สิทธิภายใต้เอกสารทั้งสองฉบับมีจุดคล้ายกันดังต่อไปนี้ [1] [2] [3]:\n\n"
+        "*   **หัวข้อแรก:** รายละเอียดจากเอกสารแรก [1] [2]\n"
+        "*   **หัวข้อสอง:** รายละเอียดจากเอกสารสอง [3]"
+    )
+    cleaned = prose._clean_markdown_and_intro_citations(raw)
+    assert cleaned == (
+        "สิทธิภายใต้เอกสารทั้งสองฉบับมีจุดคล้ายกันดังต่อไปนี้:\n\n"
+        "- **หัวข้อแรก:** รายละเอียดจากเอกสารแรก [1] [2]\n"
+        "- **หัวข้อสอง:** รายละเอียดจากเอกสารสอง [3]"
+    )
+
+    # Do NOT strip an intro citation if one of its numbers is absent from body bullets
+    unlisted = (
+        "ประเด็นต่อไปนี้ [1] [2] [3]:\n"
+        "- จุดแรก [1]\n"
+        "- จุดสอง [2]"
+    )
+    assert prose._clean_markdown_and_intro_citations(unlisted) == (
+        "ประเด็นต่อไปนี้ [1] [2] [3]:\n"
+        "- จุดแรก [1]\n"
+        "- จุดสอง [2]"
+    )
+
+
+@pytest.mark.asyncio
+async def test_render_verified_prose_forwards_source_documents_and_field_groups(
+    monkeypatch,
+) -> None:
+    query = "Compare HarborGrid Charter and Greenhouse Code."
+    source_bullets = (
+        "- HarborGrid Charter and Greenhouse Code both require daily valve checks [1] [2]\n"
+        "- Greenhouse Code specifies Hotline 555 for escalation [2]"
+    )
+    settings_obj = _prose_settings(llm_model="qwen3.5:9b", ollama_num_ctx=12288)
+    monkeypatch.setattr(prose, "get_settings", lambda: settings_obj)
+
+    model_reply = (
+        "### Similarities\n"
+        "- **Daily checks:** HarborGrid Charter and Greenhouse Code both require daily valve checks [1] [2]\n\n"
+        "### Differences\n"
+        "- **Escalation:** Greenhouse Code specifies Hotline 555 for escalation [2]"
+    )
+    captured = _mock_prose_http(
+        monkeypatch,
+        lambda _req, _body: httpx.Response(200, json={"message": {"content": model_reply}}),
+    )
+
+    trace: dict = {}
+    out = await prose.render_verified_prose(
+        query,
+        source_bullets,
+        response_language="en",
+        source_documents=("[1] harborgrid-charter.pdf", "[2] greenhouse-code.pdf"),
+        field_groups=(("Similarities", (1,)), ("Differences", (2,))),
+        trace=trace,
+    )
+
+    assert len(captured) == 1
+    user_msg = captured[0][1]["messages"][1]["content"]
+    assert "Source documents:\n[1] harborgrid-charter.pdf\n[2] greenhouse-code.pdf" in user_msg
+    assert "Claim grouping (organize sections by these labels):\n- Similarities: claims 1\n- Differences: claims 2" in user_msg
+    assert "### Similarities" in out and "### Differences" in out
+    assert trace["lean_prose_synthesis"]["status"] == "applied"
