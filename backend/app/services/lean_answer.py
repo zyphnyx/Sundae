@@ -208,6 +208,14 @@ _ENTITY_OVERVIEW_GUIDANCE = (
     "\nFor an entity overview, state only the entity's identity, origin, nature, or core defining purpose. "
     "Do NOT include procedural instructions, operation steps, installation procedures, or maintenance checklists."
 )
+_COMPARISON_GENERATION_GUIDANCE = (
+    "\nFor comparison requests, cover both shared points (similarities) and positive contrasting points (differences) "
+    "explicitly stated in the sources: state differences ONLY by contrasting positive facts documented in each source "
+    "(e.g. 'Source A specifies X, whereas Source B specifies Y') — NEVER infer that a document omits or lacks a rule "
+    "(never write 'ไม่ได้ระบุ', 'ไม่ได้กำหนด', or 'does not state/mention' unless a cited span explicitly states a prohibition). "
+    "Group closely related sub-items from the same source(s) into concise combined claims (aim for 4-8 focused claims total; "
+    "never emit a separate repetitive claim for every sub-item in the same list)."
+)
 _REVIEW_PROMPT = (
     "CRITICAL RULE FOR PARTIAL / MULTI-FIELD REQUESTS: Judge each claim in supported[] STRICTLY on "
     "whether its own text is truthfully proven by its own bound evidence unit(s) — NEVER mark a "
@@ -463,6 +471,17 @@ def _lean_context_reserve_tokens(output_tokens: int) -> int:
                                estimate_tokens(_ENTITY_LENGTH_REGENERATION_INSTRUCTION))
 
 
+def _is_comparison_spec(spec: Any) -> bool:
+    """Return True when the answer specification represents a comparison request."""
+    return bool(
+        spec
+        and (
+            getattr(getattr(spec, "answer_shape", None), "value", getattr(spec, "answer_shape", None)) == "comparison"
+            or str(getattr(spec, "operation", "") or "").casefold() == "compare"
+        )
+    )
+
+
 def _base_generation_prompt(planned: Any) -> str:
     """Keep output shape independent from the requested source scope."""
     spec = planned.plan.answer_spec
@@ -488,6 +507,8 @@ def _base_generation_prompt(planned: Any) -> str:
     )
     if is_entity_overview:
         prompt += _ENTITY_OVERVIEW_GUIDANCE
+    if _is_comparison_spec(spec):
+        prompt += _COMPARISON_GENERATION_GUIDANCE
     language = _RESPONSE_LANGUAGE_NAMES.get(getattr(spec, "response_language", None))
     if language:
         prompt += f"\nThe requested response language is {language}. Use it for claim prose, including when it differs from the question."
@@ -1534,6 +1555,15 @@ def _unsupported_negative_retry_instruction(
         if passing_claims_exist
         else ""
     )
+    spec = getattr(planned.plan, "answer_spec", None)
+    is_comparison = _is_comparison_spec(spec)
+    comparison_note = (
+        " (5) For comparisons, rewrite differences ONLY as positive contrasting facts explicitly stated in each source "
+        "(e.g. 'Source A specifies X, whereas Source B specifies Y') without omission phrases, and group related sub-items "
+        "into concise combined claims instead of emitting repetitive single-item claims."
+        if is_comparison
+        else ""
+    )
     return (
         f"Verification failed on negative/omission claim(s): {sample}. "
         "Re-check the supplied sources strictly: "
@@ -1542,7 +1572,7 @@ def _unsupported_negative_retry_instruction(
         "(such as 'ไม่ได้ระบุ', 'ไม่ได้กำหนด', 'ไม่แนะนำ', 'does not state/require/recommend'). "
         "(2) ONLY if a cited span explicitly states a prohibition, denial, or exclusion rule (e.g. 'ห้าม', 'must not', 'prohibited', 'ไม่อนุญาต'), "
         f"return status='answered' in {target_lang} using the exact source negation wording verbatim without paraphrasing it or introducing unsupported numbers. "
-        f"(3) If other positive claims in the sources answer the question, keep only explicitly supported claims and remove any extrapolated negative claim.{preserve_note}"
+        f"(3) If other positive claims in the sources answer the question, keep only explicitly supported claims and remove any extrapolated negative claim.{preserve_note}{comparison_note}"
     )
 
 
@@ -1858,7 +1888,7 @@ def _uncovered_collection_retry_instruction(
 ) -> str | None:
     """Retry once when an answered collection draft omits siblings in an evidenced list."""
     spec = getattr(planned.plan, "answer_spec", None)
-    if draft.status != "answered" or not _is_collection_spec(spec):
+    if draft.status != "answered" or not _is_collection_spec(spec) or _is_comparison_spec(spec):
         return None
     resolved = _resolve_generation_guard_draft(draft, planned, spans)
     if resolved is None:
@@ -2600,6 +2630,24 @@ async def generate_lean_response(
 
             if active_payload is None:
                 assert retry_reason is not None
+                retry_spec = getattr(planned.plan, "answer_spec", None)
+                if (
+                    retry_reason == "unsupported_negative_claim"
+                    and getattr(settings, "rag_lean_lite_mode", False)
+                    and _is_comparison_spec(retry_spec)
+                ):
+                    claims_schema = retry_schema.get("properties", {}).get("claims")
+                    if isinstance(claims_schema, dict) and isinstance(claims_schema.get("maxItems"), int):
+                        retry_schema = {
+                            **retry_schema,
+                            "properties": {
+                                **retry_schema["properties"],
+                                "claims": {
+                                    **claims_schema,
+                                    "maxItems": min(claims_schema["maxItems"], 10),
+                                },
+                            },
+                        }
                 if trace is not None:
                     trace["lean_generation_retry"] = {
                         "attempted": True,
@@ -2785,7 +2833,11 @@ async def generate_lean_response(
                 missing_fields_to_fill = list(active_draft.missing_fields)
                 spec_obj = getattr(planned.plan, "answer_spec", None)
                 uncovered_enum_spans: list[str] = []
-                if retry_reason != "uncovered_collection_items" and _is_collection_spec(spec_obj):
+                if (
+                    retry_reason != "uncovered_collection_items"
+                    and _is_collection_spec(spec_obj)
+                    and not _is_comparison_spec(spec_obj)
+                ):
                     resolved_curr = _resolve_generation_guard_draft(active_draft, planned, spans)
                     if resolved_curr is not None:
                         uncovered_enum_spans = _uncovered_enumerated_span_ids(

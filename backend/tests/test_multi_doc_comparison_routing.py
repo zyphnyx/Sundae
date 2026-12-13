@@ -514,3 +514,160 @@ async def test_lite_mode_comparison_partial_field_delivery_and_strict_controls(
     res_zero = await lean.finalize_lean_response(draft_json, p, trace={})
     assert res_zero.answer is None
     assert res_zero.rejection_reason == "lean_required_scope_incomplete"
+
+
+@pytest.mark.asyncio
+async def test_comparison_generation_prompt_and_negative_retry_include_positive_contrast_guidance(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """COMPARISON_NEGATIVE_DIFFERENCE_AND_CLAIM_EXPLOSION: prompt, negative retry & lite cap work E2E."""
+    from tests.test_lean_answer import planned as _planned
+
+    source = "HarborGrid Charter requires valve checks at 08:00. Greenhouse Code requires valve checks at 10:00."
+    comp_spec = AnswerSpecification(
+        AnswerShape.COMPARISON,
+        operation="compare",
+        cardinality="many",
+        requested_fields=(
+            RequestedField("similarities", "similarities", required=True),
+            RequestedField("differences", "differences", required=True),
+        ),
+    )
+    scalar_spec = AnswerSpecification(AnswerShape.SCALAR, operation="extract", cardinality="one")
+
+    base_p = _planned(source, query="Compare HarborGrid Charter and Greenhouse Code.")
+    comp_p = replace(base_p, plan=replace(base_p.plan, answer_spec=comp_spec))
+    scalar_p = replace(base_p, plan=replace(base_p.plan, answer_spec=scalar_spec))
+
+    assert "positive contrasting points" in lean._base_generation_prompt(comp_p)
+    assert "4-8 focused claims total" in lean._base_generation_prompt(comp_p)
+    assert "positive contrasting points" not in lean._base_generation_prompt(scalar_p)
+
+    first_bad = {
+        "status": "answered",
+        "missing_fields": [],
+        "claims": [
+            {
+                "text": "HarborGrid Charter does not state valve pressure limits.",
+                "spans": ["s1.b1"],
+                "entities": ["HarborGrid Charter"],
+            }
+        ],
+    }
+    second_good = {
+        "status": "answered",
+        "missing_fields": [],
+        "claims": [
+            {
+                "text": "HarborGrid Charter requires checks at 08:00, whereas Greenhouse Code requires checks at 10:00.",
+                "spans": ["s1.b1"],
+                "entities": ["HarborGrid Charter", "Greenhouse Code"],
+            }
+        ],
+    }
+    captured: list[dict] = []
+
+    def dispatch(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        captured.append(body)
+        reply = first_bad if len(captured) == 1 else second_good
+        return httpx.Response(200, json={"message": {"content": json.dumps(reply)}})
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        lean.httpx,
+        "AsyncClient",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(dispatch), **kwargs),
+    )
+
+    base = app_config.get_settings()
+    monkeypatch.setenv("RAG_LEAN_LITE_MODE", "true")
+    monkeypatch.setattr(app_config, "_settings", base.model_copy(update={"rag_lean_lite_mode": True}))
+
+    trace: dict = {}
+    raw_json = await lean.generate_lean_response(comp_p, trace=trace)
+    assert len(captured) == 2
+    assert "positive contrasting points" in captured[0]["messages"][0]["content"]
+    assert "positive contrasting facts" in captured[1]["messages"][-1]["content"]
+    assert captured[1]["format"]["properties"]["claims"]["maxItems"] <= 10
+    assert "08:00" in raw_json and "10:00" in raw_json
+    assert trace["lean_retry"]["reason"] == "unsupported_negative_claim"
+    assert trace["lean_retry"]["recovered"] is True
+
+
+@pytest.mark.asyncio
+async def test_comparison_skips_uncovered_collection_retry_while_list_still_retries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """COMPARISON_HIJACKED_BY_LIST_ENUMERATION_RETRY: E2E comparison skips collection retry; list retries."""
+    from tests.test_lean_answer import planned as _planned
+
+    source = "(1) Item Alpha rule\n\n(2) Item Beta rule\n\n(3) Item Gamma rule\n\n(4) Item Delta rule"
+    base_p = _planned(source, query="Compare HarborGrid and Greenhouse items.")
+    partial_draft = {
+        "status": "answered",
+        "missing_fields": [],
+        "claims": [
+            {"text": "(1) Item Alpha rule", "spans": ["s1.b1"], "entities": []},
+            {"text": "(2) Item Beta rule", "spans": ["s1.b2"], "entities": []},
+        ],
+    }
+    full_draft = {
+        "status": "answered",
+        "missing_fields": [],
+        "claims": [
+            {"text": "(1) Item Alpha rule", "spans": ["s1.b1"], "entities": []},
+            {"text": "(2) Item Beta rule", "spans": ["s1.b2"], "entities": []},
+            {"text": "(3) Item Gamma rule", "spans": ["s1.b3"], "entities": []},
+            {"text": "(4) Item Delta rule", "spans": ["s1.b4"], "entities": []},
+        ],
+    }
+
+    comp_spec = AnswerSpecification(
+        AnswerShape.COMPARISON,
+        operation="compare",
+        cardinality="many",
+        requested_fields=(
+            RequestedField("similarities", "similarities", required=True),
+            RequestedField("differences", "differences", required=True),
+        ),
+    )
+    list_spec = AnswerSpecification(
+        AnswerShape.RECORDS,
+        operation="extract",
+        cardinality="many",
+        requested_fields=(RequestedField("items", "Required items", required=True),),
+    )
+    comp_p = replace(base_p, plan=replace(base_p.plan, answer_spec=comp_spec))
+    list_p = replace(base_p, plan=replace(base_p.plan, answer_spec=list_spec))
+
+    captured: list[dict] = []
+    queued: list[dict] = [partial_draft]
+
+    def dispatch(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content))
+        reply = queued.pop(0)
+        return httpx.Response(200, json={"message": {"content": json.dumps(reply)}})
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        lean.httpx,
+        "AsyncClient",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(dispatch), **kwargs),
+    )
+
+    comp_trace: dict = {}
+    await lean.generate_lean_response(comp_p, trace=comp_trace)
+    assert len(captured) == 1
+    assert comp_trace["lean_retry"]["attempts"] == 0
+    assert comp_trace["lean_retry"]["reason"] is None
+    assert "lean_generation_retry" not in comp_trace
+
+    captured.clear()
+    queued.extend([partial_draft, full_draft])
+    list_trace: dict = {}
+    await lean.generate_lean_response(list_p, trace=list_trace)
+    assert len(captured) == 2
+    assert list_trace["lean_retry"]["reason"] == "uncovered_collection_items"
+    retry_msg = captured[1]["messages"][-1]["content"]
+    assert "s1.b3" in retry_msg and "s1.b4" in retry_msg

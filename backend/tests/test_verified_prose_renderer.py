@@ -728,3 +728,99 @@ async def test_render_verified_prose_uses_90s_timeout_ceiling(
     assert seen_timeouts == [expected_timeout]
     assert out == "Coolant Valve V-4 standby pressure is 18 bar under normal operating mode [1]."
     assert trace["lean_prose_synthesis"]["status"] == "applied"
+
+
+@pytest.mark.parametrize(
+    ("query", "source", "bad_prose", "lang", "expected_ok"),
+    [
+        (
+            "เปรียบเทียบมาตรการควบคุมอุณหภูมิระหว่างคู่มือท่าเรือกับคู่มือเรือนกระจก",
+            "- ทั้งสองฉบับกำหนดให้ตรวจวาล์วทุกวัน [1]\n- ทั้งสองฉบับกำหนดเพดานความดัน 25 บาร์ [2]",
+            "คู่มือทั้งสองฉบับมีลักษณะคล้ายคลึงกันในทุกด้าน [1] โดยตรวจวาล์วทุกวันและเพดาน 25 บาร์ [2]",
+            "th",
+            False,
+        ),
+        (
+            "Compare HarborGrid Charter and Greenhouse Code.",
+            "- Both charters inspect valves daily at 25 bar [1].",
+            "The two charters are similar in all aspects regarding daily 25 bar valve checks [1].",
+            "en",
+            False,
+        ),
+        (
+            "Compare HarborGrid Charter and Greenhouse Code.",
+            "- Both charters are identical in all aspects of 25 bar valve inspection [1].",
+            "Both charters are identical in all aspects of 25 bar valve inspection [1].",
+            "en",
+            True,
+        ),
+    ],
+)
+def test_validate_rendered_prose_rejects_ungrounded_absolutist_generalizations(
+    query: str, source: str, bad_prose: str, lang: str, expected_ok: bool
+) -> None:
+    ok, reason = prose.validate_rendered_prose(
+        query, source, bad_prose, response_language=lang
+    )
+    assert ok is expected_ok
+    assert reason == ("ok" if expected_ok else "unsupported_generalization")
+
+
+def test_consolidate_repeated_list_citations_collapses_spam_while_preserving_distinct_clusters() -> None:
+    spam_th = (
+        "ทั้งสองฉบับกำหนดสิทธิ ก [1] [5] [6], สิทธิ ข [1] [5] [6], "
+        "และสิทธิ ค [1] [5] [6] ไว้ให้รับทราบ"
+    )
+    assert prose._consolidate_repeated_list_citations(spam_th) == (
+        "ทั้งสองฉบับกำหนดสิทธิ ก, สิทธิ ข, และสิทธิ ค [1] [5] [6] ไว้ให้รับทราบ"
+    )
+
+    mixed = "ตรวจวาล์ว [1] [2], ตรวจพัดลม [1] [5] [6], ตรวจท่อ [1] [5] [6], และตรวจถัง [3]"
+    assert prose._consolidate_repeated_list_citations(mixed) == (
+        "ตรวจวาล์ว [1] [2], ตรวจพัดลม, ตรวจท่อ [1] [5] [6], และตรวจถัง [3]"
+    )
+
+    single_run = "Item A [1], Item B [1], Item C [1]"
+    assert prose._consolidate_repeated_list_citations(single_run) == "Item A, Item B, Item C [1]"
+
+    two_distinct = "Item A [1], Item B [2]"
+    assert prose._consolidate_repeated_list_citations(two_distinct) == "Item A [1], Item B [2]"
+
+
+@pytest.mark.asyncio
+async def test_render_verified_prose_forwards_partial_limitation_and_cleans_citation_spam(
+    monkeypatch,
+) -> None:
+    query = "เปรียบเทียบมาตรการท่าเรือกับเรือนกระจก"
+    source_bullets = (
+        "- ทั้งสองฉบับกำหนดให้ตรวจวาล์ว [1] [2]\n"
+        "- ทั้งสองฉบับกำหนดให้ตรวจแรงดัน [1] [2]"
+    )
+    settings_obj = _prose_settings(llm_model="qwen3.5:9b", ollama_num_ctx=12288)
+    monkeypatch.setattr(prose, "get_settings", lambda: settings_obj)
+
+    model_spam = (
+        "ทั้งสองฉบับกำหนดมาตรการตรวจวาล์ว [1] [2], การตรวจแรงดัน [1] [2], "
+        "และการบันทึกผล [1] [2] ไว้ชัดเจน"
+    )
+    captured = _mock_prose_http(
+        monkeypatch,
+        lambda _req, _body: httpx.Response(200, json={"message": {"content": model_spam}}),
+    )
+
+    trace: dict = {}
+    limitation = "ข้อจำกัดของข้อมูล: ยังยืนยันข้อมูลเกี่ยวกับ จุดที่ต่างกัน ไม่ได้"
+    out = await prose.render_verified_prose(
+        query,
+        source_bullets,
+        response_language="th",
+        partial_limitation=limitation,
+        trace=trace,
+    )
+
+    assert len(captured) == 1
+    req_body = captured[0][1]
+    assert req_body["options"]["temperature"] == 0.0
+    assert limitation in req_body["messages"][1]["content"]
+    assert out == "ทั้งสองฉบับกำหนดมาตรการตรวจวาล์ว, การตรวจแรงดัน, และการบันทึกผล [1] [2] ไว้ชัดเจน"
+    assert trace["lean_prose_synthesis"]["status"] == "applied"

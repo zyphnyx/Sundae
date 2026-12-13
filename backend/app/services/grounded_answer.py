@@ -884,6 +884,7 @@ async def finalize_response_for_path(
                 planned.plan.standalone_query,
                 delivered,
                 response_language=target_lang,
+                partial_limitation=result.limitation_notice,
                 trace=generation_trace,
             )
         notices: list[SystemNotice] = []
