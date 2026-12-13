@@ -3570,14 +3570,31 @@ def _comparison_slots(
         )
         else "one"
     )
+    raw_topics: list[str] = []
+    for constraint in constraints:
+        if getattr(constraint, "excluded", False):
+            continue
+        kind = str(getattr(constraint, "kind", "") or "").casefold()
+        value = " ".join(str(getattr(constraint, "value", "") or "").split())
+        if value and (kind == "scope.subject" or kind.startswith("topic.")):
+            raw_topics.append(value)
+    unique_topics: list[str] = []
+    for value in dict.fromkeys(raw_topics):
+        val_cf = value.casefold()
+        if any(val_cf != other.casefold() and val_cf in other.casefold() for other in raw_topics):
+            continue
+        unique_topics.append(value)
     slots: list[EvidenceSlot] = []
     for operand in comparison_plan.operands:
         for property_name in properties:
-            retrieval_query = " ".join(
-                part
-                for part in (operand.retrieval_query, property_name)
-                if part and property_name != "operand_description"
-            ) or operand.retrieval_query
+            base_parts = [operand.retrieval_query]
+            existing_cf = f"{operand.retrieval_query} {property_name}".casefold()
+            for topic in unique_topics:
+                if topic.casefold() not in existing_cf:
+                    base_parts.append(topic)
+            if property_name and property_name != "operand_description":
+                base_parts.append(property_name)
+            retrieval_query = " ".join(part for part in base_parts if part) or operand.retrieval_query
             slots.append(
                 _new_slot(
                     subject=operand.text,

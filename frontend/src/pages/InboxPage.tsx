@@ -14,6 +14,7 @@ import { useAuthStore } from "../store/authStore";
 import { useOrgStore } from "../store/orgStore";
 import { useT } from "../i18n";
 import DocumentViewer from "../components/DocumentViewer";
+import ChatMessageContent from "../components/ChatMessageContent";
 import "./InboxPage.css";
 
 // ── Types ───────────────────────────────────────────────────────
@@ -146,55 +147,6 @@ export default function InboxPage() {
     const replyInputRef = useRef<HTMLTextAreaElement>(null);
     const lastPollTimestampRef = useRef<string | null>(null);
     const hasLoadedSessionsOnceRef = useRef(false);
-
-    const renderWithCitations = (content: string, sources?: SourceRef[]) => {
-        if (!sources || sources.length === 0) {
-            return <span className="whitespace-pre-wrap">{content}</span>;
-        }
-
-        const parts = [];
-        const regex = /\[(\d+)\]/g;
-        let lastIndex = 0;
-        let match;
-
-        while ((match = regex.exec(content)) !== null) {
-            const index = match.index;
-            const fullMatch = match[0];
-            const numStr = match[1];
-            const num = parseInt(numStr, 10);
-
-            // Append text before match
-            if (index > lastIndex) {
-                parts.push(content.substring(lastIndex, index));
-            }
-
-            // Check if N matches a valid source
-            if (num >= 1 && num <= sources.length) {
-                const src = sources[num - 1];
-                parts.push(
-                    <span
-                        key={`cit-${index}`}
-                        className="citation-marker cursor-pointer hover:scale-110 transition-transform"
-                        title={`${src.document_name ?? `เอกสาร [${num}]`}`}
-                        onClick={() => setViewerState({ documentId: src.document_id, pageStart: src.page_start })}
-                    >
-                        {num}
-                    </span>
-                );
-            } else {
-                // Out of range or invalid: render as plain text
-                parts.push(fullMatch);
-            }
-
-            lastIndex = regex.lastIndex;
-        }
-
-        if (lastIndex < content.length) {
-            parts.push(content.substring(lastIndex));
-        }
-
-        return <span className="whitespace-pre-wrap">{parts.length > 0 ? parts : content}</span>;
-    };
 
     const user = useAuthStore((s) => s.user);
     const activeOrgId = useOrgStore((s) => s.activeOrgId);
@@ -640,7 +592,15 @@ export default function InboxPage() {
                                                     </p>
                                                 )}
                                                 {msg.metadata?.notices?.map((notice, i) => <p key={`${notice.code}-${i}`} role="note" className="mb-2 text-sm text-amber-700">⚠ {notice.message}</p>)}
-                                                {renderWithCitations(msg.content, msg.metadata?.sources)}
+                                                <div className="text-[14px] leading-relaxed">
+                                                    <ChatMessageContent
+                                                        content={msg.content}
+                                                        sources={msg.metadata?.sources}
+                                                        sourcesLabel={t("inbox.sourcesLabel")}
+                                                        plainText={msg.role === "user"}
+                                                        onCitationClick={(src) => setViewerState({ documentId: src.document_id, pageStart: src.page_start })}
+                                                    />
+                                                </div>
                                                 {/* Source References */}
                                                 {msg.role === "assistant" && msg.metadata?.sources && msg.metadata.sources.length > 0 && (
                                                     <div className="inbox-message__sources">

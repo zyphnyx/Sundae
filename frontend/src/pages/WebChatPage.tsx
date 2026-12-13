@@ -21,6 +21,7 @@ import { useOrgStore } from "../store/orgStore";
 import type { Bot, ChatPipelineStage, SessionStatus, SourceReference } from "../types";
 import { useT } from "../i18n";
 import DocumentViewer from "../components/DocumentViewer";
+import ChatMessageContent from "../components/ChatMessageContent";
 import "./WebChatPage.css";
 
 // ── Types ───────────────────────────────────────────────────────
@@ -186,57 +187,6 @@ export default function WebChatPage() {
 
     // Document preview
     const [viewerState, setViewerState] = useState<{ documentId: string; pageStart: number | null } | null>(null);
-
-    const renderWithCitations = (content: string, sources?: SourceReference[]) => {
-        if (!sources || sources.length === 0) {
-            return <span className="whitespace-pre-wrap">{content}</span>;
-        }
-
-        const parts = [];
-        const regex = /\[(\d+)\]/g;
-        let lastIndex = 0;
-        let match;
-
-        while ((match = regex.exec(content)) !== null) {
-            const index = match.index;
-            const fullMatch = match[0];
-            const numStr = match[1];
-            const num = parseInt(numStr, 10);
-
-            // Append text before match
-            if (index > lastIndex) {
-                parts.push(content.substring(lastIndex, index));
-            }
-
-            // Check if N matches a valid source
-            if (num >= 1 && num <= sources.length) {
-                const src = sources[num - 1];
-                parts.push(
-                    <button
-                        type="button"
-                        key={`cit-${index}`}
-                        onClick={() => setViewerState({ documentId: src.document_id, pageStart: src.page_start })}
-                        className="citation-marker"
-                        title={`${src.document_name ?? `เอกสาร [${num}]`}`}
-                        aria-label={`${t("chat.sourcesLabel")} ${num}: ${src.document_name ?? `เอกสาร ${num}`}`}
-                    >
-                        {num}
-                    </button>
-                );
-            } else {
-                // Out of range or invalid: render as plain text
-                parts.push(fullMatch);
-            }
-
-            lastIndex = regex.lastIndex;
-        }
-
-        if (lastIndex < content.length) {
-            parts.push(content.substring(lastIndex));
-        }
-
-        return <span className="whitespace-pre-wrap">{parts.length > 0 ? parts : content}</span>;
-    };
 
     // Load chat history
     const historyLoadedRef = useRef(false);
@@ -1032,7 +982,15 @@ export default function WebChatPage() {
                                                 <p className="text-[10px] font-semibold text-blue-500 mb-1">{t("chat.staffLabel")}</p>
                                             )}
                                             {msg.notices?.map((notice, i) => <p key={`${notice.code}-${i}`} role="note" className="mb-2 text-sm text-amber-700">⚠ {notice.message}</p>)}
-                                            <p className="text-[14px] leading-relaxed">{renderWithCitations(msg.content, msg.sources)}</p>
+                                            <div className="chat-message-body text-[14px] leading-relaxed">
+                                                <ChatMessageContent
+                                                    content={msg.content}
+                                                    sources={msg.sources}
+                                                    sourcesLabel={t("chat.sourcesLabel")}
+                                                    plainText={isUser}
+                                                    onCitationClick={(src) => setViewerState({ documentId: src.document_id, pageStart: src.page_start })}
+                                                />
+                                            </div>
 
                                             {/* Source Pills */}
                                             {msg.role === "assistant" && msg.sources && msg.sources.length > 0 && (

@@ -5,7 +5,7 @@ from decimal import Decimal, InvalidOperation
 from difflib import SequenceMatcher
 import re
 import time
-from typing import Any
+from typing import Any, Sequence
 
 import httpx
 
@@ -44,6 +44,14 @@ _REFUSAL_PHRASES = (
     "ไม่พบข้อมูลในเอกสาร",
     "could not find supporting information",
 )
+_UNGROUNDED_GENERALIZATION_RE = re.compile(
+    r"คล้ายคลึงกัน(?:ใน)?ทุกด้าน|เหมือนกัน(?:ใน)?ทุก(?:ด้าน|ประการ)|"
+    r"\b(?:identical|same|similar)\s+in\s+(?:all|every)\s+(?:aspects?|respects?|ways?)\b|"
+    r"\bcompletely\s+identical\b",
+    re.IGNORECASE,
+)
+_CITE_CLUSTER_RE = re.compile(r"\s*(\[\d+\](?:\s*\[\d+\])*)")
+_LIST_DELIM_RE = re.compile(r"([,;、])")
 _QUESTION_LABEL_RE = re.compile(r"^(?:question|คำถาม)\s*[:：]\s*", re.IGNORECASE)
 _LEADING_MARKUP_RE = re.compile(r"^[\s#>*•\-–—\"'“”‘’]+")
 
@@ -58,6 +66,18 @@ _PROSE_SYSTEM_PROMPT = (
     "3. Keep every number, date, percentage, monetary amount, unit, code, and proper name accurate.\n"
     "4. Write strictly in the requested language without meta-commentary, greetings, or apologies.\n"
     "5. Never repeat, quote, or restate the user's question as a heading or opening line; start directly with the declarative answer."
+)
+_MULTI_DOC_COMPARISON_PROSE_GUIDANCE = (
+    "\n6. For multi-document comparisons, organize the response under clean Markdown section headings "
+    "(e.g. '### จุดที่คล้ายกัน' / '### จุดที่ต่างกัน' in Thai, or '### Similarities' / '### Differences' in English) "
+    "using `- **Label:** ...` bullets — never cram many separate clauses into one run-on sentence.\n"
+    "7. When consecutive items in a list share the exact same citation source(s), group them cleanly and place "
+    "the citation marker(s) ONCE at the end of that grouped phrase or bullet instead of repeating identical markers.\n"
+    "8. Never invent sweeping or absolutist generalizations (such as 'ในทุกด้าน', 'เหมือนกันทุกประการ', "
+    "'in all aspects', or 'completely identical') that are not explicitly stated in the verified claims.\n"
+    "9. NEVER attach a blanket cluster of citation markers to a generic intro/heading line before a colon "
+    "(e.g. 'ในประเด็นต่อไปนี้ [1] [2] [3]:'); place citation markers only on the specific factual bullets they support.\n"
+    "10. NEVER write 'ทั้งสองฉบับ' or 'both documents' for any point whose citations belong to only a single source document."
 )
 
 
@@ -96,6 +116,85 @@ def _expand_grouped_citations(text: str) -> str:
         return " ".join(tokens) if tokens else match.group(0)
 
     return _MIXED_CITATION_RE.sub(_replace_mixed, normalized)
+
+
+def _consolidate_repeated_list_citations(text: str) -> str:
+    """Collapse consecutive identical citation clusters across comma-separated list items."""
+
+    def _cite_key(cluster: str) -> tuple[str, ...]:
+        return tuple(sorted(set(_CITATION_RE.findall(cluster)), key=int))
+
+    out_lines: list[str] = []
+    for line in (text or "").splitlines():
+        tokens = _LIST_DELIM_RE.split(line)
+        if len(tokens) < 3:
+            out_lines.append(line)
+            continue
+        segs = tokens[0::2]
+        delims = tokens[1::2]
+        tail_matches: list[tuple[tuple[str, ...], str] | None] = []
+        for idx, seg in enumerate(segs):
+            if idx < len(segs) - 1:
+                m = re.search(r"(\s*(?:\[\d+\](?:\s*\[\d+\])*))\s*$", seg)
+                tail_matches.append((_cite_key(m.group(1)), m.group(1)) if m else None)
+            else:
+                tail_matches.append(None)
+
+        updated = list(segs)
+        i = 0
+        while i < len(segs):
+            tm = tail_matches[i]
+            if tm is None:
+                i += 1
+                continue
+            key = tm[0]
+            j = i + 1
+            while j < len(segs) - 1 and tail_matches[j] is not None and tail_matches[j][0] == key:
+                j += 1
+            # Check whether the following terminating segment begins with the same cluster
+            final_matched = False
+            if j < len(segs):
+                next_seg = segs[j]
+                m_head = _CITE_CLUSTER_RE.search(next_seg)
+                if m_head and "." not in next_seg[: m_head.start()] and _cite_key(m_head.group(1)) == key:
+                    final_matched = True
+            run_len = (j - i) + (1 if final_matched else 0)
+            min_len = 2 if len(key) >= 2 else 3
+            if run_len >= min_len:
+                drop_until = j if final_matched else (j - 1)
+                for k in range(i, drop_until):
+                    updated[k] = re.sub(r"\s*(?:\[\d+\](?:\s*\[\d+\])*)\s*$", "", updated[k])
+            i = max(j, i + 1)
+
+        rebuilt = updated[0]
+        for d, seg in zip(delims, updated[1:]):
+            rebuilt += d + seg
+        rebuilt = re.sub(r"\s+([,;、])", r"\1", rebuilt)
+        out_lines.append(rebuilt)
+    return "\n".join(out_lines)
+
+
+def _clean_markdown_and_intro_citations(text: str) -> str:
+    """Normalize bullet markers and strip redundant citation dumps on intro lead-in lines."""
+    normalized_lines = [
+        re.sub(r"^([ \t]*)\*\s+", r"\1- ", line)
+        for line in (text or "").splitlines()
+    ]
+    cleaned_lines: list[str] = []
+    for idx, line in enumerate(normalized_lines):
+        m = re.search(r"(\s*(?:\[\d+\](?:\s*\[\d+\])+))\s*([:：])\s*$", line)
+        if m:
+            cluster_nums = set(_CITATION_RE.findall(m.group(1)))
+            other_nums = {
+                c
+                for other_idx, other_line in enumerate(normalized_lines)
+                if other_idx != idx
+                for c in _CITATION_RE.findall(other_line)
+            }
+            if cluster_nums and cluster_nums.issubset(other_nums):
+                line = line[: m.start()] + m.group(2)
+        cleaned_lines.append(line)
+    return "\n".join(cleaned_lines)
 
 
 def _normalize_number_token(token: str) -> str:
@@ -224,6 +323,8 @@ def validate_rendered_prose(
     for phrase in _REFUSAL_PHRASES:
         if phrase not in src_lower and phrase in lowered:
             return False, "refusal_injected"
+    if _UNGROUNDED_GENERALIZATION_RE.search(rendered_clean) and not _UNGROUNDED_GENERALIZATION_RE.search(src_clean):
+        return False, "unsupported_generalization"
 
     return True, "ok"
 
@@ -295,6 +396,9 @@ async def render_verified_prose(
     source_bullets: str,
     *,
     response_language: str | None = None,
+    partial_limitation: str | None = None,
+    source_documents: Sequence[str] | None = None,
+    field_groups: Sequence[tuple[str, Sequence[int]]] | None = None,
     trace: dict[str, Any] | None = None,
 ) -> str:
     """Synthesize cohesive prose from verified claims, falling back safely on any violation."""
@@ -320,16 +424,42 @@ async def render_verified_prose(
         if required_cites
         else ""
     )
+    limitation_line = (
+        f"Partial-answer note (do NOT contradict this or claim all aspects match): {partial_limitation.strip()}\n"
+        if partial_limitation and partial_limitation.strip()
+        else ""
+    )
+    source_docs_block = (
+        "Source documents:\n" + "\n".join(source_documents) + "\n"
+        if source_documents
+        else ""
+    )
+    field_groups_block = (
+        "Claim grouping (organize sections by these labels):\n"
+        + "\n".join(
+            f"- {label}: claims {', '.join(str(idx) for idx in indices)}"
+            for label, indices in field_groups
+            if indices
+        )
+        + "\n"
+        if field_groups
+        else ""
+    )
     user_content = (
         f"Question: {query.strip()}\n"
         f"Requested language: {lang_label}\n"
-        f"{cite_line}\n"
+        f"{cite_line}"
+        f"{limitation_line}"
+        f"{source_docs_block}"
+        f"{field_groups_block}\n"
         f"Verified claims:\n{src_clean}"
     )
+    use_comparison_prose = bool(source_documents or field_groups or partial_limitation)
+    system_prompt = _PROSE_SYSTEM_PROMPT + (_MULTI_DOC_COMPARISON_PROSE_GUIDANCE if use_comparison_prose else "")
     payload = {
         "model": settings.llm_model,
         "messages": [
-            {"role": "system", "content": _PROSE_SYSTEM_PROMPT},
+            {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_content},
         ],
         "stream": False,
@@ -355,6 +485,10 @@ async def render_verified_prose(
             rendered = response.json().get("message", {}).get("content", "")
             candidate, stripped_echo = _strip_leading_question_echo(query, rendered)
             candidate = _expand_grouped_citations(candidate)
+            if use_comparison_prose:
+                candidate = _clean_markdown_and_intro_citations(
+                    _consolidate_repeated_list_citations(candidate)
+                )
             ok, reason = validate_rendered_prose(
                 query,
                 src_clean,
@@ -389,6 +523,10 @@ async def render_verified_prose(
                 candidate, retry_stripped_echo = _strip_leading_question_echo(query, rendered)
                 stripped_echo = retry_stripped_echo
                 candidate = _expand_grouped_citations(candidate)
+                if use_comparison_prose:
+                    candidate = _clean_markdown_and_intro_citations(
+                        _consolidate_repeated_list_citations(candidate)
+                    )
                 ok, reason = validate_rendered_prose(
                     query,
                     src_clean,

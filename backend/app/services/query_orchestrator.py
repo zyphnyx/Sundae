@@ -2123,6 +2123,68 @@ def _recover_same_script_natural_title_identity(
     return (str(cand_doc.id),), _canonical_doc_title(cand_doc)
 
 
+def _is_comparison_decision(decision: SemanticDecision) -> bool:
+    return (
+        decision.intent == "comparison"
+        or decision.operation == "compare"
+        or decision.answer_shape == "comparison"
+    )
+
+
+def _distinct_comparison_documents(
+    user_query: str,
+    documents: Sequence[AuthorizedDocument],
+    matched_ids: Sequence[str],
+) -> bool:
+    """Return True when matched IDs map to >=2 distinct named documents in the query."""
+    matched_set = set(matched_ids)
+    matched_docs = [doc for doc in documents if doc.id in matched_set]
+    if len(matched_docs) < 2:
+        return False
+    per_doc_surfaces: list[frozenset[str]] = []
+    for doc in matched_docs:
+        surfaces = {
+            normalize_title_identity(surface)
+            for surface in (
+                *filename_identity_surfaces(str(getattr(doc, "name", "") or "")),
+                *(str(ident.title or "") for ident in active_title_identities(doc)),
+            )
+            if surface and title_phrase_in_query(surface, user_query)
+        }
+        if not surfaces:
+            stem = re.sub(r"\.[^./\\]+$", "", str(getattr(doc, "name", "") or "").strip())
+            if stem:
+                surfaces = {normalize_title_identity(stem)}
+        if not surfaces:
+            return False
+        per_doc_surfaces.append(frozenset(surfaces))
+    return len(set(per_doc_surfaces)) >= 2
+
+
+def _is_partial_comparison_operand_match(
+    decision: SemanticDecision,
+    documents: Sequence[AuthorizedDocument],
+    matched_id: str,
+) -> bool:
+    """Detect when a comparison targets multiple documents but only one operand matched."""
+    if len(documents) <= 1:
+        return False
+    if any(
+        str(getattr(rel, "kind", "") or "").casefold() == "comparison"
+        and str(getattr(rel, "key", "") or "").casefold() in {"document", "documents", "file", "files"}
+        for rel in (decision.relations or ())
+    ):
+        return True
+    terms = tuple(str(t).strip() for t in (decision.comparison_terms or ()) if str(t).strip())
+    if len(terms) < 2:
+        return False
+    matched_doc = next((doc for doc in documents if doc.id == matched_id), None)
+    if matched_doc is None:
+        return False
+    term_hits = [bool(matching_document_ids(term, (matched_doc,))) for term in terms]
+    return any(term_hits) and not all(term_hits)
+
+
 def _filter_semantic_document_scope(
     plan: QueryPlan,
     rag_result: RerankedResult,
@@ -2238,8 +2300,13 @@ async def build_semantic_query_plan(
     ):
         decision = replace(
             decision,
-            intent=('document_overview' if decision.operation == 'summarize'
-                    or decision.answer_shape == 'summary' else 'fact_qa'),
+            intent=(
+                "comparison"
+                if _is_comparison_decision(decision)
+                else "document_overview"
+                if decision.operation == "summarize" or decision.answer_shape == "summary"
+                else "fact_qa"
+            ),
             clarification_reason=None,
             evidence_domains=("document_content",) if not decision.evidence_domains else decision.evidence_domains,
         )
@@ -2421,12 +2488,32 @@ async def build_semantic_query_plan(
             if str(key).casefold() in {"document", "document_name", "file", "file_name"}
         )
     )
+    if (
+        len(identity_matches) == 1
+        and _is_comparison_decision(decision)
+        and not explicit_document_scope
+        and _is_partial_comparison_operand_match(decision, documents, identity_matches[0])
+    ):
+        # Failure class: COMPARISON_PARTIAL_IDENTITY_SINGLE_DOC_LOCKOUT.
+        # Partial lexical match on one operand of a cross-document comparison
+        # must not lock retrieval out of the other compared document(s).
+        identity_matches = ()
+        decision = replace(decision, document_ids=())
     if len(identity_matches) == 1:
         decision = replace(decision, document_ids=identity_matches)
         if decision.intent == 'clarify' and decision.clarification_reason in {
                 'multiple_documents', 'document_not_found', 'document_reference_unproven'}:
-            decision = replace(decision, intent=('document_overview' if decision.operation == 'summarize'
-                or decision.answer_shape == 'summary' else 'fact_qa'), clarification_reason=None)
+            decision = replace(
+                decision,
+                intent=(
+                    'comparison'
+                    if _is_comparison_decision(decision)
+                    else 'document_overview'
+                    if decision.operation == 'summarize' or decision.answer_shape == 'summary'
+                    else 'fact_qa'
+                ),
+                clarification_reason=None,
+            )
         # Identity and edition are separately verified by the title matcher.
         # Keep the source-backed base in document scope for downstream ownership;
         # retain the written edition reference without requiring every chunk to
@@ -2455,12 +2542,35 @@ async def build_semantic_query_plan(
                        if str(key).casefold() not in {'document', 'document_name', 'file', 'file_name'}},
                     'document': final_doc_title, 'document_edition_reference': edition_str})
     elif len(identity_matches) > 1:
-        decision = replace(
-            decision,
-            intent="clarify",
-            document_ids=identity_matches,
-            clarification_reason="multiple_documents",
-        )
+        if _is_comparison_decision(decision) and _distinct_comparison_documents(user_query, documents, identity_matches):
+            # Failure class: COMPARISON_MULTI_DOC_FALSE_CLARIFICATION.
+            # Naming >=2 distinct documents for comparison is explicit multi-doc
+            # scope, not an ambiguous single-document reference.
+            matched_set = set(identity_matches)
+            fallback_terms = tuple(
+                _canonical_doc_title(doc) or re.sub(r"\.[^./\\]+$", "", str(doc.name or "").strip())
+                for doc in documents
+                if doc.id in matched_set
+            )
+            decision = replace(
+                decision,
+                intent="comparison",
+                document_ids=identity_matches,
+                clarification_reason=None,
+                scope={
+                    key: value for key, value in decision.scope.items()
+                    if str(key).casefold() not in {"document", "document_name", "file", "file_name"}
+                },
+                comparison_terms=decision.comparison_terms or fallback_terms,
+                evidence_domains=("document_content",) if not decision.evidence_domains else decision.evidence_domains,
+            )
+        else:
+            decision = replace(
+                decision,
+                intent="clarify",
+                document_ids=identity_matches,
+                clarification_reason="multiple_documents",
+            )
     elif explicit_document_scope:
         decision = replace(
             decision,

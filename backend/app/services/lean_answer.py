@@ -95,6 +95,7 @@ class LeanAnswerResult:
     citation_valid: bool = False
     substantive_answer: str | None = None
     limitation_notice: str | None = None
+    field_groups: tuple[tuple[str, tuple[int, ...]], ...] = ()
 
 
 _GENERATION_PROMPT = (
@@ -208,6 +209,78 @@ _ENTITY_OVERVIEW_GUIDANCE = (
     "\nFor an entity overview, state only the entity's identity, origin, nature, or core defining purpose. "
     "Do NOT include procedural instructions, operation steps, installation procedures, or maintenance checklists."
 )
+_BOTH_DOCS_CLAIM_RE = re.compile(
+    r"ทั้งสอง(?:ฉบับ|เอกสาร)|ทั้งคู่ต่าง|ทั้งสองฝ่ายต่าง|"
+    r"\bboth\s+(?:documents?|policies|regulations?|notices?|standards?|charters?|texts?|sources?)\b",
+    re.IGNORECASE,
+)
+_CONTRAST_CLAIM_RE = re.compile(
+    r"ขณะที่|ในขณะที่|แตกต่าง|ต่างจาก|ต่างกัน|เฉพาะ|"
+    r"\b(?:whereas|unlike|differs?|differing|different|in\s+contrast|on\s+the\s+other\s+hand|specifically)\b",
+    re.IGNORECASE,
+)
+_COMPARISON_GENERATION_GUIDANCE = (
+    "\nFor multi-document comparison requests, cover EVERY requested comparison dimension — both shared points "
+    "(similarities) and positive contrasting points (differences) — explicitly stated in the sources:\n"
+    "- Check each source's document_name before claiming 'both documents' — two different Source numbers (e.g. s2 and s7) can belong to the SAME document_name.\n"
+    "- SIMILARITIES: Keep similarities to at most 3-4 concise grouped claims covering ONLY rules literally stated "
+    "in BOTH/ALL compared documents; cite spans from EACH compared document in spans[], and never emit a separate "
+    "repetitive claim for every sub-item in the same list or duplicate the same right twice as both 'right to X' "
+    "and 'right to be informed about right to X'.\n"
+    "- NEVER attribute a specific detail found in only ONE document's span (such as a specific sub-category, "
+    "technical measure, record type, or contact channel) to 'both documents' / 'ทั้งสองฉบับ' / 'ทั้งสองเอกสาร' by "
+    "attaching an unrelated span from the other document — any detail stated in only one document belongs in "
+    "DIFFERENCES naming that specific document, NOT in SIMILARITIES.\n"
+    "- DIFFERENCES: Write 2-4 concrete positive contrasting points (differences) explicitly naming the specific document. "
+    "Prefer ONE positive documented provision per claim naming its document (e.g. 'Document A specifies [concrete "
+    "framework, scope, mechanism, exception, or contact channel]' citing ONLY Document A's span; 'Document B specifies "
+    "[concrete framework, scope, mechanism, exception, or contact channel]' citing ONLY Document B's span), OR pair "
+    "two positive facts ONLY when BOTH are explicitly written in their cited spans. NEVER append a negative second "
+    "clause about the other document (ZERO clauses saying the other document omits, lacks, or fails to state a rule; "
+    "never write 'ไม่ได้ระบุ', 'ไม่ได้กำหนด', or 'does not state/mention' unless a cited span explicitly states a prohibition).\n"
+    "- NEVER claim 'both documents' / 'ทั้งสองฉบับ' / 'ทั้งสองเอกสาร' in a claim whose spans[] come from only one document.\n"
+    "- Aim for 4-8 focused claims total (e.g., 2-4 grouped similarities + 2-4 concrete differences)."
+)
+
+
+def _claim_distinct_document_ids(
+    claim: LeanClaim,
+    evidence: Sequence[LeanQuote],
+    parents: Sequence[RetrievedParentChunk],
+) -> set[str]:
+    doc_ids: set[str] = set()
+    for ev_idx in claim.evidence:
+        if 1 <= ev_idx <= len(evidence):
+            src_idx = evidence[ev_idx - 1].source
+            if 1 <= src_idx <= len(parents):
+                doc_id = getattr(parents[src_idx - 1], "document_id", None)
+                if doc_id:
+                    doc_ids.add(doc_id)
+    return doc_ids
+
+
+def _missing_comparison_difference_fields(draft: LeanDraft, planned: Any) -> list[str]:
+    """Identify required difference fields unaddressed by an all-similarities comparison draft."""
+    spec = getattr(planned.plan, "answer_spec", None)
+    parents = getattr(getattr(planned, "rag_result", None), "parent_chunks", ())
+    distinct_docs = {p.document_id for p in parents if getattr(p, "document_id", None)}
+    if not (_is_comparison_spec(spec) and len(distinct_docs) >= 2 and draft.claims):
+        return []
+    diff_keys = [
+        field.key
+        for field in (getattr(spec, "requested_fields", ()) or ())
+        if getattr(field, "required", False)
+        and any(tok in f"{field.key} {field.description or ''}".casefold() for tok in ("diff", "contrast", "ต่าง"))
+    ]
+    if not diff_keys:
+        return []
+    for claim in draft.claims:
+        if _CONTRAST_CLAIM_RE.search(claim.text):
+            return []
+        claim_docs = _claim_distinct_document_ids(claim, draft.evidence, parents)
+        if not _BOTH_DOCS_CLAIM_RE.search(claim.text) and len(claim_docs) == 1:
+            return []
+    return diff_keys
 _REVIEW_PROMPT = (
     "CRITICAL RULE FOR PARTIAL / MULTI-FIELD REQUESTS: Judge each claim in supported[] STRICTLY on "
     "whether its own text is truthfully proven by its own bound evidence unit(s) — NEVER mark a "
@@ -463,6 +536,42 @@ def _lean_context_reserve_tokens(output_tokens: int) -> int:
                                estimate_tokens(_ENTITY_LENGTH_REGENERATION_INSTRUCTION))
 
 
+def _cap_schema_max_claims(schema: dict[str, Any], max_claims: int) -> dict[str, Any]:
+    """Clamp claims.maxItems on a JSON schema copy without mutating the original."""
+    claims_schema = schema.get("properties", {}).get("claims")
+    if isinstance(claims_schema, dict) and isinstance(claims_schema.get("maxItems"), int):
+        return {
+            **schema,
+            "properties": {
+                **schema["properties"],
+                "claims": {
+                    **claims_schema,
+                    "maxItems": min(claims_schema["maxItems"], max_claims),
+                },
+            },
+        }
+    return schema
+
+
+def _is_comparison_spec(spec: Any) -> bool:
+    """Return True when the answer specification represents a comparison request."""
+    return bool(
+        spec
+        and (
+            getattr(getattr(spec, "answer_shape", None), "value", getattr(spec, "answer_shape", None)) == "comparison"
+            or str(getattr(spec, "operation", "") or "").casefold() == "compare"
+        )
+    )
+
+
+def _is_multi_doc_comparison(planned: Any) -> bool:
+    """Return True when the request is a comparison spanning >=2 distinct documents."""
+    spec = getattr(getattr(planned, "plan", None), "answer_spec", None)
+    parents = getattr(getattr(planned, "rag_result", None), "parent_chunks", ())
+    distinct_docs = {p.document_id for p in parents if getattr(p, "document_id", None)}
+    return _is_comparison_spec(spec) and len(distinct_docs) >= 2
+
+
 def _base_generation_prompt(planned: Any) -> str:
     """Keep output shape independent from the requested source scope."""
     spec = planned.plan.answer_spec
@@ -488,6 +597,8 @@ def _base_generation_prompt(planned: Any) -> str:
     )
     if is_entity_overview:
         prompt += _ENTITY_OVERVIEW_GUIDANCE
+    if _is_multi_doc_comparison(planned):
+        prompt += _COMPARISON_GENERATION_GUIDANCE
     language = _RESPONSE_LANGUAGE_NAMES.get(getattr(spec, "response_language", None))
     if language:
         prompt += f"\nThe requested response language is {language}. Use it for claim prose, including when it differs from the question."
@@ -1534,6 +1645,14 @@ def _unsupported_negative_retry_instruction(
         if passing_claims_exist
         else ""
     )
+    is_comparison = _is_multi_doc_comparison(planned)
+    comparison_note = (
+        " (5) For comparisons, rewrite differences ONLY as positive contrasting facts explicitly stated in each source "
+        "(e.g. 'Source A specifies X, whereas Source B specifies Y') without omission phrases, and group related sub-items "
+        "into concise combined claims instead of emitting repetitive single-item claims."
+        if is_comparison
+        else ""
+    )
     return (
         f"Verification failed on negative/omission claim(s): {sample}. "
         "Re-check the supplied sources strictly: "
@@ -1542,7 +1661,7 @@ def _unsupported_negative_retry_instruction(
         "(such as 'ไม่ได้ระบุ', 'ไม่ได้กำหนด', 'ไม่แนะนำ', 'does not state/require/recommend'). "
         "(2) ONLY if a cited span explicitly states a prohibition, denial, or exclusion rule (e.g. 'ห้าม', 'must not', 'prohibited', 'ไม่อนุญาต'), "
         f"return status='answered' in {target_lang} using the exact source negation wording verbatim without paraphrasing it or introducing unsupported numbers. "
-        f"(3) If other positive claims in the sources answer the question, keep only explicitly supported claims and remove any extrapolated negative claim.{preserve_note}"
+        f"(3) If other positive claims in the sources answer the question, keep only explicitly supported claims and remove any extrapolated negative claim.{preserve_note}{comparison_note}"
     )
 
 
@@ -1858,7 +1977,7 @@ def _uncovered_collection_retry_instruction(
 ) -> str | None:
     """Retry once when an answered collection draft omits siblings in an evidenced list."""
     spec = getattr(planned.plan, "answer_spec", None)
-    if draft.status != "answered" or not _is_collection_spec(spec):
+    if draft.status != "answered" or not _is_collection_spec(spec) or _is_multi_doc_comparison(planned):
         return None
     resolved = _resolve_generation_guard_draft(draft, planned, spans)
     if resolved is None:
@@ -2247,6 +2366,11 @@ async def generate_lean_response(
         unit_ids=tuple(span['span_id'] for span in spans), direct_spans=True,
         allow_count_derivation=allow_count_derivation,
     )
+    if (
+        getattr(settings, "rag_lean_lite_mode", False)
+        and _is_multi_doc_comparison(planned)
+    ):
+        schema = _cap_schema_max_claims(schema, 8)
 
     try:
         # One wall-clock deadline owns all generation calls.
@@ -2600,6 +2724,12 @@ async def generate_lean_response(
 
             if active_payload is None:
                 assert retry_reason is not None
+                if (
+                    retry_reason == "unsupported_negative_claim"
+                    and getattr(settings, "rag_lean_lite_mode", False)
+                    and _is_multi_doc_comparison(planned)
+                ):
+                    retry_schema = _cap_schema_max_claims(retry_schema, 10)
                 if trace is not None:
                     trace["lean_generation_retry"] = {
                         "attempted": True,
@@ -2784,8 +2914,19 @@ async def generate_lean_response(
             ):
                 missing_fields_to_fill = list(active_draft.missing_fields)
                 spec_obj = getattr(planned.plan, "answer_spec", None)
+                comparison_diff_targets = [
+                    k
+                    for k in _missing_comparison_difference_fields(active_draft, planned)
+                    if k not in missing_fields_to_fill
+                ]
+                if comparison_diff_targets:
+                    missing_fields_to_fill.extend(comparison_diff_targets)
                 uncovered_enum_spans: list[str] = []
-                if retry_reason != "uncovered_collection_items" and _is_collection_spec(spec_obj):
+                if (
+                    retry_reason != "uncovered_collection_items"
+                    and _is_collection_spec(spec_obj)
+                    and not _is_multi_doc_comparison(planned)
+                ):
                     resolved_curr = _resolve_generation_guard_draft(active_draft, planned, spans)
                     if resolved_curr is not None:
                         uncovered_enum_spans = _uncovered_enumerated_span_ids(
@@ -2813,13 +2954,30 @@ async def generate_lean_response(
                         f"- {c.text[:140]}" for c in active_draft.claims[:18]
                     )
                     target_lang = language or "the requested language"
-                    completion_instruction = (
-                        f"Already-extracted claims (DO NOT repeat these):\n{extracted_summaries}\n\n"
-                        + "\n".join(remaining_targets)
-                        + f"\nExtract ONLY additional claims in {target_lang} from Source 1..N that directly answer the remaining target(s) above, citing exact span_id values and verbatim entities. "
-                        "Keep each claim concise (<400 chars). "
-                        "If a missing field genuinely does NOT appear anywhere in Source 1..N, keep it in missing_fields and return status='not_found' with claims=[] — NEVER invent or extrapolate."
+                    diff_only_fill = (
+                        bool(comparison_diff_targets)
+                        and not uncovered_enum_spans
+                        and set(missing_fields_to_fill) == set(comparison_diff_targets)
                     )
+                    if diff_only_fill:
+                        completion_instruction = (
+                            f"Already-extracted shared claims (DO NOT repeat these and DO NOT write 'both documents' / 'ทั้งสองเอกสาร' / 'ทั้งสองฉบับ'):\n{extracted_summaries}\n\n"
+                            + "\n".join(remaining_targets)
+                            + f"\nExtract ONLY 2 to 4 concise positive difference/contrast claims in {target_lang} directly proven by Source 1..N. "
+                            "CRITICAL FORMAT RULE — write POSITIVE-ONLY statements with ZERO omission/negative clauses about the other document: "
+                            "(1) Write separate single-document positive claims naming each document's concrete documented provisions — e.g. its legal/regulatory framework, target scope/audience, specific sub-rights/mechanisms, exceptions, or concrete contact/exercise channels — citing ONLY the exact span_id(s) from THAT document (for example: '<Document A> กำหนด...' citing only Document A's span; '<Document B> กำหนด...' citing only Document B's span). "
+                            "(2) You may contrast two documents in one sentence ONLY if BOTH halves state positive facts explicitly written in their respective cited spans. "
+                            "(3) NEVER add a second clause saying the other document omits/lacks/does not specify something (FORBIDDEN: 'ในขณะที่ ... ไม่ได้ระบุ', 'ไม่ได้กำหนด', 'while ... does not state/mention'). "
+                            "If Source 1..N genuinely contain zero distinct documented provisions, return status='not_found' with claims=[]."
+                        )
+                    else:
+                        completion_instruction = (
+                            f"Already-extracted claims (DO NOT repeat these):\n{extracted_summaries}\n\n"
+                            + "\n".join(remaining_targets)
+                            + f"\nExtract ONLY additional claims in {target_lang} from Source 1..N that directly answer the remaining target(s) above, citing exact span_id values and verbatim entities. "
+                            "Keep each claim concise (<400 chars). "
+                            "If a missing field genuinely does NOT appear anywhere in Source 1..N, keep it in missing_fields and return status='not_found' with claims=[] — NEVER invent or extrapolate."
+                        )
                     completion_messages = [
                         *base_messages,
                         {"role": "user", "content": completion_instruction},
@@ -2836,7 +2994,10 @@ async def generate_lean_response(
                             direct_spans=True,
                             allow_count_derivation=False,
                         )
-                        comp_schema["properties"]["claims"]["maxItems"] = max(1, max_claims_cfg - len(active_draft.claims))
+                        comp_max = max(1, max_claims_cfg - len(active_draft.claims))
+                        comp_schema["properties"]["claims"]["maxItems"] = (
+                            min(5, comp_max) if diff_only_fill else comp_max
+                        )
                         comp_trace_entry: dict[str, Any] = {
                             "attempted": True,
                             "targets_missing_fields": missing_fields_to_fill,
@@ -2869,6 +3030,59 @@ async def generate_lean_response(
                                         valid_new_indices = _select_passing_claim_indices(
                                             comp_checked.draft, planned, spans,
                                         )
+                                        if (
+                                            diff_only_fill
+                                            and not valid_new_indices
+                                            and any(has_evidence_absence_cue(c.text) for c in comp_checked.draft.claims)
+                                            and (deadline - time.monotonic()) >= 15.0
+                                        ):
+                                            pos_messages = [
+                                                *completion_messages,
+                                                {"role": "assistant", "content": comp_resp.content},
+                                                {
+                                                    "role": "user",
+                                                    "content": (
+                                                        f"Rejected: your claims stated that the other document omits/does not specify a rule. "
+                                                        f"Rewrite ONLY the positive documented facts in {target_lang} — write 2 to 4 separate single-document "
+                                                        "positive claims naming each document and citing ONLY that document's span_id(s), "
+                                                        "with ZERO clause mentioning the other document's omission."
+                                                    ),
+                                                },
+                                            ]
+                                            if (
+                                                _estimated_prompt_tokens(pos_messages)
+                                                + min(settings.rag_lean_output_tokens, 512)
+                                                <= settings.ollama_num_ctx
+                                            ):
+                                                comp_retry_resp = await _chat_completion(
+                                                    pos_messages,
+                                                    comp_schema,
+                                                    output_tokens=settings.rag_lean_output_tokens,
+                                                    trace=trace,
+                                                    stage="generation_completion_fill_retry",
+                                                )
+                                                if not comp_retry_resp.truncated:
+                                                    retry_checked = _check_generation_protocol(
+                                                        comp_retry_resp.content,
+                                                        source_count=source_count,
+                                                        request_payload=request_payload,
+                                                        trace=trace,
+                                                        stage="generation_completion_fill_retry",
+                                                    )
+                                                    if (
+                                                        retry_checked.error_code is None
+                                                        and retry_checked.payload is not None
+                                                        and retry_checked.draft is not None
+                                                        and retry_checked.draft.claims
+                                                        and retry_checked.draft.status in {"answered", "partial"}
+                                                    ):
+                                                        retry_indices = _select_passing_claim_indices(
+                                                            retry_checked.draft, planned, spans,
+                                                        )
+                                                        if retry_indices:
+                                                            comp_checked = retry_checked
+                                                            valid_new_indices = retry_indices
+                                                            comp_trace_entry["retried_positive_only"] = True
                                         if valid_new_indices:
                                             still_missing = (
                                                 [k for k in missing_fields_to_fill if k in set(comp_checked.draft.missing_fields)]
@@ -3098,6 +3312,15 @@ def _merge_split_support_reviews(
     )
 
 
+_COMPARISON_REVIEW_GUIDANCE = (
+    "\nFor multi-document comparisons: "
+    "(a) Map a claim to a similarities field ONLY when its bound evidence proves a shared rule across compared documents (never map a single-document provision to similarities). "
+    "(b) Map any supported claim that contrasts documented frameworks, scope, rules, thresholds, channels, or mechanisms across documents — OR states a concrete documented provision/channel/scope specific to one compared document — to the differences field; do NOT mark a document-specific provision supported=false merely because it does not mention the other document. "
+    "(c) Mark supported=false if a claim asserts 'both documents' / 'ทั้งสองฉบับ' / 'ทั้งสองเอกสาร' while its bound claim_evidence cites only a single document. "
+    "(d) When a claim asserts that BOTH/ALL documents state a specific detail, sub-right, technical measure, or channel, verify EACH cited document's bound evidence quote SEPARATELY — if one document's bound quote states that detail while the other document's bound quote does NOT mention that same detail, mark supported=false!"
+)
+
+
 def _build_lite_review_prompt(
     *,
     claim_count: int,
@@ -3108,6 +3331,7 @@ def _build_lite_review_prompt(
     target_subject: str | None,
     derived_counts: bool,
     item_counts: tuple[int, ...],
+    is_comparison: bool = False,
 ) -> str:
     """Compact high-signal review prompt for 9B models in RAG_LEAN_LITE_MODE."""
     prompt = (
@@ -3122,6 +3346,8 @@ def _build_lite_review_prompt(
             "\nReturn field_support: map every required field key independently to 1-based indices of supported claims proving that property ([] if missing/unsupported)."
             "\nReturn auxiliary_claims: supported claims that are unrequested background ([] if none). field_support and auxiliary_claims are strictly mutually exclusive."
         )
+        if is_comparison:
+            prompt += _COMPARISON_REVIEW_GUIDANCE
     if collection:
         prompt += "\nReturn collection_complete: true if supported claims cover all enumerated/total requested items in cited sources, else false."
     if excluded_claims:
@@ -3316,6 +3542,8 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
                    'testing notices never supply required fields. A notice can supply a field '
                    'only when the request explicitly asks for that notice itself. '
                    'Field references never override a failed entity, item, subject or condition check.')
+        if _is_multi_doc_comparison(planned):
+            prompt += _COMPARISON_REVIEW_GUIDANCE
     if unit_citations:
         prompt += ('\nFor each supported and field_support verdict, use ONLY the evidence IDs listed in '
                    'claim_evidence for that same claim index. Each ID is a 1-based index into draft.evidence, '
@@ -3388,6 +3616,7 @@ async def review_lean_claims(planned: Any, draft: LeanDraft, *, trace: dict[str,
             target_subject=target_subject,
             derived_counts=derived_counts,
             item_counts=item_counts,
+            is_comparison=_is_multi_doc_comparison(planned),
         )
     messages = [
         {"role": "system", "content": prompt},
@@ -5917,9 +6146,26 @@ async def finalize_lean_response(
             )
             for claim_index, claim in enumerate(kept)
         ]
+        distinct_parent_docs = {p.document_id for p in parents if getattr(p, "document_id", None)}
+        is_multi_doc_comparison = _is_comparison_spec(spec) and len(distinct_parent_docs) >= 2
+        both_docs_coverage = [
+            (
+                not is_multi_doc_comparison
+                or not _BOTH_DOCS_CLAIM_RE.search(claim.text)
+                or len({
+                    parents[draft.evidence[i - 1].source - 1].document_id
+                    for i in claim.evidence
+                    if 1 <= i <= len(draft.evidence)
+                    and 1 <= draft.evidence[i - 1].source <= len(parents)
+                    and getattr(parents[draft.evidence[i - 1].source - 1], "document_id", None)
+                }) >= 2
+            )
+            for claim in kept
+        ]
         verdicts = [ok and inline_expansion_coverage[index]
                     and (entity_coverage[index] if (unit_citations and entity_coverage is not None) else True)
                     and (all(item_verdicts[index]) if derived_counts else True)
+                    and both_docs_coverage[index]
                     for index, ok in enumerate(factual_support)]
         retained_indices = {index for index, ok in enumerate(verdicts, 1) if ok}
         retained_fields_complete = (
@@ -5935,8 +6181,18 @@ async def finalize_lean_response(
         substantive_drop_count = len(dropped) - len(auxiliary_drops) - non_substantive_pre_drops + sum(
             not ok and index not in auxiliary_claims and index not in absence_claims
             for index, ok in enumerate(verdicts, 1))
-        dropped.extend((claim.text, "evidence_absence" if index in absence_claims else "claim_unsupported")
-                       for index, (claim, ok) in enumerate(zip(kept, verdicts), 1) if not ok)
+        dropped.extend(
+            (
+                claim.text,
+                "comparison_both_docs_single_source"
+                if not both_docs_coverage[index - 1]
+                else "evidence_absence"
+                if index in absence_claims
+                else "claim_unsupported",
+            )
+            for index, (claim, ok) in enumerate(zip(kept, verdicts), 1)
+            if not ok
+        )
         if trace is not None:
             trace['lean_dropped_claims'] = list(dropped)
         selected = list(verdicts)
@@ -6005,9 +6261,16 @@ async def finalize_lean_response(
             if (field_support is not None and required_fields)
             else bool(retained_indices)
         )
+        lite_partial_field_allowed = bool(
+            getattr(get_settings(), "rag_lean_lite_mode", False)
+            and not required_count
+            and not _QUOTATION_REQUEST.search(planned.plan.standalone_query)
+            and any(factual_support)
+            and not (requested_absences and len(kept) <= len(requested_absences))
+        )
         partial_field_delivery = (
             not legacy_review
-            and not strict_scope
+            and (not strict_scope or lite_partial_field_allowed)
             and field_support is not None
             and bool(required_fields)
             and not retained_fields_complete
@@ -6018,7 +6281,7 @@ async def finalize_lean_response(
             if legacy_review
             else (retained_fields_complete or partial_field_delivery)
         )
-        if not legacy_review and strict_scope and not retained_fields_complete:
+        if not legacy_review and strict_scope and not retained_fields_complete and not partial_field_delivery:
             return LeanAnswerResult(None, rejection_reason='lean_required_scope_incomplete', dropped=tuple(dropped))
         if field_support is not None and required_fields and not any(
                 retained_indices.intersection(field_support[key]) for key in required_fields):
@@ -6226,6 +6489,19 @@ async def finalize_lean_response(
         trace["lean_dropped_claims"] = dropped
         if limitation_notice:
             trace["lean_limitation_notice"] = limitation_notice
+    field_groups: tuple[tuple[str, tuple[int, ...]], ...] = ()
+    if semantic_reviewed and field_support is not None and required_fields and _is_multi_doc_comparison(planned):
+        grouped: list[tuple[str, tuple[int, ...]]] = []
+        for key in required_fields:
+            mapped_rev = set(field_support.get(key) or ())
+            bullet_nums = tuple(
+                bullet_idx
+                for bullet_idx, claim in enumerate(kept, 1)
+                if review_index_by_id.get(id(claim), bullet_idx) in mapped_rev
+            )
+            if bullet_nums:
+                grouped.append((field_labels.get(key, key), bullet_nums))
+        field_groups = tuple(grouped)
     _clear_final_error(trace)
     return LeanAnswerResult(
         full_answer, tuple(parents[source - 1] for source in used),
@@ -6237,5 +6513,6 @@ async def finalize_lean_response(
         citation_valid=True,
         substantive_answer=substantive_answer,
         limitation_notice=limitation_notice,
+        field_groups=field_groups,
     )
 
