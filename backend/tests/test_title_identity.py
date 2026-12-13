@@ -1362,4 +1362,78 @@ async def test_anchored_named_titles_thai_predicate_boundaries_and_cross_lingual
     ) == ()
 
 
+@pytest.mark.asyncio
+async def test_wrapped_parenthetical_section_and_filename_apposition_recovery():
+    doc_harbor = _document("doc-harbor", "harbor_ops_2025.pdf", "คู่มือปฏิบัติการท่าเรือ")
+    doc_coldroom = _document("doc-coldroom", "coldroom_rules.pdf", "ระเบียบการจัดการคลังเย็น")
+    doc_orchard = _document("doc-orchard", "orchard_guide.pdf", "Orchard Inspection Guide")
+    inventory = (doc_harbor, doc_coldroom, doc_orchard)
+
+    async def run_plan(query: str, ref_text: str):
+        async def planner(**kwargs):
+            return SemanticDecision(
+                intent="fact_qa",
+                operation="extract",
+                answer_shape="scalar",
+                cardinality="one",
+                evidence_domains=("document_content",),
+                retrieval_query=query,
+                standalone_query=query,
+                requested_fields=(PlannedField("steps", "ขั้นตอนการปฏิบัติ", required=True),),
+                document_ids=(),
+                document_reference_kind="named",
+                document_reference_text=ref_text,
+                scope={"document": ref_text},
+                allow_partial=True,
+                confidence=0.95,
+                response_language="th",
+            )
+
+        return await build_semantic_query_plan(
+            query,
+            organization_id="org-a",
+            bot_id="bot-a",
+            authorized_documents=inventory,
+            semantic_plan_fn=planner,
+        )
+
+    # Positive 1: verbatim filename in query + parenthesized section/clarifier -> recovers cand_doc
+    pos1 = await run_plan(
+        "จากไฟล์ harbor_ops_2025.pdf ตามคู่มือปฏิบัติการท่าเรือ (ส่วนการตรวจรับ) ต้องตรวจอะไรบ้าง",
+        "คู่มือปฏิบัติการท่าเรือ (ส่วนการตรวจรับ)",
+    )
+    assert tuple(d.id for d in pos1.resolved_documents) == ("doc-harbor",)
+    assert pos1.clarification_reason is None
+    assert pos1.verified_document_ids == ("doc-harbor",)
+
+    # Positive 2: structural locator inside parenthetical even without filename in query -> recovers cand_doc
+    pos2 = await run_plan(
+        "ตามระเบียบการจัดการคลังเย็น (หมวด 2 การควบคุมอุณหภูมิ) กำหนดไว้อย่างไร",
+        "ระเบียบการจัดการคลังเย็น (หมวด 2 การควบคุมอุณหภูมิ)",
+    )
+    assert tuple(d.id for d in pos2.resolved_documents) == ("doc-coldroom",)
+    assert pos2.clarification_reason is None
+
+    # Adversarial 1: filename absent AND non-locator arbitrary/fictional inner note stays fail-closed
+    adv1 = await run_plan(
+        "ตามคู่มือปฏิบัติการท่าเรือ (ZX Unknown) มีขั้นตอนใด",
+        "คู่มือปฏิบัติการท่าเรือ (ZX Unknown)",
+    )
+    assert adv1.clarification_reason == "document_not_found" and adv1.resolved_documents == ()
+
+    # Adversarial 2: inner parenthetical names another corpus document -> stays fail-closed
+    adv2 = await run_plan(
+        "จากไฟล์ harbor_ops_2025.pdf ตามคู่มือปฏิบัติการท่าเรือ (Orchard Guide) ระบุอะไร",
+        "คู่มือปฏิบัติการท่าเรือ (Orchard Guide)",
+    )
+    assert adv2.clarification_reason == "document_not_found" and adv2.resolved_documents == ()
+
+    # Adversarial 3: inner parenthetical year conflicts with document's observed year -> stays fail-closed
+    adv3 = await run_plan(
+        "จากไฟล์ harbor_ops_2025.pdf ตามคู่มือปฏิบัติการท่าเรือ (2029) มีขั้นตอนใด",
+        "คู่มือปฏิบัติการท่าเรือ (2029)",
+    )
+    assert adv3.clarification_reason == "document_not_found" and adv3.resolved_documents == ()
+
+
 

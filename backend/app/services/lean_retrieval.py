@@ -71,6 +71,8 @@ _MAX_SLOT_RETRIEVALS = 8
 _MAX_SLOT_CANDIDATES = 3
 _MAX_OWNED_DOCUMENT_POOL = 48
 _MAX_SLOT_RERANK_POOL = 12
+_LITE_MAX_SLOT_RERANK_POOL = 8
+_LITE_MAX_GLOBAL_RERANK_POOL = 16
 _MAX_OVERVIEW_CANDIDATES = 48
 _MAX_BOUNDARY_CONTINUATIONS = 4
 _OVERVIEW_HEADING_PREFIX_RE = re.compile(
@@ -1142,7 +1144,11 @@ async def _retrieve_missing_slots(
     trace["owned_document_pool_ids"] = [parent.id for parent in pool]
     trace['per_slot_acquisition_queries'] = {slot.slot_id: queries[slot.slot_id] for slot in missing}
 
-    use_shortlist = len(pool) > _MAX_SLOT_RERANK_POOL
+    lite_mode = bool(getattr(get_settings(), "rag_lean_lite_mode", False))
+    slot_rerank_pool = _LITE_MAX_SLOT_RERANK_POOL if lite_mode else _MAX_SLOT_RERANK_POOL
+    slot_hybrid_cap = 4 if lite_mode else 6
+    slot_initial_cap = 3 if lite_mode else 4
+    use_shortlist = len(pool) > slot_rerank_pool
     slot_hybrid_hits: dict[str, list[RetrievedParentChunk]] = {}
     if use_shortlist and supabase is not None and embedding_service is not None and hasattr(embedding_service, "embed_texts"):
         unique_queries = list(dict.fromkeys(
@@ -1236,34 +1242,34 @@ async def _retrieve_missing_slots(
                     if h_proof.get("accepted"):
                         accepted_slot_hybrid.append(h)
                 for h in accepted_slot_hybrid:
-                    if len(shortlist_by_key) >= 6:
+                    if len(shortlist_by_key) >= slot_hybrid_cap:
                         break
                     shortlist_by_key.setdefault(_parent_unit_key(h), h)
                 added_initial = 0
                 for p in initial_accepted:
-                    if len(shortlist_by_key) >= _MAX_SLOT_RERANK_POOL or added_initial >= 4:
+                    if len(shortlist_by_key) >= slot_rerank_pool or added_initial >= slot_initial_cap:
                         break
                     p_key = _parent_unit_key(p)
                     if p_key not in shortlist_by_key:
                         shortlist_by_key[p_key] = p
                         added_initial += 1
-                for p in _lexical_shortlist_parents(query, eligible, limit=_MAX_SLOT_RERANK_POOL, min_hits=1):
-                    if len(shortlist_by_key) >= _MAX_SLOT_RERANK_POOL:
+                for p in _lexical_shortlist_parents(query, eligible, limit=slot_rerank_pool, min_hits=1):
+                    if len(shortlist_by_key) >= slot_rerank_pool:
                         break
                     shortlist_by_key.setdefault(_parent_unit_key(p), p)
                 for h in accepted_slot_hybrid:
-                    if len(shortlist_by_key) >= _MAX_SLOT_RERANK_POOL:
+                    if len(shortlist_by_key) >= slot_rerank_pool:
                         break
                     shortlist_by_key.setdefault(_parent_unit_key(h), h)
                 for p in initial_accepted:
-                    if len(shortlist_by_key) >= _MAX_SLOT_RERANK_POOL:
+                    if len(shortlist_by_key) >= slot_rerank_pool:
                         break
                     shortlist_by_key.setdefault(_parent_unit_key(p), p)
                 for p in eligible:
-                    if len(shortlist_by_key) >= _MAX_SLOT_RERANK_POOL:
+                    if len(shortlist_by_key) >= slot_rerank_pool:
                         break
                     shortlist_by_key.setdefault(_parent_unit_key(p), p)
-                slot_passages = list(shortlist_by_key.values())[:_MAX_SLOT_RERANK_POOL]
+                slot_passages = list(shortlist_by_key.values())[:slot_rerank_pool]
             else:
                 slot_passages = pool
 
@@ -1400,18 +1406,33 @@ def _prune_low_score_tail_chunks(
         if trace is not None:
             trace["lean_tail_noise_pruned_count"] = 0
         return selected_list
-    tail_floor = min(0.08, max_score * 0.10)
-    min_keep = max(4, len(required_slots) + 2)
-    if not is_comparison and max_score >= 0.70:
-        dominant_doc_ids = {
-            parent.document_id
-            for parent, score in zip(selected_list, numeric_scores)
-            if parent.document_id and score >= max_score * 0.75
-        }
-        cross_doc_floor = max(tail_floor, min(0.25, max_score * 0.25))
+    lite_mode = bool(getattr(get_settings(), "rag_lean_lite_mode", False))
+    if lite_mode and not is_comparison and len(required_slots) <= 2 and max_score >= 0.45:
+        tail_floor = min(0.25, max_score * 0.25)
+        min_keep = max(3, len(required_slots) + 1)
+        if max_score >= 0.70:
+            dominant_doc_ids = {
+                parent.document_id
+                for parent, score in zip(selected_list, numeric_scores)
+                if parent.document_id and score >= max_score * 0.75
+            }
+            cross_doc_floor = max(tail_floor, min(0.40, max_score * 0.40))
+        else:
+            dominant_doc_ids = set()
+            cross_doc_floor = tail_floor
     else:
-        dominant_doc_ids = set()
-        cross_doc_floor = tail_floor
+        tail_floor = min(0.08, max_score * 0.10)
+        min_keep = max(4, len(required_slots) + 2)
+        if not is_comparison and max_score >= 0.70:
+            dominant_doc_ids = {
+                parent.document_id
+                for parent, score in zip(selected_list, numeric_scores)
+                if parent.document_id and score >= max_score * 0.75
+            }
+            cross_doc_floor = max(tail_floor, min(0.25, max_score * 0.25))
+        else:
+            dominant_doc_ids = set()
+            cross_doc_floor = tail_floor
     slot_carriers: dict[str, list[tuple[str, str]]] = {}
     required_slot_ids = {getattr(slot, "slot_id", None) for slot in required_slots} - {None}
     for parent in selected_list:
@@ -2804,6 +2825,47 @@ async def plan_lean_retrieval(
 
     await _status(status_callback, "reranking")
     required_slots = tuple(getattr(plan.evidence_slot_plan, "required_slots", ()))
+    is_comparison = (
+        plan.effective_intent is QueryIntent.COMPARISON
+        or bool(getattr(plan, "comparison_terms", ()))
+    )
+    if (
+        getattr(settings, "rag_lean_lite_mode", False)
+        and not is_comparison
+        and len(required_slots) <= 2
+        and str(getattr(getattr(plan, "answer_spec", None), "cardinality", None) or "").casefold() != "all"
+        and len(parents) > _LITE_MAX_GLOBAL_RERANK_POOL
+    ):
+        slot_cand_ids = {
+            cid
+            for ids in (trace.get("per_slot_candidate_ids") or {}).values()
+            for cid in ids
+        }
+        required_slot_ids = {getattr(slot, "slot_id", None) for slot in required_slots} - {None}
+        capped_parents: list[RetrievedParentChunk] = []
+        seen_unit_keys: set[tuple[str, str]] = set()
+
+        def _add_capped(chunk: RetrievedParentChunk) -> None:
+            u_key = _parent_unit_key(chunk)
+            if u_key not in seen_unit_keys:
+                seen_unit_keys.add(u_key)
+                capped_parents.append(chunk)
+
+        for p in preselection_anchors:
+            _add_capped(p)
+        for p in parents:
+            if p.id in slot_cand_ids or (required_slot_ids and bool(required_slot_ids & set(_parent_slot_ids(p)))):
+                _add_capped(p)
+        if standalone_score_cache:
+            for p in parents:
+                if _parent_unit_key(p) in standalone_score_cache:
+                    _add_capped(p)
+        for p in parents:
+            if len(capped_parents) >= _LITE_MAX_GLOBAL_RERANK_POOL:
+                break
+            _add_capped(p)
+        trace["lean_lite_rerank_pool_capped_from"] = len(parents)
+        parents = capped_parents
     has_mixed_body_and_toc = (
         not is_toc_query
         and any(_is_navigational_toc_chunk(p.text) for p in parents)
@@ -2892,6 +2954,13 @@ async def plan_lean_retrieval(
         if (len(required_slots) >= 3 and rerank_top_k >= settings.rag_lean_top_k and settings.rag_lean_top_k >= 7)
         else max(1, rerank_top_k)
     )
+    if (
+        getattr(settings, "rag_lean_lite_mode", False)
+        and not is_comparison
+        and len(required_slots) <= 2
+        and str(getattr(getattr(plan, "answer_spec", None), "cardinality", None) or "").casefold() != "all"
+    ):
+        selection_limit = min(selection_limit, 6)
     selected = _select_with_required_slot_coverage(
         parents=parents,
         ranked=ranked,
@@ -2938,10 +3007,7 @@ async def plan_lean_retrieval(
         required_slots=required_slots,
         overview=overview,
         is_toc_query=is_toc_query,
-        is_comparison=(
-            plan.effective_intent is QueryIntent.COMPARISON
-            or bool(getattr(plan, "comparison_terms", ()))
-        ),
+        is_comparison=is_comparison,
         trace=trace,
     )
     selected = await _include_boundary_continuations(selected, available=parents, plan=plan,
