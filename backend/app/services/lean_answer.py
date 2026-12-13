@@ -6005,9 +6005,16 @@ async def finalize_lean_response(
             if (field_support is not None and required_fields)
             else bool(retained_indices)
         )
+        lite_partial_field_allowed = bool(
+            getattr(get_settings(), "rag_lean_lite_mode", False)
+            and not required_count
+            and not _QUOTATION_REQUEST.search(planned.plan.standalone_query)
+            and any(factual_support)
+            and not (requested_absences and len(kept) <= len(requested_absences))
+        )
         partial_field_delivery = (
             not legacy_review
-            and not strict_scope
+            and (not strict_scope or lite_partial_field_allowed)
             and field_support is not None
             and bool(required_fields)
             and not retained_fields_complete
@@ -6018,7 +6025,7 @@ async def finalize_lean_response(
             if legacy_review
             else (retained_fields_complete or partial_field_delivery)
         )
-        if not legacy_review and strict_scope and not retained_fields_complete:
+        if not legacy_review and strict_scope and not retained_fields_complete and not partial_field_delivery:
             return LeanAnswerResult(None, rejection_reason='lean_required_scope_incomplete', dropped=tuple(dropped))
         if field_support is not None and required_fields and not any(
                 retained_indices.intersection(field_support[key]) for key in required_fields):

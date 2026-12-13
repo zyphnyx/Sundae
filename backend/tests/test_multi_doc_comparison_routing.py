@@ -1,0 +1,516 @@
+"""Synthetic regression tests for multi-document comparison planning, slot compilation, and retrieval.
+
+Failure classes covered:
+1. COMPARISON_MULTI_DOC_FALSE_CLARIFICATION: naming >=2 distinct authorized
+   documents in a comparison must keep intent='comparison' instead of clarifying
+   with multiple_documents, while preserving clarify on genuine single-title ambiguity.
+2. COMPARISON_PARTIAL_IDENTITY_SINGLE_DOC_LOCKOUT: a partial lexical match on one
+   operand of a cross-document comparison must not lock retrieval out of the
+   second compared document, while single-container comparisons remain locked.
+3. COMPARISON_SLOT_TOPIC_OMISSION: comparison slots preserve scope.subject and
+   topic qualifiers in retrieval queries without duplicating substrings.
+4. COMPARISON_MULTI_DOC_RETRIEVAL_COVERAGE: multi-doc comparisons acquire balanced
+   evidence per operand across compared documents when primary hits skew to one file.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import httpx
+import pytest
+
+import app.core.config as app_config
+from app.services import lean_answer as lean
+from app.services import lean_retrieval as lr
+from app.services.answer_spec import AnswerShape, AnswerSpecification, RequestedField, SemanticConstraint
+from app.services.evidence_slots import build_semantic_evidence_slot_plan
+from app.services.query_orchestrator import build_semantic_query_plan, plan_and_retrieve
+from app.services.semantic_query_planner import (
+    AuthorizedDocument,
+    PlannedConstraint,
+    PlannedField,
+    SemanticDecision,
+)
+from app.services.title_identity import SourceTitleIdentity
+from app.services.vector_search import RetrievedParentChunk
+from app.utils.query_intent import QueryIntent, classify_query
+
+
+def _doc(
+    doc_id: str,
+    name: str,
+    *titles: str,
+    run_id: str = "run-1",
+) -> AuthorizedDocument:
+    identities = tuple(
+        SourceTitleIdentity(
+            title=title,
+            identity_kind="first_page_heading",
+            page_number=1,
+            candidate_order=idx,
+            source_block_ids=(f"b{idx}",),
+            extractor_version="source-title-v2",
+            ingestion_run_id=run_id,
+        )
+        for idx, title in enumerate(titles)
+    )
+    return AuthorizedDocument(
+        id=doc_id,
+        name=name,
+        status="ready",
+        active_ingestion_run_id=run_id,
+        title_identities=identities,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("query", "planned_intent", "clarify_reason", "terms"),
+    [
+        (
+            "Compare cooling rules between HarborGrid Charter (harborgrid-charter.pdf) "
+            "and Botanical Safety Code (botanical-safety-code.pdf).",
+            "clarify",
+            "multiple_documents",
+            (),
+        ),
+        (
+            "เปรียบเทียบมาตรการความปลอดภัยระหว่าง กฎท่าเรือเหนือ (north-harbor-rules.pdf) "
+            "กับ คู่มือเรือนกระจก (greenhouse-guide.pdf) ว่ามีจุดคล้ายหรือต่างกันอย่างไร",
+            "comparison",
+            None,
+            ("กฎท่าเรือเหนือ", "คู่มือเรือนกระจก"),
+        ),
+    ],
+)
+async def test_multi_doc_comparison_keeps_both_documents_without_clarifying(
+    query: str,
+    planned_intent: str,
+    clarify_reason: str | None,
+    terms: tuple[str, ...],
+) -> None:
+    docs = (
+        _doc("doc-harbor", "harborgrid-charter.pdf" if "harborgrid" in query else "north-harbor-rules.pdf", "HarborGrid Charter", "กฎท่าเรือเหนือ"),
+        _doc("doc-garden", "botanical-safety-code.pdf" if "botanical" in query else "greenhouse-guide.pdf", "Botanical Safety Code", "คู่มือเรือนกระจก"),
+        _doc("doc-extra", "unrelated-appendix.pdf", "Unrelated Appendix"),
+    )
+
+    async def planner(**_kwargs):
+        return SemanticDecision(
+            intent=planned_intent,
+            clarification_reason=clarify_reason,
+            operation="compare",
+            answer_shape="comparison",
+            cardinality="many",
+            evidence_domains=("document_content",),
+            standalone_query=query,
+            retrieval_query=query,
+            subject="safety rules",
+            scope={"subject": "safety rules"},
+            requested_fields=(
+                PlannedField("similarities", "similarities"),
+                PlannedField("differences", "differences"),
+            ),
+            comparison_terms=terms,
+            confidence=0.95,
+        )
+
+    plan = await build_semantic_query_plan(
+        query,
+        organization_id="org-1",
+        bot_id="bot-1",
+        authorized_documents=docs,
+        semantic_plan_fn=planner,
+    )
+
+    assert plan.clarification_reason is None
+    assert plan.direct_answer is None
+    assert plan.effective_intent is QueryIntent.COMPARISON
+    assert {doc.id for doc in plan.resolved_documents} == {"doc-harbor", "doc-garden"}
+    assert plan.comparison_terms is not None and len(plan.comparison_terms) == 2
+
+
+@pytest.mark.asyncio
+async def test_comparison_with_ambiguous_shared_title_still_clarifies() -> None:
+    docs = (
+        _doc("doc-q1", "orchard-q1-2031.pdf", "Orchard Operations Review", run_id="run-1"),
+        _doc("doc-q2", "orchard-q2-2031.pdf", "Orchard Operations Review", run_id="run-2"),
+    )
+    query = "Compare Plan A and Plan B in Orchard Operations Review."
+
+    async def planner(**_kwargs):
+        return SemanticDecision(
+            intent="comparison",
+            operation="compare",
+            answer_shape="comparison",
+            cardinality="many",
+            evidence_domains=("document_content",),
+            standalone_query=query,
+            retrieval_query=query,
+            requested_fields=(PlannedField("differences", "differences"),),
+            comparison_terms=("Plan A", "Plan B"),
+            document_reference_kind="named",
+            document_reference_text="Orchard Operations Review",
+            scope={"document": "Orchard Operations Review"},
+            confidence=0.9,
+        )
+
+    plan = await build_semantic_query_plan(
+        query,
+        organization_id="org-1",
+        bot_id="bot-1",
+        authorized_documents=docs,
+        semantic_plan_fn=planner,
+    )
+
+    assert plan.clarification_reason == "multiple_documents"
+    assert plan.direct_answer is not None and "Which document do you mean?" in plan.direct_answer
+
+
+@pytest.mark.asyncio
+async def test_partial_lexical_comparison_operand_match_does_not_lock_out_second_document() -> None:
+    doc_a = _doc("doc-harbor", "maritime-hg-charter.pdf", "HarborGrid Standard Charter")
+    doc_b = _doc("doc-garden", "greenhouse-notice-th.pdf", "ประกาศมาตรการความปลอดภัยในพื้นที่เพาะพันธุ์")
+    query = "เปรียบเทียบทั้งสองฉบับระหว่าง HarborGrid กับ ประกาศความปลอดภัยเรือนกระจก ว่ามีจุดคล้ายหรือต่างกันบ้าง"
+
+    async def planner(**_kwargs):
+        return SemanticDecision(
+            intent="comparison",
+            operation="compare",
+            answer_shape="comparison",
+            cardinality="many",
+            evidence_domains=("document_content",),
+            standalone_query=query,
+            retrieval_query=query,
+            subject="มาตรการความปลอดภัย",
+            scope={"subject": "มาตรการความปลอดภัย"},
+            relations=(
+                PlannedConstraint(
+                    kind="comparison",
+                    key="document",
+                    value="maritime-hg-charter.pdf vs greenhouse-notice-th.pdf",
+                    description="compare HarborGrid and greenhouse notice",
+                ),
+            ),
+            requested_fields=(
+                PlannedField("similarities", "จุดที่คล้ายกัน"),
+                PlannedField("differences", "จุดที่ต่างกัน"),
+            ),
+            comparison_terms=("HarborGrid", "ประกาศความปลอดภัยเรือนกระจก"),
+            confidence=0.95,
+        )
+
+    plan = await build_semantic_query_plan(
+        query,
+        organization_id="org-1",
+        bot_id="bot-1",
+        authorized_documents=(doc_a, doc_b),
+        semantic_plan_fn=planner,
+    )
+
+    assert plan.clarification_reason is None
+    assert plan.effective_intent is QueryIntent.COMPARISON
+    assert {d.id for d in plan.resolved_documents} == {"doc-harbor", "doc-garden"}
+    assert plan.verified_document_ids == ()
+
+
+@pytest.mark.asyncio
+async def test_single_container_comparison_still_locks_to_container_document() -> None:
+    doc_a = _doc("doc-harbor", "harborgrid-manual.pdf", "HarborGrid Operations Manual")
+    doc_b = _doc("doc-other", "greenhouse-manual.pdf", "Botanical Greenhouse Manual")
+    query = "Compare Pump A and Pump B in harborgrid-manual.pdf."
+
+    async def planner(**_kwargs):
+        return SemanticDecision(
+            intent="comparison",
+            operation="compare",
+            answer_shape="comparison",
+            cardinality="many",
+            evidence_domains=("document_content",),
+            standalone_query=query,
+            retrieval_query=query,
+            document_reference_kind="named",
+            document_reference_text="harborgrid-manual.pdf",
+            scope={"document": "harborgrid-manual.pdf"},
+            requested_fields=(PlannedField("differences", "differences"),),
+            comparison_terms=("Pump A", "Pump B"),
+            confidence=0.95,
+        )
+
+    plan = await build_semantic_query_plan(
+        query,
+        organization_id="org-1",
+        bot_id="bot-1",
+        authorized_documents=(doc_a, doc_b),
+        semantic_plan_fn=planner,
+    )
+
+    assert tuple(d.id for d in plan.resolved_documents) == ("doc-harbor",)
+    assert plan.verified_document_ids == ("doc-harbor",)
+
+
+def test_comparison_slots_include_subject_and_topic_constraints_without_duplication() -> None:
+    query = "Compare HarborGrid and Greenhouse Code regarding thermal limits."
+    classification = replace(classify_query(query), intent=QueryIntent.COMPARISON, comparison_terms=("HarborGrid", "Greenhouse Code"))
+    spec_with_topic = AnswerSpecification(
+        answer_shape=AnswerShape.COMPARISON,
+        operation="compare",
+        cardinality="many",
+        scope={"subject": "thermal limits"},
+        qualifiers=(SemanticConstraint(kind="topic", key="focus", value="maximum thermal limits", description="max"),),
+        requested_fields=(
+            SimpleNamespace(key="similarities", description="similarities", required=True),
+            SimpleNamespace(key="differences", description="differences", required=True),
+        ),
+    )
+    plan = build_semantic_evidence_slot_plan(
+        request_text=query,
+        retrieval_query=query,
+        answer_spec=spec_with_topic,
+        classification=classification,
+        locator_plan=SimpleNamespace(mentions=()),
+    )
+    assert len(plan.slots) == 4
+    for slot in plan.slots:
+        assert "maximum thermal limits" in slot.retrieval_query
+        assert slot.retrieval_query.count("thermal limits") == 1
+
+    plain_spec = AnswerSpecification(
+        answer_shape=AnswerShape.COMPARISON,
+        operation="compare",
+        cardinality="many",
+        requested_fields=(SimpleNamespace(key="differences", description="differences", required=True),),
+    )
+    plain_plan = build_semantic_evidence_slot_plan(
+        request_text=query,
+        retrieval_query=query,
+        answer_spec=plain_spec,
+        classification=classification,
+        locator_plan=SimpleNamespace(mentions=()),
+    )
+    assert [s.retrieval_query for s in plain_plan.slots] == [
+        f"{op.retrieval_query} differences"
+        for op in classification.comparison_plan.operands
+    ]
+
+
+@pytest.mark.asyncio
+async def test_multi_doc_comparison_retrieval_fetches_and_balances_both_compared_documents(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    doc_a = _doc("doc-a", "harborgrid-charter.pdf", "HarborGrid Charter")
+    doc_b = _doc("doc-b", "greenhouse-safety.pdf", "ประกาศความปลอดภัยเรือนกระจก")
+    query = "เปรียบเทียบมาตรการควบคุมอุณหภูมิระหว่าง HarborGrid Charter กับ ประกาศเรือนกระจก"
+
+    async def planner(**_kwargs):
+        return SemanticDecision(
+            intent="comparison",
+            operation="compare",
+            answer_shape="comparison",
+            cardinality="many",
+            evidence_domains=("document_content",),
+            standalone_query=query,
+            retrieval_query=query,
+            subject="มาตรการควบคุมอุณหภูมิ",
+            scope={"subject": "มาตรการควบคุมอุณหภูมิ"},
+            relations=(
+                PlannedConstraint(
+                    kind="comparison",
+                    key="document",
+                    value="harborgrid-charter.pdf vs greenhouse-safety.pdf",
+                    description="compare HarborGrid and greenhouse safety",
+                ),
+            ),
+            requested_fields=(
+                PlannedField("similarities", "จุดที่คล้ายกัน"),
+                PlannedField("differences", "จุดที่ต่างกัน"),
+            ),
+            comparison_terms=("HarborGrid Charter", "ประกาศเรือนกระจก"),
+            confidence=0.95,
+        )
+
+    plan = await build_semantic_query_plan(
+        query,
+        organization_id="org-1",
+        bot_id="bot-1",
+        authorized_documents=(doc_a, doc_b),
+        semantic_plan_fn=planner,
+    )
+    assert {d.id for d in plan.resolved_documents} == {"doc-a", "doc-b"}
+
+    chunk_a = RetrievedParentChunk(
+        id="pa1",
+        document_id="doc-a",
+        document_name="harborgrid-charter.pdf",
+        chunk_index=0,
+        text="HarborGrid Charter requires cooling valves below 4 C.",
+        ingestion_run_id="run-1",
+        best_hybrid_score=0.92,
+    )
+    chunk_b = RetrievedParentChunk(
+        id="pb1",
+        document_id="doc-b",
+        document_name="greenhouse-safety.pdf",
+        chunk_index=0,
+        text="ประกาศความปลอดภัยเรือนกระจกกำหนดการควบคุมอุณหภูมิไม่เกิน 18 องศา",
+        ingestion_run_id="run-1",
+        best_hybrid_score=0.89,
+    )
+
+    hybrid_calls: list[dict] = []
+
+    async def fake_hybrid(**kwargs):
+        hybrid_calls.append(kwargs)
+        q_text = kwargs.get("query_text", "")
+        doc_ids = tuple(kwargs.get("document_ids") or ())
+        if doc_ids == ("doc-a",):
+            return [chunk_a]
+        if "ประกาศเรือนกระจก" in q_text:
+            return [chunk_b]
+        # Primary search skewed completely toward doc-a
+        return [chunk_a]
+
+    async def fake_rerank(query: str, passages: list[str], top_k: int = 5, score_threshold: float = 0.0):
+        return [SimpleNamespace(original_index=idx, score=0.9 - idx * 0.05) for idx in range(len(passages))][:top_k]
+
+    monkeypatch.setattr(lr, "get_settings", lambda: SimpleNamespace(
+        vector_search_top_k=20, rag_lean_top_k=9, rag_lean_min_rerank_score=0.0, rag_lean_lite_mode=True,
+    ), raising=False)
+    monkeypatch.setattr(lr, "search_parent_chunks_hybrid", fake_hybrid)
+    monkeypatch.setattr(lr, "get_reranker_service", lambda: SimpleNamespace(rerank=fake_rerank))
+
+    embedder = SimpleNamespace(
+        embed_query=AsyncMock(return_value=[0.1, 0.2]),
+        embed_texts=AsyncMock(return_value=[[0.1, 0.2], [0.2, 0.3]]),
+    )
+    planned = await plan_and_retrieve(
+        user_query=query,
+        query_plan=plan,
+        organization_id="org-1",
+        bot_id="bot-1",
+        supabase=object(),
+        answer_path="lean",
+        embedding_service_factory=lambda: embedder,
+    )
+
+    selected_doc_ids = {p.document_id for p in planned.rag_result.parent_chunks}
+    assert selected_doc_ids == {"doc-a", "doc-b"}
+    trace = planned.rag_result.retrieval_trace
+    assert trace["multi_doc_comparison_operands"] == ["HarborGrid Charter", "ประกาศเรือนกระจก"]
+    assert all(trace["per_slot_candidate_ids"].get(slot.slot_id) for slot in plan.evidence_slot_plan.required_slots)
+    assert any(c.get("document_ids") == ("doc-a", "doc-b") and "ประกาศเรือนกระจก" in c.get("query_text", "") for c in hybrid_calls)
+
+
+@pytest.mark.asyncio
+async def test_lite_mode_comparison_partial_field_delivery_and_strict_controls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """LEAN_LITE_STRICT_PARTIAL_FIELD_EARLY_REJECT: deliver partial supported comparison fields in lite mode only."""
+    from tests.test_lean_answer import planned as _planned
+    from tests.test_lean_unit_citations import unit_draft
+
+    source = "HarborGrid Charter and Greenhouse Code both require daily valve checks at 08:00."
+    query = "Compare HarborGrid Charter and Greenhouse Code inspection rules."
+    spec = AnswerSpecification(
+        AnswerShape.COMPARISON,
+        operation="compare",
+        cardinality="many",
+        allow_partial=False,
+        requested_fields=(
+            RequestedField("similarities", "similarities between charters", required=True),
+            RequestedField("differences", "differences between charters", required=True),
+        ),
+    )
+    base_planned = _planned(source, query=query)
+    p = replace(
+        base_planned,
+        plan=replace(
+            base_planned.plan,
+            answer_spec=spec,
+            effective_classification=replace(
+                base_planned.plan.effective_classification,
+                intent=QueryIntent.COMPARISON,
+                comparison_terms=("HarborGrid Charter", "Greenhouse Code"),
+            ),
+        ),
+    )
+    draft_json = unit_draft(
+        "HarborGrid Charter and Greenhouse Code both require daily valve checks at 08:00.",
+        ["HarborGrid Charter", "Greenhouse Code"],
+        address="s1.b1",
+    )
+
+    partial_review = {
+        "absence_claims": [],
+        "supported": [True],
+        "field_support": {"similarities": [1], "differences": []},
+        "collection_complete": True,
+        "auxiliary_claims": [],
+    }
+    captured: list[tuple[httpx.Request, dict]] = []
+
+    def dispatch(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        assert request.method == "POST"
+        assert str(request.url).endswith("/api/chat")
+        assert body["options"]["temperature"] == 0
+        assert isinstance(body["format"], dict) and body["format"].get("type") == "object"
+        captured.append((request, body))
+        payload = dict(partial_review)
+        if "entity_mentions" in body["format"].get("properties", {}):
+            payload["entity_mentions"] = [["HarborGrid Charter", "Greenhouse Code"]]
+        return httpx.Response(200, json={"message": {"content": json.dumps(payload)}})
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        lean.httpx,
+        "AsyncClient",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(dispatch), **kwargs),
+    )
+
+    base = app_config.get_settings()
+
+    # 1. Positive (RAG_LEAN_LITE_MODE=true): one verified required field survives -> partial delivery + missing field notice
+    monkeypatch.setenv("RAG_LEAN_LITE_MODE", "true")
+    monkeypatch.setattr(app_config, "_settings", base.model_copy(update={"rag_lean_lite_mode": True}))
+    res_lite = await lean.finalize_lean_response(draft_json, p, trace={})
+    assert res_lite.rejection_reason is None
+    assert res_lite.partial is True
+    assert res_lite.answer is not None and "daily valve checks" in res_lite.answer
+    assert res_lite.limitation_notice is not None and "differences between charters" in res_lite.limitation_notice
+    assert len(captured) == 1
+
+    # 2. Negative control 1 (RAG_LEAN_LITE_MODE=false): full mode STILL rejects incomplete comparison scope
+    monkeypatch.setenv("RAG_LEAN_LITE_MODE", "false")
+    monkeypatch.setattr(app_config, "_settings", base.model_copy(update={"rag_lean_lite_mode": False}))
+    res_full = await lean.finalize_lean_response(draft_json, p, trace={})
+    assert res_full.answer is None
+    assert res_full.rejection_reason == "lean_required_scope_incomplete"
+
+    # 3. Negative control 2 (RAG_LEAN_LITE_MODE=true, 0 required fields supported): STILL fails closed
+    zero_field_review = {
+        "absence_claims": [],
+        "supported": [True],
+        "field_support": {"similarities": [], "differences": []},
+        "collection_complete": True,
+        "auxiliary_claims": [],
+    }
+    monkeypatch.setattr(
+        lean.httpx,
+        "AsyncClient",
+        lambda **kwargs: real_client(
+            transport=httpx.MockTransport(
+                lambda _req: httpx.Response(200, json={"message": {"content": json.dumps(zero_field_review)}})
+            ),
+            **kwargs,
+        ),
+    )
+    monkeypatch.setenv("RAG_LEAN_LITE_MODE", "true")
+    monkeypatch.setattr(app_config, "_settings", base.model_copy(update={"rag_lean_lite_mode": True}))
+    res_zero = await lean.finalize_lean_response(draft_json, p, trace={})
+    assert res_zero.answer is None
+    assert res_zero.rejection_reason == "lean_required_scope_incomplete"

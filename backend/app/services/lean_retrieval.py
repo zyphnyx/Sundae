@@ -1048,6 +1048,256 @@ def _lexical_shortlist_parents(
     return [parent for _, parent in scored[:limit]]
 
 
+def _is_partial_comparison_single_doc(
+    plan: Any,
+    resolved_docs: Sequence[Any],
+    candidate_doc_id: str,
+) -> bool:
+    """Detect when a cross-document comparison matched only a subset of its operands."""
+    is_comparison = (
+        getattr(plan, "effective_intent", None) is QueryIntent.COMPARISON
+        or bool(getattr(plan, "comparison_terms", ()))
+    )
+    if not is_comparison or len(resolved_docs) <= 1 or bool(_scope(plan, keys=_DOCUMENT_SCOPE_KEYS)):
+        return False
+    relations = getattr(getattr(plan, "answer_spec", None), "relations", ()) or ()
+    if any(
+        str(getattr(rel, "kind", "") or "").casefold() == "comparison"
+        and str(getattr(rel, "key", "") or "").casefold() in {"document", "documents", "file", "files"}
+        for rel in relations
+    ):
+        return True
+    terms = tuple(str(t).strip() for t in (getattr(plan, "comparison_terms", ()) or ()) if str(t).strip())
+    if len(terms) < 2:
+        return False
+    cand_doc = next((doc for doc in resolved_docs if str(getattr(doc, "id", "")) == str(candidate_doc_id)), None)
+    if cand_doc is None:
+        return False
+    term_hits = [bool(matching_document_ids(term, (cand_doc,))) for term in terms]
+    return any(term_hits) and not all(term_hits)
+
+
+async def _retrieve_multi_doc_comparison_slots(
+    *,
+    plan: Any,
+    parents: Sequence[RetrievedParentChunk],
+    organization_id: str,
+    bot_id: str,
+    supabase: Any,
+    authorized_document_ids: Sequence[str],
+    trace: dict[str, Any],
+    proof_context: dict[str, dict[str, Any]],
+    embedding_service: Any,
+) -> tuple[list[RetrievedParentChunk], int]:
+    """Acquire balanced evidence across operands for multi-document comparisons."""
+    required_slots = tuple(getattr(plan.evidence_slot_plan, "required_slots", ()))
+    if not required_slots:
+        trace["slots_without_ranked_candidates"] = []
+        return list(parents), 0
+
+    operand_groups: list[tuple[str, list[Any]]] = []
+    group_index: dict[str, int] = {}
+    for slot in required_slots:
+        op_key = " ".join(str(getattr(slot, "subject", "") or "").split()).casefold()
+        if op_key in group_index:
+            operand_groups[group_index[op_key]][1].append(slot)
+        else:
+            if len(operand_groups) >= min(_MAX_SLOT_RETRIEVALS, 4):
+                continue
+            group_index[op_key] = len(operand_groups)
+            operand_groups.append((op_key, [slot]))
+
+    resolved_docs = tuple(getattr(plan, "resolved_documents", ()) or ())
+    authorized_doc_id_set = set(authorized_document_ids)
+    authorized_docs = tuple(
+        doc for doc in resolved_docs
+        if str(getattr(doc, "id", "")) in authorized_doc_id_set and _is_ready_active_document(doc)
+    )
+    docs_by_id = {str(getattr(doc, "id", "")): doc for doc in authorized_docs}
+    lite_mode = bool(getattr(get_settings(), "rag_lean_lite_mode", False))
+    rerank_pool_cap = _LITE_MAX_SLOT_RERANK_POOL if lite_mode else _MAX_SLOT_RERANK_POOL
+
+    rep_queries: list[str] = []
+    op_doc_scopes: list[tuple[str, ...]] = []
+    for _op_key, op_slots in operand_groups:
+        rep_slot = op_slots[0]
+        q_text = " ".join(str(getattr(rep_slot, "retrieval_query", "") or getattr(rep_slot, "request_text", "") or "").split())
+        rep_queries.append(q_text)
+        op_subject = str(getattr(rep_slot, "subject", "") or "").strip()
+        op_matched = matching_document_ids(op_subject, authorized_docs, reference_text=op_subject) if op_subject else ()
+        if not op_matched and op_subject:
+            op_matched = matching_document_ids(op_subject, authorized_docs, reference_text=None)
+        if len(op_matched) == 1:
+            op_doc_scopes.append((str(op_matched[0]),))
+        else:
+            op_doc_scopes.append(tuple(authorized_document_ids))
+
+    non_empty_queries = [q for q in dict.fromkeys(rep_queries) if q]
+    embeddings_by_query: dict[str, list[float]] = {}
+    if non_empty_queries:
+        if hasattr(embedding_service, "embed_texts"):
+            try:
+                vecs = await embedding_service.embed_texts(non_empty_queries)
+                for q_text, vec in zip(non_empty_queries, vecs):
+                    if vec:
+                        embeddings_by_query[q_text] = list(vec)
+            except Exception:
+                embeddings_by_query = {}
+        elif hasattr(embedding_service, "embed_query"):
+            for q_text in non_empty_queries:
+                try:
+                    vec = await embedding_service.embed_query(q_text)
+                    if vec:
+                        embeddings_by_query[q_text] = list(vec)
+                except Exception:
+                    continue
+
+    merged = list(parents)
+    per_slot_candidates: dict[str, list[str]] = {}
+    per_slot_queries: dict[str, str] = {}
+    total_observations = 0
+
+    for (_op_key, op_slots), q_text, op_doc_ids in zip(operand_groups, rep_queries, op_doc_scopes):
+        for slot in op_slots:
+            per_slot_queries[slot.slot_id] = q_text
+        if not q_text:
+            for slot in op_slots:
+                per_slot_candidates[slot.slot_id] = []
+            continue
+
+        op_doc_id_set = set(op_doc_ids)
+        op_doc_runs = tuple(
+            (doc_id, run_id)
+            for doc_id in op_doc_ids
+            if (doc := docs_by_id.get(doc_id)) is not None
+            and (run_id := str(getattr(doc, "active_ingestion_run_id", "") or "").strip())
+        )
+        emb = embeddings_by_query.get(q_text)
+        hits: list[RetrievedParentChunk] = []
+        if emb:
+            try:
+                hits = list(await search_parent_chunks_hybrid(
+                    query_embedding=emb,
+                    query_text=q_text,
+                    organization_id=organization_id,
+                    bot_id=bot_id,
+                    document_ids=op_doc_ids or None,
+                    document_runs=op_doc_runs or None,
+                    top_k=8,
+                    supabase=supabase,
+                ))
+            except Exception:
+                hits = []
+        total_observations += len(hits)
+        scoped_hits = [
+            h for h in hits
+            if (not authorized_doc_id_set or h.document_id in authorized_doc_id_set)
+            and (not op_doc_id_set or h.document_id in op_doc_id_set)
+        ]
+        existing_scoped = (
+            [p for p in parents if p.document_id in op_doc_id_set]
+            if len(op_doc_id_set) == 1
+            else []
+        )
+        pool = _merge_parent_chunks(scoped_hits, existing_scoped)
+        if not pool:
+            for slot in op_slots:
+                per_slot_candidates[slot.slot_id] = []
+            continue
+
+        pool_proofs = _ownership_proofs_for_parents(
+            parents=pool,
+            plan=plan,
+            authorized_document_ids=authorized_document_ids,
+        )
+        accepted_pool: list[RetrievedParentChunk] = []
+        for parent in pool:
+            slice_id = getattr(parent, "structural_slice_id", None)
+            proof = (pool_proofs.get(slice_id) if slice_id else None) or pool_proofs.get(parent.id, {})
+            if not proof.get("accepted"):
+                continue
+            if slice_id:
+                proof_context[slice_id] = proof
+            existing_pc = proof_context.get(parent.id)
+            if existing_pc is None or (not existing_pc.get("accepted") and proof.get("accepted")):
+                proof_context[parent.id] = proof
+            accepted_pool.append(parent)
+
+        if not accepted_pool:
+            for slot in op_slots:
+                per_slot_candidates[slot.slot_id] = []
+            continue
+
+        slot_passages = accepted_pool[:rerank_pool_cap]
+        rerank_top = max(1, min(_MAX_SLOT_CANDIDATES, len(slot_passages)))
+        try:
+            rankings = await get_reranker_service().rerank(
+                query=q_text,
+                passages=[parent.text for parent in slot_passages],
+                top_k=rerank_top,
+                score_threshold=0.0,
+            )
+        except RuntimeError:
+            rankings = []
+
+        candidates: list[RetrievedParentChunk] = []
+        seen_indexes: set[int] = set()
+        top_rankings = rankings[:rerank_top]
+        ordered_rankings = [
+            ranking
+            for _, _, ranking in sorted(
+                (
+                    (
+                        -(
+                            float(getattr(ranking, "score", None))
+                            if _is_valid_rerank_score(getattr(ranking, "score", None))
+                            else -1.0
+                        ),
+                        pos,
+                        ranking,
+                    )
+                    for pos, ranking in enumerate(top_rankings)
+                ),
+                key=lambda item: (item[0], item[1]),
+            )
+        ]
+        for ranking in ordered_rankings:
+            idx = getattr(ranking, "original_index", None)
+            if (
+                isinstance(idx, int)
+                and not isinstance(idx, bool)
+                and 0 <= idx < len(slot_passages)
+                and idx not in seen_indexes
+            ):
+                seen_indexes.add(idx)
+                candidates.append(slot_passages[idx])
+        if not candidates:
+            candidates = list(slot_passages[:rerank_top])
+
+        op_slot_ids = tuple(slot.slot_id for slot in op_slots)
+        tagged = [
+            replace(
+                parent,
+                evidence_slot_ids=tuple(dict.fromkeys((*parent.evidence_slot_ids, *op_slot_ids))),
+            )
+            for parent in candidates
+        ]
+        tagged_ids = [parent.id for parent in tagged]
+        for slot in op_slots:
+            per_slot_candidates[slot.slot_id] = tagged_ids
+        merged = _merge_parent_chunks(merged, tagged)
+
+    trace["per_slot_acquisition_queries"] = per_slot_queries
+    trace["per_slot_candidate_ids"] = per_slot_candidates
+    trace["slots_without_ranked_candidates"] = [
+        slot.slot_id for slot in required_slots if not per_slot_candidates.get(slot.slot_id)
+    ]
+    trace["multi_doc_comparison_operands"] = [
+        str(getattr(op_slots[0], "subject", "") or "") for _, op_slots in operand_groups
+    ]
+    return merged, total_observations
+
+
 async def _retrieve_missing_slots(
     *,
     plan: Any,
@@ -1062,6 +1312,30 @@ async def _retrieve_missing_slots(
     embedding_service: Any = None,
     standalone_score_cache: dict[tuple[str, str], float] | None = None,
 ) -> tuple[list[RetrievedParentChunk], int]:
+    resolved_docs = tuple(getattr(plan, "resolved_documents", ()) or ())
+    single_owned_is_partial = (
+        len(owned_document_ids) == 1
+        and _is_partial_comparison_single_doc(plan, resolved_docs, next(iter(owned_document_ids)))
+    )
+    if (
+        getattr(plan, "effective_intent", None) is QueryIntent.COMPARISON
+        and len(authorized_document_ids) >= 2
+        and not _scope(plan, keys=_DOCUMENT_SCOPE_KEYS)
+        and (len(owned_document_ids) != 1 or single_owned_is_partial)
+        and supabase is not None
+        and embedding_service is not None
+    ):
+        return await _retrieve_multi_doc_comparison_slots(
+            plan=plan,
+            parents=parents,
+            organization_id=organization_id,
+            bot_id=bot_id,
+            supabase=supabase,
+            authorized_document_ids=authorized_document_ids,
+            trace=trace,
+            proof_context=proof_context,
+            embedding_service=embedding_service,
+        )
     target_ids = set(owned_document_ids)
     if not target_ids:
         # A bounded topical overview intentionally retains only ranked context;
@@ -2317,19 +2591,34 @@ async def plan_lean_retrieval(
         return result([], "lean_document_ownership_unproven")
 
     resolved_docs = tuple(getattr(plan, "resolved_documents", ()) or ())
+    if (
+        not explicit_document
+        and len(inventory_owned_ids) == 1
+        and _is_partial_comparison_single_doc(plan, resolved_docs, next(iter(inventory_owned_ids)))
+    ):
+        inventory_owned_ids = set()
     mentioned_doc_ids = _query_mentioned_document_ids(plan, resolved_docs)
+    verified_candidates = tuple(
+        str(doc_id)
+        for doc_id in getattr(plan, "verified_document_ids", ())
+        if str(doc_id) in documents
+    )
     selected_document_ids: tuple[str, ...] = ()
     if explicit_document:
         selected_document_ids = tuple(inventory_owned_ids)
-    elif getattr(plan, "verified_document_ids", ()):
-        selected_document_ids = tuple(
-            str(doc_id)
-            for doc_id in getattr(plan, "verified_document_ids", ())
-            if str(doc_id) in documents
-        )
+    elif verified_candidates and not (
+        not explicit_document
+        and len(verified_candidates) == 1
+        and _is_partial_comparison_single_doc(plan, resolved_docs, verified_candidates[0])
+    ):
+        selected_document_ids = verified_candidates
     elif len(inventory_owned_ids) == 1:
         selected_document_ids = tuple(inventory_owned_ids)
-    elif mentioned_doc_ids:
+    elif mentioned_doc_ids and not (
+        not explicit_document
+        and len(mentioned_doc_ids) == 1
+        and _is_partial_comparison_single_doc(plan, resolved_docs, mentioned_doc_ids[0])
+    ):
         selected_document_ids = mentioned_doc_ids
 
     if selected_document_ids:
